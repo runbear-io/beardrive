@@ -4,7 +4,7 @@
 #
 # Authenticates without any GitHub PAT: GitHub OIDC (WIF) reads the
 # repo-scoped Ed25519 write deploy key (`beardrive-cloud-bump-deploy-key`) from
-# GCP Secret Manager (`runbear`), restricted to this workflow on `main`.
+# GCP Secret Manager (`beardrive-prod`), restricted to this workflow on `main`.
 name: bump-cloud
 on:
   push:
