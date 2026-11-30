@@ -58,8 +58,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: google-github-actions/auth@v3
         with:
-          project_id: runbear
-          workload_identity_provider: projects/795661023209/locations/global/workloadIdentityPools/github-oidc-pool/providers/github-oidc-provider
+          project_id: beardrive-prod
+          workload_identity_provider: projects/848769448686/locations/global/workloadIdentityPools/github/providers/github-runbear-beardrive
 
       - name: Read the Cloudflare token
         id: secrets
@@ -67,7 +67,7 @@ jobs:
         uses: google-github-actions/get-secretmanager-secrets@v3
         with:
           secrets: |-
-            cloudflare_api_token:runbear/beardrive-docs-cloudflare-api-token
+            cloudflare_api_token:beardrive-prod/beardrive-docs-cloudflare-api-token
 
       - name: Deploy to Cloudflare Pages
         if: github.ref == 'refs/heads/main'
