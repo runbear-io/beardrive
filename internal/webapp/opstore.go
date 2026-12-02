@@ -51,6 +51,24 @@ type OpStore struct {
 	backfillMu     sync.Mutex
 	backfilled     sync.Map // project -> bool
 	backfillFlight map[string]*backfillCall
+
+	largeStreamOnce sync.Once
+	largeStreamSem  chan struct{}
+}
+
+// acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
+// journal streams (one page query at a time on OpStore.r) and is released before
+// any network write so slow/stalled HTTP clients never block other projects.
+func (s *OpStore) acquireLargePage(ctx context.Context) (func(), error) {
+	s.largeStreamOnce.Do(func() {
+		s.largeStreamSem = make(chan struct{}, 1)
+	})
+	select {
+	case s.largeStreamSem <- struct{}{}:
+		return func() { <-s.largeStreamSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // OpenOpStore opens (and migrates) an OpStore over driver ("sqlite" or "pgx")
@@ -2841,17 +2859,33 @@ func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, off
 // StreamJournalOps streams canonical JSONL lines for (project, jdev) with
 // dev_seq > afterSeq in bounded 5,000-row keyset pages, applying filter when set.
 func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
+	return s.StreamJournalOpsBounded(ctx, project, jdev, afterSeq, filter, false, fn)
+}
+
+// StreamJournalOpsBounded is like StreamJournalOps, and when limitLargeSQL is true
+// holds the per-store large-page slot strictly around each SQL page query (never
+// across fn(line) network writes).
+func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(line []byte) error) error {
 	const pageSize = 5000
 	cursor := afterSeq
 	hiding := filter.hides()
-	for {
+	fetchPage := func(after int64) ([]journal.Op, int64, error) {
+		if limitLargeSQL {
+			release, err := s.acquireLargePage(ctx)
+			if err != nil {
+				return nil, after, err
+			}
+			defer release()
+		}
 		rows, err := s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
 			FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ?
-			ORDER BY dev_seq ASC LIMIT ?`), project, jdev, cursor, pageSize)
+			ORDER BY dev_seq ASC LIMIT ?`), project, jdev, after, pageSize)
 		if err != nil {
-			return err
+			return nil, after, err
 		}
+		defer rows.Close()
 		var batch []journal.Op
+		nextCursor := after
 		for rows.Next() {
 			var op journal.Op
 			var opTime, mtime, pathRaw string
@@ -2861,8 +2895,7 @@ func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, af
 				&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
 				&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
 			); err != nil {
-				rows.Close()
-				return err
+				return nil, nextCursor, err
 			}
 			op.Path = decodeOpPath(op.Path, pathRaw)
 			op.Mode = uint32(mode)
@@ -2870,14 +2903,20 @@ func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, af
 			if mtime != "" {
 				op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
 			}
-			cursor = op.Seq
+			nextCursor = op.Seq
 			batch = append(batch, op)
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
+			return nil, nextCursor, err
+		}
+		return batch, nextCursor, nil
+	}
+	for {
+		batch, nextCursor, err := fetchPage(cursor)
+		if err != nil {
 			return err
 		}
-		rows.Close()
+		cursor = nextCursor
 		for _, op := range batch {
 			if hiding && !filter.canRead(op.Path) {
 				continue

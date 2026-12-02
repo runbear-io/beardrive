@@ -249,29 +249,9 @@ type Server struct {
 	// make it per-org if that ever stops being true.
 	joinMu sync.Mutex
 
-	archMu          sync.Mutex
-	archFlight      map[string]bool
-	bgWG            sync.WaitGroup
-	legacyLargeOnce sync.Once
-	legacyLargeSem  chan struct{}
-}
-
-const largeLegacyJournalBytes = 8 << 20
-
-// acquireLegacyLargeStream serializes full-history legacy journal streams
-// (>= 8 MiB, afterSeq == 0) to one concurrent stream per process so polling
-// legacy daemons cannot starve interactive SQL reads while still responding
-// immediately to caller cancellation.
-func (s *Server) acquireLegacyLargeStream(ctx context.Context) (func(), error) {
-	s.legacyLargeOnce.Do(func() {
-		s.legacyLargeSem = make(chan struct{}, 1)
-	})
-	select {
-	case s.legacyLargeSem <- struct{}{}:
-		return func() { <-s.legacyLargeSem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	archMu     sync.Mutex
+	archFlight map[string]bool
+	bgWG       sync.WaitGroup
 }
 
 func (s *Server) requirePostgresOpStore() {

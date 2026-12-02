@@ -466,6 +466,8 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 }
 
+const largeLegacyJournalBytes = 8 << 20
+
 func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
 	project := projectID(r)
 	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -513,14 +515,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
-	if afterSeq == 0 && headBytes >= largeLegacyJournalBytes {
-		release, err := s.acquireLegacyLargeStream(r.Context())
-		if err != nil {
-			http.Error(w, "large journal stream busy; retry", http.StatusServiceUnavailable)
-			return
-		}
-		defer release()
-	}
+	limitSQL := afterSeq == 0 && headBytes >= largeLegacyJournalBytes
 
 	cw := &countingWriter{w: w}
 	var gz *gzip.Writer
@@ -537,7 +532,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
-	err := rs.ops.StreamJournalOps(r.Context(), project, dev, afterSeq, f, func(line []byte) error {
+	err := rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
 		if !started {
 			started = true
 			writeHeaders(useGzip)
@@ -557,6 +552,10 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 			_ = gz.Close()
 		}
 		if !started {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				http.Error(w, "large journal stream busy; retry", http.StatusServiceUnavailable)
+				return
+			}
 			storageErr(w, http.StatusBadGateway, "could not stream the journal", err)
 		}
 		return

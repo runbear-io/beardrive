@@ -619,10 +619,11 @@ func TestLegacyLargeJournalStreamBulkhead(t *testing.T) {
 		t.Fatalf("bump journal_dev_heads total_bytes: %v", err)
 	}
 
-	// 1. Start first full >= 8 MiB legacy stream and hold it inside Write until released.
+	// 1. Stalled HTTP network Write on one >= 8 MiB full stream MUST NOT block a second >= 8 MiB full stream,
+	// because the large-page limiter is held strictly around SQL page queries and released before streaming bytes.
 	started := make(chan struct{})
-	release := make(chan struct{})
-	w1 := &blockingStreamWriter{rec: httptest.NewRecorder(), started: started, release: release}
+	releaseWrite := make(chan struct{})
+	w1 := &blockingStreamWriter{rec: httptest.NewRecorder(), started: started, release: releaseWrite}
 	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", nil)
 	req1.AddCookie(c["alice"])
 	req1.Header.Set(remote.PermsCapability, "1")
@@ -634,11 +635,33 @@ func TestLegacyLargeJournalStreamBulkhead(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		close(release)
+		close(releaseWrite)
 		t.Fatal("first large legacy stream did not start")
 	}
 
-	// 2. While req1 holds the bulkhead, a second full >= 8 MiB legacy stream waits and aborts cleanly on ctx deadline.
+	reqWhileWriting := callCompat(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", "")
+	if reqWhileWriting.Code != http.StatusOK || !strings.Contains(reqWhileWriting.Body.String(), "big/2.md") {
+		close(releaseWrite)
+		t.Fatalf("second large stream blocked on first HTTP writer = %d %s", reqWhileWriting.Code, reqWhileWriting.Body)
+	}
+	close(releaseWrite)
+	select {
+	case <-done1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first large stream did not finish after write release")
+	}
+	if w1.rec.Code != http.StatusOK || !strings.Contains(w1.rec.Body.String(), "big/2.md") {
+		t.Fatalf("first large stream = %d %s", w1.rec.Code, w1.rec.Body)
+	}
+
+	// 2. While the SQL-page bulkhead is held by an active >= 8 MiB page query:
+	//    - Another >= 8 MiB afterSeq==0 request waits and aborts cleanly on context deadline with 503.
+	//    - Small (< 8 MiB) journals and incremental tail streams (afterSeq > 0) bypass the bulkhead cleanly.
+	releaseSQL, err := ops.acquireLargePage(context.Background())
+	if err != nil {
+		t.Fatalf("acquireLargePage: %v", err)
+	}
+
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel2()
 	req2 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", nil).WithContext(ctx2)
@@ -653,34 +676,28 @@ func TestLegacyLargeJournalStreamBulkhead(t *testing.T) {
 	select {
 	case <-done2:
 	case <-time.After(3 * time.Second):
-		close(release)
-		t.Fatal("blocked second large legacy stream ignored context deadline")
+		releaseSQL()
+		t.Fatal("blocked large legacy stream ignored context deadline")
 	}
 	if rec2.Code != http.StatusServiceUnavailable {
-		close(release)
+		releaseSQL()
 		t.Fatalf("canceled queued large stream code = %d, want 503", rec2.Code)
 	}
 
-	// 3. Meanwhile, small (< 8 MiB) journals and incremental tail streams (afterSeq > 0) bypass the bulkhead cleanly.
 	smallRec := callCompat(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+smallDev+".jsonl", "")
 	if smallRec.Code != http.StatusOK || !strings.Contains(smallRec.Body.String(), "small/1.md") {
-		close(release)
-		t.Fatalf("small journal while bulkhead held = %d %s", smallRec.Code, smallRec.Body)
+		releaseSQL()
+		t.Fatalf("small journal while SQL bulkhead held = %d %s", smallRec.Code, smallRec.Body)
 	}
 	tailRec := callCompat(http.MethodGet, fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, bigDev, prefixLen, prefixHash), "")
 	if tailRec.Code != http.StatusOK || !strings.Contains(tailRec.Body.String(), "big/2.md") {
-		close(release)
-		t.Fatalf("incremental tail stream while bulkhead held = %d %s", tailRec.Code, tailRec.Body)
+		releaseSQL()
+		t.Fatalf("incremental tail stream while SQL bulkhead held = %d %s", tailRec.Code, tailRec.Body)
 	}
 
-	// 4. Release req1 and verify it completes with 200 OK.
-	close(release)
-	select {
-	case <-done1:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first large stream did not finish after release")
-	}
-	if w1.rec.Code != http.StatusOK || !strings.Contains(w1.rec.Body.String(), "big/2.md") {
-		t.Fatalf("first large stream = %d %s", w1.rec.Code, w1.rec.Body)
+	releaseSQL()
+	afterRelease := callCompat(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", "")
+	if afterRelease.Code != http.StatusOK || !strings.Contains(afterRelease.Body.String(), "big/2.md") {
+		t.Fatalf("large stream after bulkhead release = %d %s", afterRelease.Code, afterRelease.Body)
 	}
 }
