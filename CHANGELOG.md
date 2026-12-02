@@ -5,6 +5,28 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+## v0.20.0 — 2026-12-02
+
+**Update both clients and self-hosted hubs** for paginated SQL-backed sync,
+faster web edit saves, and reduced hub egress. Existing `v0.18.x` and `v0.19.0`
+clients continue to sync against updated hubs through the SQL compatibility layer;
+older clients without folder-permission support receive `426 Upgrade Required`.
+
+- **SQL-authoritative op log and cold-read elimination on the hub.** Replaces
+  per-process journal tail caches, fold checkpoints, and history index files with
+  indexed SQL tables (`journal_ops`, `journal_dev_heads`, live file state, and
+  history), removing full-journal scans on cold opens and archival write amplification. (#376)
+- **Paginated `/sync/pull`, `/sync/push`, and `/sync/file` sync protocol.**
+  Updated `bdrive` clients pull incremental op pages and file state directly from
+  SQL instead of downloading full device journals from object storage, while
+  preserving folder-permission scope consistency across multi-page pulls and exports. (#376)
+- **Web editor and live collab performance.** Cuts snapshot idle latency to
+  750ms, avoids redundant post-save `/file` and `/history` fetches when delta frames
+  carry the committed SHA, adds conditional `304 Not Modified` `/render` responses,
+  and applies text checkpoints as item-anchored CRDT deltas. (#376)
+- **Client version headers.** CLI, daemon, and login HTTP requests now send
+  `X-Bdrive-Version` and `User-Agent: beardrive/<version>`. (#376)
+
 ## v0.19.0 — 2026-11-26
 
 **Update your devices** for lazy mode, the local `bdrive mcp` server and
