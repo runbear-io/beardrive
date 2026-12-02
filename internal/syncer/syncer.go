@@ -1942,7 +1942,9 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 	pulledSet := map[string]bool{}
 	curSeq := st.AfterSeq
 	curTag := st.ScopeTag
-	restarted := false
+	tagInitialized := curSeq > 0 || curTag != ""
+	const maxScopeRestarts = 4
+	scopeRestarts := 0
 	needForget := false
 
 	for {
@@ -1951,11 +1953,17 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 			return nil, nil, err
 		}
 		if page.ScopeTag != curTag {
-			if !restarted && (curSeq > 0 || curTag != "") {
-				priorPeerOps = s.snapshotPeerOps()
+			if tagInitialized {
+				scopeRestarts++
+				if scopeRestarts > maxScopeRestarts {
+					return nil, nil, fmt.Errorf("sync: permission scope changed %d times during pull", scopeRestarts)
+				}
+				if !needForget {
+					priorPeerOps = s.snapshotPeerOps()
+					needForget = true
+				}
 				curTag = page.ScopeTag
 				curSeq = 0
-				needForget = true
 				remainingBudget = maxPeerJournals
 				if _, statErr := os.Stat(own); statErr == nil {
 					remainingBudget--
@@ -1966,11 +1974,11 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 				seenDev = map[string]bool{}
 				newOps = nil
 				pulledSet = map[string]bool{}
-				restarted = true
 				continue
 			}
 			curTag = page.ScopeTag
 		}
+		tagInitialized = true
 		if len(page.Ops) > 0 {
 			byDev := map[string][]journal.Op{}
 			var devOrder []string

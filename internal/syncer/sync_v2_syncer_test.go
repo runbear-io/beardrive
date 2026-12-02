@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -227,6 +228,194 @@ func TestSyncV2_ScopeTagChangeCollectsGoneAndDropsRevokedFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sess.Folder, "docs/keep.md")); err != nil {
 		t.Fatalf("docs/keep.md missing after scope change: %v", err)
 	}
+}
+
+func TestSyncV2_PullRestartsOnMultipleScopeChangesMidPagination(t *testing.T) {
+	base := sharedRemote(t)
+	now := time.Now().UTC()
+
+	// Seed 3 blobs: two initially allowed under scope-A/B, one initially filtered until scope-C expands.
+	sha1, sz1 := putMockBlob(t, base, "one")
+	shaFiltered, szFiltered := putMockBlob(t, base, "secret-then-granted")
+	sha3, sz3 := putMockBlob(t, base, "three")
+
+	op1 := journal.Op{Seq: 1, Lamport: 1, Time: now, Device: "dev-peer", Kind: journal.KindPut, Path: "a.md", Blob: sha1, Size: sz1}
+	opExpanded := journal.Op{Seq: 2, Lamport: 2, Time: now.Add(time.Second), Device: "dev-peer", Kind: journal.KindPut, Path: "secret/unlocked.md", Blob: shaFiltered, Size: szFiltered}
+	op3 := journal.Op{Seq: 3, Lamport: 3, Time: now.Add(2 * time.Second), Device: "dev-peer", Kind: journal.KindPut, Path: "b.md", Blob: sha3, Size: sz3}
+
+	t.Run("expand-twice-mid-pagination-recovers-earlier-page-ops", func(t *testing.T) {
+		var mu sync.Mutex
+		calls := 0
+		curTag := "scope-A"
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				// Simulation (Cycle enters loadScope seeing curTag="scope-A", preserving AfterSeq=1):
+				// call 1 (after 1): server just moved to scope-B -> restarts #1 from 0
+				// call 2 (after 0): page 1 of scope-B (filters opExpanded!), hasMore=true, NextSeq=2
+				// call 3 (after 2): page 2 flips to scope-C -> restarts #2 from 0 (discards scope-B page 1!)
+				// call 4 (after 0): page 1 of scope-C includes op1 + opExpanded, hasMore=true, NextSeq=2
+				// call 5 (after 2): page 2 of scope-C returns op3, hasMore=false, NextSeq=3
+				switch calls {
+				case 1:
+					if afterSeq != 1 {
+						t.Fatalf("call 1 afterSeq = %d, want 1", afterSeq)
+					}
+					curTag = "scope-B"
+					return remote.PullOpsPage{Ops: []journal.Op{op1}, NextSeq: 2, HasMore: true, ScopeTag: "scope-B"}, nil
+				case 2:
+					if afterSeq != 0 {
+						t.Fatalf("call 2 afterSeq = %d, want 0 after 1st restart", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op1}, NextSeq: 2, HasMore: true, ScopeTag: "scope-B"}, nil
+				case 3:
+					if afterSeq != 2 {
+						t.Fatalf("call 3 afterSeq = %d, want 2", afterSeq)
+					}
+					curTag = "scope-C"
+					return remote.PullOpsPage{Ops: []journal.Op{op3}, NextSeq: 3, HasMore: false, ScopeTag: "scope-C"}, nil
+				case 4:
+					if afterSeq != 0 {
+						t.Fatalf("call 4 afterSeq = %d, want 0 after 2nd restart", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op1, opExpanded}, NextSeq: 2, HasMore: true, ScopeTag: "scope-C"}, nil
+				case 5:
+					if afterSeq != 2 {
+						t.Fatalf("call 5 afterSeq = %d, want 2", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op3}, NextSeq: 3, HasMore: false, ScopeTag: "scope-C"}, nil
+				default:
+					t.Fatalf("unexpected PullOps call #%d (afterSeq=%d)", calls, afterSeq)
+					return remote.PullOpsPage{}, nil
+				}
+			},
+			scopeFn: func() (remote.Scope, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return remote.Scope{Tag: curTag}, nil
+			},
+		}
+
+		// Pre-seed sync state as if we had previously finished scope-A at AfterSeq=1.
+		sess := newDevice(t, "dev-expand-2x", mb)
+		if err := sess.Store.SaveSync(store.SyncState{AfterSeq: 1, ScopeTag: "scope-A"}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := sess.Cycle(context.Background()); err != nil || res.Offline {
+			t.Fatalf("Cycle failed: res=%+v err=%v", res, err)
+		}
+		// Previously filtered opExpanded from page 1 must now be present on disk, alongside op1 and op3!
+		for path, want := range map[string]string{
+			"a.md":               "one",
+			"secret/unlocked.md": "secret-then-granted",
+			"b.md":               "three",
+		} {
+			got, err := os.ReadFile(filepath.Join(sess.Folder, path))
+			if err != nil || string(got) != want {
+				t.Fatalf("file %s = (%q, %v), want %q", path, string(got), err, want)
+			}
+		}
+		st, err := sess.Store.LoadSync()
+		if err != nil || st.ScopeTag != "scope-C" || st.AfterSeq != 3 {
+			t.Fatalf("final SyncState = %+v (err=%v), want AfterSeq=3 ScopeTag=scope-C", st, err)
+		}
+	})
+
+	t.Run("shrink-twice-and-exceeding-restart-budget", func(t *testing.T) {
+		var mu sync.Mutex
+		calls := 0
+		curTag := "scope-A"
+		var denied []string
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				// Pre-seeded AfterSeq=1, ScopeTag="scope-A":
+				// call 1 (after 1): server flips to scope-B -> restarts #1 from 0
+				// call 2 (after 0): page 1 of scope-B includes opExpanded, hasMore=true
+				// call 3 (after 2): page 2 flips to scope-C (revokes opExpanded) -> discards page 1 & restarts #2 from 0!
+				// call 4 (after 0): page 1 of scope-C omits opExpanded, hasMore=true
+				// call 5 (after 2): page 2 of scope-C returns op3, hasMore=false
+				switch calls {
+				case 1:
+					if afterSeq != 1 {
+						t.Fatalf("call 1 afterSeq = %d, want 1", afterSeq)
+					}
+					curTag = "scope-B"
+					return remote.PullOpsPage{Ops: []journal.Op{op1}, NextSeq: 2, HasMore: true, ScopeTag: "scope-B"}, nil
+				case 2:
+					if afterSeq != 0 {
+						t.Fatalf("call 2 afterSeq = %d, want 0 after 1st restart", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op1, opExpanded}, NextSeq: 2, HasMore: true, ScopeTag: "scope-B"}, nil
+				case 3:
+					if afterSeq != 2 {
+						t.Fatalf("call 3 afterSeq = %d, want 2", afterSeq)
+					}
+					curTag = "scope-C"
+					denied = []string{"secret/"}
+					return remote.PullOpsPage{Ops: []journal.Op{op3}, NextSeq: 3, HasMore: false, ScopeTag: "scope-C"}, nil
+				case 4:
+					if afterSeq != 0 {
+						t.Fatalf("call 4 afterSeq = %d, want 0 after 2nd restart", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op1}, NextSeq: 2, HasMore: true, ScopeTag: "scope-C"}, nil
+				case 5:
+					if afterSeq != 2 {
+						t.Fatalf("call 5 afterSeq = %d, want 2", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{op3}, NextSeq: 3, HasMore: false, ScopeTag: "scope-C"}, nil
+				default:
+					t.Fatalf("unexpected call #%d", calls)
+					return remote.PullOpsPage{}, nil
+				}
+			},
+			scopeFn: func() (remote.Scope, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return remote.Scope{Tag: curTag, Deny: denied}, nil
+			},
+		}
+		sess := newDevice(t, "dev-shrink-2x", mb)
+		if err := sess.Store.SaveSync(store.SyncState{AfterSeq: 1, ScopeTag: "scope-A"}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := sess.Cycle(context.Background()); err != nil || res.Offline {
+			t.Fatalf("Cycle failed: res=%+v err=%v", res, err)
+		}
+		if _, err := os.Stat(filepath.Join(sess.Folder, "secret/unlocked.md")); !os.IsNotExist(err) {
+			t.Fatalf("secret/unlocked.md from discarded scope-B page should not exist (err=%v)", err)
+		}
+		for _, p := range []string{"a.md", "b.md"} {
+			if _, err := os.Stat(filepath.Join(sess.Folder, p)); err != nil {
+				t.Fatalf("%s missing: %v", p, err)
+			}
+		}
+
+		// Exceeding maxScopeRestarts aborts without advancing SyncState.
+		flappingCalls := 0
+		flapMB := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				flappingCalls++
+				return remote.PullOpsPage{Ops: []journal.Op{op1}, NextSeq: 1, HasMore: true, ScopeTag: fmt.Sprintf("flap-%d", flappingCalls)}, nil
+			},
+		}
+		sessFlap := newDevice(t, "dev-flap", flapMB)
+		st := store.SyncState{AfterSeq: 7, ScopeTag: "orig"}
+		cache, _ := sessFlap.Store.LoadCache(sessFlap.mountID())
+		if _, _, err := sessFlap.pullOpSyncer(context.Background(), flapMB, &st, cache); err == nil || !strings.Contains(err.Error(), "permission scope changed") {
+			t.Fatalf("expected repeated scope change error, got %v", err)
+		}
+		if st.AfterSeq != 7 || st.ScopeTag != "orig" {
+			t.Fatalf("SyncState mutated on aborted flapping pull: %+v", st)
+		}
+	})
 }
 
 func TestSyncV2_UpgradeRequiredSurfacedClearly(t *testing.T) {
