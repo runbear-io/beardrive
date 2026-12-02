@@ -1119,15 +1119,35 @@ func TestDataWrotePathsDoesNotResurrectDroppedIndexAcrossInstances(t *testing.T)
 		t.Fatalf("writeForEpoch after dropProject = %v, want errEpochStale", werr)
 	}
 
-	// Also verify dataWrotePaths itself never recreates data_projects if Projects
-	// still had Data=true locally after data_projects was dropped.
+	// Also verify neither dataWrotePaths nor background dataPass recreates an active
+	// data_projects/data_items state after dropProject's tombstone, even if Projects
+	// still had Data=true locally on hub A.
 	_ = dbA.SetData(p.ID, true)
 	srvA.dataWrotePaths(ctx, p.ID, "doc.json")
+	if err := srvA.dataPass(ctx, p.ID, srvA.dataProjectState(p.ID)); err != nil {
+		t.Fatalf("dataPass after dropProject tombstone: %v", err)
+	}
 
 	if known, kerr := x.known(ctx, p.ID); kerr != nil || len(known) != 0 {
 		t.Fatalf("dropped index resurrected items: len=%d err=%v", len(known), kerr)
 	}
 	if _, _, stillExists, ferr := x.passFence(ctx, p.ID); ferr != nil || stillExists {
-		t.Fatalf("dropped data_projects resurrected: exists=%v err=%v", stillExists, ferr)
+		t.Fatalf("dropped data_projects resurrected as active: exists=%v err=%v", stillExists, ferr)
+	}
+
+	// Re-enabling Data advances cleanly past the drop tombstone with a new positive epoch,
+	// while stale epochA writes still fail with errEpochStale.
+	reEnableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":true}`))
+	reEnableRec := httptest.NewRecorder()
+	hB.ServeHTTP(reEnableRec, reEnableReq)
+	if reEnableRec.Code != http.StatusOK {
+		t.Fatalf("re-enable data on hub B: %d %s", reEnableRec.Code, reEnableRec.Body)
+	}
+	_, epochB, existsB, err := x.passFence(ctx, p.ID)
+	if err != nil || !existsB || epochB <= epochA {
+		t.Fatalf("passFence after re-enable: exists=%v epochB=%d epochA=%d err=%v", existsB, epochB, epochA, err)
+	}
+	if _, werr := x.writeForEpoch(ctx, p.ID, epochA, []dataRow{staleRow}); !errors.Is(werr, errEpochStale) {
+		t.Fatalf("stale write after re-enable = %v, want errEpochStale", werr)
 	}
 }

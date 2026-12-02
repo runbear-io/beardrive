@@ -172,9 +172,6 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		return
 	}
 	if !exists {
-		if s.dataOn(id) {
-			s.dataApplyAsync(id)
-		}
 		return
 	}
 
@@ -375,18 +372,16 @@ func (s *Server) dataPass(ctx context.Context, id string, st *dataProject) error
 	}
 	missing := !exists
 	if !exists {
-		if missing {
-			// A legacy enabled project may have no state row. Do not restart a
-			// sibling's build if it initialized the row while we were looking.
-			if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
-				return err
-			}
-			gen, epoch, exists, err = s.Data.passFence(ctx, id)
-			if err != nil || !exists {
-				return err
-			}
-		} else {
-			return nil
+		// A legacy enabled project may have no state row. Insert a unique positive
+		// epoch with ON CONFLICT DO NOTHING so any existing negative drop tombstone
+		// preserves disabled state across processes.
+		now := max(time.Now().UnixNano(), int64(1))
+		if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project, complete, applied_at, gen, epoch) VALUES (?, 0, '', ?, ?) ON CONFLICT (project) DO NOTHING`), id, now, now); err != nil {
+			return err
+		}
+		gen, epoch, exists, err = s.Data.passFence(ctx, id)
+		if err != nil || !exists {
+			return err
 		}
 	}
 	_, v, err := s.projectVolume(id)
