@@ -1947,6 +1947,30 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 	scopeRestarts := 0
 	needForget := false
 
+	restartScope := func(nextTag string) error {
+		scopeRestarts++
+		if scopeRestarts > maxScopeRestarts {
+			return fmt.Errorf("sync: permission scope changed %d times during pull", scopeRestarts)
+		}
+		if !needForget {
+			priorPeerOps = s.snapshotPeerOps()
+			needForget = true
+		}
+		curTag = nextTag
+		curSeq = 0
+		remainingBudget = maxPeerJournals
+		if _, statErr := os.Stat(own); statErr == nil {
+			remainingBudget--
+		}
+		clear(bySlotCache)
+		pendingByDev = map[string][]journal.Op{}
+		pendingOrder = nil
+		seenDev = map[string]bool{}
+		newOps = nil
+		pulledSet = map[string]bool{}
+		return nil
+	}
+
 	for {
 		page, err := osync.PullOps(ctx, curSeq, 5000)
 		if err != nil {
@@ -1954,26 +1978,9 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 		}
 		if page.ScopeTag != curTag {
 			if tagInitialized {
-				scopeRestarts++
-				if scopeRestarts > maxScopeRestarts {
-					return nil, nil, fmt.Errorf("sync: permission scope changed %d times during pull", scopeRestarts)
+				if err := restartScope(page.ScopeTag); err != nil {
+					return nil, nil, err
 				}
-				if !needForget {
-					priorPeerOps = s.snapshotPeerOps()
-					needForget = true
-				}
-				curTag = page.ScopeTag
-				curSeq = 0
-				remainingBudget = maxPeerJournals
-				if _, statErr := os.Stat(own); statErr == nil {
-					remainingBudget--
-				}
-				clear(bySlotCache)
-				pendingByDev = map[string][]journal.Op{}
-				pendingOrder = nil
-				seenDev = map[string]bool{}
-				newOps = nil
-				pulledSet = map[string]bool{}
 				continue
 			}
 			curTag = page.ScopeTag
@@ -2049,6 +2056,30 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 		}
 		curSeq = page.NextSeq
 		if !page.HasMore {
+			if needForget || curTag != st.ScopeTag {
+				if sc, ok := s.Backend.(remote.Scoper); ok {
+					got, serr := sc.Scope(ctx)
+					switch {
+					case errors.Is(serr, remote.ErrNoScope):
+						if needForget && curTag != "" {
+							return nil, nil, fmt.Errorf("sync: folder permission scope disappeared during pull")
+						}
+						s.readOnly, s.denied = nil, nil
+						st.ReadOnly, st.Denied = nil, nil
+					case serr != nil:
+						return nil, nil, serr
+					case got.Tag != curTag:
+						if err := restartScope(got.Tag); err != nil {
+							return nil, nil, err
+						}
+						continue
+					default:
+						ro, dn := sanePrefixes(got.ReadOnly), sanePrefixes(got.Deny)
+						s.readOnly, s.denied = ro, dn
+						st.ReadOnly, st.Denied = ro, dn
+					}
+				}
+			}
 			break
 		}
 	}

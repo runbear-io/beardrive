@@ -459,3 +459,149 @@ func TestSyncV2_UpgradeRequiredSurfacedClearly(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncV2_ShrinkDuringPullRefreshesScopeAndNeverReassertsRevokedPath(t *testing.T) {
+	base := sharedRemote(t)
+	shaKeep, szKeep := putMockBlob(t, base, "keep-data")
+	shaSecret, szSecret := putMockBlob(t, base, "secret-data")
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	keepOp := journal.Op{Seq: 1, Lamport: 1, Time: t0, Device: "peer-1", Kind: journal.KindPut, Path: "docs/keep.md", Blob: shaKeep, Size: szKeep}
+	secretOp := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "peer-1", Kind: journal.KindPut, Path: "secret/hide.md", Blob: shaSecret, Size: szSecret}
+
+	t.Run("shrink-mid-pull-skips-reassert-and-keeps-push-unblocked", func(t *testing.T) {
+		var mu sync.Mutex
+		tag := "scope-A"
+		var denied []string
+		ops := []journal.Op{keepOp, secretOp}
+		phase := "cycle1"
+		var pushed []journal.Op
+
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			scopeFn: func() (remote.Scope, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return remote.Scope{Tag: tag, Deny: denied}, nil
+			},
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if phase == "cycle2-first-pull" {
+					// Simulate server narrowing permissions right between loadScope() and PullOps()!
+					tag = "scope-B"
+					denied = []string{"secret/"}
+					ops = []journal.Op{keepOp}
+					phase = "cycle2-shrunk"
+					return remote.PullOpsPage{Ops: []journal.Op{keepOp}, NextSeq: 1, HasMore: false, ScopeTag: "scope-B"}, nil
+				}
+				if afterSeq >= int64(len(ops)) {
+					return remote.PullOpsPage{NextSeq: afterSeq, ScopeTag: tag}, nil
+				}
+				return remote.PullOpsPage{Ops: ops[afterSeq:], NextSeq: int64(len(ops)), HasMore: false, ScopeTag: tag}, nil
+			},
+			pushFn: func(device string, batch []journal.Op) (remote.PushOpsResult, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, op := range batch {
+					if op.Path == "secret/hide.md" {
+						return remote.PushOpsResult{}, fmt.Errorf("%w: access to secret/ revoked", remote.ErrForbidden)
+					}
+					pushed = append(pushed, op)
+				}
+				return remote.PushOpsResult{Committed: len(batch), Seq: int64(len(pushed)), Rev: 1}, nil
+			},
+		}
+
+		sess := newDevice(t, "dev-shrink-live", mb)
+		if res1, err := sess.Cycle(context.Background()); err != nil || res1.Offline {
+			t.Fatalf("cycle 1 failed: res=%+v err=%v", res1, err)
+		}
+		if _, err := os.Stat(filepath.Join(sess.Folder, "secret/hide.md")); err != nil {
+			t.Fatalf("secret/hide.md missing after cycle 1: %v", err)
+		}
+
+		// Trigger Cycle 2 where loadScope initially observes scope-A, then PullOps observes shrunk scope-B.
+		mu.Lock()
+		phase = "cycle2-first-pull"
+		mu.Unlock()
+		res2, err := sess.Cycle(context.Background())
+		if err != nil || res2.Offline || res2.NoAccess {
+			t.Fatalf("cycle 2 failed or wedged push: res=%+v err=%v", res2, err)
+		}
+		if _, err := os.Stat(filepath.Join(sess.Folder, "secret/hide.md")); !os.IsNotExist(err) {
+			t.Fatalf("secret/hide.md still present locally after shrink: err=%v", err)
+		}
+		if ownOps, _ := sess.Store.DeviceOps(sess.Device.ID); len(ownOps) != 0 {
+			t.Fatalf("device re-asserted revoked op into own journal: %+v", ownOps)
+		}
+		st, err := sess.Store.LoadSync()
+		if err != nil || st.ScopeTag != "scope-B" || len(st.Denied) != 1 || st.Denied[0] != "secret/" {
+			t.Fatalf("SyncState = %+v (err=%v), want ScopeTag=scope-B Denied=[secret/]", st, err)
+		}
+
+		// Subsequent local edit in allowed path must push cleanly without 403 wedge.
+		write(t, sess.Folder, "docs/next.md", "allowed work")
+		if res3, err := sess.Cycle(context.Background()); err != nil || res3.Offline || res3.NoAccess || !res3.Pushed {
+			t.Fatalf("cycle 3 push failed: res=%+v err=%v", res3, err)
+		}
+	})
+
+	t.Run("post-loop-scope-drift-restarts-and-aborts-past-limit", func(t *testing.T) {
+		var mu sync.Mutex
+		scopeCalls := 0
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				// PullOps answers matching whatever tag the server currently thinks is active.
+				if scopeCalls == 0 {
+					return remote.PullOpsPage{Ops: []journal.Op{keepOp}, NextSeq: 1, HasMore: false, ScopeTag: "tag-1"}, nil
+				}
+				return remote.PullOpsPage{Ops: []journal.Op{keepOp}, NextSeq: 1, HasMore: false, ScopeTag: "tag-2"}, nil
+			},
+			scopeFn: func() (remote.Scope, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				scopeCalls++
+				if scopeCalls == 1 {
+					return remote.Scope{Tag: "tag-2", Deny: []string{"secret/"}}, nil
+				}
+				return remote.Scope{Tag: "tag-2", Deny: []string{"secret/"}}, nil
+			},
+		}
+		sess := newDevice(t, "dev-post-loop", mb)
+		st := store.SyncState{AfterSeq: 0, ScopeTag: "tag-0"}
+		cache, _ := sess.Store.LoadCache(sess.mountID())
+		_, _, err := sess.pullOpSyncer(context.Background(), mb, &st, cache)
+		if err != nil {
+			t.Fatalf("pullOpSyncer post-loop drift restart failed: %v", err)
+		}
+		if st.ScopeTag != "tag-2" || len(st.Denied) != 1 || st.Denied[0] != "secret/" {
+			t.Fatalf("SyncState after post-loop drift = %+v", st)
+		}
+
+		// Exceeding maxScopeRestarts when Scope.Tag keeps shifting after last page aborts cleanly.
+		flapSeq := 0
+		flapMB := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				return remote.PullOpsPage{Ops: []journal.Op{keepOp}, NextSeq: 1, HasMore: false, ScopeTag: fmt.Sprintf("tag-%d", flapSeq)}, nil
+			},
+			scopeFn: func() (remote.Scope, error) {
+				flapSeq++
+				return remote.Scope{Tag: fmt.Sprintf("tag-%d", flapSeq)}, nil
+			},
+		}
+		sessFlap := newDevice(t, "dev-post-flap", flapMB)
+		stFlap := store.SyncState{AfterSeq: 5, ScopeTag: "orig"}
+		cacheFlap, _ := sessFlap.Store.LoadCache(sessFlap.mountID())
+		if _, _, err := sessFlap.pullOpSyncer(context.Background(), flapMB, &stFlap, cacheFlap); err == nil || !strings.Contains(err.Error(), "permission scope changed") {
+			t.Fatalf("expected post-loop repeated scope change error, got %v", err)
+		}
+		if stFlap.AfterSeq != 5 || stFlap.ScopeTag != "orig" {
+			t.Fatalf("SyncState mutated on post-loop flap abort: %+v", stFlap)
+		}
+	})
+}

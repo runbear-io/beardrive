@@ -204,17 +204,34 @@ func exportStore(ctx context.Context, be remote.Backend, w io.Writer, man export
 	}
 	prefixes := []string{"journal/", "blobs/", "chunks/", "manifests/"}
 	if osync, ok := be.(remote.OpSyncer); ok {
+		const maxExportScopeRestarts = 4
 		byDev := map[string][]journal.Op{}
 		var after int64
+		var scopeTag string
+		tagInitialized := false
+		scopeRestarts := 0
 		usedOpSync := true
 		for {
 			page, err := osync.PullOps(ctx, after, 5000)
 			if err != nil {
-				if after == 0 && errors.Is(err, remote.ErrOpSyncUnsupported) {
+				if !tagInitialized && after == 0 && errors.Is(err, remote.ErrOpSyncUnsupported) {
 					usedOpSync = false
 					break
 				}
 				return blobs, journals, size, fmt.Errorf("pull ops: %w", err)
+			}
+			if !tagInitialized {
+				scopeTag = page.ScopeTag
+				tagInitialized = true
+			} else if page.ScopeTag != scopeTag {
+				scopeRestarts++
+				if scopeRestarts > maxExportScopeRestarts {
+					return blobs, journals, size, fmt.Errorf("export: permission scope changed %d times during pull", scopeRestarts)
+				}
+				clear(byDev)
+				after = 0
+				scopeTag = page.ScopeTag
+				continue
 			}
 			for _, op := range page.Ops {
 				dev := op.Device

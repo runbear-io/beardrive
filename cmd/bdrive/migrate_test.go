@@ -12,14 +12,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
+	"github.com/runbear-io/beardrive/internal/webapp"
 )
 
 func openFileBackend(t *testing.T) remote.Backend {
@@ -312,6 +317,115 @@ func TestExportImportOpSyncerAndValidationErrors(t *testing.T) {
 	}
 }
 
+type mockScopeMigrateOpSyncer struct {
+	remote.Backend
+	pullFn func(ctx context.Context, afterSeq int64, limit int) (remote.PullOpsPage, error)
+}
+
+func (m *mockScopeMigrateOpSyncer) PullOps(ctx context.Context, afterSeq int64, limit int) (remote.PullOpsPage, error) {
+	return m.pullFn(ctx, afterSeq, limit)
+}
+
+func (m *mockScopeMigrateOpSyncer) PushOps(ctx context.Context, device string, ops []journal.Op) (remote.PushOpsResult, error) {
+	return remote.PushOpsResult{}, nil
+}
+
+func TestExportStoreScopeChangeRestartAndBudget(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	t.Run("restarts-from-zero-on-scope-change-mid-export", func(t *testing.T) {
+		raw := "clean export blob"
+		sum := sha256.Sum256([]byte(raw))
+		sha := hex.EncodeToString(sum[:])
+
+		base := openFileBackend(t)
+		put(t, base, "blobs/"+sha, raw)
+
+		opOld := journal.Op{Seq: 1, Lamport: 1, Time: t0, Device: "dev-old-scope", Kind: journal.KindPut, Path: "old.md", Blob: sha, Size: int64(len(raw))}
+		opNew1 := journal.Op{Seq: 1, Lamport: 1, Time: t0, Device: "dev-new", Kind: journal.KindPut, Path: "a.md", Blob: sha, Size: int64(len(raw))}
+		opNew2 := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "dev-new", Kind: journal.KindPut, Path: "b.md", Blob: sha, Size: int64(len(raw))}
+
+		calls := 0
+		src := &mockScopeMigrateOpSyncer{
+			Backend: base,
+			pullFn: func(ctx context.Context, afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				calls++
+				switch calls {
+				case 1:
+					if afterSeq != 0 {
+						t.Fatalf("call 1 afterSeq = %d, want 0", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{opOld}, NextSeq: 1, HasMore: true, ScopeTag: "s1"}, nil
+				case 2:
+					if afterSeq != 1 {
+						t.Fatalf("call 2 afterSeq = %d, want 1", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{opNew2}, NextSeq: 2, HasMore: false, ScopeTag: "s2"}, nil
+				case 3:
+					if afterSeq != 0 {
+						t.Fatalf("call 3 afterSeq = %d, want 0 after restart", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{opNew1}, NextSeq: 1, HasMore: true, ScopeTag: "s2"}, nil
+				case 4:
+					if afterSeq != 1 {
+						t.Fatalf("call 4 afterSeq = %d, want 1", afterSeq)
+					}
+					return remote.PullOpsPage{Ops: []journal.Op{opNew2}, NextSeq: 2, HasMore: false, ScopeTag: "s2"}, nil
+				default:
+					t.Fatalf("unexpected call #%d", calls)
+					return remote.PullOpsPage{}, nil
+				}
+			},
+		}
+
+		var buf bytes.Buffer
+		blobs, journals, _, err := exportStore(ctx, src, &buf, exportManifest{Project: "wiki", ExportedAt: t0})
+		if err != nil {
+			t.Fatalf("exportStore failed: %v", err)
+		}
+		if blobs != 1 || journals != 1 {
+			t.Fatalf("exportStore counted blobs=%d journals=%d, want 1, 1", blobs, journals)
+		}
+
+		tr := openTar(t, buf.Bytes())
+		entries := map[string]string{}
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, _ := io.ReadAll(tr)
+			entries[h.Name] = string(data)
+		}
+		if _, leaked := entries["journal/dev-old-scope.jsonl"]; leaked {
+			t.Fatalf("stale journal/dev-old-scope.jsonl leaked into export archive")
+		}
+		got := entries["journal/dev-new.jsonl"]
+		if !strings.Contains(got, `"path":"a.md"`) || !strings.Contains(got, `"path":"b.md"`) {
+			t.Fatalf("journal/dev-new.jsonl missing restarted ops: %q", got)
+		}
+	})
+
+	t.Run("aborts-when-scope-changes-repeatedly", func(t *testing.T) {
+		n := 0
+		src := &mockScopeMigrateOpSyncer{
+			Backend: openFileBackend(t),
+			pullFn: func(ctx context.Context, afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				n++
+				return remote.PullOpsPage{NextSeq: afterSeq + 1, HasMore: true, ScopeTag: fmt.Sprintf("tag-%d", n)}, nil
+			},
+		}
+		var buf bytes.Buffer
+		if _, _, _, err := exportStore(ctx, src, &buf, exportManifest{Project: "wiki", ExportedAt: t0}); err == nil || !strings.Contains(err.Error(), "permission scope changed") {
+			t.Fatalf("expected repeated scope change export error, got %v", err)
+		}
+	})
+}
+
 func TestExportImportLegacyHubFallbackHTTP(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("BDRIVE_HOME", t.TempDir())
@@ -418,7 +532,72 @@ func TestExportImportLegacyHubFallbackHTTP(t *testing.T) {
 
 func TestExportImportSameHubRoundTripWithWebOps(t *testing.T) {
 	ctx := context.Background()
-	ts, browser := sec8Hub(t)
+	state := t.TempDir()
+	be, err := remote.Open(ctx, "file://"+filepath.Join(state, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects, err := webapp.OpenProjectDB(filepath.Join(state, "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := webapp.OpenBuiltinAuth(filepath.Join(state, "auth.json"), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgs, err := webapp.OpenOrgDB(filepath.Join(state, "orgs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices, err := webapp.OpenDeviceRegistry(filepath.Join(state, "devices.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &webapp.Server{
+		Root: be, Projects: projects, Auth: auth, Devices: devices,
+		Dir:    webapp.LocalDirectory{OrgDB: orgs},
+		Device: webapp.Identity{ID: "hubdev", Name: "hub", Author: "hub@test"},
+		Upload: webapp.UploadConfig{Enabled: true},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		_ = srv.Close(context.Background())
+		_ = srv.CloseOps()
+	})
+
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	resp, err := browser.PostForm(ts.URL+"/auth/signup", url.Values{
+		"email": {sec8Email}, "name": {"Owner"}, "password": {sec8Pass},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if _, err := orgs.Create("default", sec8Email); err != nil {
+		t.Fatal(err)
+	}
+	var start struct{ Code string }
+	sec8JSON(t, browser, "POST", ts.URL+"/api/auth/device/start",
+		map[string]string{"device": "sec8-device", "os": "test"}, &start, "")
+	if r2, err := browser.PostForm(ts.URL+"/auth/device/"+start.Code, nil); err != nil {
+		t.Fatal(err)
+	} else {
+		r2.Body.Close()
+	}
+	var poll struct{ Token string }
+	sec8JSON(t, browser, "POST", ts.URL+"/api/auth/device/poll",
+		map[string]string{"code": start.Code, "device": "sec8-device"}, &poll, "")
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	s, err := config.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Server, s.Token, s.Email, s.Name = ts.URL, poll.Token, sec8Email, "Owner"
+	if err := config.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Create source project and write one file via web UI (stamped with hub Device.ID)
 	//    and one file via registered CLI device.
