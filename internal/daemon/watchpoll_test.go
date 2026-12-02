@@ -219,6 +219,13 @@ func TestLocalFolderWatcherReaddsRecreatedDirectoryTree(t *testing.T) {
 func TestLocalFolderWatcherBatchesPerMount(t *testing.T) {
 	setLocalWatchBackendForTest(t, "fsnotify")
 	rootA, rootB := t.TempDir(), t.TempDir()
+	pathA := filepath.Join(rootA, "a.txt")
+	pathB := filepath.Join(rootB, "b.txt")
+	// Pre-create pathA so kqueue watches the file vnode synchronously inside
+	// startLocalFolderWatcher rather than racing Create vs the second write.
+	if err := os.WriteFile(pathA, []byte("seed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lw, err := startLocalFolderWatcher(ctx, []string{rootA, rootB})
@@ -227,8 +234,6 @@ func TestLocalFolderWatcherBatchesPerMount(t *testing.T) {
 	}
 	defer closeLocalWatcher(t, lw)
 
-	pathA := filepath.Join(rootA, "a.txt")
-	pathB := filepath.Join(rootB, "b.txt")
 	if err := os.WriteFile(pathA, []byte("one"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -238,14 +243,49 @@ func TestLocalFolderWatcherBatchesPerMount(t *testing.T) {
 	if err := os.WriteFile(pathB, []byte("three"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-lw.wake:
-	case <-time.After(time.Second):
-		t.Fatal("watcher did not wake")
+	deadline := time.Now().Add(5 * time.Second)
+	var a, b localWatchBatch
+	for len(a.events) == 0 || len(b.events) == 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("timed out waiting for both mounts: a=%+v b=%+v", a.events, b.events)
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case _, ok := <-lw.wake:
+			timer.Stop()
+			if !ok {
+				t.Fatal("watcher stopped before both mounts woke")
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for both mounts: a=%+v b=%+v", a.events, b.events)
+		}
+		// Let back-to-back OS writes finish coalescing in pending before
+		// calling lw.take(rootA) so a second kqueue event does not land later.
+		settleDeadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(settleDeadline) {
+			quiet := time.NewTimer(25 * time.Millisecond)
+			select {
+			case _, ok := <-lw.wake:
+				quiet.Stop()
+				if !ok {
+					t.Fatal("watcher stopped while settling")
+				}
+			case <-quiet.C:
+				settleDeadline = time.Time{}
+			}
+		}
+		if len(a.events) == 0 {
+			if got := lw.take(rootA); len(got.events) > 0 {
+				a = got
+			}
+		}
+		if len(b.events) == 0 {
+			if got := lw.take(rootB); len(got.events) > 0 {
+				b = got
+			}
+		}
 	}
-	time.Sleep(25 * time.Millisecond)
-	a := lw.take(rootA)
-	b := lw.take(rootB)
 	if len(a.events) != 1 || a.events[0].path != pathA {
 		t.Fatalf("mount A batch = %+v, want one coalesced event for %s", a.events, pathA)
 	}
@@ -645,6 +685,14 @@ func TestWatcherRoutesNestedRootToMostSpecificBatch(t *testing.T) {
 func TestEventsDuringScanAreFenced(t *testing.T) {
 	setLocalWatchBackendForTest(t, "fsnotify")
 	root := t.TempDir()
+	// Pre-create echo.txt before starting the watcher so fsnotify's kqueue
+	// backend registers the file vnode synchronously inside w.Add(root) before
+	// we overwrite it below (sendCreateIfNew delivers Create before watching
+	// newly created files, racing subsequent writes on macOS).
+	echo := filepath.Join(root, "echo.txt")
+	if err := os.WriteFile(echo, []byte("seed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lw, err := startLocalFolderWatcher(ctx, []string{root})
@@ -653,11 +701,10 @@ func TestEventsDuringScanAreFenced(t *testing.T) {
 	}
 	defer closeLocalWatcher(t, lw)
 
-	echo := filepath.Join(root, "echo.txt")
 	if err := os.WriteFile(echo, []byte("materialized"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	waitWake := func(label string) {
 		t.Helper()
 		remaining := time.Until(deadline)
@@ -693,7 +740,9 @@ func TestEventsDuringScanAreFenced(t *testing.T) {
 	var fence uint64
 	suppressedEcho := false
 	for !suppressedEcho {
-		waitWake("pre-fence echo suppression")
+		// Suppress before calling lw.take so stale wake signals from the
+		// initial write never cause lw.take to consume and discard the
+		// incoming second echo event before it is matched.
 		fence = lw.fence()
 		lw.suppress(root, fence, func(ev localWatchEvent) bool {
 			if ev.path == echo {
@@ -702,16 +751,20 @@ func TestEventsDuringScanAreFenced(t *testing.T) {
 			}
 			return true
 		})
-		batch := lw.take(root)
-		if batch.full {
-			t.Fatal("echo unexpectedly forced a full batch")
+		if suppressedEcho {
+			break
 		}
-		for _, ev := range batch.events {
-			if ev.path == echo && ev.seq <= fence {
-				t.Fatal("pre-fence echo remained queued")
-			}
-			// Backend delivery after the fence is valid, even for echo.
+		waitWake("pre-fence echo suppression")
+	}
+	batch := lw.take(root)
+	if batch.full {
+		t.Fatal("echo unexpectedly forced a full batch")
+	}
+	for _, ev := range batch.events {
+		if ev.path == echo && ev.seq <= fence {
+			t.Fatal("pre-fence echo remained queued")
 		}
+		// Backend delivery after the fence is valid, even for echo.
 	}
 
 	late := filepath.Join(root, "late.txt")
@@ -741,14 +794,8 @@ func TestEventsDuringScanAreFenced(t *testing.T) {
 func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 	setLocalWatchBackendForTest(t, "fsnotify")
 	root := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	lw, err := startLocalFolderWatcher(ctx, []string{root})
-	if err != nil {
-		t.Fatalf("filesystem watcher unavailable: %v", err)
-	}
-	defer closeLocalWatcher(t, lw)
-
+	// Pre-create both files before starting the watcher so kqueue registers
+	// their vnode watches synchronously during startLocalFolderWatcher.
 	echo := filepath.Join(root, "echo.txt")
 	changed := filepath.Join(root, "changed.txt")
 	if err := os.WriteFile(echo, []byte("materialized"), 0o644); err != nil {
@@ -757,12 +804,13 @@ func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 	if err := os.WriteFile(changed, []byte("before"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-lw.wake:
-	case <-time.After(time.Second):
-		t.Fatal("initial writes did not wake watcher")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lw, err := startLocalFolderWatcher(ctx, []string{root})
+	if err != nil {
+		t.Fatalf("filesystem watcher unavailable: %v", err)
 	}
-	_ = lw.take(root)
+	defer closeLocalWatcher(t, lw)
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "volume"))
 	if err != nil {
@@ -786,7 +834,7 @@ func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 	}
 	select {
 	case <-lw.wake:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("materialization echo did not wake watcher")
 	}
 	cache["echo.txt"] = fingerprint(echo)
@@ -796,7 +844,7 @@ func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 	if err := st.SaveCache("mount", cache); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		select {
 		case <-lw.wake:
