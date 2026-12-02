@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -699,5 +700,654 @@ func TestLegacyLargeJournalStreamBulkhead(t *testing.T) {
 	afterRelease := callCompat(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", "")
 	if afterRelease.Code != http.StatusOK || !strings.Contains(afterRelease.Body.String(), "big/2.md") {
 		t.Fatalf("large stream after bulkhead release = %d %s", afterRelease.Code, afterRelease.Body)
+	}
+}
+
+func TestCommitOpsLargeLegacyReplayAndTruncate(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("OpenOpStore: %v", err)
+	}
+	defer ops.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	all := make([]journal.Op, 210)
+	for i := range all {
+		seq := int64(i + 1)
+		all[i] = journal.Op{
+			Seq:     seq,
+			Lamport: seq,
+			Time:    now.Add(time.Duration(i) * time.Millisecond),
+			Device:  "legacy-dev",
+			User:    "alice@x.io",
+			Kind:    journal.KindPut,
+			Path:    fmt.Sprintf("dir/f-%03d.md", i),
+			Blob:    shaOf(fmt.Sprintf("body-%d", i)),
+			Size:    10,
+		}
+	}
+
+	res1, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:             "p1",
+		JournalDev:          "legacy-dev",
+		Ops:                 all,
+		RequireKeepExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("initial CommitOps: %v", err)
+	}
+	if len(res1.Committed) != 210 || res1.Skipped != 0 {
+		t.Fatalf("initial CommitOps committed=%d skipped=%d, want 210/0", len(res1.Committed), res1.Skipped)
+	}
+
+	// Idempotent full-journal replay (with an extra in-batch dup) hits read-pool precheck.
+	replayWithDup := append(append([]journal.Op(nil), all...), all[5])
+	res2, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:             "p1",
+		JournalDev:          "legacy-dev",
+		Ops:                 replayWithDup,
+		RequireKeepExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("idempotent replay: %v", err)
+	}
+	if len(res2.Committed) != 0 || res2.Skipped != 211 {
+		t.Fatalf("idempotent replay committed=%d skipped=%d, want 0/211", len(res2.Committed), res2.Skipped)
+	}
+
+	// Appending one more op on top of full replay commits only seq 211.
+	op211 := journal.Op{
+		Seq: 211, Lamport: 211, Time: now.Add(time.Second), Device: "legacy-dev",
+		User: "alice@x.io", Kind: journal.KindPut, Path: "dir/f-210.md", Blob: shaOf("body-210"), Size: 10,
+	}
+	with211 := append(append([]journal.Op(nil), all...), op211)
+	res3, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:             "p1",
+		JournalDev:          "legacy-dev",
+		Ops:                 with211,
+		RequireKeepExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("append replay: %v", err)
+	}
+	if len(res3.Committed) != 1 || res3.Committed[0].Seq != 211 || res3.Skipped != 210 {
+		t.Fatalf("append replay committed=%+v skipped=%d", res3.Committed, res3.Skipped)
+	}
+
+	// Redefining an existing committed slot must return errRedefinesOp.
+	redef := append([]journal.Op(nil), with211...)
+	redef[100].Blob = shaOf("mutated-slot")
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:             "p1",
+		JournalDev:          "legacy-dev",
+		Ops:                 redef,
+		RequireKeepExisting: true,
+	}); !errors.Is(err, errRedefinesOp) {
+		t.Fatalf("redefine err = %v, want errRedefinesOp", err)
+	}
+
+	// Dropping seq 211 under RequireKeepExisting must return errTruncatesOps.
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:             "p1",
+		JournalDev:          "legacy-dev",
+		Ops:                 all,
+		RequireKeepExisting: true,
+	}); !errors.Is(err, errTruncatesOps) {
+		t.Fatalf("truncate err = %v, want errTruncatesOps", err)
+	}
+}
+
+func TestDeviceSeqCoverageFromDevHeads(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("OpenOpStore: %v", err)
+	}
+	defer ops.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    "p1",
+		JournalDev: "dev-a",
+		Ops: []journal.Op{
+			{Seq: 1, Lamport: 1, Time: now, Device: "dev-a", Kind: journal.KindPut, Path: "a.md", Blob: shaOf("a1"), Size: 2},
+			{Seq: 3, Lamport: 3, Time: now.Add(2 * time.Millisecond), Device: "dev-a", Kind: journal.KindPut, Path: "a.md", Blob: shaOf("a3"), Size: 2},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps dev-a: %v", err)
+	}
+
+	// Out-of-order push on dev-b exercises rebuildDevHeadTx (seq 5 before seq 2).
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    "p1",
+		JournalDev: "dev-b",
+		Ops: []journal.Op{
+			{Seq: 5, Lamport: 5, Time: now, Device: "dev-b", Kind: journal.KindPut, Path: "b.md", Blob: shaOf("b5"), Size: 2},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps dev-b seq5: %v", err)
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    "p1",
+		JournalDev: "dev-b",
+		Ops: []journal.Op{
+			{Seq: 2, Lamport: 2, Time: now.Add(-time.Millisecond), Device: "dev-b", Kind: journal.KindPut, Path: "b2.md", Blob: shaOf("b2"), Size: 2},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps dev-b seq2: %v", err)
+	}
+
+	cov, err := ops.DeviceSeqCoverage(ctx, "p1")
+	if err != nil {
+		t.Fatalf("DeviceSeqCoverage: %v", err)
+	}
+	if cov["dev-a"] != 3 || cov["dev-b"] != 5 || len(cov) != 2 {
+		t.Fatalf("cov = %+v, want map[dev-a:3 dev-b:5]", cov)
+	}
+
+	// BackfillFromBackend must also populate journal_dev_heads for DeviceSeqCoverage.
+	be, err := remote.Open(ctx, "file://"+t.TempDir())
+	if err != nil {
+		t.Fatalf("remote.Open: %v", err)
+	}
+	jraw, _ := journal.Marshal([]journal.Op{
+		{Seq: 1, Lamport: 1, Time: now, Device: "dev-c", Kind: journal.KindPut, Path: "c1.md", Blob: shaOf("c1"), Size: 2},
+		{Seq: 7, Lamport: 7, Time: now.Add(time.Second), Device: "dev-c", Kind: journal.KindPut, Path: "c7.md", Blob: shaOf("c7"), Size: 2},
+	})
+	if err := be.Put(ctx, "journal/dev-c.jsonl", bytes.NewReader(jraw), int64(len(jraw))); err != nil {
+		t.Fatalf("seed backend journal: %v", err)
+	}
+	if _, err := ops.BackfillFromBackend(ctx, "p2", be); err != nil {
+		t.Fatalf("BackfillFromBackend: %v", err)
+	}
+	cov2, err := ops.DeviceSeqCoverage(ctx, "p2")
+	if err != nil {
+		t.Fatalf("DeviceSeqCoverage p2: %v", err)
+	}
+	if cov2["dev-c"] != 7 {
+		t.Fatalf("cov2 = %+v, want dev-c=7", cov2)
+	}
+}
+
+func TestOpLeaseMutualExclusionAndExpiry(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("OpenOpStore: %v", err)
+	}
+	defer ops.Close()
+	ops.SetMaxConns(1, 2)
+
+	ctx := context.Background()
+	owner1 := ops.nextLeaseOwner()
+	owner2 := ops.nextLeaseOwner()
+	got, err := ops.tryAcquireOpLease(ctx, "dirty:p1", owner1, time.Minute)
+	if err != nil || !got {
+		t.Fatalf("acquire owner1 got=%v err=%v", got, err)
+	}
+	got, err = ops.tryAcquireOpLease(ctx, "dirty:p1", owner2, time.Minute)
+	if err != nil || got {
+		t.Fatalf("contending owner2 got=%v err=%v, want false", got, err)
+	}
+	ops.releaseOpLease("dirty:p1", owner1)
+	got, err = ops.tryAcquireOpLease(ctx, "dirty:p1", owner2, 20*time.Millisecond)
+	if err != nil || !got {
+		t.Fatalf("acquire after release got=%v err=%v", got, err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	owner3 := ops.nextLeaseOwner()
+	got, err = ops.tryAcquireOpLease(ctx, "dirty:p1", owner3, time.Minute)
+	if err != nil || !got {
+		t.Fatalf("acquire expired lease got=%v err=%v", got, err)
+	}
+	ops.releaseOpLease("dirty:p1", owner3)
+
+	// CommitOps must proceed concurrently even while RunDirtyDataPass holds the lease
+	// inside fn(batch), proving no s.w writer connection is held across fn.
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    "p1",
+		JournalDev: "d1",
+		Ops: []journal.Op{
+			{Seq: 1, Lamport: 1, Time: now, Device: "d1", Kind: journal.KindPut, Path: "a.md", Blob: shaOf("a"), Size: 1},
+		},
+	}); err != nil {
+		t.Fatalf("seed dirty CommitOps: %v", err)
+	}
+
+	inFn := make(chan struct{})
+	releaseFn := make(chan struct{})
+	passErr := make(chan error, 1)
+	go func() {
+		_, err := ops.RunDirtyDataPass(ctx, "p1", 10, func(paths []string) ([]string, error) {
+			close(inFn)
+			<-releaseFn
+			return paths, nil
+		})
+		passErr <- err
+	}()
+	select {
+	case <-inFn:
+	case <-time.After(3 * time.Second):
+		close(releaseFn)
+		t.Fatal("RunDirtyDataPass did not invoke fn")
+	}
+
+	commitDone := make(chan error, 1)
+	go func() {
+		_, cerr := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    "p1",
+			JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 2, Lamport: 2, Time: now.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "b.md", Blob: shaOf("b"), Size: 1},
+			},
+		})
+		commitDone <- cerr
+	}()
+	select {
+	case cerr := <-commitDone:
+		if cerr != nil {
+			close(releaseFn)
+			t.Fatalf("concurrent CommitOps while RunDirtyDataPass held lease: %v", cerr)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseFn)
+		t.Fatal("concurrent CommitOps deadlocked on writer pool held by RunDirtyDataPass")
+	}
+	close(releaseFn)
+	if perr := <-passErr; perr != nil {
+		t.Fatalf("RunDirtyDataPass: %v", perr)
+	}
+}
+
+func TestDataWrotePathsDoesNotDrainUnrelatedBacklog(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+
+	// Clean project stays complete=true after single-file dataWrotePaths write.
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=clean-target.json", `{"k":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put clean-target.json: %d %s", rec.Code, rec.Body)
+	}
+	ansClean := d.query("alice", map[string]any{"pattern": "clean-target.json", "count": true})
+	if ansClean.Count != 1 || !ansClean.Complete {
+		t.Fatalf("clean project after dataWrotePaths: count=%d complete=%v, want 1/true", ansClean.Count, ansClean.Complete)
+	}
+
+	// Populate 55 unrelated dirty JSON paths whose blobs are absent so they stay
+	// in data_dirty even if background dataApplyAsync runs.
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	unrelatedOps := make([]journal.Op, 55)
+	for i := range unrelatedOps {
+		seq := int64(i + 1)
+		unrelatedOps[i] = journal.Op{
+			Seq:     seq,
+			Lamport: seq,
+			Time:    now.Add(time.Duration(i) * time.Millisecond),
+			Device:  "bulk-dev",
+			User:    "alice@x.io",
+			Kind:    journal.KindPut,
+			Path:    fmt.Sprintf("unrelated/u-%02d.json", i),
+			Blob:    shaOf(fmt.Sprintf("missing-blob-%d", i)),
+			Size:    8,
+		}
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    d.p.ID,
+		JournalDev: "bulk-dev",
+		Ops:        unrelatedOps,
+	}); err != nil {
+		t.Fatalf("CommitOps unrelatedOps: %v", err)
+	}
+	d.srv.dataBehind(d.p.ID)
+
+	// Upload one real file: must index fast without draining unrelated backlog,
+	// satisfy RYOW on target.json, and leave HasDirtyData=true / complete=false.
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=target.json", `{"k":2}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put target.json: %d %s", rec.Code, rec.Body)
+	}
+	dirty, err := ops.HasDirtyData(ctx, d.p.ID)
+	if err != nil || !dirty {
+		t.Fatalf("HasDirtyData after target.json save: dirty=%v err=%v, want true", dirty, err)
+	}
+	ansTarget := d.query("alice", map[string]any{"pattern": "target.json", "count": true})
+	if ansTarget.Count != 1 || ansTarget.Complete {
+		t.Fatalf("after target.json save with backlog: count=%d complete=%v, want 1/false", ansTarget.Count, ansTarget.Complete)
+	}
+}
+
+func TestDataWrotePathsDoesNotResurrectDroppedIndexAcrossInstances(t *testing.T) {
+	ctx := context.Background()
+	fs, err := remote.Open(ctx, "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fs.Close() })
+	be := &casBackend{Backend: fs, ver: map[string]int{}}
+
+	dbA, err := OpenProjectDB(filepath.Join(t.TempDir(), "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := dbA.GetOrCreate("proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.Close() })
+
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = x.Close() })
+
+	srvA := &Server{
+		Root: be, Projects: dbA, Ops: ops, Data: x,
+		Device: Identity{ID: "hub-a", Name: "hub-a", Author: "hub-a@test"},
+		Upload: UploadConfig{Enabled: true},
+	}
+	hA := srvA.Handler()
+	t.Cleanup(func() {
+		srvA.Close(context.Background())
+		srvA.rooms().settle()
+	})
+
+	srvB := &Server{
+		Root: be, Projects: dbA, Ops: ops, Data: x,
+		Device: Identity{ID: "hub-b", Name: "hub-b", Author: "hub-b@test"},
+		Upload: UploadConfig{Enabled: true},
+	}
+	hB := srvB.Handler()
+	t.Cleanup(func() {
+		srvB.Close(context.Background())
+		srvB.rooms().settle()
+	})
+
+	// Instance A enables Data and writes an indexed document.
+	enableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":true}`))
+	enableRec := httptest.NewRecorder()
+	hA.ServeHTTP(enableRec, enableReq)
+	if enableRec.Code != http.StatusOK {
+		t.Fatalf("enable data on hub A: %d %s", enableRec.Code, enableRec.Body)
+	}
+	_, epochA, exists, err := x.passFence(ctx, p.ID)
+	if err != nil || !exists {
+		t.Fatalf("passFence on hub A: exists=%v err=%v", exists, err)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=doc.json", strings.NewReader(`{"v":1}`))
+	putRec := httptest.NewRecorder()
+	hA.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("upload doc.json on hub A: %d %s", putRec.Code, putRec.Body)
+	}
+
+	// Simulate hub A having already passed dataOn + read epochA just before hub B
+	// disables Data and runs dropProject.
+	disableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":false}`))
+	disableRec := httptest.NewRecorder()
+	hB.ServeHTTP(disableRec, disableReq)
+	if disableRec.Code != http.StatusOK {
+		t.Fatalf("disable data on hub B: %d %s", disableRec.Code, disableRec.Body)
+	}
+
+	// Now hub A's in-flight write under stale epochA must refuse with errEpochStale
+	// and must not resurrect rows in data_items or data_projects.
+	fi, found, err := ops.LiveFile(ctx, p.ID, "doc.json")
+	if err != nil || !found {
+		t.Fatalf("LiveFile doc.json: found=%v err=%v", found, err)
+	}
+	staleRow := dataRow{
+		path: "doc.json", win: winKey(journal.Op{Lamport: fi.Lamport, Time: fi.Time, Device: fi.DeviceID, Seq: fi.Seq, Kind: journal.KindPut, Path: "doc.json", Blob: fi.Blob, Size: fi.Size, Mode: fi.Mode}),
+		sha: fi.Blob, changedAt: fi.Time, doc: []byte(`{"v":1}`),
+	}
+	if _, werr := x.writeForEpoch(ctx, p.ID, epochA, []dataRow{staleRow}); !errors.Is(werr, errEpochStale) {
+		t.Fatalf("writeForEpoch after dropProject = %v, want errEpochStale", werr)
+	}
+
+	// Also verify neither dataWrotePaths nor background dataPass recreates an active
+	// data_projects/data_items state after dropProject's tombstone, even if Projects
+	// still had Data=true locally on hub A.
+	_ = dbA.SetData(p.ID, true)
+	srvA.dataWrotePaths(ctx, p.ID, "doc.json")
+	if err := srvA.dataPass(ctx, p.ID, srvA.dataProjectState(p.ID)); err != nil {
+		t.Fatalf("dataPass after dropProject tombstone: %v", err)
+	}
+
+	if known, kerr := x.known(ctx, p.ID); kerr != nil || len(known) != 0 {
+		t.Fatalf("dropped index resurrected items: len=%d err=%v", len(known), kerr)
+	}
+	if _, _, stillExists, ferr := x.passFence(ctx, p.ID); ferr != nil || stillExists {
+		t.Fatalf("dropped data_projects resurrected as active: exists=%v err=%v", stillExists, ferr)
+	}
+
+	// Re-enabling Data advances cleanly past the drop tombstone with a new positive epoch,
+	// while stale epochA writes still fail with errEpochStale.
+	reEnableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":true}`))
+	reEnableRec := httptest.NewRecorder()
+	hB.ServeHTTP(reEnableRec, reEnableReq)
+	if reEnableRec.Code != http.StatusOK {
+		t.Fatalf("re-enable data on hub B: %d %s", reEnableRec.Code, reEnableRec.Body)
+	}
+	_, epochB, existsB, err := x.passFence(ctx, p.ID)
+	if err != nil || !existsB || epochB <= epochA {
+		t.Fatalf("passFence after re-enable: exists=%v epochB=%d epochA=%d err=%v", existsB, epochB, epochA, err)
+	}
+	if _, werr := x.writeForEpoch(ctx, p.ID, epochA, []dataRow{staleRow}); !errors.Is(werr, errEpochStale) {
+		t.Fatalf("stale write after re-enable = %v, want errEpochStale", werr)
+	}
+}
+
+func TestClearDirtyDataPathsFencedByEpochAcrossReenable(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=doc.json", `{"v":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put doc.json: %d %s", rec.Code, rec.Body)
+	}
+	_, epochA, existsA, err := x.passFence(ctx, d.p.ID)
+	if err != nil || !existsA {
+		t.Fatalf("passFence A: exists=%v err=%v", existsA, err)
+	}
+	_, revBefore, err := ops.ProjectState(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Another hub disables and immediately re-enables Data (epochB > epochA,
+	// queueing doc.json in data_dirty with gen=0 and epoch=epochB).
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epochB, existsB, err := x.passFence(ctx, d.p.ID)
+	if err != nil || !existsB || epochB <= epochA {
+		t.Fatalf("passFence B: exists=%v epochB=%d epochA=%d err=%v", existsB, epochB, epochA, err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epochB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now a stalled epochA writer resumes its ClearDirtyDataPaths: MUST NOT erase
+	// the new epochB dirty queue entry even though epochB's row has gen=0 <= revBefore.
+	if err := ops.ClearDirtyDataPaths(ctx, d.p.ID, []string{"doc.json"}, map[string]int64{"doc.json": revBefore}, epochA); err != nil {
+		t.Fatal(err)
+	}
+	dirty, err := ops.HasDirtyData(ctx, d.p.ID)
+	if err != nil || !dirty {
+		t.Fatalf("HasDirtyData after stale epochA clear: dirty=%v err=%v, want true", dirty, err)
+	}
+
+	// Running the epochB pass restores doc.json cleanly in data_items.
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		t.Fatalf("dataPass epochB: %v", err)
+	}
+	ans := d.query("alice", map[string]any{"pattern": "doc.json", "count": true})
+	if ans.Count != 1 || !ans.Complete {
+		t.Fatalf("after epochB pass: count=%d complete=%v, want 1/true", ans.Count, ans.Complete)
+	}
+}
+
+func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
+	prevRetryDelay := dataLeaseRetryDelay
+	dataLeaseRetryDelay = 50 * time.Millisecond
+	t.Cleanup(func() { dataLeaseRetryDelay = prevRetryDelay })
+
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	// Seed a real file and dirty row while complete=0 under a new epochB.
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=pending.json", `{"p":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put pending.json: %d %s", rec.Code, rec.Body)
+	}
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, _, err := x.passFence(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another hub (e.g., stale epoch worker reading blobs) holding dirty:<project>
+	// across dataPass; dataPass must not mark complete=true and must schedule a background retry.
+	leaseName := "dirty:" + d.p.ID
+	holder := ops.nextLeaseOwner()
+	got, err := ops.tryAcquireOpLease(ctx, leaseName, holder, time.Minute)
+	if err != nil || !got {
+		t.Fatalf("acquire test lease: got=%v err=%v", got, err)
+	}
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		ops.releaseOpLease(leaseName, holder)
+		t.Fatalf("dataPass while lease busy: %v", err)
+	}
+	ansBusy := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
+	if ansBusy.Complete {
+		ops.releaseOpLease(leaseName, holder)
+		t.Fatalf("index marked complete=true while dirty queue lease held by another worker")
+	}
+
+	// Hold the lease across consecutive background retry attempts (> 300ms + 50ms)
+	// before releasing so retryScheduled reset before enqueueDataPass is exercised
+	// under continuous lease contention.
+	time.Sleep(450 * time.Millisecond)
+
+	// Once released (with no subsequent writes!), the scheduled background retry wakes
+	// cleanly, indexes pending.json, and raises complete=true automatically.
+	ops.releaseOpLease(leaseName, holder)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ansDone := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
+		if ansDone.Count == 1 && ansDone.Complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background retry did not complete after lease release: count=%d complete=%v", ansDone.Count, ansDone.Complete)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestQueueDirtyPathsAtomicity(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	// Seed 600 markdown/json paths (> 500 batch slice) directly in backend + OpStore,
+	// then queue atomically and verify every item is indexed with complete=true.
+	const total = 600
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	seedOps := make([]journal.Op, total)
+	for i := 0; i < total; i++ {
+		body := fmt.Sprintf(`{"idx":%d}`, i)
+		blob := shaOf(body)
+		rs := d.srv.projectRemote(d.p.ID)
+		if err := rs.Backend.Put(ctx, "blobs/"+blob, strings.NewReader(body), int64(len(body))); err != nil {
+			t.Fatalf("Put blob %d: %v", i, err)
+		}
+		seq := int64(i + 1)
+		seedOps[i] = journal.Op{
+			Seq: seq, Lamport: seq, Time: now.Add(time.Duration(i) * time.Millisecond),
+			Device: "bulk-dev-600", User: "alice@x.io", Kind: journal.KindPut,
+			Path: fmt.Sprintf("bulk/item-%03d.json", i), Blob: blob, Size: int64(len(body)),
+		}
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: d.p.ID, JournalDev: "bulk-dev-600", Ops: seedOps,
+	}); err != nil {
+		t.Fatalf("CommitOps 600: %v", err)
+	}
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, _, err := x.passFence(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epoch); err != nil {
+		t.Fatalf("MarkAllDataFilesDirty 600: %v", err)
+	}
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		t.Fatalf("dataPass 600: %v", err)
+	}
+	ans := d.query("alice", map[string]any{"pattern": "bulk/*.json", "count": true})
+	if ans.Count != total || !ans.Complete {
+		t.Fatalf("atomic 600 queue: count=%d complete=%v, want %d/true", ans.Count, ans.Complete, total)
 	}
 }

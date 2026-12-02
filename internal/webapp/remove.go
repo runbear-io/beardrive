@@ -141,7 +141,7 @@ func (s *Server) handleRemove(v *volume, w http.ResponseWriter, r *http.Request)
 	}
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
-	s.dataWrote(r.Context(), projectID(r))
+	s.dataWrotePaths(r.Context(), projectID(r), p)
 	s.scheduleArchive(projectID(r), rs.Backend)
 	s.captureChange(r, "browser", 0, 1)
 	s.publishChange(r, "browser", []string{p}, 0, 1)

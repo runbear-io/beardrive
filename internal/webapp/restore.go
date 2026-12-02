@@ -143,7 +143,7 @@ func (s *Server) handleRestore(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
-	s.dataWrote(r.Context(), projectID(r))
+	s.dataWrotePaths(r.Context(), projectID(r), p)
 	s.scheduleArchive(projectID(r), rs.Backend)
 	// Before the change frame goes out, so an editor in the room has the
 	// restored text by the time it hears the file changed.

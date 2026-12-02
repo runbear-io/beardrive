@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,9 +28,10 @@ import (
 )
 
 var (
-	errRedefinesOp  = errors.New("op conflicts with an already-committed slot")
-	errTruncatesOps = errors.New("journal drops committed ops")
-	errInvalidOp    = errors.New("op contains unsupported characters")
+	errRedefinesOp    = errors.New("op conflicts with an already-committed slot")
+	errTruncatesOps   = errors.New("journal drops committed ops")
+	errInvalidOp      = errors.New("op contains unsupported characters")
+	errDirtyLeaseBusy = errors.New("dirty data queue lease held by another worker")
 )
 
 type backfillCall struct {
@@ -54,6 +56,7 @@ type OpStore struct {
 
 	largeStreamOnce sync.Once
 	largeStreamSem  chan struct{}
+	leaseSeq        atomic.Uint64
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
@@ -177,14 +180,19 @@ func (s *OpStore) migrate() error {
 	if s.d == dialectPostgres {
 		pathCol = `TEXT COLLATE "C" NOT NULL`
 	}
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS project_seq (
+	type ddlStmt struct {
+		kind string // "table" or "index"
+		name string
+		sql  string
+	}
+	stmts := []ddlStmt{
+		{"table", "project_seq", `CREATE TABLE IF NOT EXISTS project_seq (
 			project TEXT PRIMARY KEY,
 			seq BIGINT NOT NULL DEFAULT 0,
 			rev BIGINT NOT NULL DEFAULT 0,
 			backfilled INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS journal_ops (
+		)`},
+		{"table", "journal_ops", `CREATE TABLE IF NOT EXISTS journal_ops (
 			project TEXT NOT NULL,
 			server_seq BIGINT NOT NULL,
 			journal_dev TEXT NOT NULL,
@@ -216,13 +224,13 @@ func (s *OpStore) migrate() error {
 			prefix_sha TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, server_seq),
 			UNIQUE (project, journal_dev, dev_seq)
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_jops_path ON journal_ops (project, path, op_unix DESC, op_nsec DESC, win DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_jops_path_win ON journal_ops (project, path, win ASC)`,
-		`CREATE INDEX IF NOT EXISTS idx_jops_time ON journal_ops (project, op_unix DESC, op_nsec DESC, win DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_jops_blob ON journal_ops (project, blob)`,
-		`CREATE INDEX IF NOT EXISTS idx_jops_jdev ON journal_ops (project, journal_dev, dev_seq DESC)`,
-		`CREATE TABLE IF NOT EXISTS journal_dev_heads (
+		)`},
+		{"index", "idx_jops_path", `CREATE INDEX IF NOT EXISTS idx_jops_path ON journal_ops (project, path, op_unix DESC, op_nsec DESC, win DESC)`},
+		{"index", "idx_jops_path_win", `CREATE INDEX IF NOT EXISTS idx_jops_path_win ON journal_ops (project, path, win ASC)`},
+		{"index", "idx_jops_time", `CREATE INDEX IF NOT EXISTS idx_jops_time ON journal_ops (project, op_unix DESC, op_nsec DESC, win DESC)`},
+		{"index", "idx_jops_blob", `CREATE INDEX IF NOT EXISTS idx_jops_blob ON journal_ops (project, blob)`},
+		{"index", "idx_jops_jdev", `CREATE INDEX IF NOT EXISTS idx_jops_jdev ON journal_ops (project, journal_dev, dev_seq DESC)`},
+		{"table", "journal_dev_heads", `CREATE TABLE IF NOT EXISTS journal_dev_heads (
 			project TEXT NOT NULL,
 			journal_dev TEXT NOT NULL,
 			max_dev_seq BIGINT NOT NULL DEFAULT 0,
@@ -231,8 +239,8 @@ func (s *OpStore) migrate() error {
 			sha_hex TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, journal_dev)
-		)`,
-		`CREATE TABLE IF NOT EXISTS project_files (
+		)`},
+		{"table", "project_files", `CREATE TABLE IF NOT EXISTS project_files (
 			project TEXT NOT NULL,
 			path ` + pathCol + `,
 			win BYTEA NOT NULL,
@@ -251,9 +259,9 @@ func (s *OpStore) migrate() error {
 			deleted INTEGER NOT NULL DEFAULT 0,
 			ever_blob INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (project, path)
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_pfiles_live ON project_files (project, deleted, path)`,
-		`CREATE TABLE IF NOT EXISTS project_move_halves (
+		)`},
+		{"index", "idx_pfiles_live", `CREATE INDEX IF NOT EXISTS idx_pfiles_live ON project_files (project, deleted, path)`},
+		{"table", "project_move_halves", `CREATE TABLE IF NOT EXISTS project_move_halves (
 			project TEXT NOT NULL,
 			half_kind TEXT NOT NULL,
 			path ` + pathCol + `,
@@ -263,50 +271,151 @@ func (s *OpStore) migrate() error {
 			op_nsec INTEGER NOT NULL,
 			op_time TEXT NOT NULL,
 			PRIMARY KEY (project, half_kind, path, op_time, dev, blob)
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_mhalves_key ON project_move_halves (project, dev, blob, half_kind)`,
-		`CREATE INDEX IF NOT EXISTS idx_mhalves_path ON project_move_halves (project, path)`,
-		`CREATE TABLE IF NOT EXISTS data_dirty (
+		)`},
+		{"index", "idx_mhalves_key", `CREATE INDEX IF NOT EXISTS idx_mhalves_key ON project_move_halves (project, dev, blob, half_kind)`},
+		{"index", "idx_mhalves_path", `CREATE INDEX IF NOT EXISTS idx_mhalves_path ON project_move_halves (project, path)`},
+		{"table", "data_dirty", `CREATE TABLE IF NOT EXISTS data_dirty (
 			project TEXT NOT NULL,
 			path ` + pathCol + `,
 			gen BIGINT NOT NULL DEFAULT 0,
+			epoch BIGINT NOT NULL DEFAULT 0,
 			queued_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, path)
-		)`,
-		`CREATE TABLE IF NOT EXISTS ops_archive_cursor (
+		)`},
+		{"table", "ops_archive_cursor", `CREATE TABLE IF NOT EXISTS ops_archive_cursor (
 			project TEXT PRIMARY KEY,
 			archived_seq BIGINT NOT NULL DEFAULT 0,
 			updated_at TEXT NOT NULL DEFAULT ''
-		)`,
+		)`},
+		{"table", "op_leases", `CREATE TABLE IF NOT EXISTS op_leases (
+			name TEXT PRIMARY KEY,
+			owner TEXT NOT NULL,
+			expires_at BIGINT NOT NULL
+		)`},
+	}
+
+	var existingTables, existingIndexes map[string]bool
+	if s.d == dialectPostgres {
+		var err error
+		existingTables, existingIndexes, err = s.pgCatalogObjects()
+		if err != nil {
+			return fmt.Errorf("migrate opstore catalog: %w", err)
+		}
 	}
 	for _, stmt := range stmts {
-		if _, err := s.w.Exec(stmt); err != nil {
+		if s.d == dialectPostgres {
+			if stmt.kind == "table" && existingTables[stmt.name] {
+				continue
+			}
+			if stmt.kind == "index" && existingIndexes[stmt.name] {
+				continue
+			}
+		}
+		if _, err := s.w.Exec(stmt.sql); err != nil {
 			return fmt.Errorf("migrate opstore: %w", err)
 		}
 	}
 	if err := s.ensureJournalOffsetColumns(); err != nil {
 		return fmt.Errorf("migrate opstore columns: %w", err)
 	}
-	if _, err := s.w.Exec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
-		return fmt.Errorf("migrate opstore index: %w", err)
+	if err := s.ensureDataDirtyEpochColumn(); err != nil {
+		return fmt.Errorf("migrate opstore data_dirty columns: %w", err)
+	}
+	if s.d != dialectPostgres || !existingIndexes["idx_jops_dev_offset"] {
+		if _, err := s.w.Exec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
+			return fmt.Errorf("migrate opstore index: %w", err)
+		}
 	}
 	return nil
 }
 
+func (s *OpStore) pgCatalogObjects() (tables, indexes map[string]bool, err error) {
+	tables = map[string]bool{}
+	indexes = map[string]bool{}
+	trows, err := s.r.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for trows.Next() {
+		var name string
+		if err := trows.Scan(&name); err != nil {
+			trows.Close()
+			return nil, nil, err
+		}
+		tables[name] = true
+	}
+	if err := trows.Err(); err != nil {
+		trows.Close()
+		return nil, nil, err
+	}
+	trows.Close()
+
+	irows, err := s.r.Query(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for irows.Next() {
+		var name string
+		if err := irows.Scan(&name); err != nil {
+			irows.Close()
+			return nil, nil, err
+		}
+		indexes[name] = true
+	}
+	if err := irows.Err(); err != nil {
+		irows.Close()
+		return nil, nil, err
+	}
+	irows.Close()
+	return tables, indexes, nil
+}
+
+type colDef struct{ name, decl string }
+
 func (s *OpStore) ensureJournalOffsetColumns() error {
-	cols := []struct{ name, decl string }{
+	return s.ensureTableColumns("journal_ops", []colDef{
 		{"end_offset", "BIGINT NOT NULL DEFAULT 0"},
 		{"prefix_sha", "TEXT NOT NULL DEFAULT ''"},
-	}
+	})
+}
+
+func (s *OpStore) ensureDataDirtyEpochColumn() error {
+	return s.ensureTableColumns("data_dirty", []colDef{
+		{"epoch", "BIGINT NOT NULL DEFAULT 0"},
+	})
+}
+
+func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
 	if s.d == dialectPostgres {
+		haveCols := map[string]bool{}
+		rows, err := s.r.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, table)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return err
+			}
+			haveCols[name] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
 		for _, c := range cols {
-			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
+			if haveCols[c.name] {
+				continue
+			}
+			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	rows, err := s.w.Query(`PRAGMA table_info(journal_ops)`)
+	rows, err := s.w.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -329,7 +438,7 @@ func (s *OpStore) ensureJournalOffsetColumns() error {
 	}
 	for _, c := range cols {
 		if !have[c.name] {
-			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN " + c.name + " " + c.decl); err != nil {
+			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
@@ -476,6 +585,37 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		}
 	}
 
+	var uniqueOps []journal.Op
+	var batchSeen map[int64]journal.Op
+	var preMatched map[int64]bool
+	intraSkipped := 0
+	if req.StampDevice.ID == "" {
+		uniqueOps = make([]journal.Op, 0, len(ops))
+		batchSeen = make(map[int64]journal.Op, len(ops))
+		for _, op := range ops {
+			if prev, dup := batchSeen[op.Seq]; dup {
+				if req.Base == nil && !sameReplayOp(prev, op) {
+					return CommitOpsResult{}, errRedefinesOp
+				}
+				continue
+			}
+			batchSeen[op.Seq] = op
+			uniqueOps = append(uniqueOps, op)
+		}
+		intraSkipped = len(ops) - len(uniqueOps)
+		if req.Base == nil && len(uniqueOps) > 16 {
+			var preTruncated bool
+			var perr error
+			preMatched, preTruncated, perr = s.precheckCommitSlots(ctx, req.Project, jdev, uniqueOps, batchSeen, req.RequireKeepExisting)
+			if perr != nil {
+				return CommitOpsResult{}, perr
+			}
+			if preTruncated {
+				return CommitOpsResult{}, errTruncatesOps
+			}
+		}
+	}
+
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return CommitOpsResult{}, err
@@ -505,38 +645,65 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		return CommitOpsResult{Seq: curSeq, Rev: curRev}, nil
 	}
 
+	var committed []journal.Op
+	skipped := 0
+	txMatched := 0
+
 	if req.StampDevice.ID != "" {
 		if err := s.stampOpsTx(ctx, tx, req.Project, req.StampDevice, ops); err != nil {
 			return CommitOpsResult{}, err
 		}
-	}
+		committed = ops
+	} else {
+		// Re-check intra-batch duplicates when req.Base != nil (after checkBaseTx
+		// preserves errStaleBase precedence over errRedefinesOp).
+		if req.Base != nil {
+			seen := make(map[int64]journal.Op, len(ops))
+			uniqueOps = uniqueOps[:0]
+			for _, op := range ops {
+				if prev, dup := seen[op.Seq]; dup {
+					if !sameReplayOp(prev, op) {
+						return CommitOpsResult{}, errRedefinesOp
+					}
+					continue
+				}
+				seen[op.Seq] = op
+				uniqueOps = append(uniqueOps, op)
+			}
+			batchSeen = seen
+			intraSkipped = len(ops) - len(uniqueOps)
+		}
+		skipped = intraSkipped + len(preMatched)
 
-	// Filter already-committed slots cleanly and detect any slot redefinition.
-	committed := make([]journal.Op, 0, len(ops))
-	skipped := 0
-	batchSeen := make(map[int64]journal.Op, len(ops))
-	for _, op := range ops {
-		if prev, dup := batchSeen[op.Seq]; dup {
-			if !sameReplayOp(prev, op) {
-				return CommitOpsResult{}, errRedefinesOp
+		remaining := make([]journal.Op, 0, len(uniqueOps)-len(preMatched))
+		remainingSeqs := make([]int64, 0, len(uniqueOps)-len(preMatched))
+		for _, op := range uniqueOps {
+			if preMatched[op.Seq] {
+				continue
 			}
-			skipped++
-			continue
+			remaining = append(remaining, op)
+			remainingSeqs = append(remainingSeqs, op.Seq)
 		}
-		existing, found, err := s.loadSlotTx(ctx, tx, req.Project, jdev, op.Seq)
-		if err != nil {
-			return CommitOpsResult{}, err
-		}
-		if found {
-			if !sameReplayOp(existing, op) {
-				return CommitOpsResult{}, errRedefinesOp
+
+		var dbExisting map[int64]journal.Op
+		if len(remainingSeqs) > 0 {
+			dbExisting, err = s.loadSlotsBatch(ctx, tx, req.Project, jdev, remainingSeqs)
+			if err != nil {
+				return CommitOpsResult{}, err
 			}
-			skipped++
-			batchSeen[op.Seq] = existing
-			continue
 		}
-		batchSeen[op.Seq] = op
-		committed = append(committed, op)
+		committed = make([]journal.Op, 0, len(remaining))
+		for _, op := range remaining {
+			if existing, found := dbExisting[op.Seq]; found {
+				if !sameReplayOp(existing, op) {
+					return CommitOpsResult{}, errRedefinesOp
+				}
+				skipped++
+				txMatched++
+				continue
+			}
+			committed = append(committed, op)
+		}
 	}
 
 	if req.ScopeCheck != nil && len(committed) > 0 {
@@ -545,27 +712,14 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		}
 	}
 
-	if req.RequireKeepExisting && jdev != "" {
-		existingRows, qerr := tx.QueryContext(ctx, s.q(`SELECT dev_seq FROM journal_ops WHERE project = ? AND journal_dev = ?`), req.Project, jdev)
-		if qerr != nil {
-			return CommitOpsResult{}, qerr
-		}
-		for existingRows.Next() {
-			var sseq int64
-			if err := existingRows.Scan(&sseq); err != nil {
-				existingRows.Close()
-				return CommitOpsResult{}, err
-			}
-			if _, keep := batchSeen[sseq]; !keep {
-				existingRows.Close()
-				return CommitOpsResult{}, errTruncatesOps
-			}
-		}
-		if err := existingRows.Err(); err != nil {
-			existingRows.Close()
+	if req.RequireKeepExisting && jdev != "" && req.StampDevice.ID == "" {
+		var totalExisting int64
+		if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM journal_ops WHERE project = ? AND journal_dev = ?`), req.Project, jdev).Scan(&totalExisting); err != nil {
 			return CommitOpsResult{}, err
 		}
-		existingRows.Close()
+		if totalExisting != int64(len(preMatched)+txMatched) {
+			return CommitOpsResult{}, errTruncatesOps
+		}
 	}
 
 	if len(committed) == 0 {
@@ -797,21 +951,20 @@ func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project stri
 	return seq, rev, bf != 0, nil
 }
 
-func (s *OpStore) loadSlotTx(ctx context.Context, tx *sql.Tx, project, jdev string, devSeq int64) (journal.Op, bool, error) {
+type opQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func scanJournalOp(rows *sql.Rows) (journal.Op, error) {
 	var op journal.Op
 	var opTime, mtime, pathRaw string
 	var mode int64
-	err := tx.QueryRowContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
-		FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq = ?`), project, jdev, devSeq).Scan(
+	if err := rows.Scan(
 		&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path, &op.Blob, &op.Base,
 		&op.Size, &mode, &op.Link, &op.User, &op.UserName, &op.Author, &op.Note, &op.Session,
 		&op.DeviceName, &mtime, &pathRaw,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return journal.Op{}, false, nil
-	}
-	if err != nil {
-		return journal.Op{}, false, err
+	); err != nil {
+		return journal.Op{}, err
 	}
 	op.Path = decodeOpPath(op.Path, pathRaw)
 	op.Mode = uint32(mode)
@@ -819,7 +972,114 @@ func (s *OpStore) loadSlotTx(ctx context.Context, tx *sql.Tx, project, jdev stri
 	if mtime != "" {
 		op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
 	}
-	return op, true, nil
+	return op, nil
+}
+
+const commitSlotBatchSize = 500
+
+// loadSlotsBatch fetches already-committed ops for (project, jdev) matching seqs
+// in bounded IN (...) chunks so idempotent replays avoid N+1 SQL roundtrips.
+func (s *OpStore) loadSlotsBatch(ctx context.Context, qr opQuerier, project, jdev string, seqs []int64) (map[int64]journal.Op, error) {
+	out := make(map[int64]journal.Op, len(seqs))
+	for start := 0; start < len(seqs); start += commitSlotBatchSize {
+		end := min(start+commitSlotBatchSize, len(seqs))
+		chunk := seqs[start:end]
+		var b strings.Builder
+		b.WriteString(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+			FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq IN (`)
+		args := make([]any, 0, 2+len(chunk))
+		args = append(args, project, jdev)
+		for i, sq := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, sq)
+		}
+		b.WriteByte(')')
+		rows, err := qr.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			op, serr := scanJournalOp(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			out[op.Seq] = op
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// precheckCommitSlots validates immutable already-committed slots on the read
+// pool before acquiring project_seq FOR UPDATE, eliminating write-lock convoys
+// on large legacy full-journal replays.
+func (s *OpStore) precheckCommitSlots(ctx context.Context, project, jdev string, uniqueOps []journal.Op, batchSeen map[int64]journal.Op, keepExisting bool) (matched map[int64]bool, truncated bool, err error) {
+	matched = make(map[int64]bool, len(uniqueOps))
+	if keepExisting {
+		const pageSize = 5000
+		cursor := int64(-1)
+		for {
+			rows, qerr := s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+				FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ?
+				ORDER BY dev_seq ASC LIMIT ?`), project, jdev, cursor, pageSize)
+			if qerr != nil {
+				return nil, false, qerr
+			}
+			count := 0
+			for rows.Next() {
+				op, serr := scanJournalOp(rows)
+				if serr != nil {
+					rows.Close()
+					return nil, false, serr
+				}
+				count++
+				cursor = op.Seq
+				bop, ok := batchSeen[op.Seq]
+				if !ok {
+					rows.Close()
+					return nil, true, nil
+				}
+				if !sameReplayOp(op, bop) {
+					rows.Close()
+					return nil, false, errRedefinesOp
+				}
+				matched[op.Seq] = true
+			}
+			if rerr := rows.Err(); rerr != nil {
+				rows.Close()
+				return nil, false, rerr
+			}
+			rows.Close()
+			if count < pageSize {
+				break
+			}
+		}
+		return matched, false, nil
+	}
+
+	seqs := make([]int64, len(uniqueOps))
+	for i, op := range uniqueOps {
+		seqs[i] = op.Seq
+	}
+	existing, err := s.loadSlotsBatch(ctx, s.r, project, jdev, seqs)
+	if err != nil {
+		return nil, false, err
+	}
+	for sq, ex := range existing {
+		if !sameReplayOp(ex, batchSeen[sq]) {
+			return nil, false, errRedefinesOp
+		}
+		matched[sq] = true
+	}
+	return matched, false, nil
 }
 
 func (s *OpStore) stampOpsTx(ctx context.Context, tx *sql.Tx, project string, id Identity, ops []journal.Op) error {
@@ -2255,54 +2515,140 @@ func (s *OpStore) HistoryEmptied(ctx context.Context, project string, vis pathFi
 	return paths, nil
 }
 
-// RunDirtyDataPass acquires an advisory/per-project lease without holding an
-// open write transaction across fn(batch). Reads snapshot dirty (path, gen) rows
-// using the read pool, runs fn outside any SQL transaction so concurrent writes
-// never stall or deadlock, then deletes only rows whose gen <= snapshot gen.
+func (s *OpStore) nextLeaseOwner() string {
+	return fmt.Sprintf("%d-%d", time.Now().UTC().UnixNano(), s.leaseSeq.Add(1))
+}
+
+func (s *OpStore) tryAcquireOpLease(ctx context.Context, name, owner string, ttl time.Duration) (bool, error) {
+	now := time.Now().UTC().UnixNano()
+	exp := now + ttl.Nanoseconds()
+	res, err := s.w.ExecContext(ctx, s.q(`INSERT INTO op_leases (name, owner, expires_at) VALUES (?,?,?)
+		ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+		WHERE op_leases.expires_at <= ? OR op_leases.owner = ?`),
+		name, owner, exp, now, owner)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (s *OpStore) releaseOpLease(name, owner string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = s.w.ExecContext(ctx, s.q(`DELETE FROM op_leases WHERE name = ? AND owner = ?`), name, owner)
+}
+
+// ClearDirtyDataPaths removes processed paths from data_dirty only when their
+// queued gen does not exceed maxGen[path] and their build epoch does not exceed
+// maxEpoch (so newer concurrent writes or Data re-enables remain queued).
+func (s *OpStore) ClearDirtyDataPaths(ctx context.Context, project string, paths []string, maxGen map[string]int64, maxEpoch int64) error {
+	return s.clearDirtyDataPaths(ctx, project, paths, maxGen, func(string) int64 { return maxEpoch })
+}
+
+func (s *OpStore) clearDirtyDataPaths(ctx context.Context, project string, paths []string, maxGen map[string]int64, maxEpoch func(string) int64) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ? AND epoch <= ?`))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, p := range paths {
+		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), maxGen[p], maxEpoch(p)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// HasDirtyData reports whether any paths remain queued in data_dirty for project.
+func (s *OpStore) HasDirtyData(ctx context.Context, project string) (bool, error) {
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM data_dirty WHERE project = ? LIMIT 1`), project).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, paths []string, epoch int64) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	nowStr := dataTime(time.Now())
+	rows := make([][]any, len(paths))
+	for i, p := range paths {
+		rows[i] = []any{project, sqlPathKey(p), int64(0), epoch, nowStr}
+	}
+	suffix := ` ON CONFLICT (project, path) DO UPDATE SET epoch = CASE WHEN excluded.epoch > data_dirty.epoch THEN excluded.epoch ELSE data_dirty.epoch END, queued_at = excluded.queued_at`
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
+		`(?,?,?,?,?)`,
+		suffix, 500, rows,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RunDirtyDataPass acquires a short-TTL lease without holding any SQL write
+// connection or transaction across fn(batch). Returns errDirtyLeaseBusy if
+// another worker holds the lease. Reads snapshot dirty (path, gen, epoch) rows
+// using the read pool, runs fn outside any SQL connection, then deletes only
+// rows whose gen <= snapshot gen AND epoch <= snapshot epoch.
 func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit int, fn func(txPaths []string) (processed []string, err error)) (int, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	var pgConn *sql.Conn
-	if s.d == dialectPostgres {
-		var err error
-		pgConn, err = s.w.Conn(ctx)
-		if err != nil {
-			return 0, err
-		}
-		defer pgConn.Close()
-		var gotLock bool
-		if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext('beardrive_dirty'), hashtext($1))`, project).Scan(&gotLock); err != nil {
-			return 0, err
-		}
-		if !gotLock {
-			return 0, nil // another hub process owns this project's dirty queue right now
-		}
-		defer func() {
-			_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtext('beardrive_dirty'), hashtext($1))`, project)
-		}()
+	leaseName := "dirty:" + project
+	leaseOwner := s.nextLeaseOwner()
+	gotLease, err := s.tryAcquireOpLease(ctx, leaseName, leaseOwner, 5*time.Minute)
+	if err != nil {
+		return 0, err
 	}
+	if !gotLease {
+		return 0, errDirtyLeaseBusy
+	}
+	defer s.releaseOpLease(leaseName, leaseOwner)
 
 	orderCol := "path"
 	if s.d == dialectPostgres {
 		orderCol = `path COLLATE "C"`
 	}
-	rows, err := s.r.QueryContext(ctx, s.q(fmt.Sprintf(`SELECT path, gen FROM data_dirty WHERE project = ? ORDER BY %s ASC LIMIT ?`, orderCol)), project, limit)
+	rows, err := s.r.QueryContext(ctx, s.q(fmt.Sprintf(`SELECT path, gen, epoch FROM data_dirty WHERE project = ? ORDER BY %s ASC LIMIT ?`, orderCol)), project, limit)
 	if err != nil {
 		return 0, err
 	}
 	var batch []string
 	gens := map[string]int64{}
+	epochs := map[string]int64{}
 	for rows.Next() {
 		var p string
-		var gen int64
-		if err := rows.Scan(&p, &gen); err != nil {
+		var gen, ep int64
+		if err := rows.Scan(&p, &gen, &ep); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		p = decodeSQLPathKey(p)
 		batch = append(batch, p)
 		gens[p] = gen
+		epochs[p] = ep
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -2320,28 +2666,7 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 		return 0, nil
 	}
 
-	var tx *sql.Tx
-	if pgConn != nil {
-		tx, err = pgConn.BeginTx(ctx, nil)
-	} else {
-		tx, err = s.w.BeginTx(ctx, nil)
-	}
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	delStmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ?`))
-	if err != nil {
-		return 0, err
-	}
-	for _, p := range done {
-		if _, err := delStmt.ExecContext(ctx, project, sqlPathKey(p), gens[p]); err != nil {
-			delStmt.Close()
-			return 0, err
-		}
-	}
-	delStmt.Close()
-	if err := tx.Commit(); err != nil {
+	if err := s.clearDirtyDataPaths(ctx, project, done, gens, func(p string) int64 { return epochs[p] }); err != nil {
 		return 0, err
 	}
 	return len(done), nil
@@ -2349,7 +2674,7 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 
 // MarkAllDataFilesDirty queues every live JSON/Markdown path when Data indexing
 // is enabled or recovering an epoch.
-func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string) error {
+func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string, epoch int64) error {
 	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ?`), project)
 	if err != nil {
 		return err
@@ -2367,34 +2692,16 @@ func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string) err
 		}
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(paths) == 0 {
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	sort.Strings(paths)
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,0,?)
-		ON CONFLICT (project, path) DO UPDATE SET queued_at=excluded.queued_at`))
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	nowStr := dataTime(time.Now())
-	for _, p := range paths {
-		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), nowStr); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return s.queueDirtyPathsChunked(ctx, project, paths, epoch)
 }
 
 // ReconcileDataDirty diffs materialized project_files against the existing SQL
 // data_items winners (`known`) on epoch change or legacy recovery, queueing any
 // missing, stale, or newly tombstoned data paths into data_dirty.
-func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known map[string]dataKnown) error {
+func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known map[string]dataKnown, epoch int64) error {
 	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path, deleted, blob, link, win FROM project_files WHERE project = ?`), project)
 	if err != nil {
 		return err
@@ -2420,33 +2727,16 @@ func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known 
 		}
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(dirty) == 0 {
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	sort.Strings(dirty)
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,0,?)
-		ON CONFLICT (project, path) DO NOTHING`))
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	nowStr := dataTime(time.Now())
-	for _, p := range dirty {
-		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), nowStr); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return s.queueDirtyPathsChunked(ctx, project, dirty, epoch)
 }
 
 // ArchiveBatch packs committed ops beyond ops_archive_cursor into an immutable
 // gzipped JSONL object `archive/ops/<start>-<end>.jsonl.gz` on backend (off the
-// critical write path) and advances the cursor cleanly.
+// critical write path and without holding SQL write connections during upload)
+// and advances the cursor cleanly.
 func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Backend, maxOps int) (int, error) {
 	if be == nil {
 		return 0, nil
@@ -2454,27 +2744,19 @@ func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Ba
 	if maxOps <= 0 {
 		maxOps = 5000
 	}
-	var pgConn *sql.Conn
-	if s.d == dialectPostgres {
-		var err error
-		pgConn, err = s.w.Conn(ctx)
-		if err != nil {
-			return 0, err
-		}
-		defer pgConn.Close()
-		var gotLock bool
-		if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext('beardrive_archive'), hashtext($1))`, project).Scan(&gotLock); err != nil {
-			return 0, err
-		}
-		if !gotLock {
-			return 0, nil
-		}
-		defer func() {
-			_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtext('beardrive_archive'), hashtext($1))`, project)
-		}()
+	leaseName := "archive:" + project
+	leaseOwner := s.nextLeaseOwner()
+	gotLease, err := s.tryAcquireOpLease(ctx, leaseName, leaseOwner, 2*time.Minute)
+	if err != nil {
+		return 0, err
 	}
+	if !gotLease {
+		return 0, nil
+	}
+	defer s.releaseOpLease(leaseName, leaseOwner)
+
 	var archivedSeq int64
-	err := s.r.QueryRowContext(ctx, s.q(`SELECT archived_seq FROM ops_archive_cursor WHERE project = ?`), project).Scan(&archivedSeq)
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT archived_seq FROM ops_archive_cursor WHERE project = ?`), project).Scan(&archivedSeq)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
@@ -2541,18 +2823,15 @@ func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Ba
 	cursorQuery := s.q(`INSERT INTO ops_archive_cursor (project, archived_seq, updated_at) VALUES (?,?,?)
 		ON CONFLICT (project) DO UPDATE SET archived_seq = CASE WHEN excluded.archived_seq > ops_archive_cursor.archived_seq THEN excluded.archived_seq ELSE ops_archive_cursor.archived_seq END, updated_at = excluded.updated_at`)
 	cursorArgs := []any{project, endSeq, time.Now().UTC().Format(time.RFC3339Nano)}
-	if pgConn != nil {
-		_, err = pgConn.ExecContext(ctx, cursorQuery, cursorArgs...)
-	} else {
-		_, err = s.w.ExecContext(ctx, cursorQuery, cursorArgs...)
-	}
+	_, err = s.w.ExecContext(ctx, cursorQuery, cursorArgs...)
 	return len(ops), err
 }
 
 // DeviceSeqCoverage returns the highest committed dev_seq per journal_dev
-// for a project so causal receipt checks avoid scanning full journals.
+// for a project from journal_dev_heads so causal receipt checks avoid scanning
+// full journal_ops.
 func (s *OpStore) DeviceSeqCoverage(ctx context.Context, project string) (map[string]int64, error) {
-	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, COALESCE(MAX(dev_seq), 0) FROM journal_ops WHERE project = ? GROUP BY journal_dev`), project)
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, max_dev_seq FROM journal_dev_heads WHERE project = ? AND max_dev_seq > 0`), project)
 	if err != nil {
 		return nil, err
 	}

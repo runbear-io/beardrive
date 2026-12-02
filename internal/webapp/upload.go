@@ -1087,7 +1087,7 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 		s.quota().RecordUsage(org, billed)
 	}
 	v.invalidate()
-	s.dataWrote(r.Context(), projectID(r))
+	s.dataWrotePaths(r.Context(), projectID(r), p)
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.scheduleArchive(projectID(r), rs.Backend)
 	}
@@ -1258,7 +1258,7 @@ func (s *Server) storeConflictCopy(w http.ResponseWriter, r *http.Request, v *vo
 		s.quota().RecordUsage(org, billed)
 	}
 	v.invalidate()
-	s.dataWrote(ctx, project)
+	s.dataWrotePaths(ctx, project, parked)
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.scheduleArchive(project, rs.Backend)
 	}
@@ -1460,7 +1460,7 @@ func (s *Server) mergeStaleUpload(w http.ResponseWriter, r *http.Request, v *vol
 			s.quota().RecordUsage(org, billed)
 		}
 		v.invalidate()
-		s.dataWrote(ctx, project)
+		s.dataWrotePaths(ctx, project, p)
 		s.scheduleArchive(project, rs.Backend)
 		s.captureChange(r, "browser", 1, 0)
 		s.publishChange(r, "browser", []string{p}, 1, 0)
@@ -1612,7 +1612,7 @@ func (s *Server) handleUploadCommit(v *volume, w http.ResponseWriter, r *http.Re
 		s.quota().RecordUsage(org, size)
 	}
 	v.invalidate()
-	s.dataWrote(r.Context(), projectID(r))
+	s.dataWrotePaths(r.Context(), projectID(r), req.Path)
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.scheduleArchive(projectID(r), rs.Backend)
 	}

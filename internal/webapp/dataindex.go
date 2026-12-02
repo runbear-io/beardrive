@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -264,10 +265,27 @@ type dataKnown struct {
 	deleted bool
 }
 
+var errEpochStale = errors.New("data epoch is no longer active")
+
 // write applies rows, each only over an older one, and reports how many it
 // refused because the index already held a newer one. Chunked so the
 // initial build of a large project is not one transaction.
 func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (refused int, err error) {
+	return x.writeRows(ctx, project, rows, false, 0)
+}
+
+// writeForEpoch is like write, but verifies within each chunk transaction that
+// (project, epoch) is still present in data_projects (FOR SHARE on Postgres) so
+// concurrent cross-instance Data deactivation/dropProject can never be
+// resurrected by an in-flight writer.
+func (x *DataIndex) writeForEpoch(ctx context.Context, project string, epoch int64, rows []dataRow) (refused int, err error) {
+	if epoch < 0 {
+		return 0, errEpochStale
+	}
+	return x.writeRows(ctx, project, rows, true, epoch)
+}
+
+func (x *DataIndex) writeRows(ctx context.Context, project string, rows []dataRow, checkEpoch bool, epoch int64) (refused int, err error) {
 	if len(rows) > 1 {
 		// Sort by path so concurrent hub writes lock data_items in a fixed order and avoid PG 40P01 deadlocks.
 		rows = slices.Clone(rows)
@@ -276,9 +294,12 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 		})
 	}
 	docParam := "?"
+	epochQ := `SELECT 1 FROM data_projects WHERE project = ? AND epoch = ? AND epoch >= 0`
 	if x.d == dialectPostgres {
 		docParam = "CAST(? AS JSONB)"
+		epochQ += ` FOR SHARE`
 	}
+	epochQ = x.q(epochQ)
 	stmt := x.q(`INSERT INTO data_items (project, path, win, sha, changed_at, changed_by, doc, error, deleted)
 		VALUES (?, ?, ?, ?, ?, ?, ` + docParam + `, ?, ?)
 		ON CONFLICT (project, path) DO UPDATE SET
@@ -292,6 +313,16 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 		tx, err := x.w.BeginTx(ctx, nil)
 		if err != nil {
 			return refused, err
+		}
+		if checkEpoch {
+			var one int
+			if qerr := tx.QueryRowContext(ctx, epochQ, project, epoch).Scan(&one); qerr != nil {
+				tx.Rollback()
+				if errors.Is(qerr, sql.ErrNoRows) {
+					return refused, errEpochStale
+				}
+				return refused, qerr
+			}
 		}
 		for _, r := range rows[:n] {
 			var doc any
@@ -317,15 +348,31 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 	return refused, nil
 }
 
-// dropProject removes a project's whole index, when its Data setting goes off
-// or the project goes away.
+// dropProject marks data_projects with a negative-epoch tombstone (blocking any
+// concurrent legacy recovery or stale-epoch writes across processes) and removes
+// the project's data_items inside a single transaction.
 func (x *DataIndex) dropProject(ctx context.Context, project string) error {
-	for _, t := range []string{"data_items", "data_projects"} {
-		if _, err := x.w.ExecContext(ctx, x.q(`DELETE FROM `+t+` WHERE project = ?`), project); err != nil {
-			return err
-		}
+	tx, err := x.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, x.q(`INSERT INTO data_projects (project, complete, applied_at, gen, epoch) VALUES (?, 0, '', 1, -1)
+		ON CONFLICT (project) DO UPDATE SET
+			complete = 0,
+			applied_at = '',
+			gen = data_projects.gen + 1,
+			epoch = CASE
+				WHEN data_projects.epoch > 0 THEN -data_projects.epoch
+				WHEN data_projects.epoch < 0 THEN data_projects.epoch
+				ELSE -1
+			END`), project); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, x.q(`DELETE FROM data_items WHERE project = ?`), project); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // The project's state row is the completion fence, and it is shared by every
@@ -337,18 +384,19 @@ func (x *DataIndex) dropProject(ctx context.Context, project string) error {
 // start records a fresh build. epoch invalidates cached winners in every hub
 // process and advances even when clocks skew or two starts share a timestamp.
 func (x *DataIndex) start(ctx context.Context, project string) error {
-	now := time.Now().UnixNano()
+	now := max(time.Now().UnixNano(), int64(1))
 	_, err := x.w.ExecContext(ctx, x.q(`INSERT INTO data_projects (project, complete, applied_at, gen, epoch) VALUES (?, 0, '', ?, ?)
 		ON CONFLICT (project) DO UPDATE SET complete = 0, applied_at = '', gen = excluded.gen,
-		epoch = CASE WHEN excluded.epoch > data_projects.epoch THEN excluded.epoch ELSE data_projects.epoch + 1 END`),
+		epoch = CASE WHEN excluded.epoch > ABS(data_projects.epoch) THEN excluded.epoch ELSE ABS(data_projects.epoch) + 1 END`),
 		project, now, now)
 	return err
 }
 
 // passFence is the shared generation and build epoch a pass reads before its fold.
+// Negative epochs are drop tombstones and report exists = false.
 func (x *DataIndex) passFence(ctx context.Context, project string) (gen, epoch int64, exists bool, err error) {
 	err = x.w.QueryRowContext(ctx, x.q(`SELECT gen, epoch FROM data_projects WHERE project = ?`), project).Scan(&gen, &epoch)
-	if err == sql.ErrNoRows {
+	if err == sql.ErrNoRows || (err == nil && epoch < 0) {
 		return 0, 0, false, nil
 	}
 	return gen, epoch, err == nil, err
@@ -356,7 +404,7 @@ func (x *DataIndex) passFence(ctx context.Context, project string) (gen, epoch i
 
 // finish raises complete only under the generation and epoch read before the fold.
 func (x *DataIndex) finish(ctx context.Context, project string, gen, epoch int64, at time.Time) (bool, error) {
-	res, err := x.w.ExecContext(ctx, x.q(`UPDATE data_projects SET complete = 1, applied_at = ? WHERE project = ? AND gen = ? AND epoch = ?`),
+	res, err := x.w.ExecContext(ctx, x.q(`UPDATE data_projects SET complete = 1, applied_at = ? WHERE project = ? AND gen = ? AND epoch = ? AND epoch >= 0`),
 		dataTime(at), project, gen, epoch)
 	if err != nil {
 		return false, err
@@ -397,7 +445,7 @@ func (x *DataIndex) readTx(ctx context.Context) (*sql.Tx, error) {
 // lowers it: a write through the hub, a push, a pass that could not fetch every
 // file. A pass that read the old generation then cannot raise it.
 func (x *DataIndex) lower(ctx context.Context, project string) error {
-	_, err := x.w.ExecContext(ctx, x.q(`UPDATE data_projects SET complete = 0, gen = gen + 1 WHERE project = ?`), project)
+	_, err := x.w.ExecContext(ctx, x.q(`UPDATE data_projects SET complete = 0, gen = gen + 1 WHERE project = ? AND epoch >= 0`), project)
 	return err
 }
 

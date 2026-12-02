@@ -35,14 +35,18 @@ import (
 // dataProject is one project's applier state. mu admits one pass at a time;
 // queued says a background pass is already waiting for it.
 type dataProject struct {
-	mu         sync.Mutex
-	known      map[string]dataKnown // what the index holds; nil until loaded
-	knownEpoch int64                // build epoch under which known was loaded
-	qmu        sync.Mutex
-	queued     bool
+	mu             sync.Mutex
+	known          map[string]dataKnown // what the index holds; nil until loaded
+	knownEpoch     int64                // build epoch under which known was loaded
+	qmu            sync.Mutex
+	queued         bool
+	retryScheduled bool
 }
 
-var dataBootSem = make(chan struct{}, 1)
+var (
+	dataBootSem         = make(chan struct{}, 1)
+	dataLeaseRetryDelay = time.Second
+)
 
 // dataBehind tells the index a change has landed that it must catch up with,
 // before any pass is asked to: it moves the shared generation, so no pass
@@ -68,6 +72,10 @@ func (s *Server) dataApplyAsync(id string) {
 		return
 	}
 	s.dataBehind(id)
+	s.enqueueDataPass(id)
+}
+
+func (s *Server) enqueueDataPass(id string) {
 	st := s.dataProjectState(id)
 	st.qmu.Lock()
 	if st.queued {
@@ -88,6 +96,47 @@ func (s *Server) dataApplyAsync(id string) {
 		defer cancel()
 		if err := s.dataApplyLocked(ctx, id, st); err != nil {
 			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		}
+	}()
+}
+
+// scheduleDataRetry coalesces at most one delayed enqueueDataPass per project
+// without bumping data_projects.gen so another busy lease holder can finish
+// while guaranteeing recovery once a stale lease releases or expires.
+func (s *Server) scheduleDataRetry(id string, delay time.Duration) {
+	if s.Data == nil || id == "" {
+		return
+	}
+	bg := s.collabContext()
+	if bg.Err() != nil {
+		return
+	}
+	st := s.dataProjectState(id)
+	st.qmu.Lock()
+	if st.retryScheduled {
+		st.qmu.Unlock()
+		return
+	}
+	st.retryScheduled = true
+	st.qmu.Unlock()
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-bg.Done():
+			st.qmu.Lock()
+			st.retryScheduled = false
+			st.qmu.Unlock()
+			return
+		case <-t.C:
+		}
+		st.qmu.Lock()
+		st.retryScheduled = false
+		st.qmu.Unlock()
+		if s.dataOn(id) {
+			s.enqueueDataPass(id)
 		}
 	}()
 }
@@ -114,6 +163,167 @@ func (s *Server) dataWrote(ctx context.Context, id string) {
 	if err := s.dataApplyLocked(ctx, id, st); err != nil {
 		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
 	}
+}
+
+// dataWrotePaths synchronously indexes only the explicitly written JSON/Markdown
+// paths on OpStore hubs so a single-file save achieves RYOW without blocking on
+// draining unrelated data_dirty backlog. Remaining dirty backlog (if any) is
+// drained asynchronously via dataApplyAsync.
+func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string) {
+	if s.Data == nil || id == "" || !s.dataOn(id) {
+		return
+	}
+	ops := s.opStore()
+	if ops == nil {
+		s.dataWrote(ctx, id)
+		return
+	}
+	var targetPaths []string
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if !dataExt(p) {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		targetPaths = append(targetPaths, p)
+	}
+	if len(targetPaths) == 0 {
+		return
+	}
+
+	wasComplete := false
+	if rtx, err := s.Data.readTx(ctx); err == nil {
+		wasComplete, _, _ = s.Data.state(ctx, rtx, id)
+		_ = rtx.Rollback()
+	}
+
+	s.dataBehind(id)
+	if !s.dataOn(id) {
+		return
+	}
+	st := s.dataProjectState(id)
+	if !st.mu.TryLock() {
+		s.dataApplyAsync(id)
+		return
+	}
+	defer st.mu.Unlock()
+	if !s.dataOn(id) {
+		return
+	}
+
+	gen, epoch, exists, err := s.Data.passFence(ctx, id)
+	if err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+	if !exists {
+		return
+	}
+
+	rs := s.projectRemote(id)
+	if rs == nil {
+		return
+	}
+	if err := ops.EnsureBackfilled(ctx, id, rs.Backend); err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+	_, revBefore, err := ops.ProjectState(ctx, id)
+	if err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+
+	rows := make([]dataRow, 0, len(targetPaths))
+	done := make([]string, 0, len(targetPaths))
+	maxGen := make(map[string]int64, len(targetPaths))
+	allBuilt := true
+	for _, p := range targetPaths {
+		if !s.dataOn(id) {
+			return
+		}
+		row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
+		if !ok {
+			allBuilt = false
+			continue
+		}
+		if hasRow {
+			rows = append(rows, row)
+		}
+		done = append(done, p)
+		maxGen[p] = revBefore
+	}
+	if !s.dataOn(id) {
+		return
+	}
+	if len(rows) > 0 {
+		if _, werr := s.Data.writeForEpoch(ctx, id, epoch, rows); werr != nil {
+			if errors.Is(werr, errEpochStale) {
+				if s.dataOn(id) {
+					s.dataApplyAsync(id)
+				}
+				return
+			}
+			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, werr)
+			s.dataApplyAsync(id)
+			return
+		}
+	}
+	if len(done) > 0 {
+		if cerr := ops.ClearDirtyDataPaths(ctx, id, done, maxGen, epoch); cerr != nil {
+			allBuilt = false
+		}
+	}
+	if wasComplete && allBuilt {
+		if dirty, derr := ops.HasDirtyData(ctx, id); derr == nil && !dirty {
+			if _, ferr := s.Data.finish(ctx, id, gen, epoch, time.Now()); ferr != nil {
+				s.dataApplyAsync(id)
+			}
+			return
+		}
+	}
+	s.dataApplyAsync(id)
+}
+
+func (s *Server) buildOpStoreDataRow(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, p string) (row dataRow, hasRow, ok bool) {
+	fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
+	if err != nil {
+		return dataRow{}, false, false
+	}
+	if !exists {
+		return dataRow{}, false, true
+	}
+	if deleted || !isDataFile(p, fi) {
+		return dataRow{
+			path: p, win: win, changedAt: fi.Time,
+			changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
+		}, true, true
+	}
+	row = dataRow{
+		path: p, win: win, sha: fi.Blob, changedAt: fi.Time,
+		changedBy: firstNonEmpty(fi.User, fi.Author),
+	}
+	if fi.Size > dataMaxFile {
+		row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
+		return row, true, true
+	}
+	rc, oerr := rs.OpenBlob(ctx, fi.Blob)
+	if oerr != nil {
+		return dataRow{}, false, false
+	}
+	b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
+	rc.Close()
+	if rerr != nil {
+		return dataRow{}, false, false
+	}
+	row.doc, row.err = decodeData(p, b)
+	return row, true, true
 }
 
 // dataBoot queues a pass for every project with data on, once per process:
@@ -147,7 +357,11 @@ func (s *Server) dataBoot() {
 					if rs := s.projectRemote(p.ID); rs != nil {
 						_ = ops.EnsureBackfilled(ctx, p.ID, rs.Backend)
 					}
-					_ = ops.MarkAllDataFilesDirty(ctx, p.ID)
+					if _, epoch, exists, _ := s.Data.passFence(ctx, p.ID); exists {
+						if merr := ops.MarkAllDataFilesDirty(ctx, p.ID, epoch); merr == nil {
+							s.dataBehind(p.ID)
+						}
+					}
 				}
 				cancel()
 			}
@@ -210,10 +424,12 @@ func (s *Server) dataPass(ctx context.Context, id string, st *dataProject) error
 		return err
 	}
 	missing := !exists
-	if missing {
-		// A legacy enabled project may have no state row. Do not restart a
-		// sibling's build if it initialized the row while we were looking.
-		if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
+	if !exists {
+		// A legacy enabled project may have no state row. Insert a unique positive
+		// epoch with ON CONFLICT DO NOTHING so any existing negative drop tombstone
+		// preserves disabled state across processes.
+		now := max(time.Now().UnixNano(), int64(1))
+		if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project, complete, applied_at, gen, epoch) VALUES (?, 0, '', ?, ?) ON CONFLICT (project) DO NOTHING`), id, now, now); err != nil {
 			return err
 		}
 		gen, epoch, exists, err = s.Data.passFence(ctx, id)
@@ -253,12 +469,14 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 		if err != nil {
 			return err
 		}
-		if err := ops.ReconcileDataDirty(ctx, id, known); err != nil {
+		if err := ops.ReconcileDataDirty(ctx, id, known, epoch); err != nil {
 			return err
 		}
 		st.knownEpoch = epoch
 	}
 	complete := true
+	const maxLeaseRetries = 3
+	leaseRetries := 0
 	for {
 		if !s.dataOn(id) {
 			return nil
@@ -272,59 +490,45 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 				if !s.dataOn(id) {
 					return nil, nil
 				}
-				fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
-				if err != nil {
+				row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
+				if !ok {
 					passComplete = false
 					continue
 				}
-				if !exists {
-					done = append(done, p)
-					continue
+				if hasRow {
+					rows = append(rows, row)
 				}
-				if deleted || !isDataFile(p, fi) {
-					rows = append(rows, dataRow{
-						path: p, win: win, changedAt: fi.Time,
-						changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
-					})
-					done = append(done, p)
-					continue
-				}
-				row := dataRow{
-					path: p, win: win, sha: fi.Blob, changedAt: fi.Time,
-					changedBy: firstNonEmpty(fi.User, fi.Author),
-				}
-				if fi.Size > dataMaxFile {
-					row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
-				} else {
-					rc, oerr := rs.OpenBlob(ctx, fi.Blob)
-					if oerr != nil {
-						passComplete = false
-						continue
-					}
-					b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
-					rc.Close()
-					if rerr != nil {
-						passComplete = false
-						continue
-					}
-					row.doc, row.err = decodeData(p, b)
-				}
-				rows = append(rows, row)
 				done = append(done, p)
 			}
 			if !s.dataOn(id) {
 				return nil, nil
 			}
 			if len(rows) > 0 {
-				if _, werr := s.Data.write(ctx, id, rows); werr != nil {
+				if _, werr := s.Data.writeForEpoch(ctx, id, epoch, rows); werr != nil {
 					return nil, werr
 				}
 			}
 			return done, nil
 		})
 		if err != nil {
+			if errors.Is(err, errDirtyLeaseBusy) {
+				if leaseRetries < maxLeaseRetries {
+					leaseRetries++
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(100 * time.Millisecond):
+						continue
+					}
+				}
+				// Another worker owns the dirty queue; schedule one background retry
+				// after the lease releases/expires without promoting complete or moving gen.
+				s.scheduleDataRetry(id, dataLeaseRetryDelay)
+				return nil
+			}
 			return err
 		}
+		leaseRetries = 0
 		processed = n
 		if !passComplete {
 			complete = false
@@ -521,7 +725,12 @@ func (s *Server) handleProjectData(w http.ResponseWriter, r *http.Request) {
 			if rs := s.projectRemote(id); rs != nil {
 				_ = ops.EnsureBackfilled(r.Context(), id, rs.Backend)
 			}
-			if err := ops.MarkAllDataFilesDirty(r.Context(), id); err != nil {
+			_, epoch, _, err := s.Data.passFence(r.Context(), id)
+			if err != nil {
+				storageErr(w, http.StatusBadGateway, "could not inspect the data index", err)
+				return
+			}
+			if err := ops.MarkAllDataFilesDirty(r.Context(), id, epoch); err != nil {
 				storageErr(w, http.StatusBadGateway, "could not queue project files for indexing", err)
 				return
 			}
