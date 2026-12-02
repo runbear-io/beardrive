@@ -249,9 +249,29 @@ type Server struct {
 	// make it per-org if that ever stops being true.
 	joinMu sync.Mutex
 
-	archMu     sync.Mutex
-	archFlight map[string]bool
-	bgWG       sync.WaitGroup
+	archMu          sync.Mutex
+	archFlight      map[string]bool
+	bgWG            sync.WaitGroup
+	legacyLargeOnce sync.Once
+	legacyLargeSem  chan struct{}
+}
+
+const largeLegacyJournalBytes = 8 << 20
+
+// acquireLegacyLargeStream serializes full-history legacy journal streams
+// (>= 8 MiB, afterSeq == 0) to one concurrent stream per process so polling
+// legacy daemons cannot starve interactive SQL reads while still responding
+// immediately to caller cancellation.
+func (s *Server) acquireLegacyLargeStream(ctx context.Context) (func(), error) {
+	s.legacyLargeOnce.Do(func() {
+		s.legacyLargeSem = make(chan struct{}, 1)
+	})
+	select {
+	case s.legacyLargeSem <- struct{}{}:
+		return func() { <-s.legacyLargeSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *Server) requirePostgresOpStore() {
@@ -2731,21 +2751,9 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 			log.Printf("beardrive: backfill project %s: %v", rs.project, err)
 			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 		}
-		now := time.Now()
-		for _, rc := range parseReceipts(r) {
-			if v.cooling(rc.String(), now) {
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-			covered, err := rs.ops.HasReceipt(r.Context(), rs.project, rc.dev, rc.seq)
-			if err != nil {
-				log.Printf("beardrive: check receipt: %v", err)
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-			if !covered {
-				v.markUnseen(rc.String(), now)
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-		}
+		// S2 reads directly from the linearizable SQL primary table, so any
+		// committed write is already visible regardless of X-Bdrive-Receipt
+		// (matching S1's contract where unknown/external receipts still serve 200).
 		fi, found, err := rs.ops.LiveFile(r.Context(), rs.project, p)
 		if err != nil {
 			log.Printf("beardrive: read project file %s: %v", p, err)

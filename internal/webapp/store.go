@@ -479,15 +479,17 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 	offset, perr := strconv.ParseInt(offsetStr, 10, 64)
 	hasOff := offsetStr != "" && prefixSHA != "" && perr == nil && offset >= 0
 
-	var afterSeq int64
+	var afterSeq, headBytes int64
 	tailHdr := ""
 	if f.hides() {
-		exists, err := rs.ops.JournalExists(r.Context(), project, dev)
+		var exists bool
+		var err error
+		_, headBytes, _, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 			return
 		}
-		if !exists {
+		if !exists || headBytes == 0 {
 			http.Error(w, "no such object", http.StatusNotFound)
 			return
 		}
@@ -497,7 +499,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		if !hasOff {
 			offset, prefixSHA = 0, ""
 		}
-		afterSeq, _, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
+		afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 			return
@@ -509,6 +511,15 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		if tailHit {
 			tailHdr = strconv.FormatInt(offset, 10)
 		}
+	}
+
+	if afterSeq == 0 && headBytes >= largeLegacyJournalBytes {
+		release, err := s.acquireLegacyLargeStream(r.Context())
+		if err != nil {
+			http.Error(w, "large journal stream busy; retry", http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
 	}
 
 	cw := &countingWriter{w: w}

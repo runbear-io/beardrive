@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -501,4 +502,185 @@ func TestBoundaryB_LegacyPerms1CompatOverOpStore(t *testing.T) {
 		t.Fatalf("sync/pull missing compat PUT op3: %d %s", pullRec.Code, pullRec.Body)
 	}
 	_ = srv
+}
+
+func TestS2ExistingFileEditAndRoomFileAvoidFullSnapshotLoad(t *testing.T) {
+	_, b, p, _ := newRYOWHubPair(t)
+	base := "/api/p/" + p.ID
+
+	if rec := b.call(t, "PUT", base+"/upload/content?path=doc.md", []byte("v1\n"), nil); rec.Code != http.StatusOK {
+		t.Fatalf("create doc.md: %d %s", rec.Code, rec.Body)
+	}
+
+	_, vol, err := b.s.projectVolume(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol.mu.Lock()
+	vol.snap = nil
+	genBefore := vol.gen
+	vol.mu.Unlock()
+
+	// Updating an existing path via PUT /upload/content must NOT trigger v.current() full snapshot load.
+	if rec := b.call(t, "PUT", base+"/upload/content?path=doc.md", []byte("v2\n"), nil); rec.Code != http.StatusOK {
+		t.Fatalf("update doc.md: %d %s", rec.Code, rec.Body)
+	}
+
+	vol.mu.Lock()
+	snapAfterPut, genAfterPut := vol.snap, vol.gen
+	vol.mu.Unlock()
+	if snapAfterPut != nil || genAfterPut != genBefore {
+		t.Fatalf("existing-file PUT triggered full snapshot load: snap=%v gen %d->%d", snapAfterPut != nil, genBefore, genAfterPut)
+	}
+
+	// roomFileInfo and freshRoomFile on S2 OpStore must also resolve directly without loading v.current().
+	_, fi, found, err := b.s.roomFileInfo(context.Background(), p.ID+"/doc.md")
+	if err != nil || !found || fi.Blob != shaOf("v2\n") {
+		t.Fatalf("roomFileInfo got found=%v blob=%q err=%v", found, fi.Blob, err)
+	}
+	body, sha, _, found, err := b.s.freshRoomFile(context.Background(), p.ID+"/doc.md", "stale-sha-triggers-recheck")
+	if err != nil || !found || sha != shaOf("v2\n") || string(body) != "v2\n" {
+		t.Fatalf("freshRoomFile got found=%v sha=%q body=%q err=%v", found, sha, body, err)
+	}
+
+	vol.mu.Lock()
+	snapAfterRoom, genAfterRoom := vol.snap, vol.gen
+	vol.mu.Unlock()
+	if snapAfterRoom != nil || genAfterRoom != genBefore {
+		t.Fatalf("roomFileInfo/freshRoomFile triggered full snapshot load: snap=%v gen %d->%d", snapAfterRoom != nil, genBefore, genAfterRoom)
+	}
+}
+
+type blockingStreamWriter struct {
+	rec       *httptest.ResponseRecorder
+	started   chan struct{}
+	release   <-chan struct{}
+	blockOnce sync.Once
+}
+
+func (w *blockingStreamWriter) Header() http.Header         { return w.rec.Header() }
+func (w *blockingStreamWriter) WriteHeader(code int)        { w.rec.WriteHeader(code) }
+func (w *blockingStreamWriter) Write(p []byte) (int, error) {
+	w.blockOnce.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	return w.rec.Write(p)
+}
+
+func TestLegacyLargeJournalStreamBulkhead(t *testing.T) {
+	h, srv, c, p, _ := permHubAt(t)
+	bigDev := "dev-big-legacy"
+	smallDev := "dev-small-legacy"
+	secRegisterDevice(t, h, p.ID, c["alice"], bigDev, "Big Compat", "linux")
+	secRegisterDevice(t, h, p.ID, c["alice"], smallDev, "Small Compat", "linux")
+
+	callCompat := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.AddCookie(c["alice"])
+		req.Header.Set("X-Bdrive-Device", smallDev)
+		req.Header.Set(remote.PermsCapability, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sha1 := shaOf("big-1")
+	sha2 := shaOf("big-2")
+	opBig1 := journal.Op{Seq: 1, Lamport: 1, Time: now, Device: bigDev, User: "alice@x.io", Kind: journal.KindPut, Path: "big/1.md", Blob: sha1, Size: 5}
+	opBig2 := journal.Op{Seq: 2, Lamport: 2, Time: now.Add(time.Second), Device: bigDev, User: "alice@x.io", Kind: journal.KindPut, Path: "big/2.md", Blob: sha2, Size: 5}
+	b1, _ := json.Marshal(opBig1)
+	b2, _ := json.Marshal(opBig2)
+	bigTail := string(b1) + "\n" + string(b2) + "\n"
+
+	appendBig := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/store/append?key=journal/"+bigDev+".jsonl&prev_size=0&prev_sha256=", strings.NewReader(bigTail))
+	appendBig.AddCookie(c["alice"])
+	appendBig.Header.Set("X-Bdrive-Device", bigDev)
+	appendBig.Header.Set(remote.PermsCapability, "1")
+	appendRec := httptest.NewRecorder()
+	h.ServeHTTP(appendRec, appendBig)
+	if appendRec.Code != http.StatusOK {
+		t.Fatalf("seed bigDev append = %d %s", appendRec.Code, appendRec.Body)
+	}
+
+	opSmall := journal.Op{Seq: 1, Lamport: 3, Time: now.Add(2 * time.Second), Device: smallDev, User: "alice@x.io", Kind: journal.KindPut, Path: "small/1.md", Blob: sha1, Size: 5}
+	bs, _ := json.Marshal(opSmall)
+	if rec := callCompat(http.MethodPost, "/api/p/"+p.ID+"/store/append?key=journal/"+smallDev+".jsonl&prev_size=0&prev_sha256=", string(bs)+"\n"); rec.Code != http.StatusOK {
+		t.Fatalf("seed smallDev append = %d %s", rec.Code, rec.Body)
+	}
+
+	// Capture exact prefix offset/sha256 for opBig1 so we can issue an incremental tail request (afterSeq > 0)
+	// while the bulkhead is saturated. Also bump bigDev total_bytes >= largeLegacyJournalBytes in OpStore.
+	prefixHash := fmt.Sprintf("%x", sha256.Sum256(append(b1, '\n')))
+	prefixLen := len(b1) + 1
+	ops := srv.opStore()
+	if _, err := ops.w.Exec(`UPDATE journal_dev_heads SET total_bytes = ? WHERE project = ? AND journal_dev = ?`, largeLegacyJournalBytes+1024, p.ID, bigDev); err != nil {
+		t.Fatalf("bump journal_dev_heads total_bytes: %v", err)
+	}
+
+	// 1. Start first full >= 8 MiB legacy stream and hold it inside Write until released.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	w1 := &blockingStreamWriter{rec: httptest.NewRecorder(), started: started, release: release}
+	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", nil)
+	req1.AddCookie(c["alice"])
+	req1.Header.Set(remote.PermsCapability, "1")
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		h.ServeHTTP(w1, req1)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("first large legacy stream did not start")
+	}
+
+	// 2. While req1 holds the bulkhead, a second full >= 8 MiB legacy stream waits and aborts cleanly on ctx deadline.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel2()
+	req2 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+bigDev+".jsonl", nil).WithContext(ctx2)
+	req2.AddCookie(c["alice"])
+	req2.Header.Set(remote.PermsCapability, "1")
+	rec2 := httptest.NewRecorder()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		h.ServeHTTP(rec2, req2)
+	}()
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("blocked second large legacy stream ignored context deadline")
+	}
+	if rec2.Code != http.StatusServiceUnavailable {
+		close(release)
+		t.Fatalf("canceled queued large stream code = %d, want 503", rec2.Code)
+	}
+
+	// 3. Meanwhile, small (< 8 MiB) journals and incremental tail streams (afterSeq > 0) bypass the bulkhead cleanly.
+	smallRec := callCompat(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal/"+smallDev+".jsonl", "")
+	if smallRec.Code != http.StatusOK || !strings.Contains(smallRec.Body.String(), "small/1.md") {
+		close(release)
+		t.Fatalf("small journal while bulkhead held = %d %s", smallRec.Code, smallRec.Body)
+	}
+	tailRec := callCompat(http.MethodGet, fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, bigDev, prefixLen, prefixHash), "")
+	if tailRec.Code != http.StatusOK || !strings.Contains(tailRec.Body.String(), "big/2.md") {
+		close(release)
+		t.Fatalf("incremental tail stream while bulkhead held = %d %s", tailRec.Code, tailRec.Body)
+	}
+
+	// 4. Release req1 and verify it completes with 200 OK.
+	close(release)
+	select {
+	case <-done1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first large stream did not finish after release")
+	}
+	if w1.rec.Code != http.StatusOK || !strings.Contains(w1.rec.Body.String(), "big/2.md") {
+		t.Fatalf("first large stream = %d %s", w1.rec.Code, w1.rec.Body)
+	}
 }

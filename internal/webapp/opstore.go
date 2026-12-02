@@ -2839,9 +2839,9 @@ func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, off
 }
 
 // StreamJournalOps streams canonical JSONL lines for (project, jdev) with
-// dev_seq > afterSeq in bounded 2,000-row keyset pages, applying filter when set.
+// dev_seq > afterSeq in bounded 5,000-row keyset pages, applying filter when set.
 func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
-	const pageSize = 2000
+	const pageSize = 5000
 	cursor := afterSeq
 	hiding := filter.hides()
 	for {
