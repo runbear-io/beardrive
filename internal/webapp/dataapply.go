@@ -122,18 +122,19 @@ func (s *Server) scheduleDataRetry(id string, delay time.Duration) {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		defer func() {
-			st.qmu.Lock()
-			st.retryScheduled = false
-			st.qmu.Unlock()
-		}()
 		t := time.NewTimer(delay)
 		defer t.Stop()
 		select {
 		case <-bg.Done():
+			st.qmu.Lock()
+			st.retryScheduled = false
+			st.qmu.Unlock()
 			return
 		case <-t.C:
 		}
+		st.qmu.Lock()
+		st.retryScheduled = false
+		st.qmu.Unlock()
 		if s.dataOn(id) {
 			s.enqueueDataPass(id)
 		}

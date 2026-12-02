@@ -1270,6 +1270,11 @@ func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
 		t.Fatalf("index marked complete=true while dirty queue lease held by another worker")
 	}
 
+	// Hold the lease across consecutive background retry attempts (> 300ms + 50ms)
+	// before releasing so retryScheduled reset before enqueueDataPass is exercised
+	// under continuous lease contention.
+	time.Sleep(450 * time.Millisecond)
+
 	// Once released (with no subsequent writes!), the scheduled background retry wakes
 	// cleanly, indexes pending.json, and raises complete=true automatically.
 	ops.releaseOpLease(leaseName, holder)
