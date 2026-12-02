@@ -466,6 +466,8 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 }
 
+const largeLegacyJournalBytes = 8 << 20
+
 func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
 	project := projectID(r)
 	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -479,15 +481,17 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 	offset, perr := strconv.ParseInt(offsetStr, 10, 64)
 	hasOff := offsetStr != "" && prefixSHA != "" && perr == nil && offset >= 0
 
-	var afterSeq int64
+	var afterSeq, headBytes int64
 	tailHdr := ""
 	if f.hides() {
-		exists, err := rs.ops.JournalExists(r.Context(), project, dev)
+		var exists bool
+		var err error
+		_, headBytes, _, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 			return
 		}
-		if !exists {
+		if !exists || headBytes == 0 {
 			http.Error(w, "no such object", http.StatusNotFound)
 			return
 		}
@@ -497,7 +501,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		if !hasOff {
 			offset, prefixSHA = 0, ""
 		}
-		afterSeq, _, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
+		afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 			return
@@ -510,6 +514,8 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 			tailHdr = strconv.FormatInt(offset, 10)
 		}
 	}
+
+	limitSQL := afterSeq == 0 && headBytes >= largeLegacyJournalBytes
 
 	cw := &countingWriter{w: w}
 	var gz *gzip.Writer
@@ -526,7 +532,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
-	err := rs.ops.StreamJournalOps(r.Context(), project, dev, afterSeq, f, func(line []byte) error {
+	err := rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
 		if !started {
 			started = true
 			writeHeaders(useGzip)
@@ -546,6 +552,10 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 			_ = gz.Close()
 		}
 		if !started {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				http.Error(w, "large journal stream busy; retry", http.StatusServiceUnavailable)
+				return
+			}
 			storageErr(w, http.StatusBadGateway, "could not stream the journal", err)
 		}
 		return

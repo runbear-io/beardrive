@@ -510,3 +510,22 @@ func TestRYOWSSEChangeFrameFencesSiblingTreeRead(t *testing.T) {
 		t.Fatalf("B tree with SSE receipt %q: %d %s", ev.Receipt, rec.Code, rec.Body)
 	}
 }
+
+func TestLookupUnknownReceiptReturns200OnOpStore(t *testing.T) {
+	a, b, p, _ := newRYOWHubPair(t)
+	base := "/api/p/" + p.ID
+
+	if rec := a.call(t, "PUT", base+"/upload/content?path=retro.md", []byte("# Retro\n"), nil); rec.Code != http.StatusOK {
+		t.Fatalf("put retro.md: %d %s", rec.Code, rec.Body)
+	}
+
+	hdr := map[string]string{receiptHeader: "fake00000001:999999"}
+	for i := range 3 {
+		if rec := b.call(t, "GET", base+"/file?path=retro.md", nil, hdr); rec.Code != http.StatusOK {
+			t.Fatalf("GET /file attempt %d with unknown receipt = %d %s, want 200", i+1, rec.Code, rec.Body)
+		}
+		if rec := b.call(t, "GET", base+"/render?path=retro.md", nil, hdr); rec.Code != http.StatusOK {
+			t.Fatalf("GET /render attempt %d with unknown receipt = %d %s, want 200", i+1, rec.Code, rec.Body)
+		}
+	}
+}

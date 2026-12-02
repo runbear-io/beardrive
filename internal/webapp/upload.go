@@ -758,6 +758,20 @@ func uploadTwin(files map[string]FileInfo, p string) string {
 }
 
 func guardUploadTwin(w http.ResponseWriter, r *http.Request, v *volume, p string) bool {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "could not check the file name", err)
+			return false
+		}
+		// Overwriting an existing path cannot create an NFC/case twin; only
+		// genuinely new paths need the project-wide snapshot collision scan.
+		if _, found, err := rs.ops.LiveFile(r.Context(), rs.project, p); err != nil {
+			storageErr(w, http.StatusBadGateway, "could not check the file name", err)
+			return false
+		} else if found {
+			return true
+		}
+	}
 	snap, err := v.current(r.Context())
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "could not check the file name", err)

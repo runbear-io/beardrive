@@ -2731,21 +2731,9 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 			log.Printf("beardrive: backfill project %s: %v", rs.project, err)
 			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 		}
-		now := time.Now()
-		for _, rc := range parseReceipts(r) {
-			if v.cooling(rc.String(), now) {
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-			covered, err := rs.ops.HasReceipt(r.Context(), rs.project, rc.dev, rc.seq)
-			if err != nil {
-				log.Printf("beardrive: check receipt: %v", err)
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-			if !covered {
-				v.markUnseen(rc.String(), now)
-				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
-			}
-		}
+		// S2 reads directly from the linearizable SQL primary table, so any
+		// committed write is already visible regardless of X-Bdrive-Receipt
+		// (matching S1's contract where unknown/external receipts still serve 200).
 		fi, found, err := rs.ops.LiveFile(r.Context(), rs.project, p)
 		if err != nil {
 			log.Printf("beardrive: read project file %s: %v", p, err)

@@ -1403,6 +1403,19 @@ func (s *Server) roomFileInfo(ctx context.Context, room string) (*volume, FileIn
 	if err != nil {
 		return nil, FileInfo{}, false, err
 	}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return nil, FileInfo{}, false, err
+		}
+		fi, found, err := rs.ops.LiveFile(ctx, rs.project, path)
+		if err != nil {
+			return nil, FileInfo{}, false, err
+		}
+		if !found {
+			return v, FileInfo{}, false, nil
+		}
+		return v, fi, true, nil
+	}
 	// A room is built from what the file IS, not from a snapshot a background
 	// rebuild has not caught up on yet.
 	snap, err := v.current(ctx)
@@ -1447,8 +1460,10 @@ func (s *Server) freshRoomFile(ctx context.Context, room, headSHA string) (body 
 	if err == nil && headSHA != "" && (!found || fi.Blob != headSHA) {
 		project, _, _ := strings.Cut(room, "/")
 		if _, v, verr := s.projectVolume(project); verr == nil {
-			v.invalidate()
-			body, fi, found, err = s.roomFile(ctx, room)
+			if rs, ok := v.source.(*RemoteSource); !ok || rs.ops == nil {
+				v.invalidate()
+				body, fi, found, err = s.roomFile(ctx, room)
+			}
 		}
 	}
 	if err != nil || !found {
