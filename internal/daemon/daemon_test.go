@@ -135,6 +135,8 @@ func TestHelperLegacyDaemon(t *testing.T) {
 	if vdir == "" {
 		return
 	}
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM)
 	f, err := os.OpenFile(LockPath(vdir), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		os.Exit(1)
@@ -143,14 +145,16 @@ func TestHelperLegacyDaemon(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		os.Exit(1)
 	}
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM)
 	if os.Getenv("BDRIVE_TEST_LEGACY_ANNOUNCE") != "" {
 		if err := announce(f); err != nil {
 			os.Exit(1)
 		}
 	}
-	if err := os.WriteFile(PidPath(vdir), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+	pidTmp := PidPath(vdir) + ".tmp"
+	if err := os.WriteFile(pidTmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		os.Exit(1)
+	}
+	if err := os.Rename(pidTmp, PidPath(vdir)); err != nil {
 		os.Exit(1)
 	}
 	select {
@@ -169,7 +173,7 @@ func TestHelperLegacyDaemon(t *testing.T) {
 // an arbitrary process named by daemon.pid is never signalled).
 func TestStopRecoversLegacyDaemon(t *testing.T) {
 	vdir := t.TempDir()
-	cmd := exec.Command(os.Args[0], "-test.run=TestHelperLegacyDaemon", "daemon", "run")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLegacyDaemon$", "daemon", "run")
 	cmd.Env = append(os.Environ(), "BDRIVE_TEST_LEGACY_VDIR="+vdir)
 	/* Capture the helper's output and its exit error.
 
@@ -193,19 +197,13 @@ func TestStopRecoversLegacyDaemon(t *testing.T) {
 		<-exited
 	}()
 
-	/* Generous, because what is being waited for is a PROCESS SPAWN, not the
-	   lock: the helper takes the flock in microseconds once it is running, and
-	   everything before that is the OS starting a fresh copy of this test
-	   binary. Five seconds was enough on a developer's machine and not on a
-	   loaded macOS CI runner, where this failed intermittently for months
-	   (main 67e88d02, and twice in a row on #247) always with this message and
-	   always in 5.0s — the shape of a deadline, not of a bug.
-
-	   Still bounded well under the helper's own 30s self-destruct, so a helper
-	   that genuinely never takes the lock is still a failure and not a hang. */
+	/* Wait until the helper holds the flock AND has atomically published
+	   daemon.pid. Running(vdir) alone can return (0, true) in the window
+	   between Flock and daemon.pid creation, causing Stop to race against an
+	   unwritten pidfile. */
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		if _, ok := Running(vdir); ok {
+		if pid, ok := Running(vdir); ok && pid == cmd.Process.Pid {
 			break
 		}
 		select {
