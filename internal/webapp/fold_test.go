@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -8,8 +9,6 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -184,20 +183,21 @@ func TestIsBlobSHAMatchesBlobRe(t *testing.T) {
 // must still be the same tree, honor If-None-Match, and pick up a journal that
 // grew.
 func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
-	srv, p, root := newHub(t, true, nil)
+	srv, p, _ := newHub(t, true, nil)
 	h := srv.Handler()
-	journalPath := filepath.Join(root, p.ID, "journal", "dev-1.jsonl")
-	if err := os.MkdirAll(filepath.Dir(journalPath), 0o755); err != nil {
-		t.Fatal(err)
+	push := func(line string) {
+		req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(line)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Bdrive-Device", "dev-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("sync/push: %d %s", rec.Code, rec.Body)
+		}
 	}
 	line := func(seq int, path string) string {
 		return fmt.Sprintf(`{"seq":%d,"lamport":%d,"time":"2026-01-01T00:00:0%dZ","device":"dev-1","kind":"put","path":%q,"blob":%q,"size":1}`+"\n",
 			seq, seq, seq, path, strings.Repeat("a", 64))
-	}
-	write := func(body string) {
-		if err := os.WriteFile(journalPath, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
 	}
 	get := func(etag string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/api/p/"+p.ID+"/tree?slim=1", nil)
@@ -229,7 +229,7 @@ func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
 		return out
 	}
 
-	write(line(1, "a.md"))
+	push(line(1, "a.md"))
 	first := get("")
 	if got := names(first); !reflect.DeepEqual(got, []string{"a.md"}) {
 		t.Fatalf("tree = %v", got)
@@ -247,8 +247,8 @@ func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
 		t.Fatal("an unchanged project re-encoded its tree")
 	}
 
-	write(line(1, "a.md") + line(2, "b.md"))
+	push(line(2, "b.md"))
 	if got := names(get("")); !reflect.DeepEqual(got, []string{"a.md", "b.md"}) {
-		t.Fatalf("after the journal grew, tree = %v", got)
+		t.Fatalf("after push, tree = %v", got)
 	}
 }

@@ -23,19 +23,7 @@ import (
 // does.
 func (f *fakeRemote) putAs(dev, user, userName, path, content string) {
 	f.t.Helper()
-	f.put(dev, path, content)
-	// rewrite the last op to carry the account (put() doesn't know it)
-	p := filepath.Join(f.dir, "journal", dev+".jsonl")
-	ops, err := journal.ReadFile(p)
-	if err != nil || len(ops) == 0 {
-		f.t.Fatal(err)
-	}
-	ops[len(ops)-1].User, ops[len(ops)-1].UserName = user, userName
-	data, err := journal.Marshal(ops)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	writeFileT(f.t, p, data)
+	f.putWith(dev, user, userName, path, content, time.Time{}, false)
 }
 
 // putAt writes a put whose wall-clock time is `at`. The Lamport clock still
@@ -43,36 +31,14 @@ func (f *fakeRemote) putAs(dev, user, userName, path, content string) {
 // disagree — exactly what an offline device produces.
 func (f *fakeRemote) putAt(dev, path, content string, at time.Time) {
 	f.t.Helper()
-	f.put(dev, path, content)
-	p := filepath.Join(f.dir, "journal", dev+".jsonl")
-	ops, err := journal.ReadFile(p)
-	if err != nil || len(ops) == 0 {
-		f.t.Fatal(err)
-	}
-	ops[len(ops)-1].Time = at
-	data, err := journal.Marshal(ops)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	writeFileT(f.t, p, data)
+	f.putWith(dev, "", "", path, content, at, true)
 }
 
 // putFull writes a put carrying both an account and a wall-clock time — what
 // the filter tests need to slice a feed by author and by day at once.
 func (f *fakeRemote) putFull(dev, user, path, content string, at time.Time) {
 	f.t.Helper()
-	f.putAs(dev, user, strings.ToUpper(user[:1])+user[1:], path, content)
-	p := filepath.Join(f.dir, "journal", dev+".jsonl")
-	ops, err := journal.ReadFile(p)
-	if err != nil || len(ops) == 0 {
-		f.t.Fatal(err)
-	}
-	ops[len(ops)-1].Time = at
-	data, err := journal.Marshal(ops)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	writeFileT(f.t, p, data)
+	f.putWith(dev, user, strings.ToUpper(user[:1])+user[1:], path, content, at, true)
 }
 
 func writeFileT(t *testing.T, path string, data []byte) {
@@ -659,7 +625,8 @@ func TestStoreObservesDevices(t *testing.T) {
 	h := srv.Handler()
 
 	// Its own journal push: a read grants nothing, so it claims nothing.
-	req := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/dev-9.jsonl", nil)
+	req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push", strings.NewReader(`{"ops":[]}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", "dev-9")
 	req.Header.Set("X-Bdrive-Device-Name", "build-box")
 	req.Header.Set("X-Bdrive-Os", "linux/amd64")
@@ -675,21 +642,19 @@ func TestStoreObservesDevices(t *testing.T) {
 	}
 }
 
-// setSession stamps the last op in dev's journal with an agent session, as
-// the agent sync hook does.
-func (f *fakeRemote) setSession(dev, session string) {
+// putFullWithSession writes a put carrying account, wall-clock time, and agent session.
+func (f *fakeRemote) putFullWithSession(dev, user, session, path, content string, at time.Time) {
 	f.t.Helper()
-	p := filepath.Join(f.dir, "journal", dev+".jsonl")
-	ops, err := journal.ReadFile(p)
-	if err != nil || len(ops) == 0 {
+	sum := sha256.Sum256([]byte(content))
+	blob := hex.EncodeToString(sum[:])
+	if err := os.WriteFile(filepath.Join(f.dir, "blobs", blob), []byte(content), 0o644); err != nil {
 		f.t.Fatal(err)
 	}
-	ops[len(ops)-1].Session = session
-	data, err := journal.Marshal(ops)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	writeFileT(f.t, p, data)
+	f.appendWith(dev, journal.Op{
+		Kind: journal.KindPut, Path: path,
+		Blob: blob, Size: int64(len(content)), Mode: 0o644,
+		Time: at, User: user, UserName: strings.ToUpper(user[:1]) + user[1:], Session: session,
+	}, true)
 }
 
 // ?actor= splits on the hook-set session, never the note; ?device= on the
@@ -698,8 +663,7 @@ func TestHistoryActorAndDeviceFilters(t *testing.T) {
 	srv, p, root := newHub(t, false, nil)
 	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
 	day := func(d int) time.Time { return time.Date(2026, 7, d, 12, 0, 0, 0, time.UTC) }
-	f.putFull("dev1", "mira@acme.io", "a.md", "a", day(1))
-	f.setSession("dev1", "s1")
+	f.putFullWithSession("dev1", "mira@acme.io", "s1", "a.md", "a", day(1))
 	f.putFull("dev1", "mira@acme.io", "b.md", "b", day(2))
 	f.putFull("dev2", "ken@acme.io", "c.md", "c", day(3))
 	h, base := srv.Handler(), "/api/p/"+p.ID+"/"
@@ -734,8 +698,7 @@ func TestHistorySummary(t *testing.T) {
 		return time.Date(y, m, d-daysAgo, hour, 0, 0, 0, loc)
 	}
 	// 00:30 local today is still yesterday in UTC: the zone decides the bar.
-	f.putFull("dev1", "mira@acme.io", "a.md", "a", time.Date(y, m, d, 0, 30, 0, 0, loc))
-	f.setSession("dev1", "s1")
+	f.putFullWithSession("dev1", "mira@acme.io", "s1", "a.md", "a", time.Date(y, m, d, 0, 30, 0, 0, loc))
 	f.putFull("dev1", "mira@acme.io", "b.md", "b", at(1, 10))
 	f.putFull("dev2", "ken@acme.io", "docs/c.md", "c", at(6, 10))
 	f.putFull("dev2", "ken@acme.io", "docs/old.md", "o", at(7, 10)) // outside 7 days

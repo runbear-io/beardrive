@@ -25,13 +25,7 @@ import (
 func secupgLegacyPush(t *testing.T, h http.Handler, projectID, dev string, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
 	body := secfx9Op(1, dev, "notes.md", strings.Repeat("a", 64))
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+projectID+"/store/object?key=journal/"+dev+".jsonl", strings.NewReader(body))
-	req.Header.Set("X-Bdrive-Device", dev)
-	req.AddCookie(c)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
+	return pushSyncRaw(t, h, projectID, dev, jsonlToSyncPushBody(body), c)
 }
 
 // A device that had already pushed before the upgrade keeps syncing. Its

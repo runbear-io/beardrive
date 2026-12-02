@@ -1,19 +1,12 @@
 package webapp
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/runbear-io/beardrive/internal/config"
-	"github.com/runbear-io/beardrive/internal/journal"
-	"github.com/runbear-io/beardrive/internal/remote"
-	"hash/crc32"
 	"io"
 	"log"
 	"net/http"
@@ -22,7 +15,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
+
+func isLegacyCompatClient(r *http.Request) bool {
+	return r.Header.Get(remote.PermsCapability) != ""
+}
 
 // The store API (/api/store/*) lets other devices sync through this server
 // instead of talking to the object store themselves: the server is the only
@@ -95,34 +95,6 @@ func storeSource(v *volume, w http.ResponseWriter) *RemoteSource {
 	return rs
 }
 
-// understandsFilteredJournals refuses a device too old to sync a project whose
-// journals are filtered per account.
-//
-// Confidentiality does not depend on this — filtering happens here, so an old
-// client is served the same filtered bytes as a new one. Correctness does: a
-// filtered journal changes LENGTH when a rule changes, in both directions, and
-// syncer.pull skips a journal that did not grow and otherwise resumes from a
-// byte offset. An old client therefore stops reading a peer entirely after a
-// revocation, silently and forever, or resumes mid-stream after a grant.
-//
-// Refusing is the only honest answer: serving it anyway trades a loud failure
-// the user can act on ("upgrade bdrive") for a quiet one nobody can see. Only
-// projects that actually have rules are affected, so no existing deployment
-// changes until someone restricts a folder.
-func (s *Server) understandsFilteredJournals(w http.ResponseWriter, r *http.Request) bool {
-	// Gated on whether THIS caller is actually filtered, not on whether the
-	// project has rules: an org owner (and any project admin) sees every op
-	// either way, so there is no offset for them to get wrong and refusing
-	// them would break an administrator's device over somebody else's folder.
-	if !s.visibility(r).hides() || r.Header.Get(remote.PermsCapability) != "" {
-		return true
-	}
-	// A browser never reaches /store/*; this is always a device.
-	http.Error(w, "this project uses folder permissions, which this version of bdrive "+
-		"cannot sync correctly — upgrade bdrive and run `bdrive sync`", http.StatusForbidden)
-	return false
-}
-
 func (s *Server) storeKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := r.URL.Query().Get("key")
 	if !validStoreKey(key) {
@@ -132,40 +104,7 @@ func (s *Server) storeKey(w http.ResponseWriter, r *http.Request) (string, bool)
 	return key, true
 }
 
-// ownJournal binds a journal key to the calling device. "Each device writes
-// only its own journal" is why no journal object ever has two writers and why
-// the hub needs no locking service — write permission on the project is not
-// permission to rewrite a peer's log (or the hub's own), where a forged op
-// with a high lamport wins replay on every device and History blames the
-// victim. Blob keys are content-addressed and immutable, so they carry no
-// owner.
-//
-// A caller that names no device writes no journal either, but that is a 400:
-// the request never said who is writing, which is a malformed sync request
-// rather than a refused one. Only a caller claiming to be a device it is not
-// gets the 403.
-//
-// The body's ops are deliberately NOT read here any more. They used to admit
-// a first claim when every op named the device, which is a field the writer
-// writes — see the default arm below.
-func (s *Server) ownJournal(w http.ResponseWriter, r *http.Request, key string) bool {
-	if !strings.HasPrefix(key, "journal/") {
-		return true
-	}
-	// The canonical spelling on both sides. A journal key IS a storage key, and
-	// the stores underneath disagree about case (APFS and NTFS fold, S3 does
-	// not), so a device that may spell its id two ways is a device that owns two
-	// keys and one file — see canonDeviceID. Requiring the canonical key means
-	// one device is one object everywhere.
-	dev := deviceID(r)
-	if dev == "" {
-		http.Error(w, "a journal write must identify its device (X-Bdrive-Device)", http.StatusBadRequest)
-		return false
-	}
-	if key != "journal/"+dev+".jsonl" {
-		http.Error(w, "a device may only write its own journal", http.StatusForbidden)
-		return false
-	}
+func (s *Server) ownDevice(w http.ResponseWriter, r *http.Request, dev string) bool {
 	// The hub's own journal has one writer, the hub, which appends to it in
 	// storage (appendOpsIf) and never through this door. No request writes
 	// it, the recovery path below included: every op the hub stamps takes
@@ -251,16 +190,63 @@ func (s *Server) ownJournal(w http.ResponseWriter, r *http.Request, key string) 
 	return true
 }
 
+func (s *Server) ownJournal(w http.ResponseWriter, r *http.Request, key string) bool {
+	if !strings.HasPrefix(key, "journal/") {
+		return true
+	}
+	dev := deviceID(r)
+	if dev == "" {
+		http.Error(w, "a journal write must identify its device (X-Bdrive-Device)", http.StatusBadRequest)
+		return false
+	}
+	if key != "journal/"+dev+".jsonl" {
+		http.Error(w, "a device may only write its own journal", http.StatusForbidden)
+		return false
+	}
+	return s.ownDevice(w, r, dev)
+}
+
+func (s *Server) storeJournalListObjects(ctx context.Context, rs *RemoteSource, r *http.Request) ([]remote.Object, error) {
+	project := projectID(r)
+	if err := rs.ops.EnsureBackfilled(ctx, project, rs.Backend); err != nil {
+		return nil, err
+	}
+	jobs, err := rs.ops.ListJournals(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	f := s.visibility(r)
+	if !f.hides() {
+		return jobs, nil
+	}
+	out := make([]remote.Object, 0, len(jobs))
+	for _, o := range jobs {
+		dev := strings.TrimSuffix(strings.TrimPrefix(o.Key, "journal/"), ".jsonl")
+		sz, err := rs.ops.FilteredJournalSize(ctx, project, dev, f)
+		if err != nil {
+			return nil, err
+		}
+		if sz == 0 {
+			continue
+		}
+		o.Size = sz
+		out = append(out, o)
+	}
+	return out, nil
+}
+
 func (s *Server) handleStoreList(v *volume, w http.ResponseWriter, r *http.Request) {
 	rs := storeSource(v, w)
 	if rs == nil {
 		return
 	}
-	if !s.understandsFilteredJournals(w, r) {
-		return
-	}
 	s.refreshDevice(r)
 	prefix := r.URL.Query().Get("prefix")
+	isJournalPrefix := prefix == "journal" || strings.HasPrefix(prefix, "journal/")
+	if rs.ops != nil && isJournalPrefix && !isLegacyCompatClient(r) {
+		http.Error(w, errLegacyJournalMsg, http.StatusUpgradeRequired)
+		return
+	}
 	if prefix != "" &&
 		!strings.HasPrefix(prefix, "journal/") && !strings.HasPrefix(prefix, "blobs/") &&
 		!strings.HasPrefix(prefix, "chunks/") && !strings.HasPrefix(prefix, "manifests/") {
@@ -270,6 +256,15 @@ func (s *Server) handleStoreList(v *volume, w http.ResponseWriter, r *http.Reque
 	// A sync cycle starts here, which makes it the hub's regular opportunity to
 	// confirm what its presigned grants actually delivered.
 	s.reconcileGrants(r.Context(), r.PathValue("project"), rs.Backend)
+	if rs.ops != nil && isJournalPrefix {
+		jobs, err := s.storeJournalListObjects(r.Context(), rs, r)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+			return
+		}
+		writeStoreJSON(w, r, map[string]any{"objects": jobs})
+		return
+	}
 	objs, err := rs.Backend.List(r.Context(), prefix)
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
@@ -279,14 +274,29 @@ func (s *Server) handleStoreList(v *volume, w http.ResponseWriter, r *http.Reque
 	// device has no use for them, and their keys would tell a member whose
 	// folder view is filtered how many threads exist on files they cannot see.
 	objs = slices.DeleteFunc(objs, func(o remote.Object) bool {
-		return strings.HasPrefix(o.Key, commentsPrefix) ||
+		if strings.HasPrefix(o.Key, commentsPrefix) ||
 			strings.HasPrefix(o.Key, "hub-cache/") ||
-			strings.HasPrefix(o.Key, "ydoc/")
+			strings.HasPrefix(o.Key, "ydoc/") ||
+			strings.HasPrefix(o.Key, "archive/") {
+			return true
+		}
+		if rs.ops != nil && strings.HasPrefix(o.Key, "journal/") {
+			return true
+		}
+		return false
 	})
 	objs, err = s.visibleObjects(r, rs, objs)
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 		return
+	}
+	if rs.ops != nil && prefix == "" && isLegacyCompatClient(r) {
+		jobs, jerr := s.storeJournalListObjects(r.Context(), rs, r)
+		if jerr != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", jerr)
+			return
+		}
+		objs = append(objs, jobs...)
 	}
 	// No scope tag here. It was added on the theory that a device should
 	// notice its view moved from the listing it already fetches — but the
@@ -334,19 +344,6 @@ func (s *Server) visibleObjects(r *http.Request, rs *RemoteSource, objs []remote
 	out := make([]remote.Object, 0, len(objs))
 	for _, o := range objs {
 		switch {
-		case strings.HasPrefix(o.Key, "journal/"):
-			data, err := s.filteredJournal(r.Context(), rs, o, f)
-			if err != nil {
-				return nil, err
-			}
-			// A journal with nothing left in it is not listed at all: an
-			// entry of size zero is a peer this device would create a local
-			// file for and re-fetch on every cycle forever.
-			if len(data) == 0 {
-				continue
-			}
-			o.Size = int64(len(data))
-			out = append(out, o)
 		case strings.HasPrefix(o.Key, "chunks/"):
 			// A chunk's key is its own hash, so it is in no visible-sha set.
 			// Dropping them all was safe but wrong: `bdrive export` enumerates
@@ -389,54 +386,9 @@ func (s *Server) visibleObjects(r *http.Request, rs *RemoteSource, objs []remote
 	return out, nil
 }
 
-// filteredJournal fetches one journal and drops what this account may not
-// read. Cached on the RemoteSource keyed by the object's identity AND the
-// scope that filtered it, so the LIST and the GET of one sync cycle do not
-// fetch and re-filter the same object twice.
-func (s *Server) filteredJournal(ctx context.Context, rs *RemoteSource, o remote.Object, f pathFilter) ([]byte, error) {
-	var err error
-	o, err = rs.filterObject(ctx, o)
-	if err != nil {
-		return nil, err
-	}
-	if data, ok := rs.cachedFilter(o, f.tag); ok {
-		return data, nil
-	}
-	if prev, ok := rs.cachedFilterPrefix(o, f.tag); ok && len(prev.hashState) > 0 {
-		prevHex := hex.EncodeToString(prev.rawPrefix[:])
-		if tailRaw, fullArr, newState, tailEndsNL, hit := rs.readVerifiedJournalTailRaw(ctx, o, prev.size, prevHex, prev.endsNL, prev.hashState); hit {
-			tailFiltered := filterJournal(tailRaw, f)
-			out := make([]byte, len(prev.data)+len(tailFiltered))
-			copy(out, prev.data)
-			copy(out[len(prev.data):], tailFiltered)
-			rs.putFilterEntry(o, f.tag, out, fullArr, newState, true, tailEndsNL)
-			return out, nil
-		}
-	}
-	rc, err := rs.Backend.Get(ctx, o.Key)
-	if err != nil {
-		return nil, err
-	}
-	h := sha256.New()
-	data, rawSize, endsNL, ferr := filterJournalReader(io.TeeReader(rc, h), f)
-	rc.Close()
-	if ferr != nil {
-		return nil, ferr
-	}
-	if rawSize == o.Size {
-		var rawArr [32]byte
-		copy(rawArr[:], h.Sum(nil))
-		rs.putFilterEntry(o, f.tag, data, rawArr, marshalSHA256State(h), true, endsNL)
-	}
-	return data, nil
-}
-
 func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Request) {
 	rs := storeSource(v, w)
 	if rs == nil {
-		return
-	}
-	if !s.understandsFilteredJournals(w, r) {
 		return
 	}
 	s.refreshDevice(r)
@@ -444,140 +396,33 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if rs.ops != nil && strings.HasPrefix(key, "journal/") {
+		if !isLegacyCompatClient(r) {
+			http.Error(w, errLegacyJournalMsg, http.StatusUpgradeRequired)
+			return
+		}
+		s.handleStoreGetJournal(rs, w, r, key)
+		return
+	}
 	// Blobs go through OpenBlob so a presigned write cannot make this route
 	// serve content that does not hash to the key it is stored under.
 	var rc io.ReadCloser
 	var err error
 	f := s.visibility(r)
-	q := r.URL.Query()
-	offsetStr, prefixSHA := q.Get("offset"), strings.ToLower(q.Get("prefix_sha256"))
-	offset, perr := strconv.ParseInt(offsetStr, 10, 64)
-	hasOff := offsetStr != "" && prefixSHA != "" && perr == nil && offset > 0
-	switch {
-	case strings.HasPrefix(key, "journal/") && f.hides():
-		// The whole confidentiality claim on the sync wire: a device converges
-		// from the ops it is given, so the ops it may not see never leave here.
-		// Served from the same filter the listing sized, or the client resumes
-		// at an offset that means nothing.
-		data, ferr := s.filteredJournal(r.Context(), rs, remote.Object{Key: key}, f)
-		if ferr != nil {
-			storageErr(w, http.StatusNotFound, "no such object", ferr)
-			return
-		}
-		rc, err = io.NopCloser(bytes.NewReader(data)), nil
-	default:
-		// blobs/ AND manifests/ are both keyed by the FILE's sha, so both are
-		// gated on the same set. Missing the manifest was a full disclosure of
-		// any hidden file over the chunking threshold: the manifest names its
-		// chunks, and the chunks are the content.
-		//
-		// chunks/ is NOT gated, and cannot be: a chunk's key is its own hash,
-		// never an Op.Blob, so it is not in any visible-sha set and gating it
-		// would make every large file unfetchable for a filtered account. It
-		// is safe because a chunk sha is reachable only through a manifest —
-		// which is gated — and chunks are kept out of the listing above, so
-		// there is nothing to enumerate.
-		if sha, keyed := fileShaKey(key); keyed && !f.visibleSHA(r.Context(), rs, sha) {
-			// Defence in depth: a filtered journal means an honest client
-			// never asks for this. Answering it anyway would make content
-			// addressing the way around a folder rule.
-			http.Error(w, "no such object", http.StatusNotFound)
-			return
-		}
-		if blob, isBlob := strings.CutPrefix(key, "blobs/"); isBlob {
-			rc, err = rs.OpenBlob(r.Context(), blob)
-		} else if journalKeyRe.MatchString(key) && hasOff {
-			switch be := rs.Backend.(type) {
-			case remote.VersionedMetaBackend:
-				if tailRC, meta, verr := be.GetVersionedRangeWithMeta(r.Context(), key, offset, -1); verr == nil {
-					if rs.lookupVerifiedPrefixForGet(key, meta, offset, prefixSHA) {
-						w.Header().Set("X-Bdrive-Tail-Offset", strconv.FormatInt(offset, 10))
-						rc = tailRC
-						hasOff = false
-					} else {
-						_ = tailRC.Close()
-					}
-				}
-			case remote.VersionedRangeGetter:
-				if rs.hasJournalPrefixCandidate(key, offset, prefixSHA, remote.VersionAbsent) {
-					if tailRC, ver, verr := be.GetVersionedRange(r.Context(), key, offset, -1); verr == nil {
-						if rs.lookupVerifiedPrefixForGet(key, remote.ObjectMeta{Version: ver}, offset, prefixSHA) {
-							w.Header().Set("X-Bdrive-Tail-Offset", strconv.FormatInt(offset, 10))
-							rc = tailRC
-							hasOff = false
-						} else {
-							_ = tailRC.Close()
-						}
-					}
-				}
-			}
-			if rc == nil {
-				if cp, ok := rs.Backend.(remote.ConditionalPutter); ok {
-					var meta remote.ObjectMeta
-					rc, meta, err = readVersionedWithMeta(r.Context(), rs.Backend, cp, key)
-					if err == nil {
-						origRC := rc
-						h := sha256.New()
-						meter := &byteCounterAndLast{h: h}
-						n, rerr := io.CopyN(meter, origRC, offset)
-						if rerr != nil && !errors.Is(rerr, io.EOF) {
-							origRC.Close()
-							storageErr(w, http.StatusBadGateway, "could not read the journal", rerr)
-							return
-						}
-						if n == offset && hex.EncodeToString(h.Sum(nil)) == prefixSHA {
-							rs.storeJournalPrefixMark(key, meta.Version, offset, prefixSHA, meter.lastByte == '\n')
-							w.Header().Set("X-Bdrive-Tail-Offset", strconv.FormatInt(offset, 10))
-							rc = origRC
-						} else {
-							origRC.Close()
-							rc, err = rs.Backend.Get(r.Context(), key)
-						}
-						hasOff = false
-					}
-				} else {
-					rc, err = rs.Backend.Get(r.Context(), key)
-				}
-			}
-		} else {
-			rc, err = rs.Backend.Get(r.Context(), key)
-		}
+	if sha, keyed := fileShaKey(key); keyed && !f.visibleSHA(r.Context(), rs, sha) {
+		http.Error(w, "no such object", http.StatusNotFound)
+		return
+	}
+	if blob, isBlob := strings.CutPrefix(key, "blobs/"); isBlob {
+		rc, err = rs.OpenBlob(r.Context(), blob)
+	} else {
+		rc, err = rs.Backend.Get(r.Context(), key)
 	}
 	if err != nil {
 		// Fixed message: os.Open's error names the hub's absolute storage
 		// path, and S3's names the bucket and key.
 		storageErr(w, http.StatusNotFound, "no such object", err)
 		return
-	}
-	if journalKeyRe.MatchString(key) && hasOff {
-		origRC := rc
-		h := sha256.New()
-		n, rerr := io.CopyN(h, origRC, offset)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			origRC.Close()
-			storageErr(w, http.StatusBadGateway, "could not read the journal", rerr)
-			return
-		}
-		if n == offset && hex.EncodeToString(h.Sum(nil)) == prefixSHA {
-			w.Header().Set("X-Bdrive-Tail-Offset", strconv.FormatInt(offset, 10))
-			rc = origRC
-		} else {
-			origRC.Close()
-			if f.hides() {
-				data, ferr := s.filteredJournal(r.Context(), rs, remote.Object{Key: key}, f)
-				if ferr != nil {
-					storageErr(w, http.StatusBadGateway, "could not read the journal", ferr)
-					return
-				}
-				rc = io.NopCloser(bytes.NewReader(data))
-			} else {
-				rc, err = rs.Backend.Get(r.Context(), key)
-				if err != nil {
-					storageErr(w, http.StatusBadGateway, "could not read the journal", err)
-					return
-				}
-			}
-		}
 	}
 	defer rc.Close()
 	// Compression is decided before a single header is written, because
@@ -621,17 +466,137 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 }
 
+func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
+	project := projectID(r)
+	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+		return
+	}
+	dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+	f := s.visibility(r)
+	q := r.URL.Query()
+	offsetStr, prefixSHA := q.Get("offset"), strings.ToLower(q.Get("prefix_sha256"))
+	offset, perr := strconv.ParseInt(offsetStr, 10, 64)
+	hasOff := offsetStr != "" && prefixSHA != "" && perr == nil && offset >= 0
+
+	var afterSeq int64
+	tailHdr := ""
+	if f.hides() {
+		exists, err := rs.ops.JournalExists(r.Context(), project, dev)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+			return
+		}
+		if !exists {
+			http.Error(w, "no such object", http.StatusNotFound)
+			return
+		}
+	} else {
+		var exists, tailHit bool
+		var err error
+		if !hasOff {
+			offset, prefixSHA = 0, ""
+		}
+		afterSeq, _, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+			return
+		}
+		if !exists {
+			http.Error(w, "no such object", http.StatusNotFound)
+			return
+		}
+		if tailHit {
+			tailHdr = strconv.FormatInt(offset, 10)
+		}
+	}
+
+	cw := &countingWriter{w: w}
+	var gz *gzip.Writer
+	started := false
+	useGzip := remote.AcceptsGzip(r)
+	writeHeaders := func(compressed bool) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if tailHdr != "" {
+			w.Header().Set("X-Bdrive-Tail-Offset", tailHdr)
+		}
+		if compressed {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+	}
+
+	err := rs.ops.StreamJournalOps(r.Context(), project, dev, afterSeq, f, func(line []byte) error {
+		if !started {
+			started = true
+			writeHeaders(useGzip)
+			if useGzip {
+				gz = gzip.NewWriter(cw)
+			}
+		}
+		if gz != nil {
+			_, werr := gz.Write(line)
+			return werr
+		}
+		_, werr := cw.Write(line)
+		return werr
+	})
+	if err != nil {
+		if gz != nil {
+			_ = gz.Close()
+		}
+		if !started {
+			storageErr(w, http.StatusBadGateway, "could not stream the journal", err)
+		}
+		return
+	}
+	if !started {
+		writeHeaders(false)
+	} else if gz != nil {
+		_ = gz.Close()
+	}
+	if m, ok := s.quota().(SyncEgressRecorder); ok {
+		m.RecordSyncEgress(s.orgOf(project), cw.n)
+	}
+}
+
 func (s *Server) handleStoreExists(v *volume, w http.ResponseWriter, r *http.Request) {
 	rs := storeSource(v, w)
 	if rs == nil {
 		return
 	}
-	if !s.understandsFilteredJournals(w, r) {
-		return
-	}
 	s.refreshDevice(r)
 	key, ok := s.storeKey(w, r)
 	if !ok {
+		return
+	}
+	if rs.ops != nil && strings.HasPrefix(key, "journal/") {
+		if !isLegacyCompatClient(r) {
+			http.Error(w, errLegacyJournalMsg, http.StatusUpgradeRequired)
+			return
+		}
+		project := projectID(r)
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+			return
+		}
+		dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+		exists, err := rs.ops.JournalExists(r.Context(), project, dev)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+			return
+		}
+		if exists {
+			if f := s.visibility(r); f.hides() {
+				sz, serr := rs.ops.FilteredJournalSize(r.Context(), project, dev, f)
+				if serr != nil {
+					storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", serr)
+					return
+				}
+				exists = sz > 0
+			}
+		}
+		writeJSON(w, map[string]any{"exists": exists})
 		return
 	}
 	// "Does this content exist?" is a read of the fact, so it answers no for
@@ -748,63 +713,6 @@ func (s *Server) handleStoreSign(v *volume, w http.ResponseWriter, r *http.Reque
 	writeJSON(w, map[string]any{"mode": "server", "accept_encoding": storeAcceptEncoding})
 }
 
-// journalOps reads the operations a spooled journal body carries, exactly the
-// way every device reads it (journal.Parse: a line that decodes to no
-// operation is no operation). It leaves the file rewound for the store.
-// A non-journal key carries no ops by definition.
-//
-// It is also the hub's ONLY path check on this door. /store/* is the second
-// ingest into a project's tree and it used to validate nothing: the browser
-// door (cleanUploadPath) refused control characters and this one journaled
-// them, so "notes\x00.md" reached the tree, the metadata store and the Share
-// button through the door round 6 said refusing at ingest had closed. The
-// rule is journal.SafePath — the same one the device applies in unsafeRel and
-// the same one cleanUploadPath is built on.
-func journalOps(key string, tmp *os.File) ([]journal.Op, error) {
-	if !strings.HasPrefix(key, "journal/") {
-		return nil, nil
-	}
-	ops, err := journal.ParseReader(tmp)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	for _, op := range ops {
-		// The same two clauses the browser door applies (cleanUploadPath):
-		// SafePath, plus the reserved dirs. Applying only the first here left
-		// /store/* journaling ".git/hooks/pre-commit" with a 200 while /remove
-		// and /shares answered 400 for the same path — so the entry was in the
-		// tree, served to every device, and no request could take it back out.
-		if !journal.SafePath(op.Path) || config.ReservedPath(op.Path) {
-			return nil, fmt.Errorf("journal names an invalid path %q", op.Path)
-		}
-		// The note is the other peer-written free text History renders, right
-		// next to the path (HistoryRow's NoteText, the run-card header) — and
-		// `bdrive log` already scrubs the same characters out of it on the way
-		// to a terminal, on the stated grounds that "the audit tool an operator
-		// uses to catch a peer must not be renderable BY that peer". The web
-		// History view is the audit tool everybody actually uses.
-		// The note is not the OTHER peer-written free text History renders, it
-		// is one of three: Op.Author and Op.UserName are rendered in the same
-		// row by the same helper (the frontend's whoChanged), and were checked
-		// by nothing. A right-to-left override in user_name reorders the whole
-		// rendered row — the Trojan Source shape SafeText exists to refuse —
-		// and a C0 run in author is the "renders as nothing" shape its own doc
-		// comment names. DeviceName is absent on purpose: History serves the
-		// device REGISTRY's name, not the op's.
-		// Op.Session joins that list for the same reason: History serves it
-		// beside the note and the frontend groups run cards on it, so it is
-		// peer-written free text rendered in the audit surface.
-		if !journal.SafeText(op.Note) || !journal.SafeText(op.Author) ||
-			!journal.SafeText(op.UserName) || !journal.SafeText(op.Session) {
-			return nil, fmt.Errorf("journal carries invalid text")
-		}
-	}
-	return ops, nil
-}
-
 // opsNameTheirAuthor refuses a journal whose ops credit an account other than
 // the one that owns the device writing them.
 //
@@ -876,152 +784,6 @@ func sameReplayOp(a, b journal.Op) bool {
 		a.Mtime.Equal(b.Mtime)
 }
 
-func storedKeepsReplayIdentity(stored, incoming []journal.Op) bool {
-	if len(incoming) < len(stored) {
-		return false
-	}
-	bySeq := make(map[int64]journal.Op, len(incoming))
-	for _, op := range incoming {
-		if _, dup := bySeq[op.Seq]; dup {
-			return false
-		}
-		bySeq[op.Seq] = op
-	}
-	for _, op := range stored {
-		inc, ok := bySeq[op.Seq]
-		if !ok || !sameReplayOp(op, inc) {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *Server) opsWithinScope(w http.ResponseWriter, r *http.Request, ops []journal.Op, held map[int64]journal.Op) bool {
-	p, ok := projectFromCtx(r)
-	if !ok || len(p.Folders) == 0 {
-		return true
-	}
-	base := s.projectPermOf(r, p)
-	if base == PermAdmin {
-		return true
-	}
-	email := normEmail(s.requestUser(r).Email)
-	for _, op := range ops {
-		// Only skip an op when the hub already holds the exact same replay op
-		// under that Seq. Changing Kind, Path, Blob, Base, Link, Size, or Mode
-		// under an old Seq is a new write that must pass folder permissions.
-		if was, ok := held[op.Seq]; ok && sameReplayOp(was, op) {
-			continue
-		}
-		if atLeast(folderLevel(p, email, op.Path, base), PermWrite) {
-			continue
-		}
-		// The path is named back deliberately: the caller wrote this op, so it
-		// is their own text, and a device whose push is refused with no way to
-		// tell which file caused it cannot be debugged by the person holding
-		// the laptop.
-		msg := fmt.Sprintf("you have read-only access to %q in this project", op.Path)
-		// A device that knows about folder permissions asks /scope before it
-		// scans and never journals this path, so reaching here means it is
-		// stale or hostile. One that does NOT know is in a worse spot than it
-		// looks: its journal is append-only, so the refused op is in every
-		// later push too, and this project stays pull-only on that machine
-		// until the local edit is removed. A new client would simply have had
-		// the edit reverted. Say which of the two this is, because the fix is
-		// completely different.
-		if r.Header.Get(remote.PermsCapability) == "" {
-			msg += " — and this version of bdrive cannot handle a read-only folder, " +
-				"so it will stay pull-only here: upgrade bdrive"
-		}
-		http.Error(w, msg, http.StatusForbidden)
-		return false
-	}
-	return true
-}
-
-// journalKeepsItsOps reports whether an incoming journal body still carries
-// every op the hub already holds under key, matched on the per-device sequence
-// number — the append-only rule the data model states and that /store/object, a
-// plain object PUT, enforced nowhere.
-//
-// "Every change is an Op in a per-device append-only JSONL log" is why History
-// can answer "who changed this file?" at all. Without this, the writer of a
-// journal can replace it with a SHORTER one: every op it held is gone from
-// replay, from every peer, and from the hub's only audit surface. Two principals
-// reach that — the device's own account erasing its own trail, and, once
-// offboarding releases the id and the laptop is reassigned, whoever inherits it
-// erasing the departed member's.
-//
-// Seq is the field to key on: it is the device's own monotone counter, an honest
-// client never reuses one (store.AppendOps only appends), so "no stored Seq has
-// vanished" is the log-only-grows statement in the model's own terms.
-//
-// ponytail: this refuses TRUNCATION, not rewriting-in-place — a body that keeps
-// every Seq but changes what one of them says still edits the record. The
-// stronger rule is a byte-prefix compare against the stored object, which is
-// what an honest client always produces; it is not what ships here because two
-// established fixtures drive this door by replacing a journal wholesale
-// (sec_audit2, sec_path), and a security fix that rewrites the tests around it
-// is a fix nobody can audit. Upgrade path: byte prefix, with those two fixtures
-// switched to append.
-//
-// A key the hub does not hold yet is a first push and keeps everything. A stored
-// journal the hub cannot parse protects nothing and is not a reason to refuse a
-// device's sync — it is the hub's own corruption, and ingest (journalOps) has
-// refused unparseable bodies since round 6. A backend that cannot answer fails
-// the push closed: the client degrades to Offline and retries next cycle, which
-// is the posture everywhere else on this path.
-//
-// storedMax is the highest Seq the hub already holds, returned because this is
-// the only place that parses the stored journal and analytics needs it to tell
-// this cycle's new ops from the whole history the body repeats (countOps). It
-// is 0 for a first push and for a stored journal that would not parse — the
-// latter over-counts one push, which is the right price for not reading the
-// object twice.
-func journalKeepsItsOps(ctx context.Context, be remote.Backend, key string, ops []journal.Op) (ok bool, storedMax int64, held map[int64]journal.Op, stored []journal.Op, err error) {
-	switch have, err := be.Exists(ctx, key); {
-	case err != nil:
-		return false, 0, nil, nil, err
-	case !have:
-		return true, 0, nil, nil, nil
-	}
-	rc, err := be.Get(ctx, key)
-	if err != nil {
-		return false, 0, nil, nil, err
-	}
-	defer rc.Close()
-	data, err := io.ReadAll(rc)
-	if err != nil {
-		return false, 0, nil, nil, err
-	}
-	stored, err = journal.Parse(data)
-	if err != nil {
-		log.Printf("beardrive: %s is not parseable, its ops cannot be protected from a rewrite: %v", key, err)
-		return true, 0, nil, nil, nil
-	}
-	ok, storedMax, held = journalKeepsOps(stored, ops)
-	return ok, storedMax, held, stored, nil
-}
-
-func journalKeepsOps(stored, incoming []journal.Op) (bool, int64, map[int64]journal.Op) {
-	seen := make(map[int64]bool, len(incoming))
-	for _, op := range incoming {
-		seen[op.Seq] = true
-	}
-	var storedMax int64
-	held := make(map[int64]journal.Op, len(stored))
-	for _, op := range stored {
-		if !seen[op.Seq] {
-			return false, 0, nil
-		}
-		if op.Seq > storedMax {
-			storedMax = op.Seq
-		}
-		held[op.Seq] = op
-	}
-	return true, storedMax, held
-}
-
 // storePutBody hands back the plaintext of a PUT body, inflating it when the
 // client declared an encoding, and reports whether it did. The reader it
 // returns is capped one byte past maxInflatedPut so a bomb can never write more
@@ -1059,6 +821,14 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 	key, ok := s.storeKey(w, r)
 	if !ok {
+		return
+	}
+	if rs.ops != nil && strings.HasPrefix(key, "journal/") {
+		if !isLegacyCompatClient(r) {
+			http.Error(w, errLegacyJournalMsg, http.StatusUpgradeRequired)
+			return
+		}
+		s.handleStorePutJournal(v, rs, w, r, key)
 		return
 	}
 	// Spool the body before storing any of it. Everything this handler has to
@@ -1104,54 +874,11 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 		http.Error(w, "content does not hash to its key", http.StatusBadRequest)
 		return
 	}
-	ops, err := journalOps(key, tmp)
-	if err != nil {
-		// The body is the client's, so everything journalOps can object to is
-		// the client's fault: an undecodable journal or an op naming a path
-		// this hub will not carry. 400, not 502 — and nothing is stored.
-		http.Error(w, "invalid journal body", http.StatusBadRequest)
-		return
-	}
-	if !s.ownJournal(w, r, key) {
-		return
-	}
-	if !s.opsNameTheirAuthor(w, r, ops) {
-		return
-	}
-	// Observed only after the write is authorized, and only into a row the
-	// account ALREADY owns (refreshDevice checks OwnerOf first). Nothing here
-	// claims: that happens once, when the hub mints this machine's token
-	// (DeviceRegistry.Bind).
-	//
-	// The journal branch used to call observeDevice, which creates the row it
-	// does not find — and ownJournal's admin arm lets a project admin write
-	// somebody else's journal as the RECOVERY path. Anyone who can create a
-	// project is admin of it, so one PUT into a project of the attacker's own
-	// wrote a competing row {attacker, victim's device id}, and Bind refuses
-	// any id another account holds a row for: the victim's `bdrive login` was
-	// then 409 forever, across the org wall, and `bdrive login` is the
-	// documented remedy for every other device problem. A recovery path may
-	// not brick the recovery path.
 	s.refreshDevice(r)
 	project := r.PathValue("project")
 	s.reconcileGrants(r.Context(), project, rs.Backend)
 	org := s.orgOf(project)
-	// A device re-pushing a blob this hub already holds adds no bytes, so it
-	// must not be charged for them — same rule the browser door follows.
-	unlockJournal := func() {}
-	if strings.HasPrefix(key, "journal/") {
-		rs.upmu.Lock()
-		unlockPath := s.lockPath(project, key)
-		unlocked := false
-		unlockJournal = func() {
-			if !unlocked {
-				unlocked = true
-				unlockPath()
-				rs.upmu.Unlock()
-			}
-		}
-		defer unlockJournal()
-	} else if manifestKeyRe.MatchString(key) {
+	if manifestKeyRe.MatchString(key) {
 		defer s.lockPath(project, key)()
 	}
 	billed, billErr := billableBytes(r.Context(), rs.Backend, key, size)
@@ -1163,15 +890,12 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	var storedMax int64
-	// The journal branch below reads the current generation once and reuses
-	// that body for append-only, scope and replay-identity checks.
 	// A manifest is the one member-writable object that is neither
 	// content-addressed nor hash-checkable at ingest, so it is WRITE-ONCE:
 	// overwriting one was the only way a member could re-point an existing
 	// file's chunk list after the fact. Re-putting identical bytes stays a
 	// no-op — the retry after an interrupted push (chunks and manifest up,
-	// journal not yet) must keep working.
+	// sync/push not yet) must keep working.
 	if strings.HasPrefix(key, "manifests/") {
 		// Every chunk a manifest names must already be in the store. This is
 		// what makes "a manifest exists ⟹ its chunks exist" an INVARIANT
@@ -1242,83 +966,7 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	if strings.HasPrefix(key, "journal/") {
-		cp, ok := rs.Backend.(remote.ConditionalPutter)
-		if !ok {
-			http.Error(w, "journal writes require conditional storage", http.StatusNotImplemented)
-			return
-		}
-		uploaded, rerr := io.ReadAll(tmp)
-		if rerr != nil {
-			storageErr(w, http.StatusBadGateway, "could not read the journal", rerr)
-			return
-		}
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			storageErr(w, http.StatusBadGateway, "could not read the journal", err)
-			return
-		}
-		existing, prevMeta, rerr := readBytesVersionedWithMeta(r.Context(), rs.Backend, cp, key)
-		if rerr != nil {
-			storageErr(w, http.StatusBadGateway, "could not read the stored journal", rerr)
-			return
-		}
-		ver := prevMeta.Version
-		if bytes.Equal(existing, uploaded) {
-			writeJSON(w, map[string]any{"ok": true})
-			return
-		}
-		var heldOps map[int64]journal.Op
-		var storedOps []journal.Op
-		if len(existing) > 0 {
-			if parsed, perr := journal.Parse(existing); perr == nil {
-				var ok bool
-				ok, storedMax, heldOps = journalKeepsOps(parsed, ops)
-				if !ok {
-					http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
-					return
-				}
-				storedOps = parsed
-			} else {
-				log.Printf("beardrive: %s is not parseable, its ops cannot be protected from a rewrite: %v", key, perr)
-			}
-			billed = max(int64(0), size-int64(len(existing)))
-		}
-		if !s.opsWithinScope(w, r, ops, heldOps) {
-			return
-		}
-		if !storedKeepsReplayIdentity(storedOps, ops) {
-			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
-			return
-		}
-		fullSum := sha256.Sum256(uploaded)
-		fullSHA := hex.EncodeToString(fullSum[:])
-		fullCRC := crc32cSum(uploaded)
-		newNL := len(uploaded) > 0 && uploaded[len(uploaded)-1] == '\n'
-		var prevSize int64
-		var prevSHA string
-		var prevNL, chain bool
-		if len(existing) > 0 && len(uploaded) > len(existing) && bytes.HasPrefix(uploaded, existing) {
-			prevSize = int64(len(existing))
-			esum := sha256.Sum256(existing)
-			prevSHA = hex.EncodeToString(esum[:])
-			prevNL = existing[len(existing)-1] == '\n'
-			chain = true
-		}
-		prefixes, putMeta := rs.prepareJournalWriteMeta(
-			key, prevMeta, prevSize, prevSHA, prevNL,
-			int64(len(uploaded)), fullSHA, newNL, fullCRC, chain,
-		)
-		newMeta, err := putIfWithMeta(r.Context(), rs.Backend, cp, key, bytes.NewReader(uploaded), int64(len(uploaded)), ver, putMeta)
-		if err != nil {
-			if errors.Is(err, remote.ErrVersionMismatch) {
-				http.Error(w, "concurrent journal update; please retry", http.StatusConflict)
-			} else {
-				storageErr(w, http.StatusBadGateway, "could not store the object", err)
-			}
-			return
-		}
-		rs.storeJournalWriteMeta(key, newMeta.Version, int64(len(uploaded)), fullSHA, fullCRC, 0, newNL, false, prevSize, prevSHA, prevNL, prefixes)
-	} else if manifestKeyRe.MatchString(key) {
+	if manifestKeyRe.MatchString(key) {
 		if cp, ok := rs.Backend.(remote.ConditionalPutter); ok {
 			_, err := cp.PutIf(r.Context(), key, tmp, size, remote.VersionAbsent)
 			if err == nil {
@@ -1355,30 +1003,6 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 		storageErr(w, http.StatusBadGateway, "could not store the object", err)
 		return
 	}
-	unlockJournal()
-	if strings.HasPrefix(key, "journal/") {
-		// Pending from here on, before anything else runs: current() — and so
-		// the If-Match head check — folds this push in.
-		refreshThen := v.beginRefresh()
-		defer refreshThen(func() {})
-		// The viewer is rebuilt in the background rather than on the next
-		// read, so nobody browsing the project waits on a fold of every op in
-		// it for each device push. The stream is told once the rebuild has
-		// landed: a client that refetches on the event finds the new ops.
-		puts, deletes := countOps(ops, storedMax)
-		if ev, ok := changeEventFor(r, "sync", newOpPaths(ops, storedMax), puts, deletes); ok {
-			ev.Receipt = newOpsReceipt(ops, storedMax)
-			project := projectID(r)
-			refreshThen(func() {
-				s.events().publish(project, ev)
-				s.dataApplyAsync(project)
-				s.notifyRoomExternalWrite(project, ev.Paths)
-			})
-		} else {
-			refreshThen(func() {})
-		}
-		s.captureChange(r, "sync", puts, deletes)
-	}
 	// These bytes came through the hub, so they are charged here — drop any
 	// reservation for the same key rather than charging it twice.
 	s.claimGrant(project, key)
@@ -1388,35 +1012,10 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-func (s *Server) handleStoreAppend(v *volume, w http.ResponseWriter, r *http.Request) {
-	rs := storeSource(v, w)
-	if rs == nil {
-		return
-	}
-	if !s.Upload.Enabled {
-		http.Error(w, "uploads are disabled on this server", http.StatusForbidden)
-		return
-	}
-	key := r.URL.Query().Get("key")
-	if !journalKeyRe.MatchString(key) {
-		http.Error(w, "invalid journal key", http.StatusBadRequest)
-		return
-	}
-	prevSize, perr := strconv.ParseInt(r.URL.Query().Get("prev_size"), 10, 64)
-	prevSHA := strings.ToLower(r.URL.Query().Get("prev_sha256"))
-	if perr != nil || prevSize < 0 || (prevSize > 0 && !blobRe.MatchString(prevSHA)) || (prevSHA != "" && !blobRe.MatchString(prevSHA)) {
-		http.Error(w, "invalid journal prefix", http.StatusBadRequest)
-		return
-	}
-	if r.ContentLength > maxInflatedPut {
-		http.Error(w, "journal append body exceeds this hub's limit", http.StatusRequestEntityTooLarge)
-		return
-	}
-	project := r.PathValue("project")
-	org := s.orgOf(project)
+func parseLegacyJournalRequest(w http.ResponseWriter, r *http.Request, dev string) ([]journal.Op, bool) {
 	body, inflated, ok := storePutBody(w, r)
 	if !ok {
-		return
+		return nil, false
 	}
 	tmp, size, _, err := spool(io.LimitReader(body, maxInflatedPut+1))
 	if err != nil {
@@ -1425,303 +1024,249 @@ func (s *Server) handleStoreAppend(v *volume, w http.ResponseWriter, r *http.Req
 		} else {
 			storageErr(w, http.StatusBadGateway, "could not store the object", err)
 		}
-		return
+		return nil, false
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 	if size > maxInflatedPut {
-		http.Error(w, "journal append body exceeds this hub's limit", http.StatusRequestEntityTooLarge)
-		return
+		http.Error(w, "compressed body inflates past this hub's limit", http.StatusRequestEntityTooLarge)
+		return nil, false
 	}
-	tailOps, err := journalOps(key, tmp)
-	if err != nil || len(tailOps) == 0 {
-		http.Error(w, "invalid journal body", http.StatusBadRequest)
-		return
-	}
-	tailBytes, err := io.ReadAll(tmp)
+	raw, err := io.ReadAll(tmp)
 	if err != nil {
-		storageErr(w, http.StatusBadGateway, "could not read the journal tail", err)
-		return
+		storageErr(w, http.StatusBadGateway, "could not read the journal", err)
+		return nil, false
 	}
-	nonBlank := 0
-	for _, rawLine := range bytes.Split(tailBytes, []byte{'\n'}) {
+	lines := bytes.Split(raw, []byte{'\n'})
+	ops := make([]journal.Op, 0, len(lines))
+	for _, rawLine := range lines {
 		trimmed := bytes.TrimSpace(rawLine)
 		if len(trimmed) == 0 {
 			continue
 		}
-		nonBlank++
 		var op journal.Op
-		if err := json.Unmarshal(trimmed, &op); err != nil || (op.Kind != journal.KindPut && op.Kind != journal.KindDelete) {
+		if err := json.Unmarshal(trimmed, &op); err != nil {
 			http.Error(w, "invalid journal body", http.StatusBadRequest)
+			return nil, false
+		}
+		if msg, code := validateIncomingOp(dev, op); code != 0 {
+			http.Error(w, msg, code)
+			return nil, false
+		}
+		ops = append(ops, op)
+	}
+	return ops, true
+}
+
+func (s *Server) handleStorePutJournal(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
+	dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+	if !s.ownJournal(w, r, key) {
+		return
+	}
+	s.refreshDevice(r)
+	ops, ok := parseLegacyJournalRequest(w, r, dev)
+	if !ok {
+		return
+	}
+	if !s.opsNameTheirAuthor(w, r, ops) {
+		return
+	}
+	project := projectID(r)
+	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+		return
+	}
+	if len(ops) == 0 {
+		exists, err := rs.ops.JournalExists(r.Context(), project, dev)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 			return
 		}
+		if exists {
+			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+		return
 	}
-	if nonBlank != len(tailOps) {
-		http.Error(w, "invalid journal body", http.StatusBadRequest)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, ops, true, true)
+	if !ok {
+		return
+	}
+	resp := map[string]any{"ok": true}
+	stampReceipt(w, resp, res.Receipt)
+	writeJSON(w, resp)
+}
+
+func (s *Server) handleStoreAppend(v *volume, w http.ResponseWriter, r *http.Request) {
+	rs := storeSource(v, w)
+	if rs == nil {
+		return
+	}
+	if rs.ops == nil {
+		http.Error(w, "op store unavailable on this server", http.StatusNotImplemented)
+		return
+	}
+	if !s.Upload.Enabled {
+		http.Error(w, "uploads are disabled on this server", http.StatusForbidden)
+		return
+	}
+	key, ok := s.storeKey(w, r)
+	if !ok {
+		return
+	}
+	if !strings.HasPrefix(key, "journal/") {
+		http.Error(w, fmt.Sprintf("invalid store key %q", key), http.StatusBadRequest)
+		return
+	}
+	if !isLegacyCompatClient(r) {
+		http.Error(w, errLegacyJournalMsg, http.StatusUpgradeRequired)
 		return
 	}
 	if !s.ownJournal(w, r, key) {
 		return
 	}
 	s.refreshDevice(r)
+	dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+	tailOps, ok := parseLegacyJournalRequest(w, r, dev)
+	if !ok {
+		return
+	}
+	if len(tailOps) == 0 {
+		http.Error(w, "invalid journal body", http.StatusBadRequest)
+		return
+	}
 	if !s.opsNameTheirAuthor(w, r, tailOps) {
 		return
 	}
-	cp, ok := rs.Backend.(remote.ConditionalPutter)
-	if !ok {
-		http.Error(w, "journal append requires conditional storage", http.StatusNotImplemented)
-		return
-	}
-	rs.upmu.Lock()
-	unlockPath := s.lockPath(project, key)
-	unlocked := false
-	unlockJournal := func() {
-		if !unlocked {
-			unlocked = true
-			unlockPath()
-			rs.upmu.Unlock()
-		}
-	}
-	defer unlockJournal()
-	s.reconcileGrants(r.Context(), project, rs.Backend)
-	tailSeqs := make(map[int64]bool, len(tailOps))
 	var prevTailSeq int64
 	for _, op := range tailOps {
-		if op.Seq <= 0 || op.Seq <= prevTailSeq || tailSeqs[op.Seq] {
+		if op.Seq <= prevTailSeq {
 			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
 			return
 		}
-		tailSeqs[op.Seq] = true
 		prevTailSeq = op.Seq
 	}
-	minTailSeq := tailOps[0].Seq
-	const attempts = 5
-	var storedMax int64
-	written := false
-	for range attempts {
-		rc, prevMeta, rerr := readVersionedWithMeta(r.Context(), rs.Backend, cp, key)
-		ver := prevMeta.Version
-		absent := false
-		if rerr != nil {
-			if remote.IsNotExist(rerr) {
-				absent = true
-				ver = remote.VersionAbsent
-				prevMeta = remote.ObjectMeta{Version: remote.VersionAbsent}
-			} else {
-				storageErr(w, http.StatusBadGateway, "could not read the stored journal", rerr)
-				return
-			}
-		}
-		outTmp, terr := os.CreateTemp("", "bdrive-append-*")
-		if terr != nil {
-			if rc != nil {
-				rc.Close()
-			}
-			storageErr(w, http.StatusBadGateway, "could not store the object", terr)
-			return
-		}
-		cleanupTmp := func() {
-			outTmp.Close()
-			os.Remove(outTmp.Name())
-		}
-		fullHash := sha256.New()
-		fullCRC := crc32.New(castagnoliTable)
-		mw := io.MultiWriter(outTmp, fullHash, fullCRC)
-		var prefixRead int64
-		var prefixSum string
-		var lastByte byte = '\n'
-		var rem []byte
-		seqCollision := false
-		var parseErr error
-		storedMax = 0
-		cached, cacheHit := rs.loadJournalAppendMeta(key, ver)
-		cacheHit = cacheHit && cached.size == prevSize && cached.sha256 == prevSHA
-		needNewline := false
-		if !absent {
-			if cacheHit {
-				n, cerr := io.CopyN(mw, rc, prevSize)
-				if cerr != nil && !errors.Is(cerr, io.EOF) {
-					rc.Close()
-					cleanupTmp()
-					storageErr(w, http.StatusBadGateway, "could not read the stored journal", cerr)
-					return
-				}
-				prefixRead = n
-				prefixSum = hex.EncodeToString(fullHash.Sum(nil))
-				storedMax = cached.storedMax
-				needNewline = prevSize > 0 && !cached.endsWithNL
-				if prevSize > 0 && !needNewline {
-					lastByte = '\n'
-				} else if prevSize > 0 {
-					lastByte = 0
-				}
-			} else {
-				br := bufio.NewReader(io.LimitReader(rc, prevSize))
-				for {
-					line, lerr := br.ReadBytes('\n')
-					if len(line) > 0 {
-						prefixRead += int64(len(line))
-						lastByte = line[len(line)-1]
-						if _, werr := mw.Write(line); werr != nil {
-							rc.Close()
-							cleanupTmp()
-							storageErr(w, http.StatusBadGateway, "could not store the object", werr)
-							return
-						}
-						trimmed := bytes.TrimSpace(line)
-						if len(trimmed) > 0 {
-							var op journal.Op
-							if err := json.Unmarshal(trimmed, &op); err != nil {
-								if parseErr == nil {
-									parseErr = err
-								}
-							} else {
-								if op.Seq > storedMax {
-									storedMax = op.Seq
-								}
-								if tailSeqs[op.Seq] || op.Seq >= minTailSeq {
-									seqCollision = true
-								}
-							}
-						}
-					}
-					if lerr != nil {
-						if !errors.Is(lerr, io.EOF) {
-							rc.Close()
-							cleanupTmp()
-							storageErr(w, http.StatusBadGateway, "could not read the stored journal", lerr)
-							return
-						}
-						break
-					}
-				}
-				prefixSum = hex.EncodeToString(fullHash.Sum(nil))
-				needNewline = prevSize > 0 && lastByte != '\n'
-			}
-			var remErr error
-			rem, remErr = io.ReadAll(io.LimitReader(rc, size+2))
-			rc.Close()
-			if remErr != nil {
-				cleanupTmp()
-				storageErr(w, http.StatusBadGateway, "could not read the stored journal", remErr)
-				return
-			}
-			_, _ = fullHash.Write(rem)
-			_, _ = fullCRC.Write(rem)
-			if !cacheHit && ver != remote.VersionAbsent && parseErr == nil && len(rem) == 0 {
-				rs.storeJournalWriteMeta(
-					key, ver, prefixRead,
-					prefixSum, fullCRC.Sum32(),
-					storedMax, !needNewline, true, 0, "", false, nil,
-				)
-			}
-		}
-		prefixHashOK := (prevSize == 0 && prevSHA == "") || prefixSum == prevSHA
-		remMatch := int64(len(rem)) == size && bytes.Equal(rem, tailBytes)
-		if needNewline {
-			remMatch = int64(len(rem)) == size+1 && len(rem) > 0 && rem[0] == '\n' && bytes.Equal(rem[1:], tailBytes)
-		}
-		if prefixRead == prevSize && remMatch && prefixHashOK {
-			cleanupTmp()
-			writeJSON(w, map[string]any{"ok": true})
-			return
-		}
-		if prefixRead != prevSize || len(rem) != 0 || !prefixHashOK {
-			cleanupTmp()
-			http.Error(w, "journal prefix mismatch", http.StatusConflict)
-			return
-		}
-		if parseErr != nil {
-			cleanupTmp()
-			storageErr(w, http.StatusBadGateway, "could not parse the stored journal", parseErr)
-			return
-		}
-		if seqCollision || minTailSeq <= storedMax {
-			cleanupTmp()
-			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
-			return
-		}
-		if !s.opsWithinScope(w, r, tailOps, nil) {
-			cleanupTmp()
-			return
-		}
-		if err := s.quota().CheckWrite(org, size+s.reservedBytes(org)); err != nil {
-			cleanupTmp()
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
-		totalLen := prevSize + size
-		if needNewline {
-			if _, werr := mw.Write([]byte{'\n'}); werr != nil {
-				cleanupTmp()
-				storageErr(w, http.StatusBadGateway, "could not store the object", werr)
-				return
-			}
-			totalLen++
-		}
-		if _, werr := mw.Write(tailBytes); werr != nil {
-			cleanupTmp()
-			storageErr(w, http.StatusBadGateway, "could not store the object", werr)
-			return
-		}
-		if _, serr := outTmp.Seek(0, io.SeekStart); serr != nil {
-			cleanupTmp()
-			storageErr(w, http.StatusBadGateway, "could not store the object", serr)
-			return
-		}
-		endsWithNL := lastByte == '\n'
-		if len(tailBytes) > 0 {
-			endsWithNL = tailBytes[len(tailBytes)-1] == '\n'
-		} else if needNewline {
-			endsWithNL = true
-		}
-		fullSHA := hex.EncodeToString(fullHash.Sum(nil))
-		fullCRCSum := fullCRC.Sum32()
-		prevLineBoundary := prevSize > 0 && !needNewline
-		prefixes, putMeta := rs.prepareJournalWriteMeta(
-			key, prevMeta, prevSize, prevSHA, prevLineBoundary,
-			totalLen, fullSHA, endsWithNL, fullCRCSum, prevSize > 0 && isBlobSHA(prevSHA),
-		)
-		newMeta, err := putIfWithMeta(r.Context(), rs.Backend, cp, key, outTmp, totalLen, ver, putMeta)
-		if err == nil {
-			rs.storeJournalWriteMeta(
-				key, newMeta.Version, totalLen, fullSHA, fullCRCSum,
-				tailOps[len(tailOps)-1].Seq, endsWithNL, true,
-				prevSize, prevSHA, prevLineBoundary, prefixes,
-			)
-		}
-		cleanupTmp()
-		if errors.Is(err, remote.ErrVersionMismatch) {
-			continue
-		}
-		if err != nil {
-			storageErr(w, http.StatusBadGateway, "could not store the object", err)
-			return
-		}
-		written = true
-		break
-	}
-	unlockJournal()
-	if !written {
-		http.Error(w, "concurrent journal update; please retry", http.StatusConflict)
+	project := projectID(r)
+	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
 		return
 	}
-	refreshThen := v.beginRefresh()
-	defer refreshThen(func() {})
-	puts, deletes := countOps(tailOps, storedMax)
-	if ev, ok := changeEventFor(r, "sync", newOpPaths(tailOps, storedMax), puts, deletes); ok {
-		ev.Receipt = newOpsReceipt(tailOps, storedMax)
-		projectID := projectID(r)
-		refreshThen(func() {
-			s.events().publish(projectID, ev)
-			s.dataApplyAsync(projectID)
-			s.notifyRoomExternalWrite(projectID, ev.Paths)
-		})
-	} else {
-		refreshThen(func() {})
+	q := r.URL.Query()
+	var prevSize int64
+	if raw := q.Get("prev_size"); raw != "" {
+		n, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || n < 0 {
+			http.Error(w, "invalid prev_size", http.StatusBadRequest)
+			return
+		}
+		prevSize = n
 	}
-	s.captureChange(r, "sync", puts, deletes)
-	s.claimGrant(project, key)
-	s.quota().RecordUsage(org, size)
-	writeJSON(w, map[string]any{"ok": true})
+	prevSHA := strings.TrimSpace(q.Get("prev_sha256"))
+	maxSeq, headBytes, headSHA, _, err := rs.ops.JournalHead(r.Context(), project, dev)
+	if err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+		return
+	}
+	exactPrefix := (prevSHA != "" && prevSize == headBytes && strings.EqualFold(prevSHA, headSHA)) ||
+		(prevSHA == "" && prevSize == 0 && headBytes == 0)
+	if !exactPrefix && tailOps[0].Seq > maxSeq+1 {
+		http.Error(w, "journal prefix mismatch", http.StatusConflict)
+		return
+	}
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, tailOps, false, true)
+	if !ok {
+		return
+	}
+	resp := map[string]any{"ok": true}
+	stampReceipt(w, resp, res.Receipt)
+	writeJSON(w, resp)
+}
+
+type bytesSlicesReader struct {
+	slices [][]byte
+	total  int64
+	pos    int64
+}
+
+func newBytesSlicesReader(parts ...[]byte) *bytesSlicesReader {
+	var kept [][]byte
+	var total int64
+	for _, p := range parts {
+		if len(p) > 0 {
+			kept = append(kept, p)
+			total += int64(len(p))
+		}
+	}
+	return &bytesSlicesReader{slices: kept, total: total}
+}
+
+func (r *bytesSlicesReader) Read(p []byte) (int, error) {
+	if r.pos >= r.total {
+		return 0, io.EOF
+	}
+	off := r.pos
+	idx := 0
+	for idx < len(r.slices) && off >= int64(len(r.slices[idx])) {
+		off -= int64(len(r.slices[idx]))
+		idx++
+	}
+	copied := 0
+	for copied < len(p) && idx < len(r.slices) {
+		n := copy(p[copied:], r.slices[idx][off:])
+		copied += n
+		r.pos += int64(n)
+		idx++
+		off = 0
+	}
+	return copied, nil
+}
+
+func (r *bytesSlicesReader) Seek(offset int64, whence int) (int64, error) {
+	var abs int64
+	switch whence {
+	case io.SeekStart:
+		abs = offset
+	case io.SeekCurrent:
+		abs = r.pos + offset
+	case io.SeekEnd:
+		abs = r.total + offset
+	default:
+		return 0, errors.New("bytesSlicesReader.Seek: invalid whence")
+	}
+	if abs < 0 {
+		return 0, errors.New("bytesSlicesReader.Seek: negative position")
+	}
+	r.pos = abs
+	return abs, nil
+}
+
+func readVersionedWithMeta(ctx context.Context, be remote.Backend, cp remote.ConditionalPutter, key string) (io.ReadCloser, remote.ObjectMeta, error) {
+	if mb, ok := be.(remote.VersionedMetaBackend); ok {
+		return mb.GetVersionedWithMeta(ctx, key)
+	}
+	rc, ver, err := cp.GetVersioned(ctx, key)
+	if err != nil {
+		return nil, remote.ObjectMeta{}, err
+	}
+	return rc, remote.ObjectMeta{Version: ver}, nil
+}
+
+func readBytesVersionedWithMeta(ctx context.Context, be remote.Backend, cp remote.ConditionalPutter, key string) ([]byte, remote.ObjectMeta, error) {
+	rc, meta, err := readVersionedWithMeta(ctx, be, cp, key)
+	if err != nil {
+		if remote.IsNotExist(err) {
+			return nil, remote.ObjectMeta{Version: remote.VersionAbsent}, nil
+		}
+		return nil, remote.ObjectMeta{}, err
+	}
+	defer rc.Close()
+	body, err := io.ReadAll(rc)
+	if err != nil {
+		return nil, remote.ObjectMeta{}, err
+	}
+	if meta.Size == 0 {
+		meta.Size = int64(len(body))
+	}
+	return body, meta, nil
 }

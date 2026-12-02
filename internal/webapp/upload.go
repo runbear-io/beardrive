@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"net/http"
@@ -373,6 +372,22 @@ func (r *RemoteSource) appendOpsIf(ctx context.Context, ops []journal.Op, base *
 	// Never rewrite an unchanged journal: a Put of identical bytes still
 	// bumps Modified, which invalidates every reader's journal cache.
 	if len(ops) == 0 {
+		return nil
+	}
+	if r.ops != nil {
+		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
+			return err
+		}
+		res, err := r.ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     r.project,
+			StampDevice: r.Device,
+			Ops:         ops,
+			Base:        base,
+		})
+		if err != nil {
+			return err
+		}
+		noteReceipt(ctx, res.Committed)
 		return nil
 	}
 	r.upmu.Lock()
@@ -776,6 +791,16 @@ func (s *Server) headBlob(ctx context.Context, v *volume, p string) (string, boo
 }
 
 func (s *Server) headFile(ctx context.Context, v *volume, p string) (FileInfo, bool) {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return FileInfo{}, false
+		}
+		fi, ok, err := rs.ops.LiveFile(ctx, rs.project, p)
+		if err != nil {
+			return FileInfo{}, false
+		}
+		return fi, ok
+	}
 	snap, err := v.current(ctx)
 	if err != nil {
 		return FileInfo{}, false
@@ -1049,6 +1074,9 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	}
 	v.invalidate()
 	s.dataWrote(r.Context(), projectID(r))
+	if rs, ok := v.source.(*RemoteSource); ok {
+		s.scheduleArchive(projectID(r), rs.Backend)
+	}
 	s.captureChange(r, "browser", 1, 0)
 	s.publishChange(r, "browser", []string{p}, 1, 0)
 	/* The version to base the NEXT If-Match on — read back, not assumed.
@@ -1217,6 +1245,9 @@ func (s *Server) storeConflictCopy(w http.ResponseWriter, r *http.Request, v *vo
 	}
 	v.invalidate()
 	s.dataWrote(ctx, project)
+	if rs, ok := v.source.(*RemoteSource); ok {
+		s.scheduleArchive(project, rs.Backend)
+	}
 	s.captureChange(r, "browser", 1, 0)
 	s.publishChange(r, "browser", []string{parked}, 1, 0)
 	return parked, true
@@ -1416,6 +1447,7 @@ func (s *Server) mergeStaleUpload(w http.ResponseWriter, r *http.Request, v *vol
 		}
 		v.invalidate()
 		s.dataWrote(ctx, project)
+		s.scheduleArchive(project, rs.Backend)
 		s.captureChange(r, "browser", 1, 0)
 		s.publishChange(r, "browser", []string{p}, 1, 0)
 		// Not inline: a dirty room settles by writing through this door,
@@ -1439,20 +1471,31 @@ func (r *RemoteSource) landedAfter(ctx context.Context, path, base, head, blob, 
 	if blob == base || blob == head || base == "" || head == "" {
 		return false
 	}
-	keep, err := r.listJournals(ctx)
-	if err != nil {
-		return false
-	}
-	parsed, err := r.parsedJournals(ctx, keep)
-	if err != nil {
-		return false
-	}
 	var ops []journal.Op // this path's ops, oldest first (journal.Less)
-	for j := range parsed {
-		s := parsed[j]
-		for i := range s {
-			if s[i].Path == path {
-				ops = append(ops, s[i])
+	if r.ops != nil {
+		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
+			return false
+		}
+		var err error
+		ops, err = r.ops.PathOps(ctx, r.project, path)
+		if err != nil {
+			return false
+		}
+	} else {
+		keep, err := r.listJournals(ctx)
+		if err != nil {
+			return false
+		}
+		parsed, err := r.parsedJournals(ctx, keep)
+		if err != nil {
+			return false
+		}
+		for j := range parsed {
+			s := parsed[j]
+			for i := range s {
+				if s[i].Path == path {
+					ops = append(ops, s[i])
+				}
 			}
 		}
 	}
@@ -1556,6 +1599,9 @@ func (s *Server) handleUploadCommit(v *volume, w http.ResponseWriter, r *http.Re
 	}
 	v.invalidate()
 	s.dataWrote(r.Context(), projectID(r))
+	if rs, ok := v.source.(*RemoteSource); ok {
+		s.scheduleArchive(projectID(r), rs.Backend)
+	}
 	s.captureChange(r, "browser", 1, 0)
 	s.publishChange(r, "browser", []string{req.Path}, 1, 0)
 	s.writeWriteOK(r.Context(), w, v, map[string]any{"ok": true, "path": req.Path})
@@ -1613,51 +1659,19 @@ func (r *RemoteSource) appendConditionalExisting(ctx context.Context, cp remote.
 		if needNL {
 			totalLen++
 		}
-		h := sha256.New()
-		crc := crc32.New(castagnoliTable)
-		mw := io.MultiWriter(h, crc)
-		var prevSize int64
-		var prevSHA string
-		var prevNL bool
-		if len(existing) > 0 {
-			_, _ = mw.Write(existing)
-			prevSize = int64(len(existing))
-			prevSHA = hex.EncodeToString(h.Sum(nil))
-			prevNL = existing[len(existing)-1] == '\n'
-		}
-		if needNL {
-			_, _ = mw.Write([]byte{'\n'})
-		}
-		_, _ = mw.Write(line)
-		fullSHA := hex.EncodeToString(h.Sum(nil))
-		fullCRC := crc.Sum32()
-		var endsWithNL bool
-		if len(line) > 0 {
-			endsWithNL = line[len(line)-1] == '\n'
-		} else if needNL {
-			endsWithNL = true
-		} else if len(existing) > 0 {
-			endsWithNL = existing[len(existing)-1] == '\n'
-		}
-		prefixes, putMeta := r.prepareJournalWriteMeta(
-			key, prevMeta, prevSize, prevSHA, prevNL,
-			totalLen, fullSHA, endsWithNL, fullCRC, prevSize > 0,
-		)
 		var body io.ReadSeeker
 		if needNL {
 			body = newBytesSlicesReader(existing, []byte{'\n'}, line)
 		} else {
 			body = newBytesSlicesReader(existing, line)
 		}
-		newMeta, err := putIfWithMeta(ctx, r.Backend, cp, key, body, totalLen, prevMeta.Version, putMeta)
-		if err == nil {
-			r.storeJournalWriteMeta(key, newMeta.Version, totalLen, fullSHA, fullCRC, 0, endsWithNL, false, prevSize, prevSHA, prevNL, prefixes)
+		if _, err := cp.PutIf(ctx, key, body, totalLen, prevMeta.Version); err == nil {
 			return nil
-		}
-		if !errors.Is(err, remote.ErrVersionMismatch) {
+		} else if !errors.Is(err, remote.ErrVersionMismatch) {
 			return err
+		} else {
+			lastErr = err
 		}
-		lastErr = err
 	}
 	return fmt.Errorf("journal changed under %d successive appends: %w", attempts, lastErr)
 }

@@ -58,7 +58,7 @@ func secfx4Store(t *testing.T, h http.Handler, method, target string, body strin
 
 func secfx4PushJournal(t *testing.T, h http.Handler, project, dev, body string, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
-	return secfx4Store(t, h, "PUT", "/api/p/"+project+"/store/object?key=journal/"+dev+".jsonl", body, c, dev)
+	return pushSyncRaw(t, h, project, dev, jsonlToSyncPushBody(body), c)
 }
 
 func secfx4OpLine(seq int, kind, path, blob string) string {

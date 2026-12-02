@@ -115,8 +115,7 @@ func TestSec_Device_AReadOnlyMembersDeviceIdIsNotFreeForTheTaking(t *testing.T) 
 	// journal under carol's device id, with ops naming it (journalNames is
 	// satisfied by writing the field, which costs nothing).
 	body := secfx9Op(1, carolDev, "bobs-note.md", strings.Repeat("b", 64))
-	rec := secfx9Store(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+carolDev+".jsonl",
-		body, c["bob"], carolDev)
+	rec := pushSyncRaw(t, h, p.ID, carolDev, jsonlToSyncPushBody(body), c["bob"])
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("bob wrote carol's device journal: %d %s, want 403", rec.Code, rec.Body)
 	}
@@ -129,8 +128,7 @@ func TestSec_Device_AReadOnlyMembersDeviceIdIsNotFreeForTheTaking(t *testing.T) 
 	// account the id actually belongs to.
 	secfx9SetPerm(t, h, p, c["alice"], "carol@x.io", PermWrite)
 	own := secfx9Op(1, carolDev, "carols-note.md", strings.Repeat("c", 64))
-	rec = secfx9Store(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+carolDev+".jsonl",
-		own, c["carol"], carolDev)
+	rec = pushSyncRaw(t, h, p.ID, carolDev, jsonlToSyncPushBody(own), c["carol"])
 	if rec.Code != 200 {
 		t.Errorf("carol cannot push her OWN journal from her OWN device: %d %s", rec.Code, rec.Body)
 	}
@@ -150,14 +148,13 @@ func TestSec_Device_AnUnclaimedIdIsNotWonByWritingItIntoAnOpsDeviceField(t *test
 	// member with default (write) permission, but her device has not pushed a
 	// journal yet, which is the ordinary state of a device between `bdrive
 	// init` and its first commit.
-	if rec := secfx9Store(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", "", c["carol"], victimDev); rec.Code != 200 {
-		t.Fatalf("carol list: %d %s", rec.Code, rec.Body)
+	if rec := secfx9Store(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", "", c["carol"], victimDev); rec.Code != 200 {
+		t.Fatalf("carol sync/pull: %d %s", rec.Code, rec.Body)
 	}
 
 	// bob names it and pushes ops that all declare it.
 	body := secfx9Op(1, victimDev, "planted.md", strings.Repeat("d", 64))
-	rec := secfx9Store(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+victimDev+".jsonl",
-		body, c["bob"], victimDev)
+	rec := pushSyncRaw(t, h, p.ID, victimDev, jsonlToSyncPushBody(body), c["bob"])
 	if rec.Code == 200 {
 		owner, _ := srv.Devices.OwnerOf(victimDev)
 		t.Errorf("bob claimed an id he has never synced under (now owned by %q); "+

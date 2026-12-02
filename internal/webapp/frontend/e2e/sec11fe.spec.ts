@@ -208,7 +208,7 @@ test("rendered markdown mounts no data: URL the app would follow", async ({ page
   await page.goto(`/${pid}/attack/data-url.md`);
   // Wait for the transform to have mounted something, or the assertion below
   // would pass against an empty pane.
-  await expect(page.locator("#content a")).toHaveCount(1);
+  await expect(page.locator("#content .fv-prose a")).toHaveCount(1);
   expect(await sec11feActive(page)).toEqual([]);
 });
 

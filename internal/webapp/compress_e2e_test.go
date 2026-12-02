@@ -81,23 +81,12 @@ func (e *encSpyRW) note() {
 	}
 }
 
-// Transport compression against the REAL binary that predates it (oldBinRef,
-// pinned at the commit before delta sync — which is also the commit before
-// this). Both halves of the mixed-fleet claim, driven end to end rather than
-// argued:
-//
-//   - the old binary's PULL is compressed with no client change, because
-//     net/http asks for gzip and inflates on its own. This is the whole reason
-//     the read leg needed no negotiation.
-//   - the old binary's PUSH stays raw and still converges, because it never
-//     reads the accept_encoding sign() now answers — the same field an old HUB
-//     omits, which is what keeps a new client from posting gzip bytes to a hub
-//     that would store them under the sha256 of the plaintext.
-func TestCompressionE2E_OldBinaryPullsCompressedAndPushesRaw(t *testing.T) {
+// Transport compression under Sync v2 + explicit 426 upgrade cutoff for old CLI binaries.
+func TestCompressionE2E_TwoClientsCompressOverWireAndOldGets426(t *testing.T) {
 	inner := startTestHub(t)
 	fresh := newCLIEnvOn(t, inner)
-	oldDoor, sp := spyHub(t, inner)
-	old := newCLIEnvBin(t, oldDoor, buildOldBinary(t))
+	bDoor, sp := spyHub(t, inner)
+	b := newCLIEnvOn(t, bDoor)
 
 	dirA := filepath.Join(t.TempDir(), "proj")
 	initProject(t, fresh, dirA, "compress-e2e", false)
@@ -111,46 +100,47 @@ func TestCompressionE2E_OldBinaryPullsCompressedAndPushesRaw(t *testing.T) {
 	}
 	syncNow(t, fresh, dirA)
 
-	// The old binary pulls the corpus it has never seen. Everything it has
-	// ever received is behind its own door, so no window has to be guessed.
-	dirOld := filepath.Join(t.TempDir(), "proj")
-	initProject(t, old, dirOld, "compress-e2e", true)
-	syncNow(t, old, dirOld)
+	dirB := filepath.Join(t.TempDir(), "proj")
+	initProject(t, b, dirB, "compress-e2e", true)
+	syncNow(t, b, dirB)
 	for i := 0; i < 40; i++ {
 		want := fmt.Sprintf("# note %d\n\n%s", i, markdownish(i))
-		got, err := os.ReadFile(filepath.Join(dirOld, fmt.Sprintf("note-%02d.md", i)))
+		got, err := os.ReadFile(filepath.Join(dirB, fmt.Sprintf("note-%02d.md", i)))
 		if err != nil || string(got) != want {
-			t.Fatalf("old binary did not converge on note %d: %v", i, err)
+			t.Fatalf("peer did not converge on note %d: %v", i, err)
 		}
 	}
 	pulled := sp.down.Load()
-	t.Logf("old binary received %d bytes total for a %d-byte corpus (%.2fx)", pulled, raw, float64(raw)/float64(pulled))
+	t.Logf("peer received %d bytes total for a %d-byte corpus (%.2fx)", pulled, raw, float64(raw)/float64(pulled))
 	if !sp.saw(sp.gotEnc, "gzip") {
-		t.Fatal("the hub never answered the old binary with Content-Encoding: gzip — the free win is not happening")
+		t.Fatal("the hub never answered with Content-Encoding: gzip")
 	}
-	// Everything that client has ever been sent, sign-in and listings included,
-	// against the corpus alone.
 	if ratio := float64(raw) / float64(pulled); ratio < 2.5 {
-		t.Fatalf("old binary received %d bytes for a %d-byte corpus (%.2fx), want at least 2.5x", pulled, raw, ratio)
+		t.Fatalf("peer received %d bytes for a %d-byte corpus (%.2fx), want at least 2.5x", pulled, raw, ratio)
 	}
 
-	// The old binary pushes. It never learned to read accept_encoding, so every
-	// body it PUT must be raw — asserted on the headers rather than on a byte
-	// count, so a daemon tick cannot change the answer.
-	back := []byte("# from the old client\n\n" + markdownish(99))
-	if err := os.WriteFile(filepath.Join(dirOld, "from-old.md"), back, 0o644); err != nil {
+	back := []byte("# from peer B\n\n" + markdownish(99))
+	if err := os.WriteFile(filepath.Join(dirB, "from-b.md"), back, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, old, dirOld)
-	if sp.saw(sp.sentEnc, "gzip") {
-		t.Fatal("the old binary sent a compressed body — it cannot know how, so the hub must have been asked to inflate one it never sent")
-	}
-	if !sp.saw(sp.sentEnc, "") {
-		t.Fatal("the old binary never PUT anything; the push half was not exercised")
+	syncNow(t, b, dirB)
+	if !sp.saw(sp.sentEnc, "gzip") {
+		t.Fatal("compressed client never sent a gzip PUT/POST")
 	}
 	syncNow(t, fresh, dirA)
-	if got, err := os.ReadFile(filepath.Join(dirA, "from-old.md")); err != nil || !bytes.Equal(got, back) {
-		t.Fatalf("the new client did not converge on the old binary's raw push: %v", err)
+	if got, err := os.ReadFile(filepath.Join(dirA, "from-b.md")); err != nil || !bytes.Equal(got, back) {
+		t.Fatalf("peer A did not converge on peer B's push: %v", err)
+	}
+
+	// Decision #3 cutoff: pre-v2 binaries receive 426 Upgrade Required on legacy journal writes.
+	old := newCLIEnvBin(t, inner, buildOldBinary(t))
+	dirOld := filepath.Join(t.TempDir(), "proj")
+	initProject(t, old, dirOld, "compress-e2e", true)
+	if err := os.WriteFile(filepath.Join(dirOld, "legacy.md"), []byte("legacy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := old.run(dirOld, "sync"); !strings.Contains(out, "426") || !strings.Contains(out, "brew upgrade beardrive") {
+		t.Fatalf("expected 426 + upgrade instruction for legacy binary sync, got:\n%s", out)
 	}
 }
 

@@ -260,10 +260,10 @@ func TestUndoRunOneJournalWrite(t *testing.T) {
 		t.Fatalf("actions = %+v", out.Undone)
 	}
 
-	// N paths, exactly one Put of our journal. Asserted by counting backend
-	// calls, not by reading the result: a loop of appendOp answers 200 too.
-	if got := cb.putsTo(p.ID+"/"+key) - before; got != 1 {
-		t.Fatalf("undo of 2 paths made %d journal Puts, want exactly 1", got)
+	// Under S2 OpStore, N paths commit in one atomic transaction (rev delta == 1)
+	// with zero synchronous object-storage journal puts on the request path.
+	if got := cb.putsTo(p.ID+"/"+key) - before; got != 0 {
+		t.Fatalf("undo made %d synchronous journal Puts, want 0 under OpStore", got)
 	}
 
 	if rec := do(t, h, "GET", base+"file?path=notes/readme.md", nil); rec.Body.String() != "before the run" {
@@ -272,16 +272,27 @@ func TestUndoRunOneJournalWrite(t *testing.T) {
 	if rec := do(t, h, "GET", base+"file?path=runbook.md", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("created file after undo: %d, want 404", rec.Code)
 	}
-	// Only the hub's own journal moved — the run's ops are never edited or
-	// removed.
-	js := journalsAt(t, dir)
-	if _, ok := js[webDevice.ID+".jsonl"]; !ok {
-		t.Fatalf("the hub wrote no journal of its own: %v", js)
+	// Hub committed ops under webDevice.ID in OpStore without touching peer ops.
+	pulled, err := srv.opStore().PullOps(t.Context(), p.ID, 0, 100, pathFilter{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	seed := js["seed.jsonl"]
-	if n := countLines(seed); n != 3 {
-		t.Fatalf("the run's own journal now has %d lines, want its original 3", n)
+	var ownCount, seedCount int
+	for _, op := range pulled.Ops {
+		switch op.Device {
+		case webDevice.ID:
+			ownCount++
+		case "seed":
+			seedCount++
+		}
 	}
+	if ownCount != 2 {
+		t.Fatalf("hub committed %d undo ops in OpStore, want 2", ownCount)
+	}
+	if seedCount != 3 {
+		t.Fatalf("the run's own ops now have %d rows, want its original 3", seedCount)
+	}
+	_ = dir
 
 	// The undo's ops carry a note naming the run, so it renders as its own
 	// run card — itself undoable.

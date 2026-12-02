@@ -72,6 +72,9 @@ func sec14mLogin(t *testing.T, h http.Handler, email, pass string) *http.Cookie 
 // device — the shape of every /store/* write.
 func sec14mStorePut(t *testing.T, h http.Handler, project, key, device string, body []byte, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
+	if strings.HasPrefix(key, "journal/") {
+		return pushSyncRaw(t, h, project, device, jsonlToSyncPushBody(string(body)), c)
+	}
 	req := httptestNewRequestBody("PUT", "/api/p/"+project+"/store/object?key="+key, body)
 	req.Header.Set("X-Bdrive-Device", device)
 	req.AddCookie(c)

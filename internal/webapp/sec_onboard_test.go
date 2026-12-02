@@ -84,8 +84,9 @@ func sec13obPush(t *testing.T, h http.Handler, p Project, c *http.Cookie, path, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	jr := httptest.NewRequest("PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+sec13obDevice+".jsonl", bytes.NewReader(ops))
+	jr := httptest.NewRequest("POST",
+		"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(ops))))
+	jr.Header.Set("Content-Type", "application/json")
 	jr.AddCookie(c)
 	sec13obHeaders(jr)
 	rec := httptest.NewRecorder()

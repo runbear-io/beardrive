@@ -870,6 +870,7 @@ func serverDo(method, url, token string, body []byte) (*http.Response, error) {
 	if token != "" && tokenGoesTo(url) {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	remote.ApplyClientVersionHeaders(req)
 	resp, err := initClient.Do(req)
 	if err != nil {
 		return nil, err

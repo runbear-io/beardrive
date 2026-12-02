@@ -1,0 +1,2916 @@
+package webapp
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
+)
+
+var (
+	errRedefinesOp  = errors.New("op conflicts with an already-committed slot")
+	errTruncatesOps = errors.New("journal drops committed ops")
+	errInvalidOp    = errors.New("op contains unsupported characters")
+)
+
+type backfillCall struct {
+	done chan struct{}
+	err  error
+}
+
+// OpStore persists the authoritative per-project op log, materialized live file
+// table, move-pair halves, data_dirty queue, and cold GCS archive watermark in
+// SQLite (self-hosted single binary) or PostgreSQL (Cloud).
+type OpStore struct {
+	w *sql.DB
+	r *sql.DB
+	d dialect
+
+	bfBaseCtx      context.Context
+	bfCancel       context.CancelFunc
+	bfWG           sync.WaitGroup
+	backfillMu     sync.Mutex
+	backfilled     sync.Map // project -> bool
+	backfillFlight map[string]*backfillCall
+}
+
+// OpenOpStore opens (and migrates) an OpStore over driver ("sqlite" or "pgx")
+// and dsn. For SQLite, writers share one single-connection pool with immediate
+// transactions while reads run concurrently on a query_only pool.
+func OpenOpStore(driver, dsn string) (*OpStore, error) {
+	d := dialectSQLite
+	writeDSN, readDSN := dsn, dsn
+	switch driver {
+	case "pgx", "postgres", "pgx/v5":
+		driver, d = "pgx", dialectPostgres
+	case "sqlite", "sqlite3":
+		driver = "sqlite"
+		writeDSN = SQLiteDSN(dsn)
+		readDSN = sqliteDSN(dsn, "_pragma=query_only(1)")
+	default:
+		return nil, fmt.Errorf("unsupported opstore database driver %q", driver)
+	}
+	w, err := sql.Open(driver, writeDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open opstore write pool: %w", err)
+	}
+	r, err := sql.Open(driver, readDSN)
+	if err != nil {
+		w.Close()
+		return nil, fmt.Errorf("open opstore read pool: %w", err)
+	}
+	if d == dialectSQLite {
+		w.SetMaxOpenConns(1)
+		r.SetMaxOpenConns(4)
+	} else {
+		w.SetMaxOpenConns(4)
+		r.SetMaxOpenConns(4)
+		for _, db := range []*sql.DB{w, r} {
+			db.SetConnMaxLifetime(30 * time.Minute)
+			db.SetConnMaxIdleTime(5 * time.Minute)
+		}
+	}
+	if err := w.Ping(); err != nil {
+		w.Close()
+		r.Close()
+		return nil, fmt.Errorf("ping opstore write pool: %w", err)
+	}
+	if err := r.Ping(); err != nil {
+		w.Close()
+		r.Close()
+		return nil, fmt.Errorf("ping opstore read pool: %w", err)
+	}
+	bfBaseCtx, bfCancel := context.WithCancel(context.Background())
+	s := &OpStore{w: w, r: r, d: d, bfBaseCtx: bfBaseCtx, bfCancel: bfCancel}
+	if err := s.migrate(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *OpStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	if s.bfCancel != nil {
+		s.bfCancel()
+	}
+	s.bfWG.Wait()
+	errW := s.w.Close()
+	errR := s.r.Close()
+	return errors.Join(errW, errR)
+}
+
+// SetMaxConns bounds OpStore's writer and reader connection pools.
+// On SQLite, writer concurrency stays capped at 1 to serialize WAL transactions.
+func (s *OpStore) SetMaxConns(writeMax, readMax int) {
+	if s == nil {
+		return
+	}
+	if writeMax > 0 && s.d != dialectSQLite {
+		s.w.SetMaxOpenConns(writeMax)
+		s.w.SetMaxIdleConns(min(writeMax, 2))
+	}
+	if readMax > 0 {
+		s.r.SetMaxOpenConns(readMax)
+		s.r.SetMaxIdleConns(min(readMax, 2))
+	}
+}
+
+func (s *OpStore) q(query string) string {
+	if s.d != dialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func (s *OpStore) migrate() error {
+	pathCol := "TEXT NOT NULL"
+	if s.d == dialectPostgres {
+		pathCol = `TEXT COLLATE "C" NOT NULL`
+	}
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS project_seq (
+			project TEXT PRIMARY KEY,
+			seq BIGINT NOT NULL DEFAULT 0,
+			rev BIGINT NOT NULL DEFAULT 0,
+			backfilled INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS journal_ops (
+			project TEXT NOT NULL,
+			server_seq BIGINT NOT NULL,
+			journal_dev TEXT NOT NULL,
+			device TEXT NOT NULL,
+			dev_seq BIGINT NOT NULL,
+			lamport BIGINT NOT NULL,
+			op_time TEXT NOT NULL,
+			op_unix BIGINT NOT NULL,
+			op_nsec INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			path ` + pathCol + `,
+			blob TEXT NOT NULL DEFAULT '',
+			base TEXT NOT NULL DEFAULT '',
+			size BIGINT NOT NULL DEFAULT 0,
+			mode INTEGER NOT NULL DEFAULT 0,
+			link TEXT NOT NULL DEFAULT '',
+			user_email TEXT NOT NULL DEFAULT '',
+			user_name TEXT NOT NULL DEFAULT '',
+			author TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			session TEXT NOT NULL DEFAULT '',
+			device_name TEXT NOT NULL DEFAULT '',
+			mtime TEXT NOT NULL DEFAULT '',
+			path_raw TEXT NOT NULL DEFAULT '',
+			win BYTEA NOT NULL,
+			hist_kind INTEGER NOT NULL DEFAULT 0,
+			hist_prev TEXT NOT NULL DEFAULT '',
+			end_offset BIGINT NOT NULL DEFAULT 0,
+			prefix_sha TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project, server_seq),
+			UNIQUE (project, journal_dev, dev_seq)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_jops_path ON journal_ops (project, path, op_unix DESC, op_nsec DESC, win DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_jops_path_win ON journal_ops (project, path, win ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_jops_time ON journal_ops (project, op_unix DESC, op_nsec DESC, win DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_jops_blob ON journal_ops (project, blob)`,
+		`CREATE INDEX IF NOT EXISTS idx_jops_jdev ON journal_ops (project, journal_dev, dev_seq DESC)`,
+		`CREATE TABLE IF NOT EXISTS journal_dev_heads (
+			project TEXT NOT NULL,
+			journal_dev TEXT NOT NULL,
+			max_dev_seq BIGINT NOT NULL DEFAULT 0,
+			total_bytes BIGINT NOT NULL DEFAULT 0,
+			sha_state BYTEA NOT NULL,
+			sha_hex TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project, journal_dev)
+		)`,
+		`CREATE TABLE IF NOT EXISTS project_files (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			win BYTEA NOT NULL,
+			blob TEXT NOT NULL DEFAULT '',
+			size BIGINT NOT NULL DEFAULT 0,
+			mode INTEGER NOT NULL DEFAULT 0,
+			link TEXT NOT NULL DEFAULT '',
+			op_time TEXT NOT NULL DEFAULT '',
+			user_email TEXT NOT NULL DEFAULT '',
+			user_name TEXT NOT NULL DEFAULT '',
+			author TEXT NOT NULL DEFAULT '',
+			device TEXT NOT NULL DEFAULT '',
+			device_id TEXT NOT NULL DEFAULT '',
+			lamport BIGINT NOT NULL DEFAULT 0,
+			dev_seq BIGINT NOT NULL DEFAULT 0,
+			deleted INTEGER NOT NULL DEFAULT 0,
+			ever_blob INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (project, path)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_pfiles_live ON project_files (project, deleted, path)`,
+		`CREATE TABLE IF NOT EXISTS project_move_halves (
+			project TEXT NOT NULL,
+			half_kind TEXT NOT NULL,
+			path ` + pathCol + `,
+			blob TEXT NOT NULL,
+			dev TEXT NOT NULL,
+			op_unix BIGINT NOT NULL,
+			op_nsec INTEGER NOT NULL,
+			op_time TEXT NOT NULL,
+			PRIMARY KEY (project, half_kind, path, op_time, dev, blob)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_mhalves_key ON project_move_halves (project, dev, blob, half_kind)`,
+		`CREATE INDEX IF NOT EXISTS idx_mhalves_path ON project_move_halves (project, path)`,
+		`CREATE TABLE IF NOT EXISTS data_dirty (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			gen BIGINT NOT NULL DEFAULT 0,
+			queued_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project, path)
+		)`,
+		`CREATE TABLE IF NOT EXISTS ops_archive_cursor (
+			project TEXT PRIMARY KEY,
+			archived_seq BIGINT NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL DEFAULT ''
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.w.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate opstore: %w", err)
+		}
+	}
+	if err := s.ensureJournalOffsetColumns(); err != nil {
+		return fmt.Errorf("migrate opstore columns: %w", err)
+	}
+	if _, err := s.w.Exec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
+		return fmt.Errorf("migrate opstore index: %w", err)
+	}
+	return nil
+}
+
+func (s *OpStore) ensureJournalOffsetColumns() error {
+	cols := []struct{ name, decl string }{
+		{"end_offset", "BIGINT NOT NULL DEFAULT 0"},
+		{"prefix_sha", "TEXT NOT NULL DEFAULT ''"},
+	}
+	if s.d == dialectPostgres {
+		for _, c := range cols {
+			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rows, err := s.w.Query(`PRAGMA table_info(journal_ops)`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range cols {
+		if !have[c.name] {
+			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN " + c.name + " " + c.decl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func marshalOpLine(op journal.Op) ([]byte, error) {
+	b, err := json.Marshal(op)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func restoreDevHash(state []byte) (hash.Hash, error) {
+	h := sha256.New()
+	if len(state) > 0 {
+		if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state); err != nil {
+			return nil, err
+		}
+	}
+	return h, nil
+}
+
+func saveDevHashState(h hash.Hash) ([]byte, string, error) {
+	st, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return nil, "", err
+	}
+	return st, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func advanceDevHash(h hash.Hash, off *int64, op journal.Op) (endOff int64, prefixHex string, err error) {
+	line, err := marshalOpLine(op)
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err := h.Write(line); err != nil {
+		return 0, "", err
+	}
+	*off += int64(len(line))
+	return *off, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+const rawPathSQLPrefix = "\x01b64:"
+
+func encodeOpPath(p string) (utf8Path, rawB64 string) {
+	if utf8.ValidString(p) {
+		return p, ""
+	}
+	return strings.ToValidUTF8(p, "\uFFFD"), base64.StdEncoding.EncodeToString([]byte(p))
+}
+
+func decodeOpPath(utf8Path, rawB64 string) string {
+	if rawB64 == "" {
+		return utf8Path
+	}
+	if b, err := base64.StdEncoding.DecodeString(rawB64); err == nil {
+		return string(b)
+	}
+	return utf8Path
+}
+
+func sqlPathKey(p string) string {
+	if utf8.ValidString(p) && !strings.HasPrefix(p, rawPathSQLPrefix) {
+		return p
+	}
+	return rawPathSQLPrefix + base64.StdEncoding.EncodeToString([]byte(p))
+}
+
+func decodeSQLPathKey(k string) string {
+	if enc, ok := strings.CutPrefix(k, rawPathSQLPrefix); ok {
+		if b, err := base64.StdEncoding.DecodeString(enc); err == nil {
+			return string(b)
+		}
+	}
+	return k
+}
+
+func validateOpText(op journal.Op) error {
+	if strings.ContainsRune(op.Path, 0) {
+		return errInvalidOp
+	}
+	for _, s := range []string{op.Blob, op.Base, op.Link, op.User, op.UserName, op.Author, op.Device, op.DeviceName, op.Note, op.Session} {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+			return errInvalidOp
+		}
+	}
+	return nil
+}
+
+// CommitOpsRequest appends device-stamped ops (sync/push or backfill) OR stamps
+// hub-authored ops inside one serialized per-project SQL transaction.
+type CommitOpsRequest struct {
+	Project             string
+	JournalDev          string       // journal owner device id (required unless StampDevice is set)
+	Ops                 []journal.Op // copied before mutation
+	StampDevice         Identity     // non-empty ID stamps Seq/Lamport/Time inside the tx
+	Base                *commitBase  // optional atomic If-Match guard
+	MarkBackfil         bool
+	RequireKeepExisting bool                        // refuse full-journal PUTs that drop already-committed slots
+	ScopeCheck          func(newOps []journal.Op) error // optional folder-permission guard on non-replayed ops
+}
+
+// CommitOpsResult reports the committed ops and post-commit FileInfo for each
+// modified path.
+type CommitOpsResult struct {
+	Seq       int64
+	Rev       int64
+	Committed []journal.Op
+	Skipped   int // idempotent duplicates already in journal_ops
+	Touched   map[string]FileInfo
+	Receipt   string
+}
+
+type opRow struct {
+	serverSeq  int64
+	journalDev string
+	op         journal.Op
+	win        []byte
+	histKind   uint8
+	histPrev   string
+}
+
+// CommitOps atomically validates, sequences, inserts, folds per touched path,
+// updates move halves, and marks data_dirty in a single transaction.
+func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOpsResult, error) {
+	if req.Project == "" {
+		return CommitOpsResult{}, fmt.Errorf("missing project")
+	}
+	ops := make([]journal.Op, len(req.Ops))
+	copy(ops, req.Ops)
+	jdev := req.JournalDev
+	if req.StampDevice.ID != "" {
+		jdev = req.StampDevice.ID
+	}
+	if jdev == "" && len(ops) > 0 {
+		return CommitOpsResult{}, fmt.Errorf("missing journal device")
+	}
+	for _, op := range ops {
+		if err := validateOpText(op); err != nil {
+			return CommitOpsResult{}, err
+		}
+	}
+
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return CommitOpsResult{}, err
+	}
+	defer tx.Rollback()
+
+	curSeq, curRev, _, err := s.lockProjectSeqTx(ctx, tx, req.Project)
+	if err != nil {
+		return CommitOpsResult{}, err
+	}
+
+	if req.Base != nil {
+		if err := s.checkBaseTx(ctx, tx, req.Project, req.Base); err != nil {
+			return CommitOpsResult{}, err
+		}
+	}
+
+	if len(ops) == 0 {
+		if req.MarkBackfil {
+			if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET backfilled = 1 WHERE project = ?`), req.Project); err != nil {
+				return CommitOpsResult{}, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return CommitOpsResult{}, err
+		}
+		return CommitOpsResult{Seq: curSeq, Rev: curRev}, nil
+	}
+
+	if req.StampDevice.ID != "" {
+		if err := s.stampOpsTx(ctx, tx, req.Project, req.StampDevice, ops); err != nil {
+			return CommitOpsResult{}, err
+		}
+	}
+
+	// Filter already-committed slots cleanly and detect any slot redefinition.
+	committed := make([]journal.Op, 0, len(ops))
+	skipped := 0
+	batchSeen := make(map[int64]journal.Op, len(ops))
+	for _, op := range ops {
+		if prev, dup := batchSeen[op.Seq]; dup {
+			if !sameReplayOp(prev, op) {
+				return CommitOpsResult{}, errRedefinesOp
+			}
+			skipped++
+			continue
+		}
+		existing, found, err := s.loadSlotTx(ctx, tx, req.Project, jdev, op.Seq)
+		if err != nil {
+			return CommitOpsResult{}, err
+		}
+		if found {
+			if !sameReplayOp(existing, op) {
+				return CommitOpsResult{}, errRedefinesOp
+			}
+			skipped++
+			batchSeen[op.Seq] = existing
+			continue
+		}
+		batchSeen[op.Seq] = op
+		committed = append(committed, op)
+	}
+
+	if req.ScopeCheck != nil && len(committed) > 0 {
+		if err := req.ScopeCheck(committed); err != nil {
+			return CommitOpsResult{}, err
+		}
+	}
+
+	if req.RequireKeepExisting && jdev != "" {
+		existingRows, qerr := tx.QueryContext(ctx, s.q(`SELECT dev_seq FROM journal_ops WHERE project = ? AND journal_dev = ?`), req.Project, jdev)
+		if qerr != nil {
+			return CommitOpsResult{}, qerr
+		}
+		for existingRows.Next() {
+			var sseq int64
+			if err := existingRows.Scan(&sseq); err != nil {
+				existingRows.Close()
+				return CommitOpsResult{}, err
+			}
+			if _, keep := batchSeen[sseq]; !keep {
+				existingRows.Close()
+				return CommitOpsResult{}, errTruncatesOps
+			}
+		}
+		if err := existingRows.Err(); err != nil {
+			existingRows.Close()
+			return CommitOpsResult{}, err
+		}
+		existingRows.Close()
+	}
+
+	if len(committed) == 0 {
+		if req.MarkBackfil {
+			if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET backfilled = 1 WHERE project = ?`), req.Project); err != nil {
+				return CommitOpsResult{}, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return CommitOpsResult{}, err
+		}
+		return CommitOpsResult{Seq: curSeq, Rev: curRev, Skipped: skipped}, nil
+	}
+
+	// Keep per-device canonical JSONL stream order monotonic in dev_seq.
+	sort.SliceStable(committed, func(i, j int) bool {
+		return committed[i].Seq < committed[j].Seq
+	})
+
+	headSeq, headOff, headState, headFound, err := s.loadDevHeadTx(ctx, tx, req.Project, jdev)
+	if err != nil {
+		return CommitOpsResult{}, err
+	}
+	monotonic := !headFound || committed[0].Seq > headSeq
+	var devHash hash.Hash
+	if monotonic {
+		devHash, err = restoreDevHash(headState)
+		if err != nil {
+			monotonic = false
+		}
+	}
+
+	nextSeq := curSeq
+	nextRev := curRev + 1
+	stmtIns, err := tx.PrepareContext(ctx, s.q(`INSERT INTO journal_ops (
+		project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+		kind, path, blob, base, size, mode, link, user_email, user_name, author,
+		note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev,
+		end_offset, prefix_sha
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`))
+	if err != nil {
+		return CommitOpsResult{}, err
+	}
+	defer stmtIns.Close()
+
+	touchedPaths := make(map[string]struct{})
+	for _, op := range committed {
+		nextSeq++
+		t := op.Time.UTC()
+		win := winKey(op)
+		mtime := ""
+		if !op.Mtime.IsZero() {
+			mtime = op.Mtime.UTC().Format(time.RFC3339Nano)
+		}
+		var endOff int64
+		var prefixHex string
+		if monotonic {
+			endOff, prefixHex, err = advanceDevHash(devHash, &headOff, op)
+			if err != nil {
+				return CommitOpsResult{}, err
+			}
+			headSeq = op.Seq
+		}
+		pathUTF8, pathRaw := encodeOpPath(op.Path)
+		if _, err := stmtIns.ExecContext(ctx,
+			req.Project, nextSeq, jdev, op.Device, op.Seq, op.Lamport,
+			t.Format(time.RFC3339Nano), t.Unix(), int32(t.Nanosecond()),
+			op.Kind, pathUTF8, op.Blob, op.Base, op.Size, int64(op.Mode), op.Link,
+			op.User, op.UserName, op.Author, op.Note, op.Session, op.DeviceName,
+			mtime, pathRaw, win, int(histKindAdd), "",
+			endOff, prefixHex,
+		); err != nil {
+			return CommitOpsResult{}, fmt.Errorf("insert op: %w", err)
+		}
+		touchedPaths[op.Path] = struct{}{}
+	}
+
+	if monotonic {
+		stBytes, hexSum, err := saveDevHashState(devHash)
+		if err != nil {
+			return CommitOpsResult{}, err
+		}
+		if err := s.saveDevHeadTx(ctx, tx, req.Project, jdev, headSeq, headOff, stBytes, hexSum); err != nil {
+			return CommitOpsResult{}, err
+		}
+	} else {
+		if err := s.rebuildDevHeadTx(ctx, tx, req.Project, jdev); err != nil {
+			return CommitOpsResult{}, err
+		}
+	}
+
+	backfilVal := 0
+	if req.MarkBackfil {
+		backfilVal = 1
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END WHERE project = ?`),
+		nextSeq, nextRev, backfilVal, req.Project); err != nil {
+		return CommitOpsResult{}, fmt.Errorf("advance project_seq: %w", err)
+	}
+
+	touchedInfo, err := s.refoldPathsTx(ctx, tx, req.Project, touchedPaths, nextRev)
+	if err != nil {
+		return CommitOpsResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return CommitOpsResult{}, err
+	}
+
+	var maxSeq int64
+	for _, op := range committed {
+		if op.Seq > maxSeq {
+			maxSeq = op.Seq
+		}
+	}
+	rc := ""
+	if jdev != "" && maxSeq > 0 {
+		rc = journalReceipt{dev: jdev, seq: maxSeq}.String()
+	}
+	return CommitOpsResult{
+		Seq:       nextSeq,
+		Rev:       nextRev,
+		Committed: committed,
+		Skipped:   skipped,
+		Touched:   touchedInfo,
+		Receipt:   rc,
+	}, nil
+}
+
+func (s *OpStore) loadDevHeadTx(ctx context.Context, tx *sql.Tx, project, jdev string) (maxSeq, totalBytes int64, shaState []byte, found bool, err error) {
+	err = tx.QueryRowContext(ctx, s.q(`SELECT max_dev_seq, total_bytes, sha_state FROM journal_dev_heads WHERE project = ? AND journal_dev = ?`), project, jdev).
+		Scan(&maxSeq, &totalBytes, &shaState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil, false, nil
+	}
+	if err != nil {
+		return 0, 0, nil, false, err
+	}
+	return maxSeq, totalBytes, shaState, true, nil
+}
+
+func (s *OpStore) saveDevHeadTx(ctx context.Context, tx *sql.Tx, project, jdev string, maxSeq, totalBytes int64, shaState []byte, shaHex string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := tx.ExecContext(ctx, s.q(`INSERT INTO journal_dev_heads (
+		project, journal_dev, max_dev_seq, total_bytes, sha_state, sha_hex, updated_at
+	) VALUES (?,?,?,?,?,?,?)
+	ON CONFLICT (project, journal_dev) DO UPDATE SET
+		max_dev_seq=excluded.max_dev_seq,
+		total_bytes=excluded.total_bytes,
+		sha_state=excluded.sha_state,
+		sha_hex=excluded.sha_hex,
+		updated_at=excluded.updated_at`),
+		project, jdev, maxSeq, totalBytes, shaState, shaHex, now,
+	)
+	return err
+}
+
+func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jdev string) error {
+	rows, err := tx.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND journal_dev = ? ORDER BY dev_seq ASC`), project, jdev)
+	if err != nil {
+		return err
+	}
+	var ops []journal.Op
+	for rows.Next() {
+		var op journal.Op
+		var opTime, mtime, pathRaw string
+		var mode int64
+		if err := rows.Scan(
+			&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			rows.Close()
+			return err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		ops = append(ops, op)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	h := sha256.New()
+	var off, maxSeq int64
+	stmtUpd, err := tx.PrepareContext(ctx, s.q(`UPDATE journal_ops SET end_offset = ?, prefix_sha = ? WHERE project = ? AND journal_dev = ? AND dev_seq = ?`))
+	if err != nil {
+		return err
+	}
+	defer stmtUpd.Close()
+	for _, op := range ops {
+		endOff, phex, err := advanceDevHash(h, &off, op)
+		if err != nil {
+			return err
+		}
+		if _, err := stmtUpd.ExecContext(ctx, endOff, phex, project, jdev, op.Seq); err != nil {
+			return err
+		}
+		if op.Seq > maxSeq {
+			maxSeq = op.Seq
+		}
+	}
+	stBytes, hexSum, err := saveDevHashState(h)
+	if err != nil {
+		return err
+	}
+	return s.saveDevHeadTx(ctx, tx, project, jdev, maxSeq, off, stBytes, hexSum)
+}
+
+func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev int64, backfilled bool, err error) {
+	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled) VALUES (?, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
+		return 0, 0, false, err
+	}
+	q := `SELECT seq, rev, backfilled FROM project_seq WHERE project = ?`
+	if s.d == dialectPostgres {
+		q += ` FOR UPDATE`
+	}
+	var bf int
+	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &bf); err != nil {
+		return 0, 0, false, err
+	}
+	return seq, rev, bf != 0, nil
+}
+
+func (s *OpStore) loadSlotTx(ctx context.Context, tx *sql.Tx, project, jdev string, devSeq int64) (journal.Op, bool, error) {
+	var op journal.Op
+	var opTime, mtime, pathRaw string
+	var mode int64
+	err := tx.QueryRowContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq = ?`), project, jdev, devSeq).Scan(
+		&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path, &op.Blob, &op.Base,
+		&op.Size, &mode, &op.Link, &op.User, &op.UserName, &op.Author, &op.Note, &op.Session,
+		&op.DeviceName, &mtime, &pathRaw,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return journal.Op{}, false, nil
+	}
+	if err != nil {
+		return journal.Op{}, false, err
+	}
+	op.Path = decodeOpPath(op.Path, pathRaw)
+	op.Mode = uint32(mode)
+	op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+	if mtime != "" {
+		op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+	}
+	return op, true, nil
+}
+
+func (s *OpStore) stampOpsTx(ctx context.Context, tx *sql.Tx, project string, id Identity, ops []journal.Op) error {
+	var maxLamport, mySeq int64
+	err := tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport)
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(dev_seq), 0) FROM journal_ops WHERE project = ? AND journal_dev = ?`), project, id.ID).Scan(&mySeq)
+	if err != nil {
+		return err
+	}
+	if mySeq > math.MaxInt64-int64(len(ops)) {
+		return fmt.Errorf("hub device seq exhausted (%d)", mySeq)
+	}
+	now := time.Now().UTC()
+	lam := maxLamport
+	for i := range ops {
+		if lam >= journal.MaxValidLamport {
+			return fmt.Errorf("hub lamport clock exhausted (%d)", lam)
+		}
+		lam++
+		mySeq++
+		ops[i].Seq = mySeq
+		ops[i].Lamport = lam
+		ops[i].Time = now
+		ops[i].Device = id.ID
+		ops[i].DeviceName = id.Name
+		if ops[i].Author == "" {
+			ops[i].Author = id.Author
+		}
+	}
+	return nil
+}
+
+func (s *OpStore) checkBaseTx(ctx context.Context, tx *sql.Tx, project string, cb *commitBase) error {
+	checkOne := func(b commitBase) error {
+		var blob, link string
+		var deleted int
+		err := tx.QueryRowContext(ctx, s.q(`SELECT blob, link, deleted FROM project_files WHERE project = ? AND path = ?`), project, sqlPathKey(b.path)).Scan(&blob, &link, &deleted)
+		exists := err == nil && deleted == 0
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		head := ""
+		if exists {
+			if link != "" {
+				head = link
+			} else {
+				head = blob
+			}
+		}
+		if b.mustBeAbsent {
+			if !exists {
+				return nil
+			}
+			if (b.blob != "" && blob == b.blob) || (b.writeLink != "" && link == b.writeLink) {
+				return nil
+			}
+			return &staleWriteError{head: head}
+		}
+		if !exists {
+			if b.mustExist || b.sha != "" || b.link != "" {
+				return &staleWriteError{head: ""}
+			}
+			return nil
+		}
+		if (b.writeLink != "" && link == b.writeLink) || (b.blob != "" && blob == b.blob && link == "") {
+			return nil
+		}
+		if b.link != "" {
+			if link != b.link {
+				return &staleWriteError{head: head}
+			}
+			return nil
+		}
+		if b.sha != "" && blob != b.sha {
+			return &staleWriteError{head: head}
+		}
+		return nil
+	}
+	if err := checkOne(*cb); err != nil {
+		return err
+	}
+	for _, extra := range cb.extra {
+		if err := checkOne(extra); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type opPathAccum struct {
+	fi       FileInfo
+	win      []byte
+	hasFile  bool
+	tomb     winOp
+	tombOp   journal.Op
+	hasTomb  bool
+	liveBlob string
+	hasLive  bool
+	everBlob bool
+	prevBlob string
+	exists   bool
+}
+
+func (st *opPathAccum) step(op journal.Op, win []byte) (hk uint8, prev string, half *moveHalfRow) {
+	if op.Kind != journal.KindDelete || st.exists {
+		prev = st.prevBlob
+	}
+	if op.Kind != journal.KindDelete {
+		st.prevBlob = op.Blob
+	}
+	switch {
+	case op.Kind == journal.KindDelete:
+		hk = histKindDelete
+		st.exists = false
+	case st.exists:
+		hk = histKindEdit
+	default:
+		hk = histKindAdd
+		st.exists = true
+	}
+
+	t := op.Time.UTC()
+	switch op.Kind {
+	case journal.KindPut:
+		if op.Link != "" || isBlobSHA(op.Blob) {
+			if !st.hasTomb || st.tomb.less(op) {
+				st.fi = opStoreFileInfoFromOp(op)
+				st.win = win
+				st.hasFile = true
+			}
+		}
+		if isBlobSHA(op.Blob) {
+			if !st.everBlob {
+				st.everBlob = true
+				half = &moveHalfRow{
+					kind: "C", path: op.Path, blob: op.Blob, dev: op.Device, ts: t,
+				}
+			}
+			st.liveBlob = op.Blob
+			st.hasLive = true
+		}
+	case journal.KindDelete:
+		w := winOpOf(op)
+		if !st.hasTomb || st.tomb.less(op) {
+			st.tomb = w
+			st.tombOp = op
+			st.hasTomb = true
+			if !st.hasFile {
+				st.win = win
+			}
+		}
+		if st.hasFile && journal.Less(st.fi.winOp(op.Path), op) {
+			st.hasFile = false
+			st.win = win
+		}
+		if st.hasLive {
+			st.hasLive = false
+			half = &moveHalfRow{
+				kind: "D", path: op.Path, blob: st.liveBlob, dev: op.Device, ts: t,
+			}
+		}
+	}
+	return hk, prev, half
+}
+
+func (st *opPathAccum) projectFileRow() (FileInfo, int) {
+	if st.hasFile {
+		return st.fi, 0
+	}
+	t := st.tombOp
+	return FileInfo{
+		Time: t.Time.UTC(), User: t.User, UserName: t.UserName,
+		Author: t.Author, Device: t.DeviceName, DeviceID: t.Device,
+		Lamport: t.Lamport, Seq: t.Seq,
+	}, 1
+}
+
+// refoldPathsTx updates project_files, hist_kind/hist_prev, project_move_halves,
+// and data_dirty strictly for the distinct paths touched in this transaction.
+// Every path's ops are ordered by `win ASC` (exact journal.Less total order),
+// guaranteeing bit-for-bit parity with journal.Replay and foldParsedJournals even
+// under out-of-order offline pushes.
+func (s *OpStore) refoldPathsTx(ctx context.Context, tx *sql.Tx, project string, paths map[string]struct{}, rev int64) (map[string]FileInfo, error) {
+	out := make(map[string]FileInfo, len(paths))
+	pathList := make([]string, 0, len(paths))
+	for p := range paths {
+		pathList = append(pathList, p)
+	}
+	sort.Strings(pathList)
+
+	nowStr := dataTime(time.Now())
+
+	for _, p := range pathList {
+		pUTF8, _ := encodeOpPath(p)
+		rows, err := tx.QueryContext(ctx, s.q(`SELECT server_seq, journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev
+			FROM journal_ops WHERE project = ? AND path = ? ORDER BY win ASC`), project, pUTF8)
+		if err != nil {
+			return nil, err
+		}
+		var all []opRow
+		for rows.Next() {
+			var r opRow
+			var opTime, mtime, pathRaw string
+			var mode, hk int64
+			if err := rows.Scan(
+				&r.serverSeq, &r.journalDev, &r.op.Device, &r.op.Seq, &r.op.Lamport, &opTime,
+				&r.op.Kind, &r.op.Path, &r.op.Blob, &r.op.Base, &r.op.Size, &mode, &r.op.Link,
+				&r.op.User, &r.op.UserName, &r.op.Author, &r.op.Note, &r.op.Session, &r.op.DeviceName,
+				&mtime, &pathRaw, &r.win, &hk, &r.histPrev,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			r.op.Path = decodeOpPath(r.op.Path, pathRaw)
+			if r.op.Path != p {
+				continue
+			}
+			r.op.Mode = uint32(mode)
+			r.op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+			if mtime != "" {
+				r.op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+			}
+			r.histKind = uint8(hk)
+			all = append(all, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+
+		var st opPathAccum
+		var halves []moveHalfRow
+		for i := range all {
+			r := &all[i]
+			newKind, newPrev, half := st.step(r.op, r.win)
+			if half != nil {
+				halves = append(halves, *half)
+			}
+			if newKind != r.histKind || newPrev != r.histPrev {
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE journal_ops SET hist_kind = ?, hist_prev = ? WHERE project = ? AND server_seq = ?`),
+					int(newKind), newPrev, project, r.serverSeq); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		// Update materialized project_files row for p.
+		pKey := sqlPathKey(p)
+		useInfo, deletedFlag := st.projectFileRow()
+		if st.hasFile {
+			out[p] = useInfo
+		}
+		if len(st.win) > 0 {
+			opTimeStr := ""
+			if !useInfo.Time.IsZero() {
+				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
+			}
+			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_files (
+				project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
+				device, device_id, lamport, dev_seq, deleted, ever_blob
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT (project, path) DO UPDATE SET
+				win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
+				op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
+				author=excluded.author, device=excluded.device, device_id=excluded.device_id,
+				lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob`),
+				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
+				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob),
+			); err != nil {
+				return nil, fmt.Errorf("upsert project_files: %w", err)
+			}
+		}
+
+		// Replace project_move_halves rows for p.
+		if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_move_halves WHERE project = ? AND path = ?`), project, pKey); err != nil {
+			return nil, err
+		}
+		for _, h := range halves {
+			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_move_halves (
+				project, half_kind, path, blob, dev, op_unix, op_nsec, op_time
+			) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`),
+				project, h.kind, pKey, h.blob, h.dev, h.ts.Unix(), int32(h.ts.Nanosecond()), h.ts.Format(time.RFC3339Nano),
+			); err != nil {
+				return nil, fmt.Errorf("insert move half: %w", err)
+			}
+		}
+
+		// Queue dirty data path when the path itself looks like JSON/Markdown.
+		if dataExt(p) {
+			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,?,?)
+				ON CONFLICT (project, path) DO UPDATE SET gen=excluded.gen, queued_at=excluded.queued_at`),
+				project, pKey, rev, nowStr); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func opStoreFileInfoFromOp(op journal.Op) FileInfo {
+	return FileInfo{
+		Blob: op.Blob, Size: op.Size, Time: op.Time, Link: op.Link,
+		User: op.User, UserName: op.UserName, Author: op.Author,
+		Device: op.DeviceName, Lamport: op.Lamport, Seq: op.Seq,
+		DeviceID: op.Device, Mode: op.Mode,
+	}
+}
+
+func dataExt(p string) bool {
+	i := strings.LastIndexByte(p, '.')
+	if i < 0 {
+		return false
+	}
+	ext := strings.ToLower(p[i+1:])
+	return ext == "json" || ext == "md"
+}
+
+type moveHalfRow struct {
+	kind, path, blob, dev string
+	ts                    time.Time
+}
+
+// EnsureBackfilled imports existing journal/*.jsonl objects from backend once
+// into OpStore when the project has not yet been backfilled. Concurrent callers
+// share one in-flight backfill per project, and the leader's DB work runs under
+// a bounded store-scoped context so a single caller disconnecting does not
+// abort an active project backfill.
+func (s *OpStore) EnsureBackfilled(ctx context.Context, project string, be remote.Backend) error {
+	if s == nil || be == nil || project == "" {
+		return nil
+	}
+	if _, ok := s.backfilled.Load(project); ok {
+		return nil
+	}
+	var bf int
+	if err := s.r.QueryRowContext(ctx, s.q(`SELECT backfilled FROM project_seq WHERE project = ?`), project).Scan(&bf); err == nil && bf == 1 {
+		s.backfilled.Store(project, true)
+		return nil
+	}
+
+	s.backfillMu.Lock()
+	if _, ok := s.backfilled.Load(project); ok {
+		s.backfillMu.Unlock()
+		return nil
+	}
+	if s.backfillFlight == nil {
+		s.backfillFlight = make(map[string]*backfillCall)
+	}
+	call, running := s.backfillFlight[project]
+	if !running {
+		call = &backfillCall{done: make(chan struct{})}
+		s.backfillFlight[project] = call
+		base := s.bfBaseCtx
+		if base == nil {
+			base = context.WithoutCancel(ctx)
+		}
+		s.bfWG.Add(1)
+		go func(c *backfillCall) {
+			defer s.bfWG.Done()
+			defer func() {
+				s.backfillMu.Lock()
+				if c.err == nil {
+					s.backfilled.Store(project, true)
+				}
+				delete(s.backfillFlight, project)
+				s.backfillMu.Unlock()
+				close(c.done)
+			}()
+			bfCtx, cancel := context.WithTimeout(base, 10*time.Minute)
+			defer cancel()
+			_, c.err = s.BackfillFromBackend(bfCtx, project, be)
+		}(call)
+	}
+	s.backfillMu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// BackfillStats reports what one idempotent backfill imported.
+type BackfillStats struct {
+	Journals int
+	Ops      int
+	Files    int
+	Skipped  int
+}
+
+func (s *OpStore) execBatchInsert(ctx context.Context, tx *sql.Tx, prefix, tuple, suffix string, batchRows int, rows [][]any) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if batchRows <= 0 {
+		batchRows = 250
+	}
+	buildQuery := func(n int) string {
+		var b strings.Builder
+		b.Grow(len(prefix) + n*(len(tuple)+1) + len(suffix))
+		b.WriteString(prefix)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(tuple)
+		}
+		b.WriteString(suffix)
+		return s.q(b.String())
+	}
+	var fullStmt *sql.Stmt
+	defer func() {
+		if fullStmt != nil {
+			_ = fullStmt.Close()
+		}
+	}()
+	for i := 0; i < len(rows); i += batchRows {
+		end := min(i+batchRows, len(rows))
+		chunk := rows[i:end]
+		args := make([]any, 0, len(chunk)*len(chunk[0]))
+		for _, r := range chunk {
+			args = append(args, r...)
+		}
+		if len(chunk) == batchRows {
+			if fullStmt == nil {
+				var err error
+				fullStmt, err = tx.PrepareContext(ctx, buildQuery(batchRows))
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := fullStmt.ExecContext(ctx, args...); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, buildQuery(len(chunk)), args...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// BackfillFromBackend reads all journal/*.jsonl objects in be and populates the
+// OpStore if not already backfilled.
+func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be remote.Backend) (BackfillStats, error) {
+	var stats BackfillStats
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return stats, err
+	}
+	defer tx.Rollback()
+
+	curSeq, curRev, already, err := s.lockProjectSeqTx(ctx, tx, project)
+	if err != nil {
+		return stats, err
+	}
+	if already {
+		return stats, tx.Commit()
+	}
+
+	objs, err := be.List(ctx, "journal/")
+	if err != nil {
+		return stats, err
+	}
+	sort.Slice(objs, func(i, j int) bool { return objs[i].Key < objs[j].Key })
+
+	type srcOps struct {
+		jdev string
+		ops  []journal.Op
+	}
+	var all []srcOps
+	for _, o := range objs {
+		name, ok := strings.CutPrefix(o.Key, "journal/")
+		if !ok || !strings.HasSuffix(name, ".jsonl") || strings.Contains(name, "/") {
+			continue
+		}
+		jdev := strings.TrimSuffix(name, ".jsonl")
+		if jdev == "" {
+			continue
+		}
+		rc, err := be.Get(ctx, o.Key)
+		if err != nil {
+			return stats, err
+		}
+		raw, rerr := io.ReadAll(rc)
+		rc.Close()
+		if rerr != nil {
+			return stats, rerr
+		}
+		ops, _ := journal.Parse(raw)
+		if len(ops) == 0 {
+			continue
+		}
+		stats.Journals++
+		all = append(all, srcOps{jdev: jdev, ops: ops})
+	}
+	if len(all) == 0 {
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET backfilled = 1 WHERE project = ?`), project); err != nil {
+			return stats, err
+		}
+		return stats, tx.Commit()
+	}
+
+	// Deduplicate per device by Seq ASC, compute canonical JSONL offsets/hashes,
+	// then sort globally by journal.Less matching foldParsedJournals + buildHistIndex identically.
+	type flatOp struct {
+		jdev      string
+		op        journal.Op
+		win       []byte
+		endOff    int64
+		prefixSHA string
+	}
+	total := 0
+	for _, src := range all {
+		total += len(src.ops)
+	}
+	flat := make([]flatOp, 0, total)
+	headRows := make([][]any, 0, len(all))
+	nowUpdated := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, src := range all {
+		seenSeq := make(map[int64]bool, len(src.ops))
+		deduped := make([]journal.Op, 0, len(src.ops))
+		for _, op := range src.ops {
+			if seenSeq[op.Seq] {
+				continue
+			}
+			seenSeq[op.Seq] = true
+			if err := validateOpText(op); err != nil {
+				// Sanitize legacy invalid UTF-8 / NUL if present so historical journals never fail backfill.
+				op = sanitizeOpText(op)
+			}
+			deduped = append(deduped, op)
+		}
+		sort.SliceStable(deduped, func(i, j int) bool {
+			return deduped[i].Seq < deduped[j].Seq
+		})
+		h := sha256.New()
+		var off, maxSeq int64
+		for _, op := range deduped {
+			endOff, phex, aerr := advanceDevHash(h, &off, op)
+			if aerr != nil {
+				return stats, aerr
+			}
+			if op.Seq > maxSeq {
+				maxSeq = op.Seq
+			}
+			flat = append(flat, flatOp{
+				jdev:      src.jdev,
+				op:        op,
+				win:       winKey(op),
+				endOff:    endOff,
+				prefixSHA: phex,
+			})
+		}
+		stBytes, hexSum, serr := saveDevHashState(h)
+		if serr != nil {
+			return stats, serr
+		}
+		headRows = append(headRows, []any{project, src.jdev, maxSeq, off, stBytes, hexSum, nowUpdated})
+	}
+	sort.SliceStable(flat, func(i, j int) bool {
+		return journal.Less(flat[i].op, flat[j].op)
+	})
+
+	acc := make(map[string]*opPathAccum, len(flat)/4+1)
+	var halves []moveHalfRow
+	opRows := make([][]any, 0, len(flat))
+
+	nextSeq := curSeq
+	for i := range flat {
+		it := &flat[i]
+		op := it.op
+		st := acc[op.Path]
+		if st == nil {
+			st = &opPathAccum{}
+			acc[op.Path] = st
+		}
+		hk, prev, half := st.step(op, it.win)
+		if half != nil {
+			halves = append(halves, *half)
+		}
+
+		nextSeq++
+		t := op.Time.UTC()
+		mtime := ""
+		if !op.Mtime.IsZero() {
+			mtime = op.Mtime.UTC().Format(time.RFC3339Nano)
+		}
+		pathUTF8, pathRaw := encodeOpPath(op.Path)
+		opRows = append(opRows, []any{
+			project, nextSeq, it.jdev, op.Device, op.Seq, op.Lamport,
+			t.Format(time.RFC3339Nano), t.Unix(), int32(t.Nanosecond()),
+			op.Kind, pathUTF8, op.Blob, op.Base, op.Size, int64(op.Mode), op.Link,
+			op.User, op.UserName, op.Author, op.Note, op.Session, op.DeviceName,
+			mtime, pathRaw, it.win, int(hk), prev, it.endOff, it.prefixSHA,
+		})
+		stats.Ops++
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO journal_ops (
+			project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+			kind, path, blob, base, size, mode, link, user_email, user_name, author,
+			note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev,
+			end_offset, prefix_sha
+		) VALUES `,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		` ON CONFLICT (project, journal_dev, dev_seq) DO NOTHING`,
+		500, opRows,
+	); err != nil {
+		return stats, fmt.Errorf("backfill insert ops: %w", err)
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO journal_dev_heads (
+			project, journal_dev, max_dev_seq, total_bytes, sha_state, sha_hex, updated_at
+		) VALUES `,
+		`(?,?,?,?,?,?,?)`,
+		` ON CONFLICT (project, journal_dev) DO UPDATE SET
+			max_dev_seq=excluded.max_dev_seq, total_bytes=excluded.total_bytes,
+			sha_state=excluded.sha_state, sha_hex=excluded.sha_hex, updated_at=excluded.updated_at`,
+		250, headRows,
+	); err != nil {
+		return stats, fmt.Errorf("backfill insert heads: %w", err)
+	}
+
+	nowStr := dataTime(time.Now())
+	accPaths := make([]string, 0, len(acc))
+	for p := range acc {
+		accPaths = append(accPaths, p)
+	}
+	sort.Strings(accPaths)
+	fileRows := make([][]any, 0, len(accPaths))
+	dirtyRows := make([][]any, 0, len(accPaths))
+	seenKeys := make(map[string]bool, len(accPaths))
+	for _, p := range accPaths {
+		st := acc[p]
+		pKey := sqlPathKey(p)
+		if seenKeys[pKey] {
+			continue
+		}
+		seenKeys[pKey] = true
+		useInfo, deletedFlag := st.projectFileRow()
+		if st.hasFile {
+			stats.Files++
+		}
+		if len(st.win) > 0 {
+			opTimeStr := ""
+			if !useInfo.Time.IsZero() {
+				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
+			}
+			fileRows = append(fileRows, []any{
+				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
+				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob),
+			})
+		}
+		if dataExt(p) {
+			dirtyRows = append(dirtyRows, []any{project, pKey, curRev + 1, nowStr})
+		}
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO project_files (
+			project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
+			device, device_id, lamport, dev_seq, deleted, ever_blob
+		) VALUES `,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		` ON CONFLICT (project, path) DO UPDATE SET
+			win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
+			op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
+			author=excluded.author, device=excluded.device, device_id=excluded.device_id,
+			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob
+		WHERE project_files.win < excluded.win`,
+		250, fileRows,
+	); err != nil {
+		return stats, fmt.Errorf("backfill insert files: %w", err)
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES `,
+		`(?,?,?,?)`,
+		` ON CONFLICT (project, path) DO UPDATE SET gen=excluded.gen, queued_at=excluded.queued_at`,
+		500, dirtyRows,
+	); err != nil {
+		return stats, fmt.Errorf("backfill insert dirty: %w", err)
+	}
+
+	halfRows := make([][]any, 0, len(halves))
+	for _, h := range halves {
+		halfRows = append(halfRows, []any{
+			project, h.kind, sqlPathKey(h.path), h.blob, h.dev, h.ts.Unix(), int32(h.ts.Nanosecond()), h.ts.Format(time.RFC3339Nano),
+		})
+	}
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO project_move_halves (
+			project, half_kind, path, blob, dev, op_unix, op_nsec, op_time
+		) VALUES `,
+		`(?,?,?,?,?,?,?,?)`,
+		` ON CONFLICT DO NOTHING`,
+		500, halfRows,
+	); err != nil {
+		return stats, fmt.Errorf("backfill insert halves: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, backfilled = 1 WHERE project = ?`),
+		nextSeq, curRev+1, project); err != nil {
+		return stats, err
+	}
+	if nextSeq > 0 {
+		// Legacy journals are already durable in object storage; skip re-archiving them.
+		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO ops_archive_cursor (project, archived_seq, updated_at) VALUES (?,?,?)
+			ON CONFLICT (project) DO UPDATE SET archived_seq = CASE WHEN excluded.archived_seq > ops_archive_cursor.archived_seq THEN excluded.archived_seq ELSE ops_archive_cursor.archived_seq END, updated_at = excluded.updated_at`),
+			project, nextSeq, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return stats, err
+		}
+	}
+	return stats, tx.Commit()
+}
+
+func sanitizeOpText(op journal.Op) journal.Op {
+	clean := func(s string) string {
+		s = strings.ReplaceAll(s, "\x00", "")
+		return strings.ToValidUTF8(s, "\uFFFD")
+	}
+	op.Path = clean(op.Path)
+	op.Note = clean(op.Note)
+	op.Author = clean(op.Author)
+	op.User = clean(op.User)
+	op.UserName = clean(op.UserName)
+	op.Session = clean(op.Session)
+	op.DeviceName = clean(op.DeviceName)
+	return op
+}
+
+// ProjectState returns the current (seq, rev) for O(1) ETag/304 checks.
+func (s *OpStore) ProjectState(ctx context.Context, project string) (seq, rev int64, err error) {
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT seq, rev FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	return seq, rev, err
+}
+
+// LiveFiles returns the current live file map (matching journal.Replay LWW order).
+func (s *OpStore) LiveFiles(ctx context.Context, project string) (map[string]FileInfo, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq
+		FROM project_files WHERE project = ? AND deleted = 0`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]FileInfo{}
+	for rows.Next() {
+		var p, opTime string
+		var fi FileInfo
+		var mode int64
+		if err := rows.Scan(&p, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime, &fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq); err != nil {
+			return nil, err
+		}
+		if opTime != "" {
+			fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		}
+		fi.Mode = uint32(mode)
+		out[decodeSQLPathKey(p)] = fi
+	}
+	return out, rows.Err()
+}
+
+// LiveFile performs an O(1) lookup for one live path.
+func (s *OpStore) LiveFile(ctx context.Context, project, path string) (FileInfo, bool, error) {
+	var fi FileInfo
+	var opTime string
+	var mode int64
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq
+		FROM project_files WHERE project = ? AND path = ? AND deleted = 0`), project, sqlPathKey(path)).Scan(
+		&fi.Blob, &fi.Size, &mode, &fi.Link, &opTime, &fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FileInfo{}, false, nil
+	}
+	if err != nil {
+		return FileInfo{}, false, err
+	}
+	if opTime != "" {
+		fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+	}
+	fi.Mode = uint32(mode)
+	return fi, true, nil
+}
+
+// PullOpsResult holds one paginated slice of committed ops ordered by server_seq.
+type PullOpsResult struct {
+	Ops     []journal.Op
+	NextSeq int64
+	HasMore bool
+}
+
+// PullOps returns ops with server_seq > afterSeq up to limit, filtered by vis.
+// NextSeq always advances to the last scanned server_seq so filtered readers
+// never stall on ranges containing only hidden ops.
+func (s *OpStore) PullOps(ctx context.Context, project string, afterSeq int64, limit int, vis pathFilter) (PullOpsResult, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 5000
+	}
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT server_seq, journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND server_seq > ? ORDER BY server_seq ASC LIMIT ?`),
+		project, afterSeq, limit+1)
+	if err != nil {
+		return PullOpsResult{}, err
+	}
+	defer rows.Close()
+	res := PullOpsResult{NextSeq: afterSeq}
+	scanned := 0
+	for rows.Next() {
+		var seq int64
+		var jdev, opTime, mtime, pathRaw string
+		var mode int64
+		var op journal.Op
+		if err := rows.Scan(
+			&seq, &jdev, &op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return PullOpsResult{}, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		scanned++
+		if scanned > limit {
+			res.HasMore = true
+			break
+		}
+		res.NextSeq = seq
+		if !vis.canRead(op.Path) {
+			continue
+		}
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		if op.Device == "" {
+			op.Device = jdev
+		}
+		res.Ops = append(res.Ops, op)
+	}
+	return res, rows.Err()
+}
+
+// ExportDeviceOps streams ops grouped by journal_dev for `bdrive export`.
+func (s *OpStore) ExportDeviceOps(ctx context.Context, project string, vis pathFilter) (map[string][]journal.Op, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? ORDER BY journal_dev ASC, dev_seq ASC`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]journal.Op{}
+	for rows.Next() {
+		var jdev, opTime, mtime, pathRaw string
+		var mode int64
+		var op journal.Op
+		if err := rows.Scan(
+			&jdev, &op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return nil, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		if !vis.canRead(op.Path) {
+			continue
+		}
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		out[jdev] = append(out[jdev], op)
+	}
+	return out, rows.Err()
+}
+
+// VisibleSHA checks via idx_jops_blob whether any readable op references sha.
+func (s *OpStore) VisibleSHA(ctx context.Context, project, sha string, vis pathFilter) (bool, error) {
+	if !vis.hides() {
+		var one int
+		err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM journal_ops WHERE project = ? AND blob = ? LIMIT 1`), project, sha).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT DISTINCT path, path_raw FROM journal_ops WHERE project = ? AND blob = ?`), project, sha)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p, pathRaw string
+		if err := rows.Scan(&p, &pathRaw); err != nil {
+			return false, err
+		}
+		if vis.canRead(decodeOpPath(p, pathRaw)) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// VisibleSHAs returns the distinct blob SHAs referenced by ops readable under vis.
+func (s *OpStore) VisibleSHAs(ctx context.Context, project string, vis pathFilter) (map[string]struct{}, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT DISTINCT blob, path, path_raw FROM journal_ops WHERE project = ? AND blob <> ''`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{})
+	hides := vis.hides()
+	for rows.Next() {
+		var sha, p, pathRaw string
+		if err := rows.Scan(&sha, &p, &pathRaw); err != nil {
+			return nil, err
+		}
+		if hides && !vis.canRead(decodeOpPath(p, pathRaw)) {
+			continue
+		}
+		out[sha] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// MoveIndex derives the project's moveIndex from project_move_halves (proportional
+// to creates+deletes, avoiding scanning full op history).
+func (s *OpStore) MoveIndex(ctx context.Context, project string) (moveIndex, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT half_kind, path, blob, dev, op_unix, op_nsec, op_time
+		FROM project_move_halves WHERE project = ?`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var creates, deletes []moveHalf
+	for rows.Next() {
+		var hk, p, b, d, opTime string
+		var unix int64
+		var nsec int32
+		if err := rows.Scan(&hk, &p, &b, &d, &unix, &nsec, &opTime); err != nil {
+			return nil, err
+		}
+		ts := time.Unix(unix, int64(nsec)).UTC()
+		if parsed, perr := time.Parse(time.RFC3339Nano, opTime); perr == nil {
+			ts = parsed.UTC()
+		}
+		mh := moveHalf{path: decodeSQLPathKey(p), blob: b, dev: d, at: ts}
+		if hk == "C" {
+			creates = append(creates, mh)
+		} else {
+			deletes = append(deletes, mh)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(creates) == 0 || len(deletes) == 0 {
+		return moveIndex{}, nil
+	}
+	return pairMoves(creates, deletes), nil
+}
+
+// ChainSegments walks the move chain ending at path in O(chain hops) by querying
+// only related (dev, blob) keys in project_move_halves.
+func (s *OpStore) ChainSegments(ctx context.Context, project, path string) ([]segment, error) {
+	var segs []segment
+	seen := map[string]bool{path: true}
+	cur, upper := path, time.Time{}
+
+	for i := 0; i < maxChain; i++ {
+		rows, err := s.r.QueryContext(ctx, s.q(`SELECT dev, blob FROM project_move_halves WHERE project = ? AND half_kind = 'C' AND path = ?`), project, sqlPathKey(cur))
+		if err != nil {
+			return nil, err
+		}
+		type keyPair struct{ dev, blob string }
+		var keys []keyPair
+		for rows.Next() {
+			var k keyPair
+			if err := rows.Scan(&k.dev, &k.blob); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			keys = append(keys, k)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if len(keys) == 0 {
+			return append(segs, segment{Path: cur, To: upper}), nil
+		}
+
+		// Pair candidates in each matching (dev, blob) bucket identically to pairMoves.
+		var inbounds []inbound
+		for _, kp := range keys {
+			mrows, err := s.r.QueryContext(ctx, s.q(`SELECT half_kind, path, op_time FROM project_move_halves WHERE project = ? AND dev = ? AND blob = ?`),
+				project, kp.dev, kp.blob)
+			if err != nil {
+				return nil, err
+			}
+			var cs, ds []moveHalf
+			for mrows.Next() {
+				var hk, mp, opTime string
+				if err := mrows.Scan(&hk, &mp, &opTime); err != nil {
+					mrows.Close()
+					return nil, err
+				}
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				mh := moveHalf{path: decodeSQLPathKey(mp), blob: kp.blob, dev: kp.dev, at: ts.UTC()}
+				if hk == "C" {
+					cs = append(cs, mh)
+				} else {
+					ds = append(ds, mh)
+				}
+			}
+			mrows.Close()
+			if err := mrows.Err(); err != nil {
+				return nil, err
+			}
+			mi := pairMoves(cs, ds)
+			for src, evs := range mi {
+				for _, e := range evs {
+					if e.To == cur {
+						inbounds = append(inbounds, inbound{from: src, hop: e.hop()})
+					}
+				}
+			}
+		}
+		if len(inbounds) != 1 || seen[inbounds[0].from] {
+			return append(segs, segment{Path: cur, To: upper}), nil
+		}
+		segs = append(segs, segment{Path: cur, From: inbounds[0].hop, To: upper})
+		seen[inbounds[0].from] = true
+		cur, upper = inbounds[0].from, inbounds[0].hop
+	}
+	return segs, nil
+}
+
+// HistoryQueryResult holds paginated history entries matching handleHistory.
+type HistoryQueryResult struct {
+	Entries    []HistoryEntry
+	NextCursor string
+}
+
+type histOpItem struct {
+	op       journal.Op
+	from     string
+	histKind uint8
+	histPrev string
+}
+
+// QueryHistory reads history directly from journal_ops using indexed scans.
+func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter, devVisible func(string) bool, devices *DeviceRegistry) (HistoryQueryResult, error) {
+	var chain []segment
+	if path != "" {
+		var err error
+		chain, err = s.ChainSegments(ctx, project, path)
+		if err != nil {
+			return HistoryQueryResult{}, err
+		}
+	}
+
+	if path != "" && len(chain) == 1 && chain[0].Path == path {
+		// Common O(log N) single-path fast query.
+		matched, hasMore, err := s.scanHistoryPath(ctx, project, path, chain, n, f, cur, haveCur, vis)
+		if err != nil {
+			return HistoryQueryResult{}, err
+		}
+		return s.formatHistoryResult(project, matched, hasMore, n, devVisible, devices), nil
+	}
+
+	// Build SQL filter clause with bound arguments for project-wide / prefix / multi-hop queries.
+	matched, hasMore, err := s.scanHistoryGeneral(ctx, project, path, chain, prefix, n, f, cur, haveCur, vis)
+	if err != nil {
+		return HistoryQueryResult{}, err
+	}
+	return s.formatHistoryResult(project, matched, hasMore, n, devVisible, devices), nil
+}
+
+func (s *OpStore) scanHistoryPath(ctx context.Context, project, path string, chain []segment, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
+	var b strings.Builder
+	pUTF8, _ := encodeOpPath(path)
+	args := []any{project, pUTF8}
+	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
+		FROM journal_ops WHERE project = ? AND path = ?`)
+	appendHistWhere(&b, &args, f, cur, haveCur)
+	b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, win DESC`)
+	return s.execHistoryScan(ctx, b.String(), args, n, f, chain, path, "", vis)
+}
+
+func (s *OpStore) scanHistoryGeneral(ctx context.Context, project, path string, chain []segment, prefix string, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
+		FROM journal_ops WHERE project = ?`)
+	if path != "" && len(chain) > 0 {
+		b.WriteString(` AND path IN (`)
+		for i, seg := range chain {
+			if i > 0 {
+				b.WriteString(`,`)
+			}
+			b.WriteString(`?`)
+			segUTF8, _ := encodeOpPath(seg.Path)
+			args = append(args, segUTF8)
+		}
+		b.WriteString(`)`)
+	} else if path == "" && prefix != "" {
+		cleanPfx := strings.TrimSuffix(prefix, "/") + "/"
+		if utf8.ValidString(cleanPfx) {
+			b.WriteString(` AND SUBSTR(path, 1, ?) = ?`)
+			args = append(args, utf8.RuneCountInString(cleanPfx), cleanPfx)
+		}
+	}
+	appendHistWhere(&b, &args, f, cur, haveCur)
+	b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, win DESC`)
+	// Unfiltered fast LIMIT when no path-substring / visibility filtering can skip rows.
+	if f.needle == "" && !vis.hides() && path == "" && (prefix == "" || utf8.ValidString(prefix)) {
+		b.WriteString(` LIMIT ?`)
+		args = append(args, n+1)
+	}
+	return s.execHistoryScan(ctx, b.String(), args, n, f, chain, "", prefix, vis)
+}
+
+func appendHistWhere(b *strings.Builder, args *[]any, f histFilter, cur journal.Op, haveCur bool) {
+	if f.device != "" {
+		b.WriteString(` AND journal_dev = ?`)
+		*args = append(*args, f.device)
+	}
+	if f.user != "" {
+		b.WriteString(` AND user_email = ?`)
+		*args = append(*args, f.user)
+	}
+	switch f.actor {
+	case "agent":
+		b.WriteString(` AND session <> ''`)
+	case "human":
+		b.WriteString(` AND session = ''`)
+	}
+	if !f.since.IsZero() {
+		u := f.since.UTC()
+		b.WriteString(` AND (op_unix > ? OR (op_unix = ? AND op_nsec >= ?))`)
+		*args = append(*args, u.Unix(), u.Unix(), int32(u.Nanosecond()))
+	}
+	if !f.until.IsZero() {
+		u := f.until.UTC()
+		b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND op_nsec < ?))`)
+		*args = append(*args, u.Unix(), u.Unix(), int32(u.Nanosecond()))
+	}
+	if haveCur {
+		cu := cur.Time.UTC()
+		cWin := winKey(cur)
+		b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND win < ?))))`)
+		*args = append(*args, cu.Unix(), cu.Unix(), int32(cu.Nanosecond()), int32(cu.Nanosecond()), cWin)
+	}
+}
+
+func (s *OpStore) execHistoryScan(ctx context.Context, query string, args []any, n int, f histFilter, chain []segment, exactPath, prefix string, vis pathFilter) ([]histOpItem, bool, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(query), args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	matched := make([]histOpItem, 0, min(n+1, 256))
+	cleanPfx := ""
+	if prefix != "" {
+		cleanPfx = strings.TrimSuffix(prefix, "/") + "/"
+	}
+	for rows.Next() {
+		var it histOpItem
+		var opTime, pathRaw string
+		var mode, hk int64
+		if err := rows.Scan(
+			&it.from, &it.op.Device, &it.op.Seq, &it.op.Lamport, &opTime, &it.op.Kind, &it.op.Path, &pathRaw,
+			&it.op.Blob, &it.op.Base, &it.op.Size, &mode, &it.op.Link, &it.op.User, &it.op.UserName,
+			&it.op.Author, &it.op.Note, &it.op.Session, &it.op.DeviceName, &hk, &it.histPrev,
+		); err != nil {
+			return nil, false, err
+		}
+		it.op.Path = decodeOpPath(it.op.Path, pathRaw)
+		if exactPath != "" && it.op.Path != exactPath {
+			continue
+		}
+		it.op.Mode = uint32(mode)
+		it.op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		it.histKind = uint8(hk)
+
+		if !vis.canRead(it.op.Path) {
+			continue
+		}
+		if len(chain) > 0 && !inSegments(chain, it.op.Path, it.op.Time) {
+			continue
+		}
+		if len(chain) == 0 && cleanPfx != "" && !strings.HasPrefix(it.op.Path, cleanPfx) {
+			continue
+		}
+		if !f.keepOp(&it.op, it.from) {
+			continue
+		}
+		matched = append(matched, it)
+		if len(matched) > n {
+			return matched[:n], true, nil
+		}
+	}
+	return matched, false, rows.Err()
+}
+
+func (s *OpStore) formatHistoryResult(project string, matched []histOpItem, hasMore bool, n int, visible func(string) bool, devices *DeviceRegistry) HistoryQueryResult {
+	if visible == nil {
+		visible = func(string) bool { return true }
+	}
+	var next string
+	if hasMore && len(matched) > 0 {
+		next = encodeCursor(matched[len(matched)-1].op)
+	}
+	type resolved struct {
+		dev        historyDevice
+		registered bool
+	}
+	devs := map[string]resolved{}
+	entries := make([]HistoryEntry, len(matched))
+	for k, it := range matched {
+		res, ok := devs[it.from]
+		if !ok {
+			res = resolved{dev: historyDevice{ID: it.from}}
+			if info, ok := devices.LookupIn(it.from, visible); ok && info.ID != "" {
+				res = resolved{historyDevice{ID: info.ID, Name: info.Name, OS: info.OS}, true}
+			}
+			devs[it.from] = res
+		}
+		dev := res.dev
+		if !res.registered && it.op.Device == it.from {
+			dev.Name = it.op.DeviceName
+		}
+		kindStr := "edit"
+		switch it.histKind {
+		case histKindAdd:
+			kindStr = "add"
+		case histKindDelete:
+			kindStr = "delete"
+		}
+		entries[k] = HistoryEntry{
+			Time: it.op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: kindStr,
+			Path: it.op.Path, Size: it.op.Size, Blob: it.op.Blob, Prev: it.histPrev,
+			User: it.op.User, UserName: it.op.UserName, Author: it.op.Author,
+			Device: dev, Note: it.op.Note, Session: it.op.Session, Seq: it.op.Seq,
+		}
+	}
+	return HistoryQueryResult{Entries: entries, NextCursor: next}
+}
+
+// HistorySummary aggregates history counts/bars directly from journal_ops.
+func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f histFilter, allTime bool, start time.Time, days int, y int, m time.Month, d int, loc *time.Location, vis pathFilter) (struct {
+	Total   int       `json:"total"`
+	Agent   int       `json:"agent"`
+	Human   int       `json:"human"`
+	Devices int       `json:"devices"`
+	Days    []histDay `json:"days"`
+}, error) {
+	out := struct {
+		Total   int       `json:"total"`
+		Agent   int       `json:"agent"`
+		Human   int       `json:"human"`
+		Devices int       `json:"devices"`
+		Days    []histDay `json:"days"`
+	}{Days: make([]histDay, days)}
+	index := make(map[string]int, days)
+	for i := range out.Days {
+		day := time.Date(y, m, d-days+1+i, 0, 0, 0, 0, loc).Format("2006-01-02")
+		out.Days[i].Date = day
+		index[day] = i
+	}
+
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT journal_dev, path, path_raw, op_time, user_email, session FROM journal_ops WHERE project = ?`)
+	if !allTime {
+		su := start.UTC()
+		b.WriteString(` AND (op_unix > ? OR (op_unix = ? AND op_nsec >= ?))`)
+		args = append(args, su.Unix(), su.Unix(), int32(su.Nanosecond()))
+	}
+	cleanPfx := ""
+	if prefix != "" {
+		cleanPfx = strings.TrimSuffix(prefix, "/") + "/"
+		if utf8.ValidString(cleanPfx) {
+			b.WriteString(` AND SUBSTR(path, 1, ?) = ?`)
+			args = append(args, utf8.RuneCountInString(cleanPfx), cleanPfx)
+		}
+	}
+	appendHistWhere(&b, &args, f, journal.Op{}, false)
+
+	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+
+	devs := map[string]bool{}
+	for rows.Next() {
+		var from, p, pathRaw, opTime, user, sess string
+		if err := rows.Scan(&from, &p, &pathRaw, &opTime, &user, &sess); err != nil {
+			return out, err
+		}
+		p = decodeOpPath(p, pathRaw)
+		if !vis.canRead(p) {
+			continue
+		}
+		if cleanPfx != "" && !strings.HasPrefix(p, cleanPfx) {
+			continue
+		}
+		ts, _ := time.Parse(time.RFC3339Nano, opTime)
+		op := journal.Op{Path: p, User: user, Session: sess, Time: ts.UTC()}
+		if !f.keepOp(&op, from) || (!allTime && op.Time.Before(start)) {
+			continue
+		}
+		dayIdx, ok := index[op.Time.In(loc).Format("2006-01-02")]
+		if !ok && (!allTime || !op.Time.Before(start)) {
+			continue
+		}
+		out.Total++
+		devs[from] = true
+		if sess != "" {
+			out.Agent++
+		} else {
+			out.Human++
+		}
+		if ok {
+			if sess != "" {
+				out.Days[dayIdx].Agent++
+			} else {
+				out.Days[dayIdx].Human++
+			}
+		}
+	}
+	out.Devices = len(devs)
+	return out, rows.Err()
+}
+
+// HistoryEmptied lists live 0-byte regular files that previously had >0 byte
+// content along their visible move chain.
+func (s *OpStore) HistoryEmptied(ctx context.Context, project string, vis pathFilter) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND size = 0 AND link = ''`), project)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		p = decodeSQLPathKey(p)
+		if vis.canRead(p) {
+			candidates = append(candidates, p)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return []string{}, nil
+	}
+
+	paths := []string{}
+	for _, p := range candidates {
+		chain, err := s.ChainSegments(ctx, project, p)
+		if err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		args := []any{project}
+		b.WriteString(`SELECT op_time, kind, path, path_raw, blob, size, link FROM journal_ops WHERE project = ? AND path IN (`)
+		for i, seg := range chain {
+			if i > 0 {
+				b.WriteString(`,`)
+			}
+			b.WriteString(`?`)
+			segUTF8, _ := encodeOpPath(seg.Path)
+			args = append(args, segUTF8)
+		}
+		b.WriteString(`) ORDER BY win ASC`)
+		opRows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		had := false
+		for opRows.Next() {
+			var opTime, kind, opPath, opPathRaw, blob, link string
+			var sz int64
+			if err := opRows.Scan(&opTime, &kind, &opPath, &opPathRaw, &blob, &sz, &link); err != nil {
+				opRows.Close()
+				return nil, err
+			}
+			opPath = decodeOpPath(opPath, opPathRaw)
+			if kind == journal.KindDelete {
+				if opPath == p {
+					had = false
+				}
+				continue
+			}
+			if kind != journal.KindPut || link != "" || sz <= 0 || !isBlobSHA(blob) || !vis.canRead(opPath) {
+				continue
+			}
+			ts, _ := time.Parse(time.RFC3339Nano, opTime)
+			if inSegments(chain, opPath, ts.UTC()) {
+				had = true
+			}
+		}
+		opRows.Close()
+		if err := opRows.Err(); err != nil {
+			return nil, err
+		}
+		if had {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// RunDirtyDataPass acquires an advisory/per-project lease without holding an
+// open write transaction across fn(batch). Reads snapshot dirty (path, gen) rows
+// using the read pool, runs fn outside any SQL transaction so concurrent writes
+// never stall or deadlock, then deletes only rows whose gen <= snapshot gen.
+func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit int, fn func(txPaths []string) (processed []string, err error)) (int, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var pgConn *sql.Conn
+	if s.d == dialectPostgres {
+		var err error
+		pgConn, err = s.w.Conn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer pgConn.Close()
+		var gotLock bool
+		if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext('beardrive_dirty'), hashtext($1))`, project).Scan(&gotLock); err != nil {
+			return 0, err
+		}
+		if !gotLock {
+			return 0, nil // another hub process owns this project's dirty queue right now
+		}
+		defer func() {
+			_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtext('beardrive_dirty'), hashtext($1))`, project)
+		}()
+	}
+
+	orderCol := "path"
+	if s.d == dialectPostgres {
+		orderCol = `path COLLATE "C"`
+	}
+	rows, err := s.r.QueryContext(ctx, s.q(fmt.Sprintf(`SELECT path, gen FROM data_dirty WHERE project = ? ORDER BY %s ASC LIMIT ?`, orderCol)), project, limit)
+	if err != nil {
+		return 0, err
+	}
+	var batch []string
+	gens := map[string]int64{}
+	for rows.Next() {
+		var p string
+		var gen int64
+		if err := rows.Scan(&p, &gen); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		p = decodeSQLPathKey(p)
+		batch = append(batch, p)
+		gens[p] = gen
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(batch) == 0 {
+		return 0, nil
+	}
+
+	done, err := fn(batch)
+	if err != nil {
+		return 0, err
+	}
+	if len(done) == 0 {
+		return 0, nil
+	}
+
+	var tx *sql.Tx
+	if pgConn != nil {
+		tx, err = pgConn.BeginTx(ctx, nil)
+	} else {
+		tx, err = s.w.BeginTx(ctx, nil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	delStmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ?`))
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range done {
+		if _, err := delStmt.ExecContext(ctx, project, sqlPathKey(p), gens[p]); err != nil {
+			delStmt.Close()
+			return 0, err
+		}
+	}
+	delStmt.Close()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(done), nil
+}
+
+// MarkAllDataFilesDirty queues every live JSON/Markdown path when Data indexing
+// is enabled or recovering an epoch.
+func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string) error {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ?`), project)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return err
+		}
+		p = decodeSQLPathKey(p)
+		if dataExt(p) {
+			paths = append(paths, p)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(paths) == 0 {
+		return err
+	}
+	sort.Strings(paths)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,0,?)
+		ON CONFLICT (project, path) DO UPDATE SET queued_at=excluded.queued_at`))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	nowStr := dataTime(time.Now())
+	for _, p := range paths {
+		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReconcileDataDirty diffs materialized project_files against the existing SQL
+// data_items winners (`known`) on epoch change or legacy recovery, queueing any
+// missing, stale, or newly tombstoned data paths into data_dirty.
+func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known map[string]dataKnown) error {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path, deleted, blob, link, win FROM project_files WHERE project = ?`), project)
+	if err != nil {
+		return err
+	}
+	var dirty []string
+	for rows.Next() {
+		var p, blob, link string
+		var deleted int
+		var win []byte
+		if err := rows.Scan(&p, &deleted, &blob, &link, &win); err != nil {
+			rows.Close()
+			return err
+		}
+		p = decodeSQLPathKey(p)
+		k, hasKnown := known[p]
+		isLive := deleted == 0 && isDataFile(p, FileInfo{Blob: blob, Link: link})
+		if isLive {
+			if !hasKnown || k.deleted || k.win != string(win) {
+				dirty = append(dirty, p)
+			}
+		} else if hasKnown && !k.deleted {
+			dirty = append(dirty, p)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(dirty) == 0 {
+		return err
+	}
+	sort.Strings(dirty)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,0,?)
+		ON CONFLICT (project, path) DO NOTHING`))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	nowStr := dataTime(time.Now())
+	for _, p := range dirty {
+		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ArchiveBatch packs committed ops beyond ops_archive_cursor into an immutable
+// gzipped JSONL object `archive/ops/<start>-<end>.jsonl.gz` on backend (off the
+// critical write path) and advances the cursor cleanly.
+func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Backend, maxOps int) (int, error) {
+	if be == nil {
+		return 0, nil
+	}
+	if maxOps <= 0 {
+		maxOps = 5000
+	}
+	var pgConn *sql.Conn
+	if s.d == dialectPostgres {
+		var err error
+		pgConn, err = s.w.Conn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer pgConn.Close()
+		var gotLock bool
+		if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext('beardrive_archive'), hashtext($1))`, project).Scan(&gotLock); err != nil {
+			return 0, err
+		}
+		if !gotLock {
+			return 0, nil
+		}
+		defer func() {
+			_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtext('beardrive_archive'), hashtext($1))`, project)
+		}()
+	}
+	var archivedSeq int64
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT archived_seq FROM ops_archive_cursor WHERE project = ?`), project).Scan(&archivedSeq)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT server_seq, journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND server_seq > ? ORDER BY server_seq ASC LIMIT ?`),
+		project, archivedSeq, maxOps)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var ops []journal.Op
+	var startSeq, endSeq int64
+	for rows.Next() {
+		var seq int64
+		var jdev, opTime, mtime, pathRaw string
+		var mode int64
+		var op journal.Op
+		if err := rows.Scan(
+			&seq, &jdev, &op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return 0, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		if startSeq == 0 {
+			startSeq = seq
+		}
+		endSeq = seq
+		ops = append(ops, op)
+	}
+	if err := rows.Err(); err != nil || len(ops) == 0 {
+		return 0, err
+	}
+	raw, err := journal.Marshal(ops)
+	if err != nil {
+		return 0, err
+	}
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	if _, err := zw.Write(raw); err != nil {
+		return 0, err
+	}
+	if err := zw.Close(); err != nil {
+		return 0, err
+	}
+	key := fmt.Sprintf("archive/ops/%012d-%012d.jsonl.gz", startSeq, endSeq)
+	payload := gzBuf.Bytes()
+	if cp, ok := be.(remote.ConditionalPutter); ok {
+		_, err = cp.PutIf(ctx, key, bytes.NewReader(payload), int64(len(payload)), remote.VersionAbsent)
+		if err != nil && !errors.Is(err, remote.ErrVersionMismatch) {
+			return 0, err
+		}
+	} else {
+		if err := be.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+			return 0, err
+		}
+	}
+	cursorQuery := s.q(`INSERT INTO ops_archive_cursor (project, archived_seq, updated_at) VALUES (?,?,?)
+		ON CONFLICT (project) DO UPDATE SET archived_seq = CASE WHEN excluded.archived_seq > ops_archive_cursor.archived_seq THEN excluded.archived_seq ELSE ops_archive_cursor.archived_seq END, updated_at = excluded.updated_at`)
+	cursorArgs := []any{project, endSeq, time.Now().UTC().Format(time.RFC3339Nano)}
+	if pgConn != nil {
+		_, err = pgConn.ExecContext(ctx, cursorQuery, cursorArgs...)
+	} else {
+		_, err = s.w.ExecContext(ctx, cursorQuery, cursorArgs...)
+	}
+	return len(ops), err
+}
+
+// DeviceSeqCoverage returns the highest committed dev_seq per journal_dev
+// for a project so causal receipt checks avoid scanning full journals.
+func (s *OpStore) DeviceSeqCoverage(ctx context.Context, project string) (map[string]int64, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, COALESCE(MAX(dev_seq), 0) FROM journal_ops WHERE project = ? GROUP BY journal_dev`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var dev string
+		var seq int64
+		if err := rows.Scan(&dev, &seq); err != nil {
+			return nil, err
+		}
+		out[dev] = seq
+	}
+	return out, rows.Err()
+}
+
+// HasReceipt checks whether (dev, >=seq) has already committed to OpStore.
+func (s *OpStore) HasReceipt(ctx context.Context, project, dev string, seq int64) (bool, error) {
+	if dev == "" || seq <= 0 {
+		return true, nil
+	}
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq >= ? LIMIT 1`), project, dev, seq).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// PathOps returns every committed op touching path ordered by win ASC (journal.Less).
+func (s *OpStore) PathOps(ctx context.Context, project, path string) ([]journal.Op, error) {
+	pUTF8, _ := encodeOpPath(path)
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND path = ? ORDER BY win ASC`), project, pUTF8)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ops []journal.Op
+	for rows.Next() {
+		var op journal.Op
+		var opTime, mtime, pathRaw string
+		var mode int64
+		if err := rows.Scan(
+			&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return nil, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		if op.Path != path {
+			continue
+		}
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		ops = append(ops, op)
+	}
+	return ops, rows.Err()
+}
+
+// FindVersionInChain returns the earliest put op matching sha along path's move chain.
+func (s *OpStore) FindVersionInChain(ctx context.Context, project, path, sha string) (journal.Op, bool, error) {
+	chain, err := s.ChainSegments(ctx, project, path)
+	if err != nil {
+		return journal.Op{}, false, err
+	}
+	if len(chain) == 0 {
+		return journal.Op{}, false, nil
+	}
+	var b strings.Builder
+	args := []any{project, sha, journal.KindPut}
+	b.WriteString(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND blob = ? AND kind = ? AND path IN (`)
+	for i, seg := range chain {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		segUTF8, _ := encodeOpPath(seg.Path)
+		args = append(args, segUTF8)
+	}
+	b.WriteString(`) ORDER BY win ASC`)
+	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+	if err != nil {
+		return journal.Op{}, false, err
+	}
+	defer rows.Close()
+	var best journal.Op
+	found := false
+	for rows.Next() {
+		var op journal.Op
+		var opTime, mtime, pathRaw string
+		var mode int64
+		if err := rows.Scan(
+			&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return journal.Op{}, false, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		if !inSegments(chain, op.Path, op.Time) {
+			continue
+		}
+		if !found || journal.Less(op, best) {
+			best, found = op, true
+		}
+	}
+	return best, found, rows.Err()
+}
+
+// LoadRunOps loads only the ops for paths touched by sel, grouped by journal_dev,
+// so planUndoJournals produces the exact same plan as loading full journals.
+func (s *OpStore) LoadRunOps(ctx context.Context, project string, sel undoSel) ([]sourcedJournal, error) {
+	var q string
+	var args []any
+	if sel.Session != "" {
+		q = `SELECT DISTINCT path FROM journal_ops WHERE project = ? AND journal_dev = ? AND session = ?`
+		args = []any{project, sel.Device, sel.Session}
+	} else {
+		q = `SELECT DISTINCT path FROM journal_ops WHERE project = ? AND journal_dev = ? AND note = ? AND session = ''`
+		args = []any{project, sel.Device, sel.Note}
+	}
+	pr, err := s.r.QueryContext(ctx, s.q(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for pr.Next() {
+		var p string
+		if err := pr.Scan(&p); err != nil {
+			pr.Close()
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	pr.Close()
+	if err := pr.Err(); err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	var b strings.Builder
+	qargs := []any{project}
+	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+		FROM journal_ops WHERE project = ? AND path IN (`)
+	for i, p := range paths {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		qargs = append(qargs, p)
+	}
+	b.WriteString(`) ORDER BY journal_dev ASC, dev_seq ASC`)
+	rows, err := s.r.QueryContext(ctx, s.q(b.String()), qargs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byDev := map[string][]journal.Op{}
+	var order []string
+	for rows.Next() {
+		var jdev, opTime, mtime, pathRaw string
+		var mode int64
+		var op journal.Op
+		if err := rows.Scan(
+			&jdev, &op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+			&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+			&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+		); err != nil {
+			return nil, err
+		}
+		op.Path = decodeOpPath(op.Path, pathRaw)
+		op.Mode = uint32(mode)
+		op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
+		if _, exists := byDev[jdev]; !exists {
+			order = append(order, jdev)
+		}
+		byDev[jdev] = append(byDev[jdev], op)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]sourcedJournal, len(order))
+	for i, dev := range order {
+		out[i] = sourcedJournal{From: dev, Ops: byDev[dev]}
+	}
+	return out, nil
+}
+
+// FileRecord returns the materialized row (live or tombstone) and its win key for path.
+func (s *OpStore) FileRecord(ctx context.Context, project, path string) (fi FileInfo, deleted, exists bool, win []byte, err error) {
+	var opTime string
+	var mode int64
+	var del int
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted
+		FROM project_files WHERE project = ? AND path = ?`), project, sqlPathKey(path)).Scan(
+		&win, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime, &fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq, &del,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FileInfo{}, false, false, nil, nil
+	}
+	if err != nil {
+		return FileInfo{}, false, false, nil, err
+	}
+	if opTime != "" {
+		fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+	}
+	fi.Mode = uint32(mode)
+	return fi, del != 0, true, win, nil
+}
+
+// ListJournals returns virtual journal/<dev>.jsonl entries backed by journal_dev_heads.
+func (s *OpStore) ListJournals(ctx context.Context, project string) ([]remote.Object, error) {
+	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, total_bytes, updated_at
+		FROM journal_dev_heads WHERE project = ? AND total_bytes > 0 ORDER BY journal_dev ASC`), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []remote.Object
+	for rows.Next() {
+		var dev, updatedAt string
+		var totalBytes int64
+		if err := rows.Scan(&dev, &totalBytes, &updatedAt); err != nil {
+			return nil, err
+		}
+		var ts time.Time
+		if updatedAt != "" {
+			ts, _ = time.Parse(time.RFC3339Nano, updatedAt)
+		}
+		out = append(out, remote.Object{
+			Key:      "journal/" + dev + ".jsonl",
+			Size:     totalBytes,
+			Modified: ts,
+		})
+	}
+	return out, rows.Err()
+}
+
+// JournalExists reports whether OpStore holds any ops/head for jdev.
+func (s *OpStore) JournalExists(ctx context.Context, project, jdev string) (bool, error) {
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM journal_dev_heads WHERE project = ? AND journal_dev = ? AND total_bytes > 0`), project, jdev).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// JournalHead returns the current dev head metadata for (project, jdev).
+func (s *OpStore) JournalHead(ctx context.Context, project, jdev string) (maxSeq, totalBytes int64, shaHex string, found bool, err error) {
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT max_dev_seq, total_bytes, sha_hex
+		FROM journal_dev_heads WHERE project = ? AND journal_dev = ?`), project, jdev).Scan(&maxSeq, &totalBytes, &shaHex)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, "", false, nil
+	}
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+	return maxSeq, totalBytes, shaHex, true, nil
+}
+
+// FindJournalTail resolves whether a legacy offset+prefix_sha256 matches either the
+// exact tail head (afterSeq == headSeq) or an interior committed op offset.
+func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, offset int64, prefixSHA string) (afterSeq, headBytes int64, headSHA string, exists, tailHit bool, err error) {
+	var maxSeq int64
+	maxSeq, headBytes, headSHA, exists, err = s.JournalHead(ctx, project, jdev)
+	if err != nil || !exists || headBytes == 0 {
+		return 0, 0, "", exists && headBytes > 0, false, err
+	}
+	if offset == 0 && prefixSHA == "" {
+		return 0, headBytes, headSHA, true, false, nil
+	}
+	if offset == headBytes && strings.EqualFold(prefixSHA, headSHA) {
+		return maxSeq, headBytes, headSHA, true, true, nil
+	}
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT dev_seq FROM journal_ops
+		WHERE project = ? AND journal_dev = ? AND end_offset = ? AND prefix_sha = ? LIMIT 1`),
+		project, jdev, offset, strings.ToLower(prefixSHA),
+	).Scan(&afterSeq)
+	if err == nil {
+		return afterSeq, headBytes, headSHA, true, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, headBytes, headSHA, true, false, nil
+	}
+	return 0, 0, "", false, false, err
+}
+
+// StreamJournalOps streams canonical JSONL lines for (project, jdev) with
+// dev_seq > afterSeq in bounded 2,000-row keyset pages, applying filter when set.
+func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
+	const pageSize = 2000
+	cursor := afterSeq
+	hiding := filter.hides()
+	for {
+		rows, err := s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+			FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ?
+			ORDER BY dev_seq ASC LIMIT ?`), project, jdev, cursor, pageSize)
+		if err != nil {
+			return err
+		}
+		var batch []journal.Op
+		for rows.Next() {
+			var op journal.Op
+			var opTime, mtime, pathRaw string
+			var mode int64
+			if err := rows.Scan(
+				&op.Device, &op.Seq, &op.Lamport, &opTime, &op.Kind, &op.Path,
+				&op.Blob, &op.Base, &op.Size, &mode, &op.Link, &op.User, &op.UserName,
+				&op.Author, &op.Note, &op.Session, &op.DeviceName, &mtime, &pathRaw,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			op.Path = decodeOpPath(op.Path, pathRaw)
+			op.Mode = uint32(mode)
+			op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+			if mtime != "" {
+				op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+			}
+			cursor = op.Seq
+			batch = append(batch, op)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, op := range batch {
+			if hiding && !filter.canRead(op.Path) {
+				continue
+			}
+			line, merr := marshalOpLine(op)
+			if merr != nil {
+				return merr
+			}
+			if werr := fn(line); werr != nil {
+				return werr
+			}
+		}
+		if len(batch) < pageSize {
+			return nil
+		}
+	}
+}
+
+// FilteredJournalSize returns the exact byte length StreamJournalOps produces for (project, jdev, filter).
+func (s *OpStore) FilteredJournalSize(ctx context.Context, project, jdev string, filter pathFilter) (int64, error) {
+	var total int64
+	err := s.StreamJournalOps(ctx, project, jdev, 0, filter, func(line []byte) error {
+		total += int64(len(line))
+		return nil
+	})
+	return total, err
+}
+
+// opWinHash computes a deterministic 16-byte hash of a binary winKey for compact comparisons.
+func opWinHash(win []byte) string {
+	sum := sha256.Sum256(win)
+	return hex.EncodeToString(sum[:16])
+}
+
+// Keep unused imports clean; opWinHash uses sha256+hex and winKey uses binary.
+var _ = binary.BigEndian

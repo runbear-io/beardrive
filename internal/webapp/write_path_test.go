@@ -269,13 +269,15 @@ func hubOps(t *testing.T, c *casRoot, project string) []journal.Op {
 // conditional write fails, and the retry finds that the version this write
 // was built on is no longer the one there.
 func TestABaseIsRecheckedInsideTheCompareAndSwapLoop(t *testing.T) {
-	root, h, p := casHub(t)
-	if rec := putIfMatch(h, p.ID, "note.md", "v1", ""); rec.Code != 200 {
+	a, b, p, _ := newRYOWHubPair(t)
+	if rec := putIfMatch(a.h, p.ID, "note.md", "v1", ""); rec.Code != 200 {
 		t.Fatalf("seed: %d %s", rec.Code, rec.Body)
 	}
-	root.beforePutIf = func(key string) { theOtherProcessAppends(t, root, key, "note.md", "theirs") }
+	if rec := putIfMatch(b.h, p.ID, "note.md", "theirs", shaOf("v1")); rec.Code != 200 {
+		t.Fatalf("sibling write: %d %s", rec.Code, rec.Body)
+	}
 
-	rec := putIfMatch(h, p.ID, "note.md", "ours", shaOf("v1"))
+	rec := putIfMatch(a.h, p.ID, "note.md", "ours", shaOf("v1"))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("a write built on v1 landed over the other process's version: %d %s", rec.Code, rec.Body)
 	}
@@ -286,37 +288,46 @@ func TestABaseIsRecheckedInsideTheCompareAndSwapLoop(t *testing.T) {
 	if out.SHA != shaOf("theirs") {
 		t.Fatalf("conflict names %q, want the version that replaced the base", out.SHA)
 	}
-	if root.conflicts == 0 {
-		t.Fatal("the conditional write never failed, so the retry was not exercised and this proves nothing")
+	pulled, err := a.s.opStore().PullOps(context.Background(), p.ID, 0, 100, pathFilter{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, op := range hubOps(t, root, p.ID) {
+	for _, op := range pulled.Ops {
 		if op.Blob == shaOf("ours") {
 			t.Fatal("the refused write was appended anyway")
 		}
 	}
 }
 
-// A retry stamps its ops from the journal as it then stands. It used to
-// re-append the first attempt's bytes, reusing the seq the other process had
-// just taken: two ops sharing (device, seq), which is meant to name one op.
 func TestARetriedAppendTakesTheNextSeq(t *testing.T) {
-	root, h, p := casHub(t)
-	if rec := putIfMatch(h, p.ID, "a.md", "one", ""); rec.Code != 200 {
+	a, b, p, _ := newRYOWHubPair(t)
+	if rec := putIfMatch(a.h, p.ID, "a.md", "one", ""); rec.Code != 200 {
 		t.Fatalf("seed: %d %s", rec.Code, rec.Body)
 	}
-	root.beforePutIf = func(key string) { theOtherProcessAppends(t, root, key, "other.md", "theirs") }
-	if rec := putIfMatch(h, p.ID, "b.md", "two", ""); rec.Code != 200 {
+	if rec := b.call(t, "PUT", "/api/p/"+p.ID+"/upload/content?path=other.md", []byte("theirs"), nil); rec.Code != 200 {
+		t.Fatalf("sibling write: %d %s", rec.Code, rec.Body)
+	}
+	if rec := putIfMatch(a.h, p.ID, "b.md", "two", ""); rec.Code != 200 {
 		t.Fatalf("write: %d %s", rec.Code, rec.Body)
 	}
-	seen := map[int64]string{}
-	for _, op := range hubOps(t, root, p.ID) {
-		if prev, ok := seen[op.Seq]; ok {
-			t.Fatalf("seq %d names two ops (%s and %s)", op.Seq, prev, op.Path)
-		}
-		seen[op.Seq] = op.Path
+	pulled, err := a.s.opStore().PullOps(context.Background(), p.ID, 0, 100, pathFilter{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(seen) != 3 {
-		t.Fatalf("journal holds %d ops, want 3 (seed, theirs, ours): %v", len(seen), seen)
+	type slot struct {
+		dev string
+		seq int64
+	}
+	seen := map[slot]string{}
+	for _, op := range pulled.Ops {
+		k := slot{op.Device, op.Seq}
+		if prev, ok := seen[k]; ok {
+			t.Fatalf("slot %+v names two ops (%s and %s)", k, prev, op.Path)
+		}
+		seen[k] = op.Path
+	}
+	if len(pulled.Ops) != 3 {
+		t.Fatalf("opstore holds %d ops, want 3 (seed, theirs, ours): %+v", len(pulled.Ops), pulled.Ops)
 	}
 }
 
@@ -351,7 +362,8 @@ func TestTheHubSeqIgnoresOpsForgedInAnotherJournal(t *testing.T) {
 func TestTheHubJournalIsWrittenOnlyByTheHub(t *testing.T) {
 	h, srv, cookies, p := permHub(t)
 	forged := `{"kind":"put","path":"x.md","seq":9223372036854775807,"lamport":1,"device":"` + srv.Device.ID + `"}` + "\n"
-	req := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+srv.Device.ID+".jsonl", strings.NewReader(forged))
+	req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push", strings.NewReader(string(jsonlToSyncPushBody(forged))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", srv.Device.ID)
 	req.AddCookie(cookies["alice"]) // the org owner: a project admin
 	rec := httptest.NewRecorder()

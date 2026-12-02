@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -224,12 +227,45 @@ func (s *Server) handleYCollab(v *volume, w http.ResponseWriter, r *http.Request
 	// Held for the whole connection: an HTTP sync closing a room it opened
 	// must not delete it from under this socket's join (enter).
 	defer s.rooms().enter(room)()
-	s.ydocs().ServeHTTP(w, r)
+	s.ydocs().ServeHTTP(&deadlineResponseWriter{ResponseWriter: w, timeout: wsReadIdleTimeout}, r)
+}
+
+const wsReadIdleTimeout = 60 * time.Second
+
+type rollingDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *rollingDeadlineConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+type deadlineResponseWriter struct {
+	http.ResponseWriter
+	timeout time.Duration
+}
+
+func (w *deadlineResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *deadlineResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("response writer does not implement http.Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &rollingDeadlineConn{Conn: conn, timeout: w.timeout}, rw, nil
 }
 
 // collabRoomIdleTimeout is how long an empty room stays resident before ygo
 // unloads it. A var so a test need not wait it out.
-var collabRoomIdleTimeout = 2 * time.Minute
+var collabRoomIdleTimeout = 30 * time.Second
 
 // ycollabSyncOrigin marks the updates /ycollab/sync applies to a room. The
 // relay forwards every origin but its own, so a pushed update still reaches
@@ -387,6 +423,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		wantUpdate []byte
 		wantText   string
 		captured   bool
+		textDelta  []byte
 	)
 	err = s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
 		txt := doc.GetText("body")
@@ -422,6 +459,21 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			}
 			applyErr = crdt.ApplyUpdateV1(doc, update, ycollabSyncOrigin)
 		case req.Text != nil:
+			// Like moveDocLive, never read doc's text and then splice by character
+			// offsets across separate doc locks: peers typing concurrently shift
+			// offsets mid-line. Merge and splice on a private CRDT snapshot and
+			// apply the resulting item-anchored delta back onto doc.
+			snap := doc.EncodeStateAsUpdate()
+			scratch := crdt.New()
+			if applyErr = crdt.ApplyUpdateV1(scratch, snap, nil); applyErr != nil {
+				return
+			}
+			if scratch.PendingStats().Items > 0 {
+				pendingBusy = true
+				return
+			}
+			stxt := scratch.GetText("body")
+			cur = stxt.ToString()
 			want := *req.Text
 			anc := baseText
 			for _, sent := range req.PriorSent {
@@ -454,7 +506,19 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				tooLarge = true
 				return
 			}
-			spliceVia(transact, txt, cur, want)
+			if cur != want {
+				delta, derr := spliceScratchDelta(scratch, stxt, cur, want)
+				if derr != nil {
+					applyErr = derr
+					return
+				}
+				if len(delta) > 0 {
+					if applyErr = crdt.ApplyUpdateV1(doc, delta, ycollabSyncOrigin); applyErr != nil {
+						return
+					}
+					textDelta = delta
+				}
+			}
 		}
 	})
 	closeIfOpened := release
@@ -478,10 +542,14 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": "room has unintegrated updates; retry", "retry": true})
 		return
 	}
-	if len(update) > 0 && !tooLarge {
+	broadcast := update
+	if len(broadcast) == 0 {
+		broadcast = textDelta
+	}
+	if len(broadcast) > 0 && !tooLarge {
 		// Applied outside Apply's capture, so the room's own peers on this
 		// process are told here; the relay already has it.
-		_ = s.ydocs().BroadcastUpdate(ctx, room, update)
+		_ = s.ydocs().BroadcastUpdate(ctx, room, broadcast)
 	}
 	if shrinkRefused {
 		closeIfOpened()
@@ -944,6 +1012,25 @@ func replayInto(doc *crdt.Doc, state []byte, want string) bool {
 		return false
 	}
 	return doc.ApplyUpdate(state) == nil
+}
+
+// spliceScratchDelta applies spliceVia onto an isolated scratch CRDT document
+// and returns the combined Yjs V1 update delta so concurrent live edits shift
+// cleanly by item ID rather than raw character offsets.
+func spliceScratchDelta(scratch *crdt.Doc, txt *crdt.YText, from, to string) ([]byte, error) {
+	var deltas [][]byte
+	unsub := scratch.OnUpdate(func(u []byte, _ any) {
+		deltas = append(deltas, append([]byte(nil), u...))
+	})
+	spliceVia(func(fn func(*crdt.Transaction)) { scratch.Transact(fn) }, txt, from, to)
+	unsub()
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+	if len(deltas) == 1 {
+		return deltas[0], nil
+	}
+	return crdt.MergeUpdatesV1(deltas...)
 }
 
 // splice turns txt from one text into another with the minimal set of
@@ -1499,12 +1586,27 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 	}
 	if have && string(cur) == text {
 		if s.rooms().base(room) != curSha {
-			s.storeRoomHistory(ctx, project, path, curSha, state)
 			s.rooms().rebase(room, curSha)
 			// Written by another process. Its change frame reached only
-			// its own browsers; ours still show the edit as unsaved until
-			// a frame tells them the file now says what they see.
-			s.events().publish(project, changeEvent{Type: "change", Puts: 1, Source: "collab", Paths: []string{path}})
+			// its own browsers; publish the delta with Sha so peers on this
+			// process confirm their save without refetching /file or /history.
+			s.events().publish(project, changeEvent{
+				Type:   "change",
+				Puts:   1,
+				Source: "collab",
+				Paths:  []string{path},
+				Files: []changeFileDelta{{
+					Path:     path,
+					Op:       "put",
+					Sha:      curSha,
+					Size:     curFile.Size,
+					Time:     curFile.Time,
+					User:     curFile.User,
+					UserName: curFile.UserName,
+					Author:   curFile.Author,
+					Device:   curFile.Device,
+				}},
+			})
 		}
 		s.rooms().settled(room)
 		return // the file already says this
@@ -1872,20 +1974,9 @@ func (s *Server) moveDocLive(ctx context.Context, room, text, to, sha string, fi
 	}
 	state := snap
 	if cur != to {
-		var deltas [][]byte
-		unsub := scratch.OnUpdate(func(u []byte, _ any) { deltas = append(deltas, append([]byte(nil), u...)) })
-		spliceVia(func(fn func(*crdt.Transaction)) { scratch.Transact(fn) }, txt, cur, to)
-		unsub()
-		if len(deltas) == 0 {
+		delta, err := spliceScratchDelta(scratch, txt, cur, to)
+		if err != nil || len(delta) == 0 {
 			return "", "", false
-		}
-		delta := deltas[0]
-		if len(deltas) > 1 {
-			merged, err := crdt.MergeUpdatesV1(deltas...)
-			if err != nil {
-				return "", "", false
-			}
-			delta = merged
 		}
 		// Applied to the hub's document — which feeds the relay, persistence
 		// and this room's snapshot timer — then broadcast to this process's
@@ -2559,7 +2650,7 @@ The hub is the only writer while a room is live.
 // six seconds (≈0.167/s, six times under GCS's one-write-per-second limit on
 // a single object) and must stay below ycollabSyncDurableWait.
 var (
-	snapshotIdle = 2 * time.Second
+	snapshotIdle = 750 * time.Millisecond
 	snapshotMax  = 6 * time.Second
 )
 
@@ -2943,8 +3034,28 @@ func (s *Server) Close(ctx context.Context) error {
 	if s.collabRelay != nil {
 		s.collabRelay.Close()
 	}
+	s.bgWG.Wait()
 	if err == nil {
 		err = ctx.Err()
+	}
+	return err
+}
+
+// CloseOps closes any lazily-opened OpStore owned by the server and deletes its
+// temporary SQLite directory. Kept separate from Close() so callers that inspect
+// HTTP read endpoints after Server.Close() still succeed until process exit.
+func (s *Server) CloseOps() error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	if s.opsOwned != nil {
+		err = s.opsOwned.Close()
+		s.opsOwned = nil
+	}
+	if s.opsDir != "" {
+		_ = os.RemoveAll(s.opsDir)
+		s.opsDir = ""
 	}
 	return err
 }

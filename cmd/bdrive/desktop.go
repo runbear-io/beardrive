@@ -124,6 +124,8 @@ var desktopRoutes = []struct {
 	// refresh like any other peer edit.
 	{"PUT /api/p/{project}/store/object", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
 	{"POST /api/p/{project}/store/append", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
+	{"POST /api/p/{project}/sync/push", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
+	{"GET /api/p/{project}/sync/pull", routeLocal, "local volume returns 404 so OpSyncer falls back cleanly; never proxied"},
 	{"POST /api/p/{project}/store/sign", routeLocal, "refused: the local backend presigns nothing, and a device syncing this Mac talks to its hub directly"},
 	{"POST /api/p/{project}/restore", routeProxy, ""},
 	{"POST /api/p/{project}/remove", routeProxy, ""},
@@ -866,6 +868,7 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 	if token != "" && tokenGoesTo(server) {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	remote.ApplyClientVersionHeaders(req)
 	// A long-lived stream cannot use initClient: its 10s whole-request timeout
 	// is right for every JSON call here and fatal for a connection whose whole
 	// job is to stay open with nothing to say.

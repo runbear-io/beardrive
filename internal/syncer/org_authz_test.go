@@ -170,7 +170,13 @@ func TestOrgWallsDeviceSync(t *testing.T) {
 	if _, err := b.Cycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	direct := newDevice(t, "directdev", remote.Prefixed(storage, pa.ID))
+	os.Setenv("BDRIVE_TOKEN", aliceTok)
+	viaDirect, err := remote.Open(context.Background(), ts.URL+"/p/"+pa.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viaDirect.Close()
+	direct := newDevice(t, "directdev", viaDirect)
 	cycle(t, direct)
 	if _, err := os.Stat(filepath.Join(direct.Folder, "intruder.md")); err == nil {
 		t.Fatal("a non-member's write crossed into the project")

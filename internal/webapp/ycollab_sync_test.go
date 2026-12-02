@@ -26,6 +26,14 @@ import (
 	"github.com/runbear-io/beardrive/internal/textmerge"
 )
 
+type fullQuota struct{}
+
+func (fullQuota) CheckWrite(string, int64) error { return errors.New("storage quota exceeded") }
+func (fullQuota) CheckSeat(string, int) error    { return nil }
+func (fullQuota) RecordUsage(string, int64)      {}
+func (fullQuota) CheckRead(string, int64) error  { return nil }
+func (fullQuota) RecordEgress(string, int64)     {}
+
 func syncAs(t *testing.T, h http.Handler, id, path string, body map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
 	data, err := json.Marshal(body)

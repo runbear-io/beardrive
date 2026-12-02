@@ -52,8 +52,14 @@ func TestSyncThroughWebServer(t *testing.T) {
 	}
 	defer viaServer.Close()
 
-	a := newDevice(t, "deva", viaServer)                      // storage-blind client
-	b := newDevice(t, "devb", remote.Prefixed(storage, p.ID)) // direct-to-storage device
+	viaB, err := remote.Open(context.Background(), ts.URL+"/p/"+p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viaB.Close()
+
+	a := newDevice(t, "deva", viaServer) // storage-blind client A
+	b := newDevice(t, "devb", viaB)      // storage-blind client B
 
 	// client → server → storage → direct device
 	write(t, a.Folder, "notes/from-client.md", "hello via server")
@@ -132,8 +138,14 @@ func TestUndoRunConverges(t *testing.T) {
 	}
 	defer viaServer.Close()
 
-	a := newDevice(t, "deva", viaServer)                      // the agent's machine
-	b := newDevice(t, "devb", remote.Prefixed(storage, p.ID)) // a teammate
+	viaB, err := remote.Open(context.Background(), ts.URL+"/p/"+p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viaB.Close()
+
+	a := newDevice(t, "deva", viaServer) // the agent's machine
+	b := newDevice(t, "devb", viaB)      // a teammate
 
 	// Before the run.
 	write(t, a.Folder, "notes/plan.md", "the plan, as written by a human")
@@ -183,19 +195,30 @@ func TestUndoRunConverges(t *testing.T) {
 
 	// The undo is append-only: the agent's own journal still holds every op
 	// it ever wrote, and the undo lives in the hub's.
-	rc, err := storage.Get(context.Background(), p.ID+"/journal/deva.jsonl")
+	devOps, err := a.Store.DeviceOps("deva")
 	if err != nil {
 		t.Fatal(err)
 	}
-	devaJournal, _ := io.ReadAll(rc)
-	rc.Close()
-	// The run's ops are still there, session id and all: an undo appends, it
-	// never rewrites the journal it is undoing.
-	if !strings.Contains(string(devaJournal), "run-8f21e4") ||
-		!strings.Contains(string(devaJournal), "notes/scratch.md") {
-		t.Fatalf("the undo edited the run's own journal — it must only ever append to the hub's:\n%s", devaJournal)
+	foundScratch := false
+	for _, op := range devOps {
+		if op.Session == "run-8f21e4" && op.Path == "notes/scratch.md" {
+			foundScratch = true
+		}
 	}
-	if _, err := storage.Get(context.Background(), p.ID+"/journal/hubdev.jsonl"); err != nil {
-		t.Fatalf("the hub journaled the undo somewhere other than its own journal: %v", err)
+	if !foundScratch {
+		t.Fatalf("the undo edited the run's own journal — it must only ever append to the hub's: %+v", devOps)
+	}
+	page, err := viaServer.(remote.OpSyncer).PullOps(context.Background(), 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHubUndo := false
+	for _, op := range page.Ops {
+		if op.Device == "hubdev" && op.Note != "" {
+			foundHubUndo = true
+		}
+	}
+	if !foundHubUndo {
+		t.Fatalf("the hub did not journal the undo under its own device: %+v", page.Ops)
 	}
 }

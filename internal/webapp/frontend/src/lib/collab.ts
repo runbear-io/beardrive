@@ -42,6 +42,7 @@ export class CollabDoc {
   private closed = false;
   private reached = false;
   private stallTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   // Where each OTHER participant's caret sits, by name, as an index into the
   // text. A method rather than a helper beside the editor, so a caller that
@@ -152,6 +153,13 @@ export class CollabDoc {
       if (this.closed || this.reached) return;
       this.onStalled();
     }, STALLED_MS);
+    this.keepaliveTimer = setInterval(() => {
+      if (this.closed) return;
+      const sock = (provider as unknown as { ws?: WebSocket | null }).ws;
+      if (sock && sock.readyState === 1) {
+        sock.send(new Uint8Array([3]));
+      }
+    }, 15_000);
   }
 
   /* There is no room to join: the server has no such route at all (a
@@ -160,6 +168,8 @@ export class CollabDoc {
     if (this.closed) return;
     this.closed = true;
     if (this.stallTimer) clearTimeout(this.stallTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = null;
     this.ws?.destroy();
     this.ws = null;
     this.onStatus("solo");
@@ -230,6 +240,8 @@ export class CollabDoc {
   destroy() {
     this.closed = true;
     if (this.stallTimer) clearTimeout(this.stallTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = null;
     this.ws?.destroy();
     this.ws = null;
     this.awareness.destroy();

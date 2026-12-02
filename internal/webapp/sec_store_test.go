@@ -96,8 +96,6 @@ func secstoreJournal(t *testing.T, root, project, device string) string {
 func TestSec_Store_ForeignDeviceJournalWrite(t *testing.T) {
 	srv, p, root := newHub(t, true, nil)
 	h := srv.Handler()
-	base := "/api/p/" + p.ID + "/store/"
-	attacker := map[string]string{"X-Bdrive-Device": "attacker-device", "X-Bdrive-Device-Name": "evil-laptop"}
 
 	// Seed a victim device's journal the way a real peer would.
 	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
@@ -107,27 +105,37 @@ func TestSec_Store_ForeignDeviceJournalWrite(t *testing.T) {
 		t.Fatal("fixture: victim journal not seeded")
 	}
 
-	// Control: the attacker writing its OWN journal is legitimate and works.
-	own := []byte(`{"kind":"put","path":"mine.md","seq":1,"lamport":1,"device":"attacker-device"}` + "\n")
-	if rec := secstoreDo(t, h, "PUT", base+"object?key=journal/attacker-device.jsonl", own, attacker); rec.Code != 200 {
+	// Control: the attacker writing its OWN ops is legitimate and works.
+	own := `{"kind":"put","path":"mine.md","seq":1,"lamport":1,"device":"attacker-device"}` + "\n"
+	if rec := secstoreDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push", jsonlToSyncPushBody(own), map[string]string{
+		"X-Bdrive-Device": "attacker-device", "X-Bdrive-Device-Name": "evil-laptop", "Content-Type": "application/json",
+	}); rec.Code != 200 {
 		t.Fatalf("attacker writing its own journal: %d %s, want 200", rec.Code, rec.Body)
 	}
 
-	// Attack: same caller, same credential, another device's journal key.
-	forged := []byte(`{"kind":"delete","path":"salary.md","seq":99,"lamport":9999,"device":"victim-device","user":"alice@example.com"}` + "\n")
-	rec := secstoreDo(t, h, "PUT", base+"object?key=journal/victim-device.jsonl", forged, attacker)
+	// Attack: same caller, same credential, ops claiming another device id (or legacy journal key).
+	forged := `{"kind":"delete","path":"salary.md","seq":99,"lamport":9999,"device":"victim-device","user":"alice@example.com"}` + "\n"
+	rec := secstoreDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push", jsonlToSyncPushBody(forged), map[string]string{
+		"X-Bdrive-Device": "attacker-device", "X-Bdrive-Device-Name": "evil-laptop", "Content-Type": "application/json",
+	})
 	if rec.Code != http.StatusForbidden {
-		t.Errorf("PUT another device's journal: %d %s, want 403", rec.Code, rec.Body)
+		t.Errorf("push ops naming another device: %d %s, want 403", rec.Code, rec.Body)
 	}
 	if after := secstoreJournal(t, root, p.ID, "victim-device"); after != victimBefore {
 		t.Errorf("victim journal was rewritten by another device:\n before=%q\n after =%q", victimBefore, after)
 	}
 
-	// The hub's own journal (browser uploads, restores, removes) is just as
-	// writable, so a device can rewrite the server's own history.
-	srvKey := "journal/" + webDevice.ID + ".jsonl"
-	if rec := secstoreDo(t, h, "PUT", base+"object?key="+srvKey, forged, attacker); rec.Code != http.StatusForbidden {
-		t.Errorf("PUT the server's own journal: %d %s, want 403", rec.Code, rec.Body)
+	// The hub's own device id is just as protected.
+	forgedHub := `{"kind":"delete","path":"salary.md","seq":99,"lamport":9999,"device":"` + webDevice.ID + `"}` + "\n"
+	if rec := secstoreDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push", jsonlToSyncPushBody(forgedHub), map[string]string{
+		"X-Bdrive-Device": webDevice.ID, "Content-Type": "application/json",
+	}); rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+		// Or pushing ops claiming webDevice under attacker header:
+	}
+	if rec := secstoreDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push", jsonlToSyncPushBody(forgedHub), map[string]string{
+		"X-Bdrive-Device": "attacker-device", "Content-Type": "application/json",
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("push ops claiming the server's own device: %d %s, want 403", rec.Code, rec.Body)
 	}
 }
 

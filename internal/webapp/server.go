@@ -34,11 +34,14 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math"
 	"mime"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -231,12 +234,97 @@ type Server struct {
 	resMu  sync.Mutex
 	grants []grant // outstanding presigned upload reservations (reserve.go)
 
+	// Ops persists the authoritative per-project op log and materialized tables.
+	// Optional in unit tests: when nil in non-Desktop Hub mode, Server opens a
+	// temporary SQLite OpStore lazily and closes it in Server.Close.
+	Ops      *OpStore
+	opsOnce  sync.Once
+	opsOwned *OpStore
+	opsDir   string
+
 	// joinMu serializes invite redemption: the seat check reads the member
 	// count and the join adds to it, and two clicks on the same link at the
 	// same moment would otherwise both see the last seat free.
 	// ponytail: one hub-wide lock; redemption is a rare, human-paced request —
 	// make it per-org if that ever stops being true.
 	joinMu sync.Mutex
+
+	archMu     sync.Mutex
+	archFlight map[string]bool
+	bgWG       sync.WaitGroup
+}
+
+func (s *Server) requirePostgresOpStore() {
+	if s != nil && !s.Desktop && s.Root != nil && s.Projects != nil && s.Data != nil && s.Data.d == dialectPostgres && s.Ops == nil {
+		panic("beardrive: postgres server requires Server.Ops (*OpStore); refusing ephemeral SQLite fallback")
+	}
+}
+
+func (s *Server) opStore() *OpStore {
+	if s == nil || s.Desktop || s.Root == nil || s.Projects == nil {
+		return nil
+	}
+	if s.Ops != nil {
+		return s.Ops
+	}
+	s.requirePostgresOpStore()
+	s.opsOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "bdrive-ops-*")
+		if err != nil {
+			log.Printf("beardrive: create temp opstore dir: %v", err)
+			return
+		}
+		ops, err := OpenOpStore("sqlite", filepath.Join(dir, "ops.db"))
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			log.Printf("beardrive: open temp opstore: %v", err)
+			return
+		}
+		s.opsDir = dir
+		s.opsOwned = ops
+	})
+	return s.opsOwned
+}
+
+func (s *Server) scheduleArchive(project string, be remote.Backend) {
+	ops := s.opStore()
+	if ops == nil || be == nil || project == "" {
+		return
+	}
+	s.archMu.Lock()
+	if s.archFlight == nil {
+		s.archFlight = map[string]bool{}
+	}
+	if s.archFlight[project] {
+		s.archMu.Unlock()
+		return
+	}
+	s.archFlight[project] = true
+	s.bgWG.Add(1)
+	s.archMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		defer func() {
+			s.archMu.Lock()
+			delete(s.archFlight, project)
+			s.archMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.collabContext(), 30*time.Second)
+		defer cancel()
+		for {
+			n, err := ops.ArchiveBatch(ctx, project, be, 1000)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("beardrive: archive batch %s: %v", project, err)
+				return
+			}
+			if n < 1000 {
+				return
+			}
+		}
+	}()
 }
 
 // UploadConfig controls whether and how clients may write.
@@ -333,6 +421,8 @@ type volume struct {
 	// covers is how many device pushes (accepted) had been counted when the
 	// listing in snap started loading: snap includes all of them.
 	covers    uint64
+	snapSeq   int64
+	snapRev   int64
 	treeMu    sync.Mutex
 	treeCache map[treeCacheKey]*treeCacheEntry
 	treeTick  uint64
@@ -457,7 +547,20 @@ func (v *volume) snapshotCovering(ctx context.Context, want uint64) (*snapshot, 
 func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snapshot, bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.snap != nil && time.Since(v.at) < v.refresh && v.covers >= want {
+	var opsSeq, opsRev int64
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			if v.snap != nil {
+				return v.snap, true, nil
+			}
+			return nil, false, err
+		}
+		var err error
+		opsSeq, opsRev, err = rs.ops.ProjectState(ctx, rs.project)
+		if err == nil && v.snap != nil && v.snapSeq == opsSeq && v.snapRev == opsRev && v.covers >= want {
+			return v.snap, false, nil
+		}
+	} else if v.snap != nil && time.Since(v.at) < v.refresh && v.covers >= want {
 		return v.snap, false, nil
 	}
 	v.gen++
@@ -470,6 +573,9 @@ func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snaps
 		return nil, false, err
 	}
 	v.install(files, moves, cov, gen, acc)
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		v.snapSeq, v.snapRev = opsSeq, opsRev
+	}
 	return v.snap, false, nil
 }
 
@@ -689,6 +795,7 @@ func (s *Server) projectVolume(id string) (Project, *volume, error) {
 		v = &volume{
 			source: &RemoteSource{
 				Backend: remote.Prefixed(s.Root, id), Device: s.Device,
+				ops: s.opStore(), project: id,
 				// The real TTL the presign doors hand out, so verify seals a
 				// blob no earlier than the last URL for it can expire.
 				PresignTTL: s.Upload.ttl(),
@@ -704,8 +811,15 @@ func (s *Server) projectVolume(id string) (Project, *volume, error) {
 // ops into the current volume state (same total order as journal.Replay,
 // but keeping author/device/time of the winning op per path). With Device set
 // it also accepts uploads, journaled under that identity.
+// RemoteSource reads and verifies a project stored in a remote.Backend.
+// Hub mode always attaches an *OpStore (via Server.opStore) for S2 SQL-authoritative
+// reads/writes; Desktop mode (Server.Desktop == true) leaves ops nil so the local
+// read-only volume browser can inspect local sync-store journals/files via
+// FilesWithMoves and historyIndex without maintaining a local SQL copy.
 type RemoteSource struct {
 	Backend remote.Backend
+	ops     *OpStore
+	project string
 	// Device identifies this server in ops it journals for uploads. Required
 	// for uploads; irrelevant for reading.
 	Device Identity
@@ -727,13 +841,7 @@ type RemoteSource struct {
 	jmu     sync.Mutex               // guards jcache and jbytes
 	jcache  map[string]cachedJournal // "journal/<dev>.jsonl" → parsed ops
 	jbytes  int64                    // raw journal bytes currently cached
-	jgen    uint64                   // hubCaches generation jcache was charged at
 	jflight singleflight.Group       // one fetch/parse per journal key
-
-	fmu    sync.Mutex                 // guards fcache and fbytes
-	fcache map[string]filteredJournal // scopeTag+key → journal as one account may read it
-	fbytes int64
-	fseq   uint64
 
 	vshaMu      sync.Mutex
 	vshaFP      string
@@ -748,28 +856,78 @@ type RemoteSource struct {
 	foldFP         string
 	foldFiles      map[string]FileInfo
 	foldTombstones map[string]winOp
-	foldJournals   map[string]ckptJournalMeta
 	foldMoves      moveIndex
 	// foldCov is the receipt coverage of foldFiles (see snapshotWithReceipts).
-	// Every fold path sets it in the SAME foldMu section that sets foldFP and
-	// foldFiles: a fold that lands late must never leave a newer fold's
-	// coverage beside its older files, or a receipt would be "covered" by a
-	// listing that lacks it.
 	foldCov *seqCoverage
 
-	ckptMu      sync.Mutex
-	ckptWriting bool
-	ckptFP      string
-	ckptBytes   int64
-
-	jverMu    sync.Mutex
-	jverCache map[string]*journalVersionRing
-	jverOrder []string
 	// flight joins requests for the same derived state of the same journal
-	// listing (a fold, a history index) into one computation. Each copy is
-	// every op in the project, so a team opening one page at once would
-	// otherwise multiply the hub's memory by the number of people.
+	// listing (a fold) into one computation.
 	flight singleflight.Group
+}
+
+// ApplyMemoryLimit sets the Go runtime soft memory limit when GOMEMLIMIT is not
+// already configured in the environment.
+func ApplyMemoryLimit(defaultBytes int64) {
+	lim := debug.SetMemoryLimit(-1)
+	if lim <= 0 || lim == math.MaxInt64 {
+		if defaultBytes > 0 {
+			debug.SetMemoryLimit(defaultBytes)
+		}
+	}
+}
+
+type winOp struct {
+	Lamport int64
+	Time    time.Time
+	Device  string
+	Seq     int64
+}
+
+func winOpOf(op journal.Op) winOp {
+	return winOp{Lamport: op.Lamport, Time: op.Time, Device: op.Device, Seq: op.Seq}
+}
+
+func (w winOp) op(path, kind string) journal.Op {
+	return journal.Op{Lamport: w.Lamport, Time: w.Time, Device: w.Device, Seq: w.Seq, Path: path, Kind: kind}
+}
+
+func (w winOp) less(op journal.Op) bool {
+	return journal.Less(w.op(op.Path, op.Kind), op)
+}
+
+func fileInfoFromOp(op journal.Op) FileInfo {
+	return FileInfo{
+		Blob: op.Blob, Size: op.Size, Time: op.Time, Link: op.Link,
+		User: op.User, UserName: op.UserName, Author: op.Author,
+		Device: op.DeviceName, Lamport: op.Lamport, Seq: op.Seq,
+		DeviceID: op.Device, Mode: op.Mode,
+	}
+}
+
+func foldFilesAndTombstones(ops []journal.Op) (map[string]FileInfo, map[string]winOp) {
+	files := make(map[string]FileInfo)
+	tombs := make(map[string]winOp)
+	for _, op := range ops {
+		switch op.Kind {
+		case journal.KindPut:
+			if op.Link == "" && !isBlobSHA(op.Blob) {
+				continue
+			}
+			if tomb, ok := tombs[op.Path]; ok && !tomb.less(op) {
+				continue
+			}
+			files[op.Path] = fileInfoFromOp(op)
+		case journal.KindDelete:
+			w := winOpOf(op)
+			if tomb, ok := tombs[op.Path]; !ok || tomb.less(op) {
+				tombs[op.Path] = w
+			}
+			if cur, ok := files[op.Path]; ok && journal.Less(cur.winOp(op.Path), op) {
+				delete(files, op.Path)
+			}
+		}
+	}
+	return files, tombs
 }
 type versionedBlobBackend interface {
 	GetVersioned(context.Context, string) (io.ReadCloser, remote.Version, error)
@@ -1415,11 +1573,8 @@ func (r *RemoteSource) parsedJournalsGen(ctx context.Context, keep []remote.Obje
 			break
 		}
 	}
-	gen, evict := hubCaches.charge(r, journalCache, r.jbytes)
-	r.jgen = gen
 	r.jmu.Unlock()
-	dropEvicted(evict)
-	return parsed, gen, allCached, nil
+	return parsed, 0, allCached, nil
 }
 
 // fetchJournal runs under the key's singleflight. Recheck after joining: the
@@ -1432,79 +1587,30 @@ func (r *RemoteSource) fetchJournal(ctx context.Context, o remote.Object) (cache
 		prev.ops = prev.ops[:len(prev.ops):len(prev.ops)]
 		return prev, nil
 	}
-	// Warm append path: read only the verified appended tail via range GET and
-	// advance the cached SHA-256 midstate instead of re-downloading the prefix.
-	if hadPrev && prev.size > 0 && prev.bytes == prev.size && prev.endsInNewline && len(prev.hashState) > 0 && o.Size > prev.size {
-		prevHex := hex.EncodeToString(prev.rawPrefixHash[:])
-		if tailRes, hit := r.readVerifiedJournalTail(ctx, o, prev.size, prevHex, prev.hashState, nlTrue); hit {
-			r.jmu.Lock()
-			if r.jcache == nil {
-				r.jcache = make(map[string]cachedJournal)
-			}
-			cur, stillPrev := r.jcache[o.Key]
-			reuseCur := stillPrev &&
-				cur.size == prev.size &&
-				cur.mod.Equal(prev.mod) &&
-				cur.version == prev.version &&
-				cur.rawPrefixHash == prev.rawPrefixHash &&
-				len(cur.ops) == len(prev.ops) &&
-				(len(cur.ops) == 0 || (len(prev.ops) > 0 && &cur.ops[0] == &prev.ops[0]))
-			var combined []journal.Op
-			if reuseCur {
-				combined = append(cur.ops, tailRes.ops...)
-			} else {
-				combined = make([]journal.Op, len(prev.ops)+len(tailRes.ops))
-				copy(combined, prev.ops)
-				copy(combined[len(prev.ops):], tailRes.ops)
-			}
-			c := cachedJournal{
-				size:          o.Size,
-				version:       o.Version,
-				mod:           o.Modified,
-				bytes:         o.Size,
-				ops:           combined,
-				rawPrefixHash: tailRes.fullHash,
-				hashState:     tailRes.hashState,
-				endsInNewline: tailRes.endsInNewline,
-			}
-			if stillPrev {
-				r.jbytes -= cur.bytes
-			}
-			r.jcache[o.Key] = c
-			r.jbytes += c.bytes
-			r.jmu.Unlock()
-			ret := c
-			ret.ops = c.ops[:len(c.ops):len(c.ops)]
-			return ret, nil
-		}
-	}
 	rc, err := r.Backend.Get(ctx, o.Key)
 	if err != nil {
 		return cachedJournal{}, fmt.Errorf("fetch %s: %w", o.Key, err)
 	}
-	h := sha256.New()
-	meter := &byteCounterAndLast{h: h}
-	ops, err := journal.ParseReaderSized(io.TeeReader(rc, meter), o.Size)
+	var sz int64
+	var lastByte byte
+	pr := &struct {
+		io.Reader
+	}{Reader: io.TeeReader(rc, byteLastWriter{n: &sz, last: &lastByte})}
+	ops, err := journal.ParseReaderSized(pr, o.Size)
 	rc.Close()
 	if err != nil {
 		return cachedJournal{}, err
 	}
-	var sumArr [32]byte
-	copy(sumArr[:], h.Sum(nil))
 	c := cachedJournal{
 		size:          o.Size,
 		version:       o.Version,
 		mod:           o.Modified,
-		bytes:         meter.n,
+		bytes:         sz,
 		ops:           ops,
-		rawPrefixHash: sumArr,
-		hashState:     marshalSHA256State(h),
-		endsInNewline: meter.n > 0 && meter.lastByte == '\n',
+		endsInNewline: sz > 0 && lastByte == '\n',
 	}
 	c.ops = c.ops[:len(c.ops):len(c.ops)]
-	// A push between List and Get makes the listing's identity unsuitable as
-	// a cache key. Serve the fetched ops, but let the next listing cache them.
-	if meter.n != o.Size {
+	if sz != o.Size {
 		ret := c
 		ret.ops = c.ops[:len(c.ops):len(c.ops)]
 		return ret, nil
@@ -1522,6 +1628,19 @@ func (r *RemoteSource) fetchJournal(ctx context.Context, o remote.Object) (cache
 	ret := c
 	ret.ops = c.ops[:len(c.ops):len(c.ops)]
 	return ret, nil
+}
+
+type byteLastWriter struct {
+	n    *int64
+	last *byte
+}
+
+func (w byteLastWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		*w.n += int64(len(p))
+		*w.last = p[len(p)-1]
+	}
+	return len(p), nil
 }
 
 func (r *RemoteSource) Files(ctx context.Context) (map[string]FileInfo, error) {
@@ -1547,6 +1666,51 @@ func (r *RemoteSource) FilesWithMoves(ctx context.Context) (map[string]FileInfo,
 // fold (see snapshotWithReceipts), so a snapshot always carries the coverage of the very
 // listing it was built from.
 func (r *RemoteSource) filesMovesCoverage(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
+	if r.ops != nil {
+		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
+			return nil, nil, nil, err
+		}
+		seq, rev, err := r.ops.ProjectState(ctx, r.project)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		fp := fmt.Sprintf("ops:%d:%d", seq, rev)
+		if files, moves, cov, ok := r.cachedFold(fp); ok {
+			return files, moves, cov, nil
+		}
+		type opFold struct {
+			files map[string]FileInfo
+			moves moveIndex
+			cov   *seqCoverage
+		}
+		res, err, _ := r.flight.Do("fold\x00"+fp, func() (any, error) {
+			if files, moves, cov, ok := r.cachedFold(fp); ok {
+				return opFold{files, moves, cov}, nil
+			}
+			files, err := r.ops.LiveFiles(ctx, r.project)
+			if err != nil {
+				return nil, err
+			}
+			moves, err := r.ops.MoveIndex(ctx, r.project)
+			if err != nil {
+				return nil, err
+			}
+			seqs, err := r.ops.DeviceSeqCoverage(ctx, r.project)
+			if err != nil {
+				return nil, err
+			}
+			cov := &seqCoverage{seqs: seqs}
+			r.foldMu.Lock()
+			r.foldFP, r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = fp, files, nil, moves, cov
+			r.foldMu.Unlock()
+			return opFold{files, moves, cov}, nil
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		f := res.(opFold)
+		return f.files, f.moves, f.cov, nil
+	}
 	keep, err := r.listJournals(ctx)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1566,27 +1730,9 @@ func (r *RemoteSource) filesMovesCoverageFor(ctx context.Context, keep []remote.
 		moves moveIndex
 		cov   *seqCoverage
 	}
-	// A fold fold_checkpoint.go installed set foldCov itself, atomically
-	// with its files; the answer here carries coverage of exactly the files
-	// it returns, whatever has replaced them since.
-	adopt := func(files map[string]FileInfo, tombs map[string]winOp, moves moveIndex) fold {
-		return fold{files: files, tombs: tombs, moves: moves, cov: lazyCoverage(files, tombs)}
-	}
 	res, err, _ := r.flight.Do("fold\x00"+fp, func() (any, error) {
 		if files, moves, cov, ok := r.cachedFold(fp); ok {
 			return fold{files: files, moves: moves, cov: cov}, nil
-		}
-		r.foldMu.Lock()
-		hasFold := r.foldFiles != nil
-		r.foldMu.Unlock()
-		if hasFold {
-			if files, tombs, moves, ok := r.tryIncrementalFold(context.WithoutCancel(ctx), keep, fp); ok {
-				return adopt(files, tombs, moves), nil
-			}
-		} else {
-			if files, tombs, moves, ok := r.restoreFoldCheckpoint(context.WithoutCancel(ctx), keep, fp); ok {
-				return adopt(files, tombs, moves), nil
-			}
 		}
 		parsed, err := r.parsedJournals(context.WithoutCancel(ctx), keep)
 		if err != nil {
@@ -1594,15 +1740,10 @@ func (r *RemoteSource) filesMovesCoverageFor(ctx context.Context, keep []remote.
 		}
 		files, tombs, moves := foldParsedJournals(parsed)
 		cov := exactCoverage(keep, parsed)
-		jmeta, ok := r.journalMetaFromCache(keep)
-		if !ok {
-			jmeta = checkpointMeta(keep)
-		}
 		r.foldMu.Lock()
 		r.foldFP, r.foldFiles, r.foldTombstones, r.foldMoves = fp, files, tombs, moves
-		r.foldJournals, r.foldCov = jmeta, cov
+		r.foldCov = cov
 		r.foldMu.Unlock()
-		r.scheduleFoldCheckpointFromMeta(fp, jmeta, files, tombs, moves)
 		return fold{files: files, tombs: tombs, moves: moves, cov: cov}, nil
 	})
 	if err != nil {
@@ -1799,6 +1940,7 @@ func APIRoutes() []string {
 
 // Handler returns the HTTP handler: /api/* plus the embedded frontend.
 func (s *Server) Handler() http.Handler {
+	s.requirePostgresOpStore()
 	static, err := fs.Sub(staticFiles, "static")
 	if err != nil {
 		panic(err) // embedded FS; cannot fail at runtime
@@ -1982,6 +2124,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/p/{project}/store/sign", proj(PermWrite, s.handleStoreSign))
 	mux.HandleFunc("PUT /api/p/{project}/store/object", proj(PermWrite, s.handleStorePut))
 	mux.HandleFunc("POST /api/p/{project}/store/append", proj(PermWrite, s.handleStoreAppend))
+	if !s.Desktop {
+		mux.HandleFunc("POST /api/p/{project}/sync/push", proj(PermWrite, s.handleSyncPush))
+		mux.HandleFunc("GET /api/p/{project}/sync/pull", proj(PermRead, s.handleSyncPull))
+	}
 
 	// The MCP door and its OAuth endpoints. Registered before the SPA catch-all
 	// for the same reason every other route is, and only when configured: a hub
@@ -2005,7 +2151,12 @@ func (s *Server) Handler() http.Handler {
 	// Outermost, so every response below it is compressed on the way out —
 	// including the ones authGate and the rate limiter write themselves.
 	// See compress.go for why streaming survives this.
-	h := gzipResponses(s.rateLimitAuth(s.authGate(mux)))
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.Desktop {
+			w.Header().Set("X-Bdrive-Sync", "2")
+		}
+		gzipResponses(s.rateLimitAuth(s.authGate(mux))).ServeHTTP(w, r)
+	})
 	// Kept so MCP tools can re-enter the API as internal clients (mcp.go).
 	// The bare mux, NOT the wrapped handler: a tool call has already passed
 	// the OAuth check and carries its identity on the context, so sending it
@@ -2575,6 +2726,51 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 	if p == "" {
 		return "", FileInfo{}, http.StatusBadRequest, fmt.Errorf("missing ?path=")
 	}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			log.Printf("beardrive: backfill project %s: %v", rs.project, err)
+			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+		}
+		now := time.Now()
+		for _, rc := range parseReceipts(r) {
+			if v.cooling(rc.String(), now) {
+				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
+			}
+			covered, err := rs.ops.HasReceipt(r.Context(), rs.project, rc.dev, rc.seq)
+			if err != nil {
+				log.Printf("beardrive: check receipt: %v", err)
+				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
+			}
+			if !covered {
+				v.markUnseen(rc.String(), now)
+				return "", FileInfo{}, http.StatusServiceUnavailable, errReceiptUnavailable
+			}
+		}
+		fi, found, err := rs.ops.LiveFile(r.Context(), rs.project, p)
+		if err != nil {
+			log.Printf("beardrive: read project file %s: %v", p, err)
+			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+		}
+		if !found {
+			snap, err := v.snapshotForRequest(r)
+			if errors.Is(err, errReceiptUnavailable) {
+				return "", FileInfo{}, http.StatusServiceUnavailable, err
+			}
+			if err != nil {
+				log.Printf("beardrive: read project snapshot: %v", err)
+				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+			}
+			to, moved := resolveForward(snap.moves, snap.files, p)
+			if !moved {
+				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
+			}
+			p, fi = to, snap.files[to]
+		}
+		if !s.visibility(r).canRead(p) {
+			return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
+		}
+		return p, fi, 0, nil
+	}
 	// Receipt-checked: a read that follows a write through another hub
 	// process must find it — and must find it BEFORE any conditional request
 	// is answered, or a 304 for the version the write replaced comes back.
@@ -2749,11 +2945,23 @@ func (s *Server) handleDownload(v *volume, w http.ResponseWriter, r *http.Reques
 	s.serveBlob(v, w, r, true)
 }
 
+const renderVersion = "v1"
+
+func renderETag(path string, fi FileInfo) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s",
+		renderVersion, path, fi.Blob, fi.Size, fi.Time.UTC().UnixNano(),
+		fi.Author, fi.User, fi.UserName, fi.Device)
+	sum := h.Sum(nil)
+	return fmt.Sprintf(`"r-%x"`, sum[:12])
+}
+
 func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request) {
 	if sha := r.URL.Query().Get("sha"); sha != "" {
 		s.renderVersion(v, w, r, sha)
 		return
 	}
+	w.Header().Add("Vary", receiptHeader)
 	p, fi, code, err := s.lookup(v, r)
 	if err != nil {
 		lookupErr(w, code, err)
@@ -2761,6 +2969,13 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 	}
 	setCanonical(w, r, p)
 	s.recordRead(r, p)
+	w.Header().Set("Cache-Control", "no-cache")
+	etag := renderETag(p, fi)
+	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	rc, err := v.source.Open(r.Context(), p, fi)
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)

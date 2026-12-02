@@ -119,16 +119,16 @@ func TestSec_Row5_AReadRouteCannotFirstClaimADeviceId(t *testing.T) {
 // halves is one GET by a read-only member.
 func TestSec_Row5_AReadOnlyMemberCannotLockADeviceOutOfItsOwnJournal(t *testing.T) {
 	const victimDev = "carol-laptop-02"
-	body := secaudOpLine(1, victimDev, "put", "notes.md", sec8Sha)
+	body := string(jsonlToSyncPushBody(secaudOpLine(1, victimDev, "put", "notes.md", sec8Sha)))
 	url := func(p Project) string {
-		return "/api/p/" + p.ID + "/store/object?key=journal/" + victimDev + ".jsonl"
+		return "/api/p/" + p.ID + "/sync/push"
 	}
 
 	// Control: nobody squatted, carol's device pushes its own journal.
 	{
 		h, _, c, p := permHub(t)
 		secRegisterDevice(t, h, p.ID, c["carol"], victimDev, "carol-laptop", "darwin")
-		rec := sec8Do(t, h, "PUT", url(p), body, c["carol"], map[string]string{"X-Bdrive-Device": victimDev})
+		rec := sec8Do(t, h, "POST", url(p), body, c["carol"], map[string]string{"X-Bdrive-Device": victimDev, "Content-Type": "application/json"})
 		if rec.Code != 200 {
 			t.Fatalf("control: carol's own first journal claim was refused: %d %s", rec.Code, rec.Body)
 		}
@@ -143,7 +143,7 @@ func TestSec_Row5_AReadOnlyMemberCannotLockADeviceOutOfItsOwnJournal(t *testing.
 		t.Fatalf("setup: /store/exists as bob: %d %s", rec.Code, rec.Body)
 	}
 
-	rec := sec8Do(t, h, "PUT", url(p), body, c["carol"], map[string]string{"X-Bdrive-Device": victimDev})
+	rec := sec8Do(t, h, "POST", url(p), body, c["carol"], map[string]string{"X-Bdrive-Device": victimDev, "Content-Type": "application/json"})
 	if rec.Code != 200 {
 		t.Fatalf("carol's own device was locked out of its own journal by one read-only GET: %d %s\n"+
 			"(bob called /store/exists with X-Bdrive-Device: %s; observeDevice on a PermRead route\n"+

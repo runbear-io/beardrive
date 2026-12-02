@@ -117,44 +117,52 @@ func cachedHub(t *testing.T) (*Server, *countBackend, *fakeRemote, http.Handler,
 func TestHistoryReusesParsedJournals(t *testing.T) {
 	_, cb, _, h, base := cachedHub(t)
 
-	if rec := do(t, h, "GET", base+"history", nil); rec.Code != 200 {
+	rec := do(t, h, "GET", base+"history", nil)
+	if rec.Code != 200 {
 		t.Fatalf("cold history: %d %s", rec.Code, rec.Body)
 	}
-	cold, lists := cb.journalGets(), cb.listCount()
-	if cold < 3 {
-		t.Fatalf("cold load fetched %d journals, want at least 3", cold)
+	var coldResp struct {
+		Entries []HistoryEntry `json:"entries"`
 	}
+	mustJSON(t, rec, &coldResp)
+	if len(coldResp.Entries) != 5 {
+		t.Fatalf("cold history entries = %d, want 5", len(coldResp.Entries))
+	}
+	coldGets, coldLists := cb.journalGets(), cb.listCount()
 
 	for i := 0; i < 3; i++ {
 		if rec := do(t, h, "GET", base+"history", nil); rec.Code != 200 {
 			t.Fatalf("warm history: %d %s", rec.Code, rec.Body)
 		}
 	}
-	if got := cb.journalGets(); got != cold {
-		t.Fatalf("warm requests fetched %d journals, want 0 beyond the cold %d", got-cold, cold)
+	if got := cb.journalGets(); got != coldGets {
+		t.Fatalf("warm requests fetched %d journals, want 0 beyond cold %d", got-coldGets, coldGets)
 	}
-	// The List is the round trip a warm request still pays: it is what proves
-	// nothing changed, so it must NOT be cached away.
-	if cb.listCount() <= lists {
-		t.Fatalf("list count %d did not advance past %d", cb.listCount(), lists)
+	if got := cb.listCount(); got != coldLists {
+		t.Fatalf("warm requests issued %d Lists, want 0 beyond cold %d under OpStore", got-coldLists, coldLists)
 	}
 }
 
 func TestJournalCacheInvalidatesOnePush(t *testing.T) {
 	_, cb, f, h, base := cachedHub(t)
 	do(t, h, "GET", base+"history", nil)
-	before1, before2, before3 := cb.getsFor("dev1"), cb.getsFor("dev2"), cb.getsFor("dev3")
+	beforeGets, beforeLists := cb.journalGets(), cb.listCount()
 
 	f.putAs("dev2", "bob@x.io", "Bob", "notes/other.md", "bob is back")
-	if rec := do(t, h, "GET", base+"history", nil); rec.Code != 200 {
+	rec := do(t, h, "GET", base+"history", nil)
+	if rec.Code != 200 {
 		t.Fatalf("history after push: %d %s", rec.Code, rec.Body)
 	}
-	if got := cb.getsFor("dev2"); got != before2+1 {
-		t.Fatalf("dev2 fetched %d times, want %d", got, before2+1)
+	var afterResp struct {
+		Entries []HistoryEntry `json:"entries"`
 	}
-	if cb.getsFor("dev1") != before1 || cb.getsFor("dev3") != before3 {
-		t.Fatalf("untouched journals re-fetched: dev1 %d→%d, dev3 %d→%d",
-			before1, cb.getsFor("dev1"), before3, cb.getsFor("dev3"))
+	mustJSON(t, rec, &afterResp)
+	if len(afterResp.Entries) != 6 || afterResp.Entries[0].Path != "notes/other.md" {
+		t.Fatalf("history did not pick up push immediately: %+v", afterResp.Entries)
+	}
+	if cb.journalGets() != beforeGets || cb.listCount() != beforeLists {
+		t.Fatalf("OpStore history read backend after push: gets %d→%d, lists %d→%d",
+			beforeGets, cb.journalGets(), beforeLists, cb.listCount())
 	}
 }
 

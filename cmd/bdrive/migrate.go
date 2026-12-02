@@ -2,16 +2,20 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -162,10 +166,8 @@ bdrive init --project <id>.`,
 				return err
 			}
 			defer be.Close()
-			if existing, err := be.List(cmd.Context(), "journal/"); err != nil {
-				return fmt.Errorf("cannot read target project: %w", err)
-			} else if len(existing) > 0 {
-				return fmt.Errorf("project %q (%s) on %s already has content — import needs an empty project (pass --name to create a fresh one)", p.Name, p.ID, settings.Server)
+			if err := ensureEmptyTargetProject(cmd.Context(), be, p.Name, p.ID, settings.Server); err != nil {
+				return err
 			}
 			blobs, journals, size, err := importStore(cmd.Context(), be, tr, first, allowIncomplete)
 			if err != nil {
@@ -200,7 +202,78 @@ func exportStore(ctx context.Context, be remote.Backend, w io.Writer, man export
 	if err := writeTarFile(tw, manifestName, mb); err != nil {
 		return 0, 0, 0, err
 	}
-	for _, prefix := range []string{"journal/", "blobs/", "chunks/", "manifests/"} {
+	prefixes := []string{"journal/", "blobs/", "chunks/", "manifests/"}
+	if osync, ok := be.(remote.OpSyncer); ok {
+		const maxExportScopeRestarts = 4
+		byDev := map[string][]journal.Op{}
+		var after int64
+		var scopeTag string
+		tagInitialized := false
+		scopeRestarts := 0
+		usedOpSync := true
+		for {
+			page, err := osync.PullOps(ctx, after, 5000)
+			if err != nil {
+				if !tagInitialized && after == 0 && errors.Is(err, remote.ErrOpSyncUnsupported) {
+					usedOpSync = false
+					break
+				}
+				return blobs, journals, size, fmt.Errorf("pull ops: %w", err)
+			}
+			if !tagInitialized {
+				scopeTag = page.ScopeTag
+				tagInitialized = true
+			} else if page.ScopeTag != scopeTag {
+				scopeRestarts++
+				if scopeRestarts > maxExportScopeRestarts {
+					return blobs, journals, size, fmt.Errorf("export: permission scope changed %d times during pull", scopeRestarts)
+				}
+				clear(byDev)
+				after = 0
+				scopeTag = page.ScopeTag
+				continue
+			}
+			for _, op := range page.Ops {
+				dev := op.Device
+				if dev == "" {
+					dev = "hub"
+				}
+				byDev[dev] = append(byDev[dev], op)
+			}
+			after = page.NextSeq
+			if !page.HasMore {
+				break
+			}
+		}
+		if usedOpSync {
+			devs := make([]string, 0, len(byDev))
+			for dev := range byDev {
+				devs = append(devs, dev)
+			}
+			sort.Strings(devs)
+			for _, dev := range devs {
+				key := "journal/" + dev + ".jsonl"
+				if !journalKeyRe.MatchString(key) {
+					return blobs, journals, size, fmt.Errorf("export: unsupported device id %q for journal archive", dev)
+				}
+				devOps := byDev[dev]
+				sort.SliceStable(devOps, func(i, j int) bool {
+					return devOps[i].Seq < devOps[j].Seq
+				})
+				raw, err := journal.Marshal(devOps)
+				if err != nil {
+					return blobs, journals, size, fmt.Errorf("marshal %s: %w", key, err)
+				}
+				if err := writeTarFile(tw, key, raw); err != nil {
+					return blobs, journals, size, err
+				}
+				journals++
+				size += int64(len(raw))
+			}
+			prefixes = []string{"blobs/", "chunks/", "manifests/"}
+		}
+	}
+	for _, prefix := range prefixes {
 		objs, err := be.List(ctx, prefix)
 		if err != nil {
 			return blobs, journals, size, fmt.Errorf("list %s: %w", prefix, err)
@@ -278,6 +351,8 @@ func importStore(ctx context.Context, be remote.Backend, tr *tar.Reader, first *
 	referenced := map[string]string{}  // sha → a path that references it
 	chunks := map[string]bool{}        // chunk sha → present in the archive
 	manChunks := map[string][]string{} // manifest sha → chunk shas it names
+	usedDevs := map[string]bool{}
+	opSyncSupported := true
 	hdr := first
 	for {
 		if hdr == nil {
@@ -296,22 +371,23 @@ func importStore(ctx context.Context, be remote.Backend, tr *tar.Reader, first *
 		case journalKeyRe.MatchString(key):
 			// Spooled rather than streamed so the ops can be read: the
 			// archive-completeness check below needs every Op.Blob.
-			jtmp, n, _, err := spoolBlob(tr)
+			jtmp, n, jsha, err := spoolBlob(tr)
 			if err != nil {
 				return blobs, journals, size, err
 			}
-			if ops, err := readJournalOps(jtmp); err == nil {
+			ops, perr := readJournalOps(jtmp)
+			if perr == nil {
 				for _, op := range ops {
 					if op.Kind == journal.KindPut && op.Blob != "" {
 						referenced[op.Blob] = op.Path
 					}
 				}
 			}
-			err = be.Put(ctx, key, jtmp, n)
+			err = importJournal(ctx, be, &opSyncSupported, usedDevs, key, jsha, ops, perr, jtmp, n)
 			jtmp.Close()
 			os.Remove(jtmp.Name())
 			if err != nil {
-				return blobs, journals, size, fmt.Errorf("put %s: %w", key, err)
+				return blobs, journals, size, err
 			}
 			journals++
 			size += hdr.Size
@@ -432,6 +508,160 @@ func readJournalOps(f *os.File) ([]journal.Op, error) {
 	}
 	ops, _ := journal.Parse(b)
 	return ops, nil
+}
+
+func ensureEmptyTargetProject(ctx context.Context, be remote.Backend, name, id, server string) error {
+	if osync, ok := be.(remote.OpSyncer); ok {
+		page, err := osync.PullOps(ctx, 0, 1)
+		if err == nil {
+			if len(page.Ops) > 0 || page.NextSeq > 0 {
+				return fmt.Errorf("project %q (%s) on %s already has content — import needs an empty project (pass --name to create a fresh one)", name, id, server)
+			}
+			return nil
+		}
+		if !errors.Is(err, remote.ErrOpSyncUnsupported) {
+			return fmt.Errorf("cannot read target project: %w", err)
+		}
+	}
+	existing, err := be.List(ctx, "journal/")
+	if err != nil {
+		return fmt.Errorf("cannot read target project: %w", err)
+	}
+	if len(existing) > 0 {
+		return fmt.Errorf("project %q (%s) on %s already has content — import needs an empty project (pass --name to create a fresh one)", name, id, server)
+	}
+	return nil
+}
+
+func importJournal(ctx context.Context, be remote.Backend, opSyncSupported *bool, usedDevs map[string]bool, key, jsha string, ops []journal.Op, perr error, jtmp *os.File, n int64) error {
+	dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+	usedDevs[strings.ToLower(dev)] = true
+
+	if osync, ok := be.(remote.OpSyncer); ok && *opSyncSupported {
+		if perr != nil {
+			return fmt.Errorf("parse %s: %w", key, perr)
+		}
+		for i, op := range ops {
+			if op.Seq <= 0 {
+				return fmt.Errorf("import %s: op #%d has invalid seq %d (must be > 0)", key, i+1, op.Seq)
+			}
+		}
+		pushedAny, err := pushOpsChunks(ctx, osync, dev, ops)
+		if err == nil {
+			return nil
+		}
+		if !pushedAny && errors.Is(err, remote.ErrOpSyncUnsupported) {
+			*opSyncSupported = false
+			return putJournalWithCompat(ctx, be, usedDevs, key, dev, jsha, ops, perr, jtmp, n)
+		}
+		if !pushedAny && isHubDeviceCollision(err) {
+			altDev := remappedImportDeviceID(dev, jsha, usedDevs)
+			remappedOps := rewriteOpsDevice(ops, altDev)
+			if _, rerr := pushOpsChunks(ctx, osync, altDev, remappedOps); rerr == nil {
+				return nil
+			} else if isHubDeviceCollision(rerr) {
+				return fmt.Errorf("import %s: device id %q collides with the target hub's own Device.ID: %w", key, dev, rerr)
+			} else {
+				return fmt.Errorf("push %s: %w", key, rerr)
+			}
+		}
+		return fmt.Errorf("push %s: %w", key, err)
+	}
+	return putJournalWithCompat(ctx, be, usedDevs, key, dev, jsha, ops, perr, jtmp, n)
+}
+
+func pushOpsChunks(ctx context.Context, osync remote.OpSyncer, dev string, ops []journal.Op) (bool, error) {
+	pushedAny := false
+	for rem := ops; len(rem) > 0; {
+		chunk := min(1000, len(rem))
+		if _, err := osync.PushOps(ctx, dev, rem[:chunk]); err != nil {
+			return pushedAny, err
+		}
+		pushedAny = true
+		rem = rem[chunk:]
+	}
+	return pushedAny, nil
+}
+
+func putJournalWithCompat(ctx context.Context, be remote.Backend, usedDevs map[string]bool, key, dev, jsha string, ops []journal.Op, perr error, jtmp *os.File, n int64) error {
+	if _, err := jtmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("put %s: %w", key, err)
+	}
+	err := be.Put(ctx, key, jtmp, n)
+	if err == nil {
+		return nil
+	}
+	if isHubDeviceCollision(err) && perr == nil {
+		altDev := remappedImportDeviceID(dev, jsha, usedDevs)
+		raw, merr := journal.Marshal(rewriteOpsDevice(ops, altDev))
+		if merr != nil {
+			return fmt.Errorf("put %s: %w", key, merr)
+		}
+		if rerr := be.Put(ctx, "journal/"+altDev+".jsonl", bytes.NewReader(raw), int64(len(raw))); rerr == nil {
+			return nil
+		} else if isHubDeviceCollision(rerr) {
+			return fmt.Errorf("import %s: device id %q collides with the target hub's own Device.ID: %w", key, dev, rerr)
+		} else {
+			return fmt.Errorf("put %s: %w", key, rerr)
+		}
+	}
+	return fmt.Errorf("put %s: %w", key, err)
+}
+
+func isHubDeviceCollision(err error) bool {
+	return errors.Is(err, remote.ErrForbidden) && strings.Contains(err.Error(), "hub's own journal")
+}
+
+// remappedImportDeviceID derives a lowercase canonical device ID (< 64 chars)
+// for imported hub journals so re-importing into a hub sharing the same
+// Server.Device.ID never collides with the live hub writer.
+func remappedImportDeviceID(orig, jsha string, used map[string]bool) string {
+	sanitized := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			return r
+		}
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return '-'
+	}, orig)
+	sanitized = strings.Trim(sanitized, "-.")
+	if sanitized == "" {
+		sanitized = "hub"
+	}
+	suffix := jsha
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	if suffix == "" {
+		sum := sha256.Sum256([]byte(orig))
+		suffix = hex.EncodeToString(sum[:4])
+	}
+	for attempt := 0; ; attempt++ {
+		tail := "-" + suffix
+		if attempt > 0 {
+			tail += "-" + strconv.Itoa(attempt+1)
+		}
+		maxPrefix := 64 - len("import-") - len(tail)
+		prefix := sanitized
+		if len(prefix) > maxPrefix {
+			prefix = prefix[:maxPrefix]
+		}
+		cand := "import-" + prefix + tail
+		if !used[cand] && !strings.EqualFold(cand, orig) {
+			used[cand] = true
+			return cand
+		}
+	}
+}
+
+func rewriteOpsDevice(ops []journal.Op, dev string) []journal.Op {
+	out := make([]journal.Op, len(ops))
+	copy(out, ops)
+	for i := range out {
+		out[i].Device = dev
+	}
+	return out
 }
 
 // maxImportBlob bounds what a single archive member may write to local disk.

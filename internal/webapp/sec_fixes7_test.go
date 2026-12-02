@@ -464,13 +464,7 @@ func TestSec_Path_BothIngestDoorsRefuseTheSameHostilePaths(t *testing.T) {
 // the door answers 400 before it ever looks at the ops.
 func secfx7StorePut(t *testing.T, h http.Handler, project, dev, body string, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest("PUT", "/api/p/"+project+"/store/object?key=journal/"+dev+".jsonl",
-		strings.NewReader(body))
-	req.Header.Set("X-Bdrive-Device", dev)
-	req.AddCookie(c)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
+	return pushSyncRaw(t, h, project, dev, jsonlToSyncPushBody(body), c)
 }
 
 func secfx7OpLine(t *testing.T, p string) string {

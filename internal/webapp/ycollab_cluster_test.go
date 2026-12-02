@@ -53,9 +53,14 @@ func (b *casBackend) GetVersioned(ctx context.Context, key string) (io.ReadClose
 }
 
 func (b *casBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
-	if hook := b.beforePut; hook != nil {
+	if !strings.Contains(key, "/archive/") {
+		b.mu.Lock()
+		hook := b.beforePut
 		b.beforePut = nil
-		hook(key)
+		b.mu.Unlock()
+		if hook != nil {
+			hook(key)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -92,9 +97,14 @@ func newHubPair(t *testing.T, quotas ...QuotaProvider) (a, b *Server, p Project)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.Close() })
 	mk := func(id string) *Server {
 		s := &Server{
-			Root: be, Projects: db, Device: Identity{ID: id, Name: id, Author: id + "@test"},
+			Root: be, Projects: db, Ops: ops, Device: Identity{ID: id, Name: id, Author: id + "@test"},
 			Refresh: 0, Upload: UploadConfig{Enabled: true},
 		}
 		if len(quotas) > 0 {
@@ -279,6 +289,13 @@ type shutdownIOBackend struct {
 	once    sync.Once
 }
 
+func (b *shutdownIOBackend) release() {
+	b.mu.Lock()
+	b.method = ""
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.abort) })
+}
+
 func (b *shutdownIOBackend) wait(ctx context.Context, method, key string) error {
 	b.mu.Lock()
 	match := b.method == method && strings.HasPrefix(key, b.prefix)
@@ -436,7 +453,19 @@ func TestCollabCloseCancelsLeaseRenewalAndPendingSnapshot(t *testing.T) {
 	leaseTTL = 120 * time.Millisecond
 	t.Cleanup(func() { leaseTTL = oldTTL })
 	fastRoom(t, 50*time.Millisecond, 100*time.Millisecond)
-	srv, p, root, observed := newShutdownHub(t)
+	var blocked *shutdownIOBackend
+	srv, p, root := newHub(t, true, func(be remote.Backend) remote.Backend {
+		cond := be.(remote.ConditionalPutter)
+		sc := &shutdownCASBackend{Backend: be, cond: cond, entered: make(chan shutdownCASCall, 16)}
+		blocked = &shutdownIOBackend{
+			shutdownCASBackend: sc,
+			entered:            make(chan struct{}, 16),
+			abort:              make(chan struct{}),
+		}
+		return blocked
+	})
+	t.Cleanup(blocked.release)
+	observed := blocked.shutdownCASBackend
 	h := srv.Handler()
 	if rec := putContent(t, h, "/api/p/"+p.ID+"/upload/content?path=notes.md", "before\n", ""); rec.Code != http.StatusOK {
 		t.Fatalf("seed: %d", rec.Code)
@@ -453,6 +482,10 @@ func TestCollabCloseCancelsLeaseRenewalAndPendingSnapshot(t *testing.T) {
 	})
 	release, assertBlocked, assertFree := holdCollabShutdownLock(t, root)
 	observed.watchKey("/lease/notes.md")
+	blocked.mu.Lock()
+	blocked.method = "PUT"
+	blocked.prefix = p.ID + "/blobs/"
+	blocked.mu.Unlock()
 	typeInto(doc, "dirty tail\n")
 	call := awaitShutdownCAS(t, observed)
 
@@ -479,6 +512,9 @@ func TestCollabCloseCancelsLeaseRenewalAndPendingSnapshot(t *testing.T) {
 	assertBlocked()
 	release()
 	assertFree()
+	blocked.mu.Lock()
+	blocked.method = ""
+	blocked.mu.Unlock()
 	time.Sleep(snapshotMax + leaseTTL)
 	if got, err := os.ReadFile(leasePath); err != nil || string(got) != string(atClose) {
 		t.Fatalf("lease renewed after external unlock: %q, %v", got, err)
@@ -543,31 +579,43 @@ func TestCollabCloseCancelsOnLoadWithoutCancelingRequest(t *testing.T) {
 }
 
 func TestCollabParkCopyCallerCancellationPreservesBytes(t *testing.T) {
-	srv, p, root, observed := newShutdownHub(t)
+	var blocked *shutdownIOBackend
+	srv, p, _ := newHub(t, true, func(be remote.Backend) remote.Backend {
+		cond := be.(remote.ConditionalPutter)
+		sc := &shutdownCASBackend{Backend: be, cond: cond, entered: make(chan shutdownCASCall, 16)}
+		blocked = &shutdownIOBackend{
+			shutdownCASBackend: sc,
+			method:             "PUT",
+			entered:            make(chan struct{}, 16),
+			abort:              make(chan struct{}),
+		}
+		return blocked
+	})
+	t.Cleanup(blocked.release)
+	blocked.prefix = p.ID + "/blobs/"
 	h := srv.Handler()
-	release, assertBlocked, assertFree := holdCollabShutdownLock(t, root)
-	observed.watchKey("/journal/")
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	if err := waitShutdownCall(t, func() error {
 		srv.parkCopy(ctx, coEditor, p.ID, "notes.md", "parked.md", "parked tail\n")
 		return ctx.Err()
-	}, release); !errors.Is(err, context.DeadlineExceeded) {
+	}, blocked.release); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("park caller = %v, want deadline exceeded", err)
 	}
-	awaitShutdownCASReturn(t, awaitShutdownCAS(t, observed))
+	select {
+	case <-blocked.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("parkCopy never reached blob PUT")
+	}
 	// Cancel any delayed retry before releasing the fault injection.
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancelClose()
-	if err := waitShutdownCall(t, func() error { return srv.Close(closeCtx) }, release); err != nil {
+	if err := waitShutdownCall(t, func() error { return srv.Close(closeCtx) }, blocked.release); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	assertBlocked()
 	if got := get(t, h, "/api/p/"+p.ID+"/file?path=parked.md"); got.Code != http.StatusNotFound {
 		t.Fatalf("canceled caller parked bytes while locked: %d %q", got.Code, got.Body.String())
 	}
-	release()
-	assertFree()
 }
 
 func TestCollabParkCopyCancellationUsesTheUploadCAS(t *testing.T) {
@@ -579,45 +627,57 @@ func TestCollabParkCopyCancellationUsesTheUploadCAS(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			oldBackoff, oldMax := parkBackoff, parkBackoffMax
 			parkBackoff, parkBackoffMax = 20*time.Millisecond, 20*time.Millisecond
-			srv, p, root, observed := newShutdownHub(t)
+			var blocked *shutdownIOBackend
+			srv, p, _ := newHub(t, true, func(be remote.Backend) remote.Backend {
+				cond := be.(remote.ConditionalPutter)
+				sc := &shutdownCASBackend{Backend: be, cond: cond, entered: make(chan shutdownCASCall, 16)}
+				blocked = &shutdownIOBackend{
+					shutdownCASBackend: sc,
+					method:             "PUT",
+					entered:            make(chan struct{}, 16),
+					abort:              make(chan struct{}),
+				}
+				return blocked
+			})
 			t.Cleanup(func() {
+				blocked.release()
 				_ = srv.Close(context.Background())
 				parkBackoff, parkBackoffMax = oldBackoff, oldMax
 			})
+			blocked.prefix = p.ID + "/blobs/"
 			srv.Handler()
 			if closedFirst {
 				if err := srv.Close(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 			}
-			release, assertBlocked, assertFree := holdCollabShutdownLock(t, root)
-			observed.watchKey("/journal/")
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			if err := waitShutdownCall(t, func() error {
 				srv.parkCopy(ctx, coEditor, p.ID, "notes.md", "parked.md", "parked tail\n")
 				return nil
-			}, release); err != nil {
+			}, blocked.release); err != nil {
 				t.Fatal(err)
 			}
-			initial := awaitShutdownCAS(t, observed)
-			awaitShutdownCASReturn(t, initial)
 			if !closedFirst {
-				call := awaitShutdownCAS(t, observed)
+				select {
+				case <-blocked.entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("parkCopy retry never reached blob PUT")
+				}
 				closeCtx, cancelClose := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancelClose()
-				if err := waitShutdownCall(t, func() error { return srv.Close(closeCtx) }, release); err != nil {
+				if err := waitShutdownCall(t, func() error { return srv.Close(closeCtx) }, blocked.release); err != nil {
 					t.Fatalf("Close with park retry: %v", err)
 				}
-				awaitShutdownCASReturn(t, call)
 			}
-			assertBlocked()
 			time.Sleep(3 * parkBackoffMax)
 			if got := get(t, srv.Handler(), "/api/p/"+p.ID+"/file?path=parked.md"); got.Code != http.StatusNotFound {
-				t.Fatalf("canceled park wrote while externally locked: %d %q", got.Code, got.Body.String())
+				t.Fatalf("canceled park wrote while blocked: %d %q", got.Code, got.Body.String())
 			}
-			release()
-			assertFree()
+			blocked.mu.Lock()
+			blocked.method = ""
+			blocked.mu.Unlock()
 			time.Sleep(3 * parkBackoffMax)
 			if got := get(t, srv.Handler(), "/api/p/"+p.ID+"/file?path=parked.md"); got.Code != http.StatusNotFound {
 				t.Fatalf("park retry wrote after shutdown and unlock: %d %q", got.Code, got.Body.String())
@@ -657,7 +717,18 @@ func TestCollabCloseWritesLiveRooms(t *testing.T) {
 }
 
 func TestCollabCloseCancelsContendedFileCAS(t *testing.T) {
-	srv, p, root := newHub(t, true, nil)
+	var blocked *shutdownIOBackend
+	srv, p, _ := newHub(t, true, func(be remote.Backend) remote.Backend {
+		cond := be.(remote.ConditionalPutter)
+		sc := &shutdownCASBackend{Backend: be, cond: cond, entered: make(chan shutdownCASCall, 16)}
+		blocked = &shutdownIOBackend{
+			shutdownCASBackend: sc,
+			entered:            make(chan struct{}, 16),
+			abort:              make(chan struct{}),
+		}
+		return blocked
+	})
+	t.Cleanup(blocked.release)
 	h := srv.Handler()
 	if rec := putContent(t, h, "/api/p/"+p.ID+"/upload/content?path=notes.md", "before\n", ""); rec.Code != http.StatusOK {
 		t.Fatalf("seed write: %d", rec.Code)
@@ -677,26 +748,10 @@ func TestCollabCloseCancelsContendedFileCAS(t *testing.T) {
 		t.Fatalf("dirty document = %q", got)
 	}
 
-	lockPath := filepath.Join(root, ".bdrive-tmp-cas.lock")
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer holder.Close()
-	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
-	var unlockHolder sync.Once
-	releaseHolder := func() {
-		unlockHolder.Do(func() { _ = syscall.Flock(int(holder.Fd()), syscall.LOCK_UN) })
-	}
-	defer releaseHolder()
-
-	probe, err := os.OpenFile(lockPath, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer probe.Close()
+	blocked.mu.Lock()
+	blocked.method = "PUT"
+	blocked.prefix = p.ID + "/blobs/"
+	blocked.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -709,28 +764,16 @@ func TestCollabCloseCancelsContendedFileCAS(t *testing.T) {
 			t.Fatalf("Close error = %v, context error = %v, want context deadline exceeded", err, ctx.Err())
 		}
 	case <-time.After(3 * time.Second):
-		// The guard bounds a broken implementation; it is not a shutdown deadline assertion.
-		releaseHolder()
+		blocked.release()
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
 		}
-		t.Fatal("Close did not return while the external CAS lock was held")
+		t.Fatal("Close did not return while the upload PUT was contended")
 	}
 
-	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EWOULDBLOCK) {
-		t.Fatalf("third descriptor acquired CAS lock before holder release: %v", err)
-	}
 	if got := get(t, h, "/api/p/"+p.ID+"/file?path=notes.md").Body.String(); got != "before\n" {
 		t.Fatalf("contended Close changed file to %q", got)
-	}
-
-	releaseHolder()
-	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		t.Fatalf("third descriptor could not acquire CAS lock after holder release: %v", err)
-	}
-	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_UN); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -789,6 +832,7 @@ func TestCollabSeedsAFileOnceAcrossProcesses(t *testing.T) {
 	docA, docB := crdt.New(), crdt.New()
 	be := a.Root.(*casBackend)
 	// b seeds while a is between "no history yet" and claiming it.
+	be.mu.Lock()
 	be.beforePut = func(key string) {
 		if !strings.Contains(key, "/ydoc/") {
 			t.Fatalf("first conditional write was %s, not the seed", key)
@@ -797,6 +841,7 @@ func TestCollabSeedsAFileOnceAcrossProcesses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	be.mu.Unlock()
 	if err := a.seedDoc(context.Background(), room, docA); err != nil {
 		t.Fatal(err)
 	}

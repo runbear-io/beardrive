@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 // The browser login flow: the CLI listens on a random loopback port, opens
@@ -120,6 +121,7 @@ func revokeOnServer(server, token string) error {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	remote.ApplyClientVersionHeaders(req)
 	resp, err := initClient.Do(req)
 	if err != nil {
 		return err
@@ -305,6 +307,7 @@ func postAsDevice(url string, body []byte) (*http.Response, error) {
 		req.Header.Set("X-Bdrive-Device-Name", dev.Name)
 		req.Header.Set("X-Bdrive-Os", runtime.GOOS+"/"+runtime.GOARCH)
 	}
+	remote.ApplyClientVersionHeaders(req)
 	return initClient.Do(req)
 }
 

@@ -393,3 +393,30 @@ func TestHTTPBackend_VerifiedBlobsSkipRepeatedSignAndExists(t *testing.T) {
 		t.Fatalf("retry cycle made extra network calls for verified blob: sign=%d exists=%d, want 2 and 1", gotS, gotE)
 	}
 }
+
+func TestSetClientVersionHeaders(t *testing.T) {
+	prev := clientVersion()
+	SetClientVersion("0.20.0")
+	t.Cleanup(func() { SetClientVersion(prev) })
+
+	var gotVer, gotUA string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotVer = r.Header.Get(ClientVersionHeader)
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"exists":true}`))
+	}))
+	defer ts.Close()
+
+	b, err := newHTTPBackend(ts.URL + "/p/p-ver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.Exists(context.Background(), "blobs/"+strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if gotVer != "0.20.0" || gotUA != "beardrive/0.20.0" {
+		t.Fatalf("got %s=%q User-Agent=%q, want 0.20.0 and beardrive/0.20.0", ClientVersionHeader, gotVer, gotUA)
+	}
+}

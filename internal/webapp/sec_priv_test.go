@@ -310,8 +310,8 @@ func TestSec_Leak_ErrorBodiesRevealServerFilesystemPaths(t *testing.T) {
 	line := `{"seq":1,"lamport":1,"time":"2026-01-01T00:00:00Z","device":"devx",` +
 		`"kind":"put","path":"secret.md","blob":"` + missing + `","size":5}` + "\n"
 	secRegisterDevice(t, h, p.ID, c["bob"], "devx", "bob-box", "linux")
-	rec = secprivDo(t, h, "PUT", base+"store/object?key=journal/devx.jsonl", []byte(line),
-		c["bob"], map[string]string{"X-Bdrive-Device": "devx"})
+	rec = secprivDo(t, h, "POST", base+"sync/push", jsonlToSyncPushBody(line),
+		c["bob"], map[string]string{"X-Bdrive-Device": "devx", "Content-Type": "application/json"})
 	if rec.Code != 200 {
 		t.Fatalf("seed journal: %d %s", rec.Code, rec.Body)
 	}

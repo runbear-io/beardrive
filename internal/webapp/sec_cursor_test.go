@@ -41,8 +41,9 @@ func sec6PushJournal(t *testing.T, h http.Handler, id, dev string, ops []map[str
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+id+"/store/object?key=journal/"+dev+".jsonl", strings.NewReader(b.String()))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+id+"/sync/push", strings.NewReader(string(jsonlToSyncPushBody(b.String()))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", dev)
 	req.AddCookie(c)
 	rec := httptest.NewRecorder()

@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 )
 
@@ -373,9 +375,17 @@ func TestSec_Browser_CommittedUploadIsWhatTheVolumeServes(t *testing.T) {
 	op := fmt.Sprintf(`{"kind":"put","path":"notes/x.md","blob":%q,"size":%d,"mode":420,`+
 		`"device":"dev-attacker01","seq":1,"lamport":%d,"time":"2026-01-01T00:00:00Z"}`+"\n",
 		blob, len(planted), int64(math.MaxInt64))
-	if rec := secsignReq(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/dev-attacker01.jsonl",
-		[]byte(op), map[string]string{"X-Bdrive-Device": "dev-attacker01"}); rec.Code != 200 {
+	if rec := secsignReq(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		jsonlToSyncPushBody(op), map[string]string{"X-Bdrive-Device": "dev-attacker01", "Content-Type": "application/json"}); rec.Code != 200 && rec.Code != http.StatusBadRequest {
 		t.Fatalf("journal push: %d %s", rec.Code, rec.Body)
+	}
+	// Also push an op at the highest accepted Lamport ceiling (MaxValidLamport-1).
+	opMax := fmt.Sprintf(`{"kind":"put","path":"notes/x.md","blob":%q,"size":%d,"mode":420,`+
+		`"device":"dev-attacker01","seq":1,"lamport":%d,"time":"2026-01-01T00:00:00Z"}`+"\n",
+		blob, len(planted), journal.MaxValidLamport-1)
+	if rec := secsignReq(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		jsonlToSyncPushBody(opMax), map[string]string{"X-Bdrive-Device": "dev-attacker01", "Content-Type": "application/json"}); rec.Code != 200 {
+		t.Fatalf("ceiling push: %d %s", rec.Code, rec.Body)
 	}
 
 	// Now an ordinary browser upload of the same path.
@@ -458,8 +468,9 @@ func TestSec_Browser_JournalKeyMustNameARegistrableDevice(t *testing.T) {
 	// Control: an ordinary device id. bob syncs under it, and carol — an equal
 	// member of the same org — cannot take it over. This is round 4's fix.
 	push := func(who, dev, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl",
-			strings.NewReader(body))
+		req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push",
+			bytes.NewReader(jsonlToSyncPushBody(body)))
+		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Bdrive-Device", dev)
 		req.AddCookie(c[who])
 		rec := httptest.NewRecorder()

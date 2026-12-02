@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
@@ -304,25 +305,26 @@ func TestStorePutRejectsBadEncodings(t *testing.T) {
 func TestStorePutGzippedJournalKeepsItsOps(t *testing.T) {
 	srv, p, _ := newHub(t, true, nil)
 	h := srv.Handler()
-	url := "/api/p/" + p.ID + "/store/object?key=journal/deva.jsonl"
-	hdr := map[string]string{"Content-Encoding": "gzip", "X-Bdrive-Device": "deva"}
+	url := "/api/p/" + p.ID + "/sync/push"
+	hdr := map[string]string{"Content-Encoding": "gzip", "X-Bdrive-Device": "deva", "Content-Type": "application/json"}
 
-	line := func(seq int64, path string) []byte {
-		b, err := json.Marshal(journal.Op{
+	opJSON := func(seq int64, path string) journal.Op {
+		return journal.Op{
 			Kind: journal.KindPut, Path: path, Seq: seq, Device: "deva",
-			Blob: shaOf(path), Size: 1, Lamport: seq,
-		})
-		if err != nil {
-			t.Fatal(err)
+			Blob: shaOf(path), Size: 1, Lamport: seq, Time: time.Date(2026, 1, 1, 0, int(seq), 0, 0, time.UTC),
 		}
-		return append(b, '\n')
 	}
-	two := append(line(1, "a.md"), line(2, "b.md")...)
-	if rec := doRaw(t, h, "PUT", url, gzipBytes(t, two), hdr); rec.Code != 200 {
-		t.Fatalf("gzipped journal put: %d %s", rec.Code, rec.Body)
+	payload, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{opJSON(1, "a.md"), opJSON(2, "b.md")}})
+	if rec := doRaw(t, h, "POST", url, gzipBytes(t, payload), hdr); rec.Code != 200 {
+		t.Fatalf("gzipped sync push: %d %s", rec.Code, rec.Body)
 	}
-	// Same journal, one op short: refused, compressed or not.
-	if rec := doRaw(t, h, "PUT", url, gzipBytes(t, line(1, "a.md")), hdr); rec.Code != http.StatusConflict {
-		t.Fatalf("truncating journal put: %d %s, want 409", rec.Code, rec.Body)
+	// Re-pushing a prefix is idempotent and preserves seq 2, while redefining seq 2 returns 409.
+	prefixPayload, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{opJSON(1, "a.md")}})
+	if rec := doRaw(t, h, "POST", url, gzipBytes(t, prefixPayload), hdr); rec.Code != 200 {
+		t.Fatalf("idempotent prefix sync push: %d %s", rec.Code, rec.Body)
+	}
+	redefPayload, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{opJSON(2, "evil.md")}})
+	if rec := doRaw(t, h, "POST", url, gzipBytes(t, redefPayload), hdr); rec.Code != http.StatusConflict {
+		t.Fatalf("redefining gzipped push op: %d %s, want 409", rec.Code, rec.Body)
 	}
 }

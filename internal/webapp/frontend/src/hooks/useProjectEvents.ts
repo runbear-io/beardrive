@@ -1,9 +1,10 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { coversProjectReceipts, recordProjectReceipt } from "../api/http";
-import { fileURLFor } from "./useBlob";
+import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
 import { applyTreeDeltas } from "./useBrowse";
-import type { ChangeFileDelta, Node } from "../api/types";
+import { confirmActiveSharedFile, hasActiveSharedFile } from "../lib/sharedfile";
+import type { ChangeFileDelta, HistoryEntry, Node } from "../api/types";
 /* Live change notification.
    The hub streams "these paths changed" over server-sent events, so a
    teammate's edit lands in about a second — and an OPEN file updates at all,
@@ -133,18 +134,49 @@ export function useProjectEvents(
       }
       scheduleUnfencedTreeRefetch();
     };
-    const invalidateHistory = () => {
+    const skipEditRailPaths = new Set<string>();
+    const invalidateHistory = (skipEditRailPath?: string) => {
+      if (skipEditRailPath) skipEditRailPaths.add(skipEditRailPath);
+      else skipEditRailPaths.clear();
       if (historyCoalesce) return;
       historyCoalesce = window.setTimeout(() => {
         historyCoalesce = null;
+        const skipped = new Set(skipEditRailPaths);
+        skipEditRailPaths.clear();
         // A change frame describes the current tree, not a journal entry:
         // no seq, and sometimes no actor. Refetch instead of inventing an
         // anonymous activity row that can survive beside the real entry.
-        qc.invalidateQueries({ queryKey: ["history", apiBase] });
+        qc.invalidateQueries({
+          predicate: (q) =>
+            q.queryKey[0] === "history" &&
+            q.queryKey[1] === apiBase &&
+            !(q.queryKey[2] === "edit-rail" && skipped.has(String(q.queryKey[3] ?? ""))),
+        });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
         qc.invalidateQueries({ queryKey: ["emptied", apiBase] });
       }, COALESCE_MS);
+    };
+    const patchEditRailHistory = (d: ChangeFileDelta) => {
+      if (!d.sha || d.op !== "put") return;
+      const key = ["history", apiBase, "edit-rail", d.path] as const;
+      qc.setQueryData<{ entries: HistoryEntry[] }>(key, (old) => {
+        if (!old?.entries) return old;
+        if (old.entries[0]?.blob === d.sha) return old;
+        const entry: HistoryEntry = {
+          time: d.time || new Date().toISOString(),
+          kind: old.entries.length > 0 ? "edit" : "add",
+          path: d.path,
+          size: d.size,
+          blob: d.sha,
+          user: d.user,
+          user_name: d.user_name,
+          author: d.author,
+          device: { name: d.device },
+          seq: d.seq,
+        };
+        return { ...old, entries: [entry, ...old.entries] };
+      });
     };
     const invalidateProject = () => {
       if (coalesce) return;
@@ -268,6 +300,10 @@ export function useProjectEvents(
           scheduleUnfencedTreeRefetch();
         });
       };
+      const deltaByPath = new Map<string, ChangeFileDelta>();
+      if (ev.type === "change" && !ev.more && ev.files?.length) {
+        for (const d of ev.files) deltaByPath.set(d.path, d);
+      }
       if (canPatchTree) {
         const deltas = ev.files!;
         if (!hasValidReceipt) {
@@ -278,7 +314,6 @@ export function useProjectEvents(
         if (treeFetching || cancelTreeInFlight) {
           cancelAndReplayTree(deltas, hasValidReceipt, recordedReceipts);
         }
-        invalidateHistory();
       } else {
         if (ev.type === "change" && !hasValidReceipt) {
           lastUnfencedDeltaAt = Date.now();
@@ -296,20 +331,39 @@ export function useProjectEvents(
       // move is to drop every cached body rather than guess at a path list.
       if (ev.type === "resync" || ev.more || !ev.paths?.length) {
         if (ev.type === "resync") qc.invalidateQueries({ queryKey: ["comments", apiBase] });
+        if (canPatchTree) invalidateHistory();
         qc.invalidateQueries({ queryKey: ["render", apiBase] });
         qc.invalidateQueries({ queryKey: ["text"] });
         return;
       }
       for (const p of ev.paths) {
+        const delta = deltaByPath.get(p);
+        if (delta?.op === "put" && delta.sha && hasActiveSharedFile(apiBase, p)) {
+          const sha = delta.sha;
+          void confirmActiveSharedFile(apiBase, p, sha).then((res) => {
+            if (done) return;
+            const url = fileURLFor(apiBase, p);
+            if (res.matched) {
+              const textKey = textQueryOptions(url).queryKey;
+              const prevText = qc.getQueryData(textKey);
+              const shaChanged = prevText?.kind !== "text" || prevText.sha !== sha;
+              const nextText: BlobText = { kind: "text", text: res.text, sha };
+              qc.setQueryData(textKey, nextText);
+              patchEditRailHistory(delta);
+              if (canPatchTree) invalidateHistory(p);
+              if (shaChanged) {
+                void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
+              }
+              return;
+            }
+            if (canPatchTree) invalidateHistory();
+            void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
+            void qc.invalidateQueries({ queryKey: ["text", url] });
+          });
+          continue;
+        }
+        if (canPatchTree) invalidateHistory();
         qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
-        /* The BODY of the named path, not every body in the browser.
-
-           This used to be a bare ["text"] prefix — twice per frame — which
-           dropped every cached file in every project open in this tab,
-           because one path in one of them changed. The live URL is a pure
-           function of the path (fileURLFor), so the key is knowable here;
-           a ?v= URL is content-addressed, keyed on its sha, and cannot go
-           stale at all. */
         qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
       }
     };

@@ -34,18 +34,19 @@ func folderHub(t *testing.T) (http.Handler, *Server, map[string]*http.Cookie, Pr
 }
 
 // pushJournal writes one op as a device the account owns — the real sync door.
-func pushJournal(t *testing.T, h http.Handler, projectID string, c *http.Cookie, dev, email, path string) *httptest.ResponseRecorder {
+func pushJournal(t *testing.T, h http.Handler, projectID string, c *http.Cookie, dev, email string, seq int64, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	ops, err := journal.Marshal([]journal.Op{{
-		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: dev, DeviceName: dev,
+		Seq: seq, Lamport: seq, Time: time.Now().UTC(), Device: dev, DeviceName: dev,
 		User: email, UserName: email,
 		Kind: journal.KindPut, Path: path, Blob: strings.Repeat("b", 64), Size: 1,
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+projectID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(ops))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+projectID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(ops))))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(c)
 	req.Header.Set("X-Bdrive-Device", dev)
 	req.Header.Set("X-Bdrive-Device-Name", dev)
@@ -66,10 +67,10 @@ func TestSec_Folder_ReadOnlyMemberCannotPushOpsForThatFolder(t *testing.T) {
 	secRegisterDevice(t, h, p.ID, c["bob"], dev, dev, "darwin")
 
 	// Control: the same device, the same journal door, a path outside the rule.
-	if rec := pushJournal(t, h, p.ID, c["bob"], dev, "bob@x.io", "notes/a.md"); rec.Code != 200 {
+	if rec := pushJournal(t, h, p.ID, c["bob"], dev, "bob@x.io", 1, "notes/a.md"); rec.Code != 200 {
 		t.Fatalf("control: bob cannot push outside the rule at all: %d %s", rec.Code, rec.Body)
 	}
-	rec := pushJournal(t, h, p.ID, c["bob"], dev, "bob@x.io", "locked/secret.md")
+	rec := pushJournal(t, h, p.ID, c["bob"], dev, "bob@x.io", 2, "locked/secret.md")
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("bob pushed an op into a read-only folder: %d %s", rec.Code, rec.Body)
 	}
@@ -98,8 +99,9 @@ func TestSec_Folder_OneBadOpRefusesTheWholeJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(ops))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(ops))))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(c["bob"])
 	req.Header.Set("X-Bdrive-Device", dev)
 	rec := httptest.NewRecorder()
@@ -112,8 +114,8 @@ func TestSec_Folder_OneBadOpRefusesTheWholeJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exists, _ := v.source.(*RemoteSource).Backend.Exists(req.Context(), "journal/"+dev+".jsonl"); exists {
-		t.Fatal("a refused journal was stored anyway")
+	if pulled, err := v.source.(*RemoteSource).ops.PullOps(req.Context(), p.ID, 0, 100, pathFilter{}); err != nil || len(pulled.Ops) != 0 {
+		t.Fatalf("a refused push stored ops anyway: %+v (%v)", pulled.Ops, err)
 	}
 }
 

@@ -231,8 +231,9 @@ func sec13feSync(t *testing.T, h http.Handler, projectID string, c *http.Cookie,
 		t.Fatalf("binding device %q: %d %s", id, rec.Code, rec.Body)
 	}
 	line := secaudOpLine(1, id, "put", path, strings.Repeat("a", 64))
-	req := httptest.NewRequest(http.MethodPut,
-		"/api/p/"+projectID+"/store/object?key=journal/"+id+".jsonl", strings.NewReader(line))
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/p/"+projectID+"/sync/push", strings.NewReader(string(jsonlToSyncPushBody(line))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", id)
 	req.Header.Set("X-Bdrive-Device-Name", name)
 	req.Header.Set("X-Bdrive-Os", os)

@@ -305,6 +305,17 @@ credentials); otherwise it is relayed through this server.`,
 				}
 				defer dataIdx.Close()
 				srv.Data = dataIdx
+
+				opsDriver, opsDSN := "sqlite", filepath.Join(filepath.Dir(projectsDB), "ops.db")
+				if meta != nil {
+					opsDriver, opsDSN = idxDriver, idxDSN
+				}
+				opStore, err := webapp.OpenOpStore(opsDriver, opsDSN)
+				if err != nil {
+					return fmt.Errorf("open op store: %w", err)
+				}
+				defer opStore.Close()
+				srv.Ops = opStore
 				// Display name only — and it goes out in /api/config, which is
 				// readable anonymously, so it must not be derived from the
 				// storage URL: on s3://acme-prod-drive that named the bucket

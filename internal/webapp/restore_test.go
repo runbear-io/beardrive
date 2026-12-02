@@ -172,13 +172,18 @@ func TestRestoreOnlyTouchesOwnJournal(t *testing.T) {
 			t.Fatalf("restore rewrote %s", dev)
 		}
 	}
-	own := after[webDevice.ID+".jsonl"]
-	if own == "" || !strings.HasPrefix(own, before[webDevice.ID+".jsonl"]) {
-		t.Fatal("the server's own journal was not appended to")
+	pulled, err := srv.opStore().PullOps(t.Context(), p.ID, 0, 100, pathFilter{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	ops, err := journal.Parse([]byte(own))
-	if err != nil || len(ops) != 1 {
-		t.Fatalf("own journal ops = %d (%v), want 1", len(ops), err)
+	var ownOps []journal.Op
+	for _, op := range pulled.Ops {
+		if op.Device == webDevice.ID {
+			ownOps = append(ownOps, op)
+		}
+	}
+	if len(ownOps) != 1 || ownOps[0].Path != "f.md" {
+		t.Fatalf("own ops in OpStore = %+v, want 1 restore op for f.md", ownOps)
 	}
 }
 

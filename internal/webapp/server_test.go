@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,15 +47,21 @@ func newFakeRemoteAt(t *testing.T, dir string) *fakeRemote {
 
 func (f *fakeRemote) put(dev, path, content string) {
 	f.t.Helper()
+	f.putWith(dev, "", "", path, content, time.Time{}, false)
+}
+
+func (f *fakeRemote) putWith(dev, user, userName, path, content string, at time.Time, keepZeroTime bool) {
+	f.t.Helper()
 	sum := sha256.Sum256([]byte(content))
 	blob := hex.EncodeToString(sum[:])
 	if err := os.WriteFile(filepath.Join(f.dir, "blobs", blob), []byte(content), 0o644); err != nil {
 		f.t.Fatal(err)
 	}
-	f.append(dev, journal.Op{
+	f.appendWith(dev, journal.Op{
 		Kind: journal.KindPut, Path: path,
 		Blob: blob, Size: int64(len(content)), Mode: 0o644,
-	})
+		Time: at, User: user, UserName: userName,
+	}, keepZeroTime)
 }
 
 func (f *fakeRemote) del(dev, path string) {
@@ -64,15 +71,39 @@ func (f *fakeRemote) del(dev, path string) {
 
 func (f *fakeRemote) append(dev string, op journal.Op) {
 	f.t.Helper()
+	f.appendWith(dev, op, false)
+}
+
+func (f *fakeRemote) appendWith(dev string, op journal.Op, keepZeroTime bool) {
+	f.t.Helper()
 	f.lam++
 	f.seq[dev]++
 	op.Seq, op.Lamport = f.seq[dev], f.lam
 	// A caller that set Time keeps it: move pairing and share resolution are
 	// both time-windowed, so those tests have to place ops in time.
-	if op.Time.IsZero() {
+	if !keepZeroTime && op.Time.IsZero() {
 		op.Time = time.Now().UTC()
 	}
 	op.Device, op.DeviceName, op.Author = dev, dev, dev+"@test"
+	var hookSrv *Server
+	if v, ok := testHubByRoot.Load(filepath.Dir(f.dir)); ok {
+		hookSrv, _ = v.(*Server)
+	}
+	if ops := hookSrv.opStore(); ops != nil {
+		projID := filepath.Base(f.dir)
+		_ = ops.EnsureBackfilled(context.Background(), projID, remote.Prefixed(hookSrv.Root, projID))
+		if err := journal.Append(filepath.Join(f.dir, "journal", dev+".jsonl"), []journal.Op{op}); err != nil {
+			f.t.Fatal(err)
+		}
+		if _, err := ops.CommitOps(context.Background(), CommitOpsRequest{
+			Project:    projID,
+			JournalDev: dev,
+			Ops:        []journal.Op{op},
+		}); err != nil {
+			f.t.Fatal(err)
+		}
+		return
+	}
 	if err := journal.Append(filepath.Join(f.dir, "journal", dev+".jsonl"), []journal.Op{op}); err != nil {
 		f.t.Fatal(err)
 	}
@@ -349,5 +380,70 @@ func TestWikilinkRendering(t *testing.T) {
 	}
 	if strings.Contains(got, "wiki:stored") {
 		t.Errorf("fenced block was rewritten:\n%s", got)
+	}
+}
+
+func TestRenderETag304AndProvenanceChange(t *testing.T) {
+	srv, p, root := newHub(t, true, nil)
+	reads, _ := openTestLedger(t, 0)
+	srv.Reads = reads
+	var reportCalls atomic.Int64
+	srv.ReportRead = func(string, string) { reportCalls.Add(1) }
+	h := srv.Handler()
+	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+	t0 := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	f.putWith("dev1", "alice@x.io", "Alice", "notes.md", "# Title\n\nhello", t0, true)
+
+	urlPath := "/api/p/" + p.ID + "/render?path=notes.md"
+	rec := get(t, h, urlPath)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first render: %d %s", rec.Code, rec.Body)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("first render Cache-Control = %q, want no-cache", cc)
+	}
+	etag1 := rec.Header().Get("ETag")
+	if etag1 == "" || !strings.HasPrefix(etag1, `"r-`) {
+		t.Fatalf("unexpected render ETag %q", etag1)
+	}
+	if got := reads.Heat(p.ID, "", time.Time{})["notes.md"].Human; got != 1 {
+		t.Fatalf("reads after 200 = %d, want 1", got)
+	}
+
+	// Reset per-visit debounce so the conditional 304 check verifies recordRead still fires before 304.
+	reads.mu.Lock()
+	clear(reads.seen)
+	reads.mu.Unlock()
+
+	// Same version returns 304 Not Modified, carries Cache-Control: no-cache, and still counts the read.
+	req304 := httptest.NewRequest("GET", urlPath, nil)
+	req304.Header.Set("If-None-Match", etag1)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("conditional render = %d, want 304", rec304.Code)
+	}
+	if cc := rec304.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("304 Cache-Control = %q, want no-cache", cc)
+	}
+	if got := reads.Heat(p.ID, "", time.Time{})["notes.md"].Human; got != 2 {
+		t.Fatalf("reads after 304 = %d, want 2", got)
+	}
+	if reportCalls.Load() != 2 {
+		t.Fatalf("ReportRead callbacks = %d, want 2", reportCalls.Load())
+	}
+
+	// Same blob bytes restored at a new timestamp/actor changes provenance ETag -> 200.
+	t1 := t0.Add(time.Minute)
+	f.putWith("dev2", "bob@x.io", "Bob", "notes.md", "# Title\n\nhello", t1, true)
+	reqChanged := httptest.NewRequest("GET", urlPath, nil)
+	reqChanged.Header.Set("If-None-Match", etag1)
+	recChanged := httptest.NewRecorder()
+	h.ServeHTTP(recChanged, reqChanged)
+	if recChanged.Code != http.StatusOK {
+		t.Fatalf("render after provenance change = %d, want 200", recChanged.Code)
+	}
+	if etag2 := recChanged.Header().Get("ETag"); etag2 == "" || etag2 == etag1 {
+		t.Fatalf("provenance change kept ETag %q -> %q", etag1, etag2)
 	}
 }

@@ -42,9 +42,10 @@ func TestSyncFailsWhenTheHubRefusesThePush(t *testing.T) {
 	var refuse atomic.Bool
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refuse.Load() && r.Method == http.MethodPut &&
+		if refuse.Load() && ((r.Method == http.MethodPut &&
 			strings.HasSuffix(r.URL.Path, "/store/object") &&
-			strings.HasPrefix(r.URL.Query().Get("key"), "journal/") {
+			strings.HasPrefix(r.URL.Query().Get("key"), "journal/")) ||
+			(r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sync/push"))) {
 			http.Error(w, "this device is not registered to your account on this hub",
 				http.StatusForbidden)
 			return

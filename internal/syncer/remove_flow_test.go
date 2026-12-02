@@ -25,8 +25,13 @@ func TestHubRemoveReachesDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer viaServer.Close()
+	viaB, err := remote.Open(context.Background(), ts.URL+"/p/"+p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viaB.Close()
 	a := newDevice(t, "deva", viaServer)
-	b := newDevice(t, "devb", remote.Prefixed(storage, p.ID))
+	b := newDevice(t, "devb", viaB)
 
 	write(t, a.Folder, "ideas.md", "an agent dumped this")
 	cycle(t, a)

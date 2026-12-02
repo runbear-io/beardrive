@@ -184,6 +184,8 @@ export interface Node {
 export interface ChangeFileDelta {
   path: string;
   op: "put" | "delete";
+  sha?: string;
+  seq?: number;
   size?: number;
   time?: string;
   user?: string;

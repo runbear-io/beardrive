@@ -391,8 +391,8 @@ func TestSec_Sign_DirectDeviceUploadIsBookedAgainstTheQuota(t *testing.T) {
 	// The device then pushes its journal through the hub, as it always does —
 	// the only part of the write the hub still sees.
 	op := `{"kind":"put","path":"big.txt","blob":"` + sha + `","size":100000,"device":"dev-aaaaaaaaaaaa","seq":1,"lamport":1}` + "\n"
-	if rec := secsignReq(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/dev-aaaaaaaaaaaa.jsonl",
-		[]byte(op), map[string]string{"X-Bdrive-Device": "dev-aaaaaaaaaaaa"}); rec.Code != 200 {
+	if rec := secsignReq(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		jsonlToSyncPushBody(op), map[string]string{"X-Bdrive-Device": "dev-aaaaaaaaaaaa", "Content-Type": "application/json"}); rec.Code != 200 {
 		t.Fatalf("journal push: %d %s", rec.Code, rec.Body)
 	}
 

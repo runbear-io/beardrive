@@ -51,65 +51,72 @@ func (s *Server) handleRestore(v *volume, w http.ResponseWriter, r *http.Request
 		http.Error(w, "sha must be 64 lowercase hex chars", http.StatusBadRequest)
 		return
 	}
-	keep, err := rs.listJournals(r.Context())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	files, moves, _, err := rs.filesMovesCoverageFor(r.Context(), keep)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	parsed, err := rs.parsedJournals(r.Context(), keep)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	// The sha must be a version OF THIS FILE: without this, restore would
-	// paste any blob in the store onto any path. "This file" includes the
-	// paths it lived at before it moved — otherwise a moved file can never
-	// be restored to anything older than its move. Ancestors only: the put
-	// is written at the current path, so a descendant's versions are not
-	// reachable from here anyway. Strict journal.Less selects the earliest
-	// matching op on ties, matching a global sort + first-hit scan.
-	chain := chainSegments(moves, p)
 	var found *journal.Op
-	for j := range parsed {
-		s := parsed[j]
-		for i := range s {
-			op := &s[i]
-			if op.Kind == journal.KindPut && op.Blob == req.SHA && inSegments(chain, op.Path, op.Time) {
-				if found == nil || journal.Less(*op, *found) {
-					found = op
+	var cur FileInfo
+	var hasCur bool
+	if rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		op, ok, err := rs.ops.FindVersionInChain(r.Context(), project, p, req.SHA)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if ok {
+			found = &op
+		}
+		cur, hasCur, err = rs.ops.LiveFile(r.Context(), project, p)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+	} else {
+		keep, err := rs.listJournals(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		files, moves, _, err := rs.filesMovesCoverageFor(r.Context(), keep)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		parsed, err := rs.parsedJournals(r.Context(), keep)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		chain := chainSegments(moves, p)
+		for j := range parsed {
+			s := parsed[j]
+			for i := range s {
+				op := &s[i]
+				if op.Kind == journal.KindPut && op.Blob == req.SHA && inSegments(chain, op.Path, op.Time) {
+					if found == nil || journal.Less(*op, *found) {
+						found = op
+					}
 				}
 			}
 		}
+		cur, hasCur = files[p]
 	}
 	if found == nil {
 		http.Error(w, "no such version of that file", http.StatusNotFound)
 		return
 	}
-	// The chain includes the paths this file lived at BEFORE it moved, and one
-	// of those can be inside a folder this account may not read: a file moved
-	// out of a hidden folder carries its hidden history with it. Restoring
-	// such a version would paste content the caller was never allowed to see
-	// onto a path they can.
-	//
-	// Defence in depth rather than a live hole: reaching it needs the version's
-	// sha, and every door that would reveal one (history, /blob, /render?sha=)
-	// already filters it out — so there is no way to LEARN the sha, only to
-	// already know it. Same 404 as a version that does not exist.
 	if !s.visibility(r).canRead(found.Path) {
 		http.Error(w, "no such version of that file", http.StatusNotFound)
 		return
 	}
-	if cur, ok := files[p]; ok && cur.Blob == req.SHA && cur.Link == "" {
+	if hasCur && cur.Blob == req.SHA && cur.Link == "" {
 		http.Error(w, "that version is already the current content of "+p, http.StatusConflict)
 		return
 	}
 	var cb *commitBase
-	if cur, ok := files[p]; ok {
+	if hasCur {
 		cb = &commitBase{path: p, sha: cur.Blob, link: cur.Link, mustExist: true, blob: req.SHA}
 	} else {
 		cb = &commitBase{path: p, mustBeAbsent: true, blob: req.SHA}
@@ -137,6 +144,7 @@ func (s *Server) handleRestore(v *volume, w http.ResponseWriter, r *http.Request
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
 	s.dataWrote(r.Context(), projectID(r))
+	s.scheduleArchive(projectID(r), rs.Backend)
 	// Before the change frame goes out, so an editor in the room has the
 	// restored text by the time it hears the file changed.
 	folded := s.foldIntoRoom(r.Context(), projectID(r), p, req.SHA)

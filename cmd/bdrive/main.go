@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 // version is set at release time via -ldflags "-X main.version=...".
@@ -30,9 +31,11 @@ func resolvedVersion() string {
 }
 
 func main() {
+	ver := resolvedVersion()
+	remote.SetClientVersion(ver)
 	root := &cobra.Command{
-		Use:   "bdrive",
-		Short: "BearDrive: a synced file system for AI agents",
+		Use:          "bdrive",
+		Short:        "BearDrive: a synced file system for AI agents",
 		Long: `bdrive — the BearDrive CLI. A mountable, offline-first, synced file
 system for AI agents.
 
@@ -42,7 +45,7 @@ Cloud). Every change is journaled — you can always see which device and
 author changed which file, and when. Files are real files on disk, so
 everything keeps working offline; changes sync when the remote is reachable.`,
 		SilenceUsage: true,
-		Version:      resolvedVersion(),
+		Version:      ver,
 	}
 	root.SetVersionTemplate("beardrive {{.Version}}\n")
 	root.AddCommand(

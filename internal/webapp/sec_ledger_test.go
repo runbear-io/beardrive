@@ -69,7 +69,8 @@ func secledSeedFile(t *testing.T, h http.Handler, c *http.Cookie, project, devic
 		`{"seq":%d,"lamport":%d,"time":"2026-01-0%dT00:00:00Z","device":%q,`+
 			`"kind":"put","path":%q,"blob":%q,"size":%d}`+"\n",
 		seq, seq, seq, device, path, sha, len(content))
-	req = httptest.NewRequest("PUT", base+"journal/"+device+".jsonl", strings.NewReader(line))
+	req = httptest.NewRequest("POST", "/api/p/"+project+"/sync/push", strings.NewReader(string(jsonlToSyncPushBody(line))))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(c)
 	req.Header.Set("X-Bdrive-Device", device)
 	rec = httptest.NewRecorder()
@@ -406,15 +407,17 @@ func TestSec_Ledger_ReplicationAndHistoryViewsAreNeverReads(t *testing.T) {
 
 	// Replication: everything a syncing device does.
 	for _, u := range []string{
-		"store/list?prefix=journal/",
 		"store/list?prefix=blobs/",
 		"store/object?key=blobs/" + sha,
-		"store/object?key=journal/dev1.jsonl",
+		"sync/pull?after_seq=0",
 		"store/exists?key=blobs/" + sha,
 	} {
 		if rec := doAs(t, h, "GET", base+u, nil, c["bob"]); rec.Code != 200 {
 			t.Fatalf("GET %s: %d %s", u, rec.Code, rec.Body)
 		}
+	}
+	if rec := doAs(t, h, "GET", base+"store/list?prefix=journal/", nil, c["bob"]); rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy store/list?prefix=journal/ = %d %s, want 426", rec.Code, rec.Body)
 	}
 	secledSeedFile(t, h, c["bob"], p.ID, "dev2", "hr/eng/payroll.md", "# Payroll v2\n\nsecret", 2)
 
@@ -597,7 +600,8 @@ func TestSec_Share_DeadLinksRecordNothing(t *testing.T) {
 	ghost := secledShare(t, h, c["alice"], p.ID, "hr/eng/temp.md")
 	del := `{"seq":1,"lamport":9,"time":"2026-02-01T00:00:00Z","device":"dev4",` +
 		`"kind":"delete","path":"hr/eng/temp.md"}` + "\n"
-	req := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/dev4.jsonl", strings.NewReader(del))
+	req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push", strings.NewReader(string(jsonlToSyncPushBody(del))))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(c["alice"])
 	req.Header.Set("X-Bdrive-Device", "dev4")
 	rec := httptest.NewRecorder()

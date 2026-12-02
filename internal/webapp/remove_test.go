@@ -43,23 +43,29 @@ func TestRemoveWritesDeleteOp(t *testing.T) {
 		t.Fatalf("newest entry = %+v, want a delete noted %q", newest, "remove ideas.md")
 	}
 
-	// One writer per journal: only our own key grew, by exactly one op.
+	// One writer per journal: peer journals untouched, OpStore gained exactly one
+	// delete op under webDevice.ID.
 	after := journalsAt(t, dir)
 	for _, dev := range []string{"dev1.jsonl", "dev2.jsonl"} {
 		if after[dev] != before[dev] {
 			t.Fatalf("remove rewrote %s", dev)
 		}
 	}
-	own := after[webDevice.ID+".jsonl"]
-	if own == "" || !strings.HasPrefix(own, before[webDevice.ID+".jsonl"]) {
-		t.Fatal("the server's own journal was not appended to")
+	pulled, err := srv.opStore().PullOps(t.Context(), p.ID, 0, 100, pathFilter{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	ops, err := journal.Parse([]byte(own))
-	if err != nil || len(ops) != 1 {
-		t.Fatalf("own journal ops = %d (%v), want 1", len(ops), err)
+	var ownOps []journal.Op
+	for _, op := range pulled.Ops {
+		if op.Device == webDevice.ID {
+			ownOps = append(ownOps, op)
+		}
 	}
-	if op := ops[0]; op.Kind != journal.KindDelete || op.Path != "ideas.md" || op.Blob != "" || op.Size != 0 {
-		t.Fatalf("journaled op = %+v, want a contentless delete of ideas.md", op)
+	if len(ownOps) != 1 {
+		t.Fatalf("own ops in OpStore = %d, want 1 (%+v)", len(ownOps), ownOps)
+	}
+	if op := ownOps[0]; op.Kind != journal.KindDelete || op.Path != "ideas.md" || op.Blob != "" || op.Size != 0 {
+		t.Fatalf("committed op = %+v, want a contentless delete of ideas.md", op)
 	}
 }
 

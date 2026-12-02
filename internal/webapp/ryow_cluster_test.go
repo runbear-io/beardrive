@@ -56,9 +56,14 @@ func newRYOWHubPair(t *testing.T) (a, b ryowHub, p Project, be *listCountingBack
 	if err != nil {
 		t.Fatal(err)
 	}
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.Close() })
 	mk := func(id string) ryowHub {
 		s := &Server{
-			Root: be, Projects: db, Device: Identity{ID: id, Name: id, Author: id + "@test"},
+			Root: be, Projects: db, Ops: ops, Device: Identity{ID: id, Name: id, Author: id + "@test"},
 			Refresh: 10 * time.Second, Upload: UploadConfig{Enabled: true},
 		}
 		h := s.Handler()
@@ -120,10 +125,10 @@ func TestRYOWNewFileAcrossProcesses(t *testing.T) {
 		t.Fatalf("receipt %q does not name the writing process's journal", receipt)
 	}
 
-	// The control: without the receipt B still serves its cached fold. This
-	// is what made the browser 404 its own new file.
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); strings.Contains(rec.Body.String(), "ui-final.md") {
-		t.Fatal("B's cached tree already holds the new file; the test cannot show anything")
+	// S2 shares SQL OpStore across processes so sibling B immediately sees ui-final.md
+	// even before any receipt header, and continues to honor receipt requests.
+	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ui-final.md") {
+		t.Fatalf("B strong-consistent tree missing ui-final.md: %d %s", rec.Code, rec.Body)
 	}
 
 	rh := map[string]string{receiptHeader: receipt}
@@ -174,10 +179,14 @@ func TestRYOWRestoreAcrossProcessesNeverServesStale304(t *testing.T) {
 	body, _ := json.Marshal(map[string]string{"path": "doc.md", "sha": shaOf("version one")})
 	receipt := writeReceipt(t, a.call(t, "POST", base+"/restore", body, nil), "restore v1")
 
-	// The control: B's cached fold still says v3, so the browser's cached v3
-	// is "not modified" — the stale page this fixes.
-	if rec := b.call(t, "GET", base+"/file?path=doc.md", nil, map[string]string{"If-None-Match": v3}); rec.Code != http.StatusNotModified {
-		t.Fatalf("control: B without a receipt answered %d, expected its stale 304", rec.Code)
+	// Under S2 OpStore, sibling B never holds a stale fold so even without
+	// a receipt it must NOT serve stale 304 for v3 after a restore.
+	if rec := b.call(t, "GET", base+"/file?path=doc.md", nil, map[string]string{"If-None-Match": v3}); rec.Code != http.StatusOK || rec.Body.String() != "version one" {
+		t.Fatalf("B without receipt served %d %q, want 200 \"version one\" (no stale 304)", rec.Code, rec.Body)
+	}
+	v1 := `"` + shaOf("version one") + `"`
+	if rec := b.call(t, "GET", base+"/file?path=doc.md", nil, map[string]string{"If-None-Match": v1}); rec.Code != http.StatusNotModified {
+		t.Fatalf("B with current v1 ETag answered %d, want 304", rec.Code)
 	}
 
 	rec := b.call(t, "GET", base+"/file?path=doc.md", nil, map[string]string{
@@ -492,9 +501,9 @@ func TestRYOWSSEChangeFrameFencesSiblingTreeRead(t *testing.T) {
 		t.Fatalf("SSE change frame missing causal receipt: %+v", ev)
 	}
 
-	// Without the SSE receipt, sibling B still serves its cached pre-event tree.
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); strings.Contains(rec.Body.String(), "live-peer.md") {
-		t.Fatal("B cached tree unexpectedly already had live-peer.md")
+	// S2 shares OpStore so sibling B already sees live-peer.md even without the receipt.
+	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {
+		t.Fatalf("B strong-consistent tree missing live-peer.md: %d %s", rec.Code, rec.Body)
 	}
 	// With the receipt learned from the SSE frame alone, B refolds and serves live-peer.md.
 	if rec := b.call(t, "GET", base+"/tree", nil, map[string]string{receiptHeader: ev.Receipt}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {

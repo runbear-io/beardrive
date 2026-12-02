@@ -11,6 +11,7 @@ package webapp
 // permission classifiers, which is how teams end up without hooks.
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -657,6 +658,11 @@ func startTestHub(t *testing.T) *httptest.Server {
 	}
 	srv.Dir = LocalDirectory{OrgDB: orgs}
 	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		_ = srv.Close(context.Background())
+		_ = srv.CloseOps()
+		_ = be.Close()
+	})
 	t.Cleanup(ts.Close)
 	return ts
 }

@@ -8,11 +8,14 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/runbear-io/beardrive/internal/remote"
 )
+
+var testHubByRoot sync.Map
 
 // newHub builds a hub server over a fresh storage root with one project.
 func newHub(t testing.TB, upload bool, wrap func(remote.Backend) remote.Backend) (*Server, Project, string) {
@@ -38,12 +41,16 @@ func newHub(t testing.TB, upload bool, wrap func(remote.Backend) remote.Backend)
 		Root: be, Projects: db, Device: webDevice,
 		Refresh: 0, Upload: UploadConfig{Enabled: upload},
 	}
-	// After every room a test opened is dropped (later cleanups run first),
-	// wait out any snapshot still running before the temp dirs go.
+	// Wait for collab rooms and background workers (archiver, etc.) before
+	// Test.TempDir cleanup removes storage paths.
+	testHubByRoot.Store(root, srv)
 	t.Cleanup(func() {
+		testHubByRoot.Delete(root)
 		if srv.roomReg != nil {
 			srv.rooms().settle()
 		}
+		_ = srv.Close(context.Background())
+		_ = srv.CloseOps()
 	})
 	return srv, p, root
 }
@@ -155,8 +162,12 @@ func TestStoreAPIReads(t *testing.T) {
 	base := "/api/p/" + p.ID + "/store/"
 
 	rec := do(t, h, "GET", base+"list?prefix=journal/", nil)
+	if rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy journal list = %d %s, want 426", rec.Code, rec.Body)
+	}
+	rec = do(t, h, "GET", base+"list", nil)
 	if rec.Code != 200 {
-		t.Fatalf("list: %d %s", rec.Code, rec.Body)
+		t.Fatalf("unfiltered list: %d %s", rec.Code, rec.Body)
 	}
 	var list struct {
 		Objects []remote.Object `json:"objects"`
@@ -164,13 +175,31 @@ func TestStoreAPIReads(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Objects) != 1 || list.Objects[0].Key != "journal/deva.jsonl" {
-		t.Fatalf("objects = %+v", list.Objects)
+	wantBlob := "blobs/" + shaOf("hello")
+	hasBlob := false
+	for _, o := range list.Objects {
+		if strings.HasPrefix(o.Key, "journal/") || strings.HasPrefix(o.Key, "archive/") {
+			t.Fatalf("legacy/archive prefix must be hidden from /store/list, got %+v", o.Key)
+		}
+		if o.Key == wantBlob {
+			hasBlob = true
+		}
+	}
+	if !hasBlob {
+		t.Fatalf("unfiltered /store/list missing %s: %+v", wantBlob, list.Objects)
 	}
 
 	rec = do(t, h, "GET", base+"object?key=journal/deva.jsonl", nil)
+	if rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy journal get = %d %s, want 426", rec.Code, rec.Body)
+	}
+	rec = do(t, h, "GET", base+"exists?key=journal/deva.jsonl", nil)
+	if rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy journal exists = %d %s, want 426", rec.Code, rec.Body)
+	}
+	rec = do(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"readme.md"`) {
-		t.Fatalf("get journal: %d %s", rec.Code, rec.Body)
+		t.Fatalf("sync/pull seeded op: %d %s", rec.Code, rec.Body)
 	}
 	blobKey := "blobs/" + shaOf("hello")
 	rec = do(t, h, "GET", base+"exists?key="+blobKey, nil)
@@ -287,9 +316,13 @@ func TestHTTPBackendThroughServer(t *testing.T) {
 	}
 	defer be.Close()
 
-	objs, err := be.List(context.Background(), "journal/")
-	if err != nil || len(objs) != 1 {
-		t.Fatalf("list = %v, %v", objs, err)
+	jObjs, err := be.List(context.Background(), "journal/")
+	if err != nil || len(jObjs) != 1 || jObjs[0].Key != "journal/deva.jsonl" {
+		t.Fatalf("compat journal list under Boundary B = (%+v, %v), want [journal/deva.jsonl]", jObjs, err)
+	}
+	page, err := be.(remote.OpSyncer).PullOps(context.Background(), 0, 100)
+	if err != nil || len(page.Ops) == 0 || page.Ops[0].Path != "seed.md" {
+		t.Fatalf("sync/pull seeded op = %+v, %v; want seed.md", page, err)
 	}
 	ok, err := be.Exists(context.Background(), "blobs/"+shaOf("seeded"))
 	if err != nil || !ok {
@@ -318,9 +351,9 @@ func TestHTTPBackendThroughServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer beOther.Close()
-	objs, err = beOther.List(context.Background(), "journal/")
+	objs, err := beOther.List(context.Background(), "blobs/")
 	if err != nil || len(objs) != 0 {
-		t.Fatalf("other project journals = %v, %v; want none", objs, err)
+		t.Fatalf("other project blobs = %v, %v; want none", objs, err)
 	}
 	ok, err = beOther.Exists(context.Background(), blobKey)
 	if err != nil || ok {
