@@ -28,9 +28,10 @@ import (
 )
 
 var (
-	errRedefinesOp  = errors.New("op conflicts with an already-committed slot")
-	errTruncatesOps = errors.New("journal drops committed ops")
-	errInvalidOp    = errors.New("op contains unsupported characters")
+	errRedefinesOp    = errors.New("op conflicts with an already-committed slot")
+	errTruncatesOps   = errors.New("journal drops committed ops")
+	errInvalidOp      = errors.New("op contains unsupported characters")
+	errDirtyLeaseBusy = errors.New("dirty data queue lease held by another worker")
 )
 
 type backfillCall struct {
@@ -277,6 +278,7 @@ func (s *OpStore) migrate() error {
 			project TEXT NOT NULL,
 			path ` + pathCol + `,
 			gen BIGINT NOT NULL DEFAULT 0,
+			epoch BIGINT NOT NULL DEFAULT 0,
 			queued_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, path)
 		)`},
@@ -315,6 +317,9 @@ func (s *OpStore) migrate() error {
 	}
 	if err := s.ensureJournalOffsetColumns(); err != nil {
 		return fmt.Errorf("migrate opstore columns: %w", err)
+	}
+	if err := s.ensureDataDirtyEpochColumn(); err != nil {
+		return fmt.Errorf("migrate opstore data_dirty columns: %w", err)
 	}
 	if s.d != dialectPostgres || !existingIndexes["idx_jops_dev_offset"] {
 		if _, err := s.w.Exec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
@@ -365,14 +370,25 @@ func (s *OpStore) pgCatalogObjects() (tables, indexes map[string]bool, err error
 	return tables, indexes, nil
 }
 
+type colDef struct{ name, decl string }
+
 func (s *OpStore) ensureJournalOffsetColumns() error {
-	cols := []struct{ name, decl string }{
+	return s.ensureTableColumns("journal_ops", []colDef{
 		{"end_offset", "BIGINT NOT NULL DEFAULT 0"},
 		{"prefix_sha", "TEXT NOT NULL DEFAULT ''"},
-	}
+	})
+}
+
+func (s *OpStore) ensureDataDirtyEpochColumn() error {
+	return s.ensureTableColumns("data_dirty", []colDef{
+		{"epoch", "BIGINT NOT NULL DEFAULT 0"},
+	})
+}
+
+func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
 	if s.d == dialectPostgres {
 		haveCols := map[string]bool{}
-		rows, err := s.r.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'journal_ops'`)
+		rows, err := s.r.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, table)
 		if err != nil {
 			return err
 		}
@@ -393,13 +409,13 @@ func (s *OpStore) ensureJournalOffsetColumns() error {
 			if haveCols[c.name] {
 				continue
 			}
-			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
+			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	rows, err := s.w.Query(`PRAGMA table_info(journal_ops)`)
+	rows, err := s.w.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -422,7 +438,7 @@ func (s *OpStore) ensureJournalOffsetColumns() error {
 	}
 	for _, c := range cols {
 		if !have[c.name] {
-			if _, err := s.w.Exec("ALTER TABLE journal_ops ADD COLUMN " + c.name + " " + c.decl); err != nil {
+			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
@@ -2527,8 +2543,13 @@ func (s *OpStore) releaseOpLease(name, owner string) {
 }
 
 // ClearDirtyDataPaths removes processed paths from data_dirty only when their
-// queued gen does not exceed maxGen[path] (so newer concurrent writes remain queued).
-func (s *OpStore) ClearDirtyDataPaths(ctx context.Context, project string, paths []string, maxGen map[string]int64) error {
+// queued gen does not exceed maxGen[path] and their build epoch does not exceed
+// maxEpoch (so newer concurrent writes or Data re-enables remain queued).
+func (s *OpStore) ClearDirtyDataPaths(ctx context.Context, project string, paths []string, maxGen map[string]int64, maxEpoch int64) error {
+	return s.clearDirtyDataPaths(ctx, project, paths, maxGen, func(string) int64 { return maxEpoch })
+}
+
+func (s *OpStore) clearDirtyDataPaths(ctx context.Context, project string, paths []string, maxGen map[string]int64, maxEpoch func(string) int64) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -2537,13 +2558,13 @@ func (s *OpStore) ClearDirtyDataPaths(ctx context.Context, project string, paths
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ?`))
+	stmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ? AND epoch <= ?`))
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, p := range paths {
-		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), maxGen[p]); err != nil {
+		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), maxGen[p], maxEpoch(p)); err != nil {
 			return err
 		}
 	}
@@ -2560,7 +2581,7 @@ func (s *OpStore) HasDirtyData(ctx context.Context, project string) (bool, error
 	return err == nil, err
 }
 
-func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, paths []string, updateOnConflict bool) error {
+func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, paths []string, epoch int64) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -2568,12 +2589,9 @@ func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, pa
 	nowStr := dataTime(time.Now())
 	rows := make([][]any, len(paths))
 	for i, p := range paths {
-		rows[i] = []any{project, sqlPathKey(p), int64(0), nowStr}
+		rows[i] = []any{project, sqlPathKey(p), int64(0), epoch, nowStr}
 	}
-	suffix := ` ON CONFLICT (project, path) DO NOTHING`
-	if updateOnConflict {
-		suffix = ` ON CONFLICT (project, path) DO UPDATE SET queued_at=excluded.queued_at`
-	}
+	suffix := ` ON CONFLICT (project, path) DO UPDATE SET epoch = CASE WHEN excluded.epoch > data_dirty.epoch THEN excluded.epoch ELSE data_dirty.epoch END, queued_at = excluded.queued_at`
 	const chunkSize = 500
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))
@@ -2582,8 +2600,8 @@ func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, pa
 			return err
 		}
 		if err := s.execBatchInsert(ctx, tx,
-			`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES `,
-			`(?,?,?,?)`,
+			`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
+			`(?,?,?,?,?)`,
 			suffix, chunkSize, rows[start:end],
 		); err != nil {
 			_ = tx.Rollback()
@@ -2597,9 +2615,10 @@ func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, pa
 }
 
 // RunDirtyDataPass acquires a short-TTL lease without holding any SQL write
-// connection or transaction across fn(batch). Reads snapshot dirty (path, gen)
-// rows using the read pool, runs fn outside any SQL connection, then deletes
-// only rows whose gen <= snapshot gen.
+// connection or transaction across fn(batch). Returns errDirtyLeaseBusy if
+// another worker holds the lease. Reads snapshot dirty (path, gen, epoch) rows
+// using the read pool, runs fn outside any SQL connection, then deletes only
+// rows whose gen <= snapshot gen AND epoch <= snapshot epoch.
 func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit int, fn func(txPaths []string) (processed []string, err error)) (int, error) {
 	if limit <= 0 {
 		limit = 200
@@ -2611,7 +2630,7 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 		return 0, err
 	}
 	if !gotLease {
-		return 0, nil // another hub process owns this project's dirty queue right now
+		return 0, errDirtyLeaseBusy
 	}
 	defer s.releaseOpLease(leaseName, leaseOwner)
 
@@ -2619,22 +2638,24 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 	if s.d == dialectPostgres {
 		orderCol = `path COLLATE "C"`
 	}
-	rows, err := s.r.QueryContext(ctx, s.q(fmt.Sprintf(`SELECT path, gen FROM data_dirty WHERE project = ? ORDER BY %s ASC LIMIT ?`, orderCol)), project, limit)
+	rows, err := s.r.QueryContext(ctx, s.q(fmt.Sprintf(`SELECT path, gen, epoch FROM data_dirty WHERE project = ? ORDER BY %s ASC LIMIT ?`, orderCol)), project, limit)
 	if err != nil {
 		return 0, err
 	}
 	var batch []string
 	gens := map[string]int64{}
+	epochs := map[string]int64{}
 	for rows.Next() {
 		var p string
-		var gen int64
-		if err := rows.Scan(&p, &gen); err != nil {
+		var gen, ep int64
+		if err := rows.Scan(&p, &gen, &ep); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		p = decodeSQLPathKey(p)
 		batch = append(batch, p)
 		gens[p] = gen
+		epochs[p] = ep
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -2652,7 +2673,7 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 		return 0, nil
 	}
 
-	if err := s.ClearDirtyDataPaths(ctx, project, done, gens); err != nil {
+	if err := s.clearDirtyDataPaths(ctx, project, done, gens, func(p string) int64 { return epochs[p] }); err != nil {
 		return 0, err
 	}
 	return len(done), nil
@@ -2660,7 +2681,7 @@ func (s *OpStore) RunDirtyDataPass(ctx context.Context, project string, limit in
 
 // MarkAllDataFilesDirty queues every live JSON/Markdown path when Data indexing
 // is enabled or recovering an epoch.
-func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string) error {
+func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string, epoch int64) error {
 	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ?`), project)
 	if err != nil {
 		return err
@@ -2681,13 +2702,13 @@ func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string) err
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	return s.queueDirtyPathsChunked(ctx, project, paths, true)
+	return s.queueDirtyPathsChunked(ctx, project, paths, epoch)
 }
 
 // ReconcileDataDirty diffs materialized project_files against the existing SQL
 // data_items winners (`known`) on epoch change or legacy recovery, queueing any
 // missing, stale, or newly tombstoned data paths into data_dirty.
-func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known map[string]dataKnown) error {
+func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known map[string]dataKnown, epoch int64) error {
 	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path, deleted, blob, link, win FROM project_files WHERE project = ?`), project)
 	if err != nil {
 		return err
@@ -2716,7 +2737,7 @@ func (s *OpStore) ReconcileDataDirty(ctx context.Context, project string, known 
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	return s.queueDirtyPathsChunked(ctx, project, dirty, false)
+	return s.queueDirtyPathsChunked(ctx, project, dirty, epoch)
 }
 
 // ArchiveBatch packs committed ops beyond ops_archive_cursor into an immutable

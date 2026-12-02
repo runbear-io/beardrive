@@ -227,7 +227,7 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		}
 	}
 	if len(done) > 0 {
-		if cerr := ops.ClearDirtyDataPaths(ctx, id, done, maxGen); cerr != nil {
+		if cerr := ops.ClearDirtyDataPaths(ctx, id, done, maxGen, epoch); cerr != nil {
 			allBuilt = false
 		}
 	}
@@ -308,7 +308,9 @@ func (s *Server) dataBoot() {
 					if rs := s.projectRemote(p.ID); rs != nil {
 						_ = ops.EnsureBackfilled(ctx, p.ID, rs.Backend)
 					}
-					_ = ops.MarkAllDataFilesDirty(ctx, p.ID)
+					if _, epoch, exists, _ := s.Data.passFence(ctx, p.ID); exists {
+						_ = ops.MarkAllDataFilesDirty(ctx, p.ID, epoch)
+					}
 				}
 				cancel()
 			}
@@ -416,12 +418,14 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 		if err != nil {
 			return err
 		}
-		if err := ops.ReconcileDataDirty(ctx, id, known); err != nil {
+		if err := ops.ReconcileDataDirty(ctx, id, known, epoch); err != nil {
 			return err
 		}
 		st.knownEpoch = epoch
 	}
 	complete := true
+	const maxLeaseRetries = 3
+	leaseRetries := 0
 	for {
 		if !s.dataOn(id) {
 			return nil
@@ -456,8 +460,23 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 			return done, nil
 		})
 		if err != nil {
+			if errors.Is(err, errDirtyLeaseBusy) {
+				if leaseRetries < maxLeaseRetries {
+					leaseRetries++
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(100 * time.Millisecond):
+						continue
+					}
+				}
+				// Another worker owns the dirty queue; leave complete/gen untouched so
+				// we neither promote an incomplete index nor fight the active owner.
+				return nil
+			}
 			return err
 		}
+		leaseRetries = 0
 		processed = n
 		if !passComplete {
 			complete = false
@@ -654,7 +673,12 @@ func (s *Server) handleProjectData(w http.ResponseWriter, r *http.Request) {
 			if rs := s.projectRemote(id); rs != nil {
 				_ = ops.EnsureBackfilled(r.Context(), id, rs.Backend)
 			}
-			if err := ops.MarkAllDataFilesDirty(r.Context(), id); err != nil {
+			_, epoch, _, err := s.Data.passFence(r.Context(), id)
+			if err != nil {
+				storageErr(w, http.StatusBadGateway, "could not inspect the data index", err)
+				return
+			}
+			if err := ops.MarkAllDataFilesDirty(r.Context(), id, epoch); err != nil {
 				storageErr(w, http.StatusBadGateway, "could not queue project files for indexing", err)
 				return
 			}

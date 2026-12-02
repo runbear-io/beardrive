@@ -1151,3 +1151,131 @@ func TestDataWrotePathsDoesNotResurrectDroppedIndexAcrossInstances(t *testing.T)
 		t.Fatalf("stale write after re-enable = %v, want errEpochStale", werr)
 	}
 }
+
+func TestClearDirtyDataPathsFencedByEpochAcrossReenable(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=doc.json", `{"v":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put doc.json: %d %s", rec.Code, rec.Body)
+	}
+	_, epochA, existsA, err := x.passFence(ctx, d.p.ID)
+	if err != nil || !existsA {
+		t.Fatalf("passFence A: exists=%v err=%v", existsA, err)
+	}
+	_, revBefore, err := ops.ProjectState(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Another hub disables and immediately re-enables Data (epochB > epochA,
+	// queueing doc.json in data_dirty with gen=0 and epoch=epochB).
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epochB, existsB, err := x.passFence(ctx, d.p.ID)
+	if err != nil || !existsB || epochB <= epochA {
+		t.Fatalf("passFence B: exists=%v epochB=%d epochA=%d err=%v", existsB, epochB, epochA, err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epochB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now a stalled epochA writer resumes its ClearDirtyDataPaths: MUST NOT erase
+	// the new epochB dirty queue entry even though epochB's row has gen=0 <= revBefore.
+	if err := ops.ClearDirtyDataPaths(ctx, d.p.ID, []string{"doc.json"}, map[string]int64{"doc.json": revBefore}, epochA); err != nil {
+		t.Fatal(err)
+	}
+	dirty, err := ops.HasDirtyData(ctx, d.p.ID)
+	if err != nil || !dirty {
+		t.Fatalf("HasDirtyData after stale epochA clear: dirty=%v err=%v, want true", dirty, err)
+	}
+
+	// Running the epochB pass restores doc.json cleanly in data_items.
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		t.Fatalf("dataPass epochB: %v", err)
+	}
+	ans := d.query("alice", map[string]any{"pattern": "doc.json", "count": true})
+	if ans.Count != 1 || !ans.Complete {
+		t.Fatalf("after epochB pass: count=%d complete=%v, want 1/true", ans.Count, ans.Complete)
+	}
+}
+
+func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	// Seed a real file and dirty row while complete=0.
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=pending.json", `{"p":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put pending.json: %d %s", rec.Code, rec.Body)
+	}
+	_, epoch, _, err := x.passFence(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, _, err = x.passFence(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another hub holding dirty:<project> lease across dataPass.
+	leaseName := "dirty:" + d.p.ID
+	holder := ops.nextLeaseOwner()
+	got, err := ops.tryAcquireOpLease(ctx, leaseName, holder, time.Minute)
+	if err != nil || !got {
+		t.Fatalf("acquire test lease: got=%v err=%v", got, err)
+	}
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		ops.releaseOpLease(leaseName, holder)
+		t.Fatalf("dataPass while lease busy: %v", err)
+	}
+	ansBusy := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
+	if ansBusy.Complete {
+		ops.releaseOpLease(leaseName, holder)
+		t.Fatalf("index marked complete=true while dirty queue lease held by another worker")
+	}
+
+	// Once released, dataPass indexes the queue and marks complete=true.
+	ops.releaseOpLease(leaseName, holder)
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		t.Fatalf("dataPass after lease release: %v", err)
+	}
+	ansDone := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
+	if ansDone.Count != 1 || !ansDone.Complete {
+		t.Fatalf("after lease release: count=%d complete=%v, want 1/true", ansDone.Count, ansDone.Complete)
+	}
+}
