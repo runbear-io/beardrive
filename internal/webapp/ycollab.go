@@ -423,6 +423,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		wantUpdate []byte
 		wantText   string
 		captured   bool
+		textDelta  []byte
 	)
 	err = s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
 		txt := doc.GetText("body")
@@ -458,6 +459,21 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			}
 			applyErr = crdt.ApplyUpdateV1(doc, update, ycollabSyncOrigin)
 		case req.Text != nil:
+			// Like moveDocLive, never read doc's text and then splice by character
+			// offsets across separate doc locks: peers typing concurrently shift
+			// offsets mid-line. Merge and splice on a private CRDT snapshot and
+			// apply the resulting item-anchored delta back onto doc.
+			snap := doc.EncodeStateAsUpdate()
+			scratch := crdt.New()
+			if applyErr = crdt.ApplyUpdateV1(scratch, snap, nil); applyErr != nil {
+				return
+			}
+			if scratch.PendingStats().Items > 0 {
+				pendingBusy = true
+				return
+			}
+			stxt := scratch.GetText("body")
+			cur = stxt.ToString()
 			want := *req.Text
 			anc := baseText
 			for _, sent := range req.PriorSent {
@@ -490,7 +506,19 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				tooLarge = true
 				return
 			}
-			spliceVia(transact, txt, cur, want)
+			if cur != want {
+				delta, derr := spliceScratchDelta(scratch, stxt, cur, want)
+				if derr != nil {
+					applyErr = derr
+					return
+				}
+				if len(delta) > 0 {
+					if applyErr = crdt.ApplyUpdateV1(doc, delta, ycollabSyncOrigin); applyErr != nil {
+						return
+					}
+					textDelta = delta
+				}
+			}
 		}
 	})
 	closeIfOpened := release
@@ -514,10 +542,14 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": "room has unintegrated updates; retry", "retry": true})
 		return
 	}
-	if len(update) > 0 && !tooLarge {
+	broadcast := update
+	if len(broadcast) == 0 {
+		broadcast = textDelta
+	}
+	if len(broadcast) > 0 && !tooLarge {
 		// Applied outside Apply's capture, so the room's own peers on this
 		// process are told here; the relay already has it.
-		_ = s.ydocs().BroadcastUpdate(ctx, room, update)
+		_ = s.ydocs().BroadcastUpdate(ctx, room, broadcast)
 	}
 	if shrinkRefused {
 		closeIfOpened()
@@ -980,6 +1012,25 @@ func replayInto(doc *crdt.Doc, state []byte, want string) bool {
 		return false
 	}
 	return doc.ApplyUpdate(state) == nil
+}
+
+// spliceScratchDelta applies spliceVia onto an isolated scratch CRDT document
+// and returns the combined Yjs V1 update delta so concurrent live edits shift
+// cleanly by item ID rather than raw character offsets.
+func spliceScratchDelta(scratch *crdt.Doc, txt *crdt.YText, from, to string) ([]byte, error) {
+	var deltas [][]byte
+	unsub := scratch.OnUpdate(func(u []byte, _ any) {
+		deltas = append(deltas, append([]byte(nil), u...))
+	})
+	spliceVia(func(fn func(*crdt.Transaction)) { scratch.Transact(fn) }, txt, from, to)
+	unsub()
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+	if len(deltas) == 1 {
+		return deltas[0], nil
+	}
+	return crdt.MergeUpdatesV1(deltas...)
 }
 
 // splice turns txt from one text into another with the minimal set of
@@ -1923,20 +1974,9 @@ func (s *Server) moveDocLive(ctx context.Context, room, text, to, sha string, fi
 	}
 	state := snap
 	if cur != to {
-		var deltas [][]byte
-		unsub := scratch.OnUpdate(func(u []byte, _ any) { deltas = append(deltas, append([]byte(nil), u...)) })
-		spliceVia(func(fn func(*crdt.Transaction)) { scratch.Transact(fn) }, txt, cur, to)
-		unsub()
-		if len(deltas) == 0 {
+		delta, err := spliceScratchDelta(scratch, txt, cur, to)
+		if err != nil || len(delta) == 0 {
 			return "", "", false
-		}
-		delta := deltas[0]
-		if len(deltas) > 1 {
-			merged, err := crdt.MergeUpdatesV1(deltas...)
-			if err != nil {
-				return "", "", false
-			}
-			delta = merged
 		}
 		// Applied to the hub's document — which feeds the relay, persistence
 		// and this room's snapshot timer — then broadcast to this process's

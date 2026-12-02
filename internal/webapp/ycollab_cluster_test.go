@@ -53,9 +53,14 @@ func (b *casBackend) GetVersioned(ctx context.Context, key string) (io.ReadClose
 }
 
 func (b *casBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
-	if hook := b.beforePut; hook != nil {
+	if !strings.Contains(key, "/archive/") {
+		b.mu.Lock()
+		hook := b.beforePut
 		b.beforePut = nil
-		hook(key)
+		b.mu.Unlock()
+		if hook != nil {
+			hook(key)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -827,6 +832,7 @@ func TestCollabSeedsAFileOnceAcrossProcesses(t *testing.T) {
 	docA, docB := crdt.New(), crdt.New()
 	be := a.Root.(*casBackend)
 	// b seeds while a is between "no history yet" and claiming it.
+	be.mu.Lock()
 	be.beforePut = func(key string) {
 		if !strings.Contains(key, "/ydoc/") {
 			t.Fatalf("first conditional write was %s, not the seed", key)
@@ -835,6 +841,7 @@ func TestCollabSeedsAFileOnceAcrossProcesses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	be.mu.Unlock()
 	if err := a.seedDoc(context.Background(), room, docA); err != nil {
 		t.Fatal(err)
 	}
