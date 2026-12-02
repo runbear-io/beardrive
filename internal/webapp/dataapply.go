@@ -161,6 +161,9 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		return
 	}
 	defer st.mu.Unlock()
+	if !s.dataOn(id) {
+		return
+	}
 
 	gen, epoch, err := s.ensureDataProjectFence(ctx, id)
 	if err != nil {
@@ -190,6 +193,9 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 	maxGen := make(map[string]int64, len(targetPaths))
 	allBuilt := true
 	for _, p := range targetPaths {
+		if !s.dataOn(id) {
+			return
+		}
 		row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
 		if !ok {
 			allBuilt = false
@@ -200,6 +206,9 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		}
 		done = append(done, p)
 		maxGen[p] = revBefore
+	}
+	if !s.dataOn(id) {
+		return
 	}
 	if len(rows) > 0 {
 		if _, werr := s.Data.write(ctx, id, rows); werr != nil {
