@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -264,10 +265,24 @@ type dataKnown struct {
 	deleted bool
 }
 
+var errEpochStale = errors.New("data epoch is no longer active")
+
 // write applies rows, each only over an older one, and reports how many it
 // refused because the index already held a newer one. Chunked so the
 // initial build of a large project is not one transaction.
 func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (refused int, err error) {
+	return x.writeRows(ctx, project, rows, false, 0)
+}
+
+// writeForEpoch is like write, but verifies within each chunk transaction that
+// (project, epoch) is still present in data_projects (FOR SHARE on Postgres) so
+// concurrent cross-instance Data deactivation/dropProject can never be
+// resurrected by an in-flight writer.
+func (x *DataIndex) writeForEpoch(ctx context.Context, project string, epoch int64, rows []dataRow) (refused int, err error) {
+	return x.writeRows(ctx, project, rows, true, epoch)
+}
+
+func (x *DataIndex) writeRows(ctx context.Context, project string, rows []dataRow, checkEpoch bool, epoch int64) (refused int, err error) {
 	if len(rows) > 1 {
 		// Sort by path so concurrent hub writes lock data_items in a fixed order and avoid PG 40P01 deadlocks.
 		rows = slices.Clone(rows)
@@ -276,9 +291,12 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 		})
 	}
 	docParam := "?"
+	epochQ := `SELECT 1 FROM data_projects WHERE project = ? AND epoch = ?`
 	if x.d == dialectPostgres {
 		docParam = "CAST(? AS JSONB)"
+		epochQ += ` FOR SHARE`
 	}
+	epochQ = x.q(epochQ)
 	stmt := x.q(`INSERT INTO data_items (project, path, win, sha, changed_at, changed_by, doc, error, deleted)
 		VALUES (?, ?, ?, ?, ?, ?, ` + docParam + `, ?, ?)
 		ON CONFLICT (project, path) DO UPDATE SET
@@ -292,6 +310,16 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 		tx, err := x.w.BeginTx(ctx, nil)
 		if err != nil {
 			return refused, err
+		}
+		if checkEpoch {
+			var one int
+			if qerr := tx.QueryRowContext(ctx, epochQ, project, epoch).Scan(&one); qerr != nil {
+				tx.Rollback()
+				if errors.Is(qerr, sql.ErrNoRows) {
+					return refused, errEpochStale
+				}
+				return refused, qerr
+			}
 		}
 		for _, r := range rows[:n] {
 			var doc any
@@ -317,15 +345,21 @@ func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (
 	return refused, nil
 }
 
-// dropProject removes a project's whole index, when its Data setting goes off
-// or the project goes away.
+// dropProject removes a project's whole index atomically in a single
+// transaction (data_projects first, matching writeForEpoch's lock order), when
+// its Data setting goes off or the project goes away.
 func (x *DataIndex) dropProject(ctx context.Context, project string) error {
-	for _, t := range []string{"data_items", "data_projects"} {
-		if _, err := x.w.ExecContext(ctx, x.q(`DELETE FROM `+t+` WHERE project = ?`), project); err != nil {
+	tx, err := x.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, t := range []string{"data_projects", "data_items"} {
+		if _, err := tx.ExecContext(ctx, x.q(`DELETE FROM `+t+` WHERE project = ?`), project); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // The project's state row is the completion fence, and it is shared by every

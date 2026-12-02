@@ -1025,3 +1025,109 @@ func TestDataWrotePathsDoesNotDrainUnrelatedBacklog(t *testing.T) {
 		t.Fatalf("after target.json save with backlog: count=%d complete=%v, want 1/false", ansTarget.Count, ansTarget.Complete)
 	}
 }
+
+func TestDataWrotePathsDoesNotResurrectDroppedIndexAcrossInstances(t *testing.T) {
+	ctx := context.Background()
+	fs, err := remote.Open(ctx, "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fs.Close() })
+	be := &casBackend{Backend: fs, ver: map[string]int{}}
+
+	dbA, err := OpenProjectDB(filepath.Join(t.TempDir(), "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := dbA.GetOrCreate("proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.Close() })
+
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = x.Close() })
+
+	srvA := &Server{
+		Root: be, Projects: dbA, Ops: ops, Data: x,
+		Device: Identity{ID: "hub-a", Name: "hub-a", Author: "hub-a@test"},
+		Upload: UploadConfig{Enabled: true},
+	}
+	hA := srvA.Handler()
+	t.Cleanup(func() {
+		srvA.Close(context.Background())
+		srvA.rooms().settle()
+	})
+
+	srvB := &Server{
+		Root: be, Projects: dbA, Ops: ops, Data: x,
+		Device: Identity{ID: "hub-b", Name: "hub-b", Author: "hub-b@test"},
+		Upload: UploadConfig{Enabled: true},
+	}
+	hB := srvB.Handler()
+	t.Cleanup(func() {
+		srvB.Close(context.Background())
+		srvB.rooms().settle()
+	})
+
+	// Instance A enables Data and writes an indexed document.
+	enableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":true}`))
+	enableRec := httptest.NewRecorder()
+	hA.ServeHTTP(enableRec, enableReq)
+	if enableRec.Code != http.StatusOK {
+		t.Fatalf("enable data on hub A: %d %s", enableRec.Code, enableRec.Body)
+	}
+	_, epochA, exists, err := x.passFence(ctx, p.ID)
+	if err != nil || !exists {
+		t.Fatalf("passFence on hub A: exists=%v err=%v", exists, err)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=doc.json", strings.NewReader(`{"v":1}`))
+	putRec := httptest.NewRecorder()
+	hA.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("upload doc.json on hub A: %d %s", putRec.Code, putRec.Body)
+	}
+
+	// Simulate hub A having already passed dataOn + read epochA just before hub B
+	// disables Data and runs dropProject.
+	disableReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/data", strings.NewReader(`{"enabled":false}`))
+	disableRec := httptest.NewRecorder()
+	hB.ServeHTTP(disableRec, disableReq)
+	if disableRec.Code != http.StatusOK {
+		t.Fatalf("disable data on hub B: %d %s", disableRec.Code, disableRec.Body)
+	}
+
+	// Now hub A's in-flight write under stale epochA must refuse with errEpochStale
+	// and must not resurrect rows in data_items or data_projects.
+	fi, found, err := ops.LiveFile(ctx, p.ID, "doc.json")
+	if err != nil || !found {
+		t.Fatalf("LiveFile doc.json: found=%v err=%v", found, err)
+	}
+	staleRow := dataRow{
+		path: "doc.json", win: winKey(journal.Op{Lamport: fi.Lamport, Time: fi.Time, Device: fi.DeviceID, Seq: fi.Seq, Kind: journal.KindPut, Path: "doc.json", Blob: fi.Blob, Size: fi.Size, Mode: fi.Mode}),
+		sha: fi.Blob, changedAt: fi.Time, doc: []byte(`{"v":1}`),
+	}
+	if _, werr := x.writeForEpoch(ctx, p.ID, epochA, []dataRow{staleRow}); !errors.Is(werr, errEpochStale) {
+		t.Fatalf("writeForEpoch after dropProject = %v, want errEpochStale", werr)
+	}
+
+	// Also verify dataWrotePaths itself never recreates data_projects if Projects
+	// still had Data=true locally after data_projects was dropped.
+	_ = dbA.SetData(p.ID, true)
+	srvA.dataWrotePaths(ctx, p.ID, "doc.json")
+
+	if known, kerr := x.known(ctx, p.ID); kerr != nil || len(known) != 0 {
+		t.Fatalf("dropped index resurrected items: len=%d err=%v", len(known), kerr)
+	}
+	if _, _, stillExists, ferr := x.passFence(ctx, p.ID); ferr != nil || stillExists {
+		t.Fatalf("dropped data_projects resurrected: exists=%v err=%v", stillExists, ferr)
+	}
+}

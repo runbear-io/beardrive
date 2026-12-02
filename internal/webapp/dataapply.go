@@ -165,10 +165,16 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		return
 	}
 
-	gen, epoch, err := s.ensureDataProjectFence(ctx, id)
+	gen, epoch, exists, err := s.Data.passFence(ctx, id)
 	if err != nil {
 		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
 		s.dataApplyAsync(id)
+		return
+	}
+	if !exists {
+		if s.dataOn(id) {
+			s.dataApplyAsync(id)
+		}
 		return
 	}
 
@@ -211,7 +217,13 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		return
 	}
 	if len(rows) > 0 {
-		if _, werr := s.Data.write(ctx, id, rows); werr != nil {
+		if _, werr := s.Data.writeForEpoch(ctx, id, epoch, rows); werr != nil {
+			if errors.Is(werr, errEpochStale) {
+				if s.dataOn(id) {
+					s.dataApplyAsync(id)
+				}
+				return
+			}
 			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, werr)
 			s.dataApplyAsync(id)
 			return
@@ -231,25 +243,6 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		}
 	}
 	s.dataApplyAsync(id)
-}
-
-func (s *Server) ensureDataProjectFence(ctx context.Context, id string) (gen, epoch int64, err error) {
-	var exists bool
-	gen, epoch, exists, err = s.Data.passFence(ctx, id)
-	if err != nil || exists {
-		return gen, epoch, err
-	}
-	if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
-		return 0, 0, err
-	}
-	gen, epoch, exists, err = s.Data.passFence(ctx, id)
-	if err != nil {
-		return 0, 0, err
-	}
-	if !exists {
-		return 0, 0, fmt.Errorf("missing data_projects state for %s", id)
-	}
-	return gen, epoch, nil
 }
 
 func (s *Server) buildOpStoreDataRow(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, p string) (row dataRow, hasRow, ok bool) {
@@ -381,15 +374,19 @@ func (s *Server) dataPass(ctx context.Context, id string, st *dataProject) error
 		return err
 	}
 	missing := !exists
-	if missing {
-		// A legacy enabled project may have no state row. Do not restart a
-		// sibling's build if it initialized the row while we were looking.
-		if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
-			return err
-		}
-		gen, epoch, exists, err = s.Data.passFence(ctx, id)
-		if err != nil || !exists {
-			return err
+	if !exists {
+		if missing {
+			// A legacy enabled project may have no state row. Do not restart a
+			// sibling's build if it initialized the row while we were looking.
+			if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
+				return err
+			}
+			gen, epoch, exists, err = s.Data.passFence(ctx, id)
+			if err != nil || !exists {
+				return err
+			}
+		} else {
+			return nil
 		}
 	}
 	_, v, err := s.projectVolume(id)
@@ -457,7 +454,7 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 				return nil, nil
 			}
 			if len(rows) > 0 {
-				if _, werr := s.Data.write(ctx, id, rows); werr != nil {
+				if _, werr := s.Data.writeForEpoch(ctx, id, epoch, rows); werr != nil {
 					return nil, werr
 				}
 			}
