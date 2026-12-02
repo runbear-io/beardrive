@@ -2592,26 +2592,19 @@ func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, pa
 		rows[i] = []any{project, sqlPathKey(p), int64(0), epoch, nowStr}
 	}
 	suffix := ` ON CONFLICT (project, path) DO UPDATE SET epoch = CASE WHEN excluded.epoch > data_dirty.epoch THEN excluded.epoch ELSE data_dirty.epoch END, queued_at = excluded.queued_at`
-	const chunkSize = 500
-	for start := 0; start < len(rows); start += chunkSize {
-		end := min(start+chunkSize, len(rows))
-		tx, err := s.w.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if err := s.execBatchInsert(ctx, tx,
-			`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
-			`(?,?,?,?,?)`,
-			suffix, chunkSize, rows[start:end],
-		); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer tx.Rollback()
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
+		`(?,?,?,?,?)`,
+		suffix, 500, rows,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RunDirtyDataPass acquires a short-TTL lease without holding any SQL write

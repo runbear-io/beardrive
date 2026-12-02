@@ -35,14 +35,18 @@ import (
 // dataProject is one project's applier state. mu admits one pass at a time;
 // queued says a background pass is already waiting for it.
 type dataProject struct {
-	mu         sync.Mutex
-	known      map[string]dataKnown // what the index holds; nil until loaded
-	knownEpoch int64                // build epoch under which known was loaded
-	qmu        sync.Mutex
-	queued     bool
+	mu             sync.Mutex
+	known          map[string]dataKnown // what the index holds; nil until loaded
+	knownEpoch     int64                // build epoch under which known was loaded
+	qmu            sync.Mutex
+	queued         bool
+	retryScheduled bool
 }
 
-var dataBootSem = make(chan struct{}, 1)
+var (
+	dataBootSem         = make(chan struct{}, 1)
+	dataLeaseRetryDelay = time.Second
+)
 
 // dataBehind tells the index a change has landed that it must catch up with,
 // before any pass is asked to: it moves the shared generation, so no pass
@@ -68,6 +72,10 @@ func (s *Server) dataApplyAsync(id string) {
 		return
 	}
 	s.dataBehind(id)
+	s.enqueueDataPass(id)
+}
+
+func (s *Server) enqueueDataPass(id string) {
 	st := s.dataProjectState(id)
 	st.qmu.Lock()
 	if st.queued {
@@ -88,6 +96,46 @@ func (s *Server) dataApplyAsync(id string) {
 		defer cancel()
 		if err := s.dataApplyLocked(ctx, id, st); err != nil {
 			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		}
+	}()
+}
+
+// scheduleDataRetry coalesces at most one delayed enqueueDataPass per project
+// without bumping data_projects.gen so another busy lease holder can finish
+// while guaranteeing recovery once a stale lease releases or expires.
+func (s *Server) scheduleDataRetry(id string, delay time.Duration) {
+	if s.Data == nil || id == "" {
+		return
+	}
+	bg := s.collabContext()
+	if bg.Err() != nil {
+		return
+	}
+	st := s.dataProjectState(id)
+	st.qmu.Lock()
+	if st.retryScheduled {
+		st.qmu.Unlock()
+		return
+	}
+	st.retryScheduled = true
+	st.qmu.Unlock()
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		defer func() {
+			st.qmu.Lock()
+			st.retryScheduled = false
+			st.qmu.Unlock()
+		}()
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-bg.Done():
+			return
+		case <-t.C:
+		}
+		if s.dataOn(id) {
+			s.enqueueDataPass(id)
 		}
 	}()
 }
@@ -309,7 +357,9 @@ func (s *Server) dataBoot() {
 						_ = ops.EnsureBackfilled(ctx, p.ID, rs.Backend)
 					}
 					if _, epoch, exists, _ := s.Data.passFence(ctx, p.ID); exists {
-						_ = ops.MarkAllDataFilesDirty(ctx, p.ID, epoch)
+						if merr := ops.MarkAllDataFilesDirty(ctx, p.ID, epoch); merr == nil {
+							s.dataBehind(p.ID)
+						}
 					}
 				}
 				cancel()
@@ -470,8 +520,9 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 						continue
 					}
 				}
-				// Another worker owns the dirty queue; leave complete/gen untouched so
-				// we neither promote an incomplete index nor fight the active owner.
+				// Another worker owns the dirty queue; schedule one background retry
+				// after the lease releases/expires without promoting complete or moving gen.
+				s.scheduleDataRetry(id, dataLeaseRetryDelay)
 				return nil
 			}
 			return err

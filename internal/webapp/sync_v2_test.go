@@ -1216,6 +1216,10 @@ func TestClearDirtyDataPathsFencedByEpochAcrossReenable(t *testing.T) {
 }
 
 func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
+	prevRetryDelay := dataLeaseRetryDelay
+	dataLeaseRetryDelay = 50 * time.Millisecond
+	t.Cleanup(func() { dataLeaseRetryDelay = prevRetryDelay })
+
 	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -1230,13 +1234,9 @@ func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
 		t.Fatal("expected OpStore on hub")
 	}
 
-	// Seed a real file and dirty row while complete=0.
+	// Seed a real file and dirty row while complete=0 under a new epochB.
 	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=pending.json", `{"p":1}`, "alice", nil, 0); rec.Code != http.StatusOK {
 		t.Fatalf("put pending.json: %d %s", rec.Code, rec.Body)
-	}
-	_, epoch, _, err := x.passFence(ctx, d.p.ID)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if err := x.dropProject(ctx, d.p.ID); err != nil {
 		t.Fatal(err)
@@ -1244,7 +1244,7 @@ func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
 	if err := x.start(ctx, d.p.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, epoch, _, err = x.passFence(ctx, d.p.ID)
+	_, epoch, _, err := x.passFence(ctx, d.p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1252,7 +1252,8 @@ func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate another hub holding dirty:<project> lease across dataPass.
+	// Simulate another hub (e.g., stale epoch worker reading blobs) holding dirty:<project>
+	// across dataPass; dataPass must not mark complete=true and must schedule a background retry.
 	leaseName := "dirty:" + d.p.ID
 	holder := ops.nextLeaseOwner()
 	got, err := ops.tryAcquireOpLease(ctx, leaseName, holder, time.Minute)
@@ -1269,13 +1270,79 @@ func TestDataPassDoesNotMarkCompleteWhenDirtyLeaseBusy(t *testing.T) {
 		t.Fatalf("index marked complete=true while dirty queue lease held by another worker")
 	}
 
-	// Once released, dataPass indexes the queue and marks complete=true.
+	// Once released (with no subsequent writes!), the scheduled background retry wakes
+	// cleanly, indexes pending.json, and raises complete=true automatically.
 	ops.releaseOpLease(leaseName, holder)
-	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
-		t.Fatalf("dataPass after lease release: %v", err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ansDone := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
+		if ansDone.Count == 1 && ansDone.Complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background retry did not complete after lease release: count=%d complete=%v", ansDone.Count, ansDone.Complete)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	ansDone := d.query("alice", map[string]any{"pattern": "pending.json", "count": true})
-	if ansDone.Count != 1 || !ansDone.Complete {
-		t.Fatalf("after lease release: count=%d complete=%v, want 1/true", ansDone.Count, ansDone.Complete)
+}
+
+func TestQueueDirtyPathsAtomicity(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+	ctx := context.Background()
+	ops := d.srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore on hub")
+	}
+
+	// Seed 600 markdown/json paths (> 500 batch slice) directly in backend + OpStore,
+	// then queue atomically and verify every item is indexed with complete=true.
+	const total = 600
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	seedOps := make([]journal.Op, total)
+	for i := 0; i < total; i++ {
+		body := fmt.Sprintf(`{"idx":%d}`, i)
+		blob := shaOf(body)
+		rs := d.srv.projectRemote(d.p.ID)
+		if err := rs.Backend.Put(ctx, "blobs/"+blob, strings.NewReader(body), int64(len(body))); err != nil {
+			t.Fatalf("Put blob %d: %v", i, err)
+		}
+		seq := int64(i + 1)
+		seedOps[i] = journal.Op{
+			Seq: seq, Lamport: seq, Time: now.Add(time.Duration(i) * time.Millisecond),
+			Device: "bulk-dev-600", User: "alice@x.io", Kind: journal.KindPut,
+			Path: fmt.Sprintf("bulk/item-%03d.json", i), Blob: blob, Size: int64(len(body)),
+		}
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: d.p.ID, JournalDev: "bulk-dev-600", Ops: seedOps,
+	}); err != nil {
+		t.Fatalf("CommitOps 600: %v", err)
+	}
+	if err := x.dropProject(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, d.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, _, err := x.passFence(ctx, d.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.MarkAllDataFilesDirty(ctx, d.p.ID, epoch); err != nil {
+		t.Fatalf("MarkAllDataFilesDirty 600: %v", err)
+	}
+	if err := d.srv.dataPass(ctx, d.p.ID, d.srv.dataProjectState(d.p.ID)); err != nil {
+		t.Fatalf("dataPass 600: %v", err)
+	}
+	ans := d.query("alice", map[string]any{"pattern": "bulk/*.json", "count": true})
+	if ans.Count != total || !ans.Complete {
+		t.Fatalf("atomic 600 queue: count=%d complete=%v, want %d/true", ans.Count, ans.Complete, total)
 	}
 }
