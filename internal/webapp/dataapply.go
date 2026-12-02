@@ -116,6 +116,168 @@ func (s *Server) dataWrote(ctx context.Context, id string) {
 	}
 }
 
+// dataWrotePaths synchronously indexes only the explicitly written JSON/Markdown
+// paths on OpStore hubs so a single-file save achieves RYOW without blocking on
+// draining unrelated data_dirty backlog. Remaining dirty backlog (if any) is
+// drained asynchronously via dataApplyAsync.
+func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string) {
+	if s.Data == nil || id == "" || !s.dataOn(id) {
+		return
+	}
+	ops := s.opStore()
+	if ops == nil {
+		s.dataWrote(ctx, id)
+		return
+	}
+	var targetPaths []string
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if !dataExt(p) {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		targetPaths = append(targetPaths, p)
+	}
+	if len(targetPaths) == 0 {
+		return
+	}
+
+	wasComplete := false
+	if rtx, err := s.Data.readTx(ctx); err == nil {
+		wasComplete, _, _ = s.Data.state(ctx, rtx, id)
+		_ = rtx.Rollback()
+	}
+
+	s.dataBehind(id)
+	if !s.dataOn(id) {
+		return
+	}
+	st := s.dataProjectState(id)
+	if !st.mu.TryLock() {
+		s.dataApplyAsync(id)
+		return
+	}
+	defer st.mu.Unlock()
+
+	gen, epoch, err := s.ensureDataProjectFence(ctx, id)
+	if err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+
+	rs := s.projectRemote(id)
+	if rs == nil {
+		return
+	}
+	if err := ops.EnsureBackfilled(ctx, id, rs.Backend); err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+	_, revBefore, err := ops.ProjectState(ctx, id)
+	if err != nil {
+		log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
+		s.dataApplyAsync(id)
+		return
+	}
+
+	rows := make([]dataRow, 0, len(targetPaths))
+	done := make([]string, 0, len(targetPaths))
+	maxGen := make(map[string]int64, len(targetPaths))
+	allBuilt := true
+	for _, p := range targetPaths {
+		row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
+		if !ok {
+			allBuilt = false
+			continue
+		}
+		if hasRow {
+			rows = append(rows, row)
+		}
+		done = append(done, p)
+		maxGen[p] = revBefore
+	}
+	if len(rows) > 0 {
+		if _, werr := s.Data.write(ctx, id, rows); werr != nil {
+			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, werr)
+			s.dataApplyAsync(id)
+			return
+		}
+	}
+	if len(done) > 0 {
+		if cerr := ops.ClearDirtyDataPaths(ctx, id, done, maxGen); cerr != nil {
+			allBuilt = false
+		}
+	}
+	if wasComplete && allBuilt {
+		if dirty, derr := ops.HasDirtyData(ctx, id); derr == nil && !dirty {
+			if _, ferr := s.Data.finish(ctx, id, gen, epoch, time.Now()); ferr != nil {
+				s.dataApplyAsync(id)
+			}
+			return
+		}
+	}
+	s.dataApplyAsync(id)
+}
+
+func (s *Server) ensureDataProjectFence(ctx context.Context, id string) (gen, epoch int64, err error) {
+	var exists bool
+	gen, epoch, exists, err = s.Data.passFence(ctx, id)
+	if err != nil || exists {
+		return gen, epoch, err
+	}
+	if _, err := s.Data.w.ExecContext(ctx, s.Data.q(`INSERT INTO data_projects (project) VALUES (?) ON CONFLICT (project) DO NOTHING`), id); err != nil {
+		return 0, 0, err
+	}
+	gen, epoch, exists, err = s.Data.passFence(ctx, id)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !exists {
+		return 0, 0, fmt.Errorf("missing data_projects state for %s", id)
+	}
+	return gen, epoch, nil
+}
+
+func (s *Server) buildOpStoreDataRow(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, p string) (row dataRow, hasRow, ok bool) {
+	fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
+	if err != nil {
+		return dataRow{}, false, false
+	}
+	if !exists {
+		return dataRow{}, false, true
+	}
+	if deleted || !isDataFile(p, fi) {
+		return dataRow{
+			path: p, win: win, changedAt: fi.Time,
+			changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
+		}, true, true
+	}
+	row = dataRow{
+		path: p, win: win, sha: fi.Blob, changedAt: fi.Time,
+		changedBy: firstNonEmpty(fi.User, fi.Author),
+	}
+	if fi.Size > dataMaxFile {
+		row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
+		return row, true, true
+	}
+	rc, oerr := rs.OpenBlob(ctx, fi.Blob)
+	if oerr != nil {
+		return dataRow{}, false, false
+	}
+	b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
+	rc.Close()
+	if rerr != nil {
+		return dataRow{}, false, false
+	}
+	row.doc, row.err = decodeData(p, b)
+	return row, true, true
+}
+
 // dataBoot queues a pass for every project with data on, once per process:
 // a write this process never saw happened while it was down.
 func (s *Server) dataBoot() {
@@ -272,44 +434,14 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 				if !s.dataOn(id) {
 					return nil, nil
 				}
-				fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
-				if err != nil {
+				row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
+				if !ok {
 					passComplete = false
 					continue
 				}
-				if !exists {
-					done = append(done, p)
-					continue
+				if hasRow {
+					rows = append(rows, row)
 				}
-				if deleted || !isDataFile(p, fi) {
-					rows = append(rows, dataRow{
-						path: p, win: win, changedAt: fi.Time,
-						changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
-					})
-					done = append(done, p)
-					continue
-				}
-				row := dataRow{
-					path: p, win: win, sha: fi.Blob, changedAt: fi.Time,
-					changedBy: firstNonEmpty(fi.User, fi.Author),
-				}
-				if fi.Size > dataMaxFile {
-					row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
-				} else {
-					rc, oerr := rs.OpenBlob(ctx, fi.Blob)
-					if oerr != nil {
-						passComplete = false
-						continue
-					}
-					b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
-					rc.Close()
-					if rerr != nil {
-						passComplete = false
-						continue
-					}
-					row.doc, row.err = decodeData(p, b)
-				}
-				rows = append(rows, row)
 				done = append(done, p)
 			}
 			if !s.dataOn(id) {
