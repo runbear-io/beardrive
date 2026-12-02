@@ -2,6 +2,7 @@ package webapp
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -145,7 +146,7 @@ func cliprovRun(t *testing.T, callBinder bool) (string, string, error) {
 		"github.com/runbear-io/beardrive/cmd/bdrive").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
-	hub, projectID, journalDir := startManagedHub(t, callBinder)
+	hub, projectID, _ := startManagedHub(t, callBinder)
 
 	home := t.TempDir()
 	env := append(envWithout("HOME", "BDRIVE_HOME"),
@@ -177,13 +178,13 @@ func cliprovRun(t *testing.T, callBinder bool) (string, string, error) {
 	// fails the command (BEA-183), so the two callers want opposite answers and
 	// the exit code is part of what each is pinning.
 	out, syncErr := run(work, "sync", work)
-	return out, journalDir, syncErr
+	return out, hub.URL + "/api/p/" + projectID + "/tree", syncErr
 }
 
 // A managed provider that honours the contract: the device binds at mint and
-// the CLI's journal reaches the hub.
+// the CLI's op reaches the hub.
 func TestCLIManagedProviderDeviceCanPush(t *testing.T) {
-	out, journalDir, syncErr := cliprovRun(t, true)
+	out, treeURL, syncErr := cliprovRun(t, true)
 
 	if syncErr != nil {
 		t.Fatalf("sync: %v\n%s", syncErr, out)
@@ -191,16 +192,22 @@ func TestCLIManagedProviderDeviceCanPush(t *testing.T) {
 	if strings.Contains(out, "read-only") {
 		t.Fatalf("a bound device was refused:\n%s", out)
 	}
-	entries, err := os.ReadDir(journalDir)
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("no journal reached the hub (%v): the push did not land\n%s", err, out)
-	}
-	body, err := os.ReadFile(filepath.Join(journalDir, entries[0].Name()))
+	req, err := http.NewRequest("GET", treeURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "notes.md") {
-		t.Fatalf("the hub's journal does not carry the edit: %s", body)
+	req.Header.Set("Authorization", "Bearer bdt_cliprov_token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "notes.md") {
+		t.Fatalf("hub tree (%d) does not carry notes.md:\n%s\nsync out:\n%s", resp.StatusCode, body, out)
 	}
 }
 
@@ -208,7 +215,7 @@ func TestCLIManagedProviderDeviceCanPush(t *testing.T) {
 // that ignores the binder produces exactly the reported symptom — a `write`
 // member whose blobs upload and whose journal is refused, forever.
 func TestCLIManagedProviderThatIgnoresTheBinderIsRefused(t *testing.T) {
-	out, journalDir, syncErr := cliprovRun(t, false)
+	out, treeURL, syncErr := cliprovRun(t, false)
 
 	// Non-zero as well as loud. Printing the refusal and exiting 0 is what let
 	// a day of work sit unpushed and unnoticed (BEA-183): the summary above it
@@ -223,7 +230,15 @@ func TestCLIManagedProviderThatIgnoresTheBinderIsRefused(t *testing.T) {
 		t.Fatalf("the refusal did not say why — that sentence is the only thing that "+
 			"tells this apart from a genuine read-only grant:\n%s", out)
 	}
-	if entries, err := os.ReadDir(journalDir); err == nil && len(entries) > 0 {
-		t.Fatalf("an unbound device wrote a journal to the hub: %v", entries)
+	req, err := http.NewRequest("GET", treeURL, nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bearer bdt_cliprov_token")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if strings.Contains(string(body), "notes.md") {
+				t.Fatalf("an unbound device landed an op on the hub: %s", body)
+			}
+		}
 	}
 }

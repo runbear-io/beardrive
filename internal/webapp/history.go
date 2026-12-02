@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,10 +12,121 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 )
+
+const (
+	histKindAdd uint8 = iota
+	histKindEdit
+	histKindDelete
+)
+
+type histIndex struct {
+	sources []sourcedJournal
+	order   []opRef
+	kinds   []uint8
+	prevs   []string
+	byTime  []int32
+
+	movesOnce sync.Once
+	moves     moveIndex
+}
+
+func (x *histIndex) opAt(i int) (*journal.Op, string) {
+	ref := x.order[i]
+	sj := &x.sources[ref.j]
+	return &sj.Ops[ref.i], sj.From
+}
+
+func (x *histIndex) kindAt(i int) string {
+	switch x.kinds[i] {
+	case histKindAdd:
+		return "add"
+	case histKindEdit:
+		return "edit"
+	case histKindDelete:
+		return "delete"
+	default:
+		return ""
+	}
+}
+
+func (x *histIndex) moveIndex() moveIndex {
+	x.movesOnce.Do(func() {
+		x.moves = buildMoveIndexFrom(len(x.order), func(i int) *journal.Op {
+			ref := x.order[i]
+			return &x.sources[ref.j].Ops[ref.i]
+		})
+	})
+	return x.moves
+}
+
+func buildHistIndex(sources []sourcedJournal) *histIndex {
+	n := 0
+	for j := range sources {
+		n += len(sources[j].Ops)
+	}
+	order := make([]opRef, 0, n)
+	for j := range sources {
+		ops := sources[j].Ops
+		for i := range ops {
+			order = append(order, opRef{j: int32(j), i: int32(i)})
+		}
+	}
+	slices.SortStableFunc(order, func(a, b opRef) int {
+		oa, ob := &sources[a.j].Ops[a.i], &sources[b.j].Ops[b.i]
+		switch {
+		case journal.Less(*oa, *ob):
+			return -1
+		case journal.Less(*ob, *oa):
+			return 1
+		}
+		return 0
+	})
+	kinds := make([]uint8, len(order))
+	prevs := make([]string, len(order))
+	exists := make(map[string]bool, min(len(order), 65536))
+	last := make(map[string]string, min(len(order), 65536))
+	for i, ref := range order {
+		op := &sources[ref.j].Ops[ref.i]
+		if op.Kind != journal.KindDelete || exists[op.Path] {
+			prevs[i] = last[op.Path]
+		}
+		if op.Kind != journal.KindDelete {
+			last[op.Path] = op.Blob
+		}
+		switch {
+		case op.Kind == journal.KindDelete:
+			kinds[i] = histKindDelete
+			exists[op.Path] = false
+		case exists[op.Path]:
+			kinds[i] = histKindEdit
+		default:
+			kinds[i] = histKindAdd
+			exists[op.Path] = true
+		}
+	}
+	byTime := make([]int32, len(order))
+	for i := range byTime {
+		byTime[i] = int32(i)
+	}
+	sort.Slice(byTime, func(i, j int) bool {
+		ra, rb := order[byTime[i]], order[byTime[j]]
+		return histLess(sources[ra.j].Ops[ra.i], sources[rb.j].Ops[rb.i])
+	})
+	return &histIndex{sources: sources, order: order, kinds: kinds, prevs: prevs, byTime: byTime}
+}
+
+func (r *RemoteSource) historyIndex(ctx context.Context) (*histIndex, error) {
+	sources, err := r.loadSourcedJournals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return buildHistIndex(sources), nil
+}
 
 // History is read straight from the journals: every put/delete ever made,
 // newest first, with the account that made it and what the server knows
@@ -184,6 +296,34 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 	f, err := parseHistFilter(q)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		var cur journal.Op
+		haveCur := false
+		if raw := q.Get("cursor"); raw != "" {
+			cur, err = decodeCursor(raw)
+			if err != nil {
+				http.Error(w, "invalid cursor", http.StatusBadRequest)
+				return
+			}
+			haveCur = true
+		}
+		qres, err := rs.ops.QueryHistory(r.Context(), project, path, prefix, n, f, cur, haveCur, s.visibility(r), s.deviceVisibleIn(project), s.Devices)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		out := map[string]any{"entries": qres.Entries}
+		if qres.NextCursor != "" {
+			out["next_cursor"] = qres.NextCursor
+		}
+		writeJSON(w, out)
 		return
 	}
 	idx, err := rs.historyIndex(r.Context())
@@ -414,6 +554,20 @@ func (s *Server) handleHistorySummary(v *volume, w http.ResponseWriter, r *http.
 		days = min(max(span, 0), 31)
 	}
 	start := time.Date(y, m, d-days+1, 0, 0, 0, 0, loc)
+	if rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		out, err := rs.ops.HistorySummary(r.Context(), project, prefix, f, q.Get("all") == "1", start, days, y, m, d, loc, s.visibility(r))
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		writeJSON(w, out)
+		return
+	}
 	out := struct {
 		Total   int       `json:"total"`
 		Agent   int       `json:"agent"`
@@ -557,6 +711,20 @@ func sanitizeFilename(name string) string {
 func (s *Server) handleHistoryEmptied(v *volume, w http.ResponseWriter, r *http.Request) {
 	rs := storeSource(v, w)
 	if rs == nil {
+		return
+	}
+	if rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		paths, err := rs.ops.HistoryEmptied(r.Context(), project, s.visibility(r))
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		writeJSON(w, map[string]any{"paths": paths})
 		return
 	}
 	// Reuse the fold and move index on one consistent listing, and parse

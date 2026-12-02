@@ -69,6 +69,8 @@ const (
 type changeFileDelta struct {
 	Path     string    `json:"path"`
 	Op       string    `json:"op"` // "put" | "delete"
+	Sha      string    `json:"sha,omitempty"`
+	Seq      int64     `json:"seq,omitempty"`
 	Size     int64     `json:"size,omitempty"`
 	Time     time.Time `json:"time,omitzero"`
 	User     string    `json:"user,omitempty"`
@@ -160,17 +162,34 @@ func (s *Server) enrichChange(project string, ev *changeEvent) {
 	if s.Root == nil && s.vol == nil {
 		return
 	}
-	var v *volume
-	if project == "" {
-		v = s.vol
+	var files map[string]FileInfo
+	var ok bool
+	if ops := s.opStore(); ops != nil && project != "" {
+		files = make(map[string]FileInfo, len(ev.Paths))
+		for _, p := range ev.Paths {
+			if fi, found, err := ops.LiveFile(context.Background(), project, p); err == nil && found {
+				files[p] = fi
+			}
+		}
+		ok = true
 	} else {
-		_, v, _ = s.projectVolume(project)
+		var v *volume
+		if project == "" {
+			v = s.vol
+		} else {
+			_, v, _ = s.projectVolume(project)
+		}
+		if v == nil {
+			return
+		}
+		snap, err := v.current(context.Background())
+		if err != nil {
+			return
+		}
+		files = snap.files
+		ok = true
 	}
-	if v == nil {
-		return
-	}
-	snap, err := v.current(context.Background())
-	if err != nil {
+	if !ok {
 		return
 	}
 	if ev.Receipt == "" {
@@ -179,7 +198,7 @@ func (s *Server) enrichChange(project string, ev *changeEvent) {
 		bestSeq := map[string]int64{}
 		allCovered := true
 		for _, p := range ev.Paths {
-			fi, ok := snap.files[p]
+			fi, ok := files[p]
 			if !ok || fi.DeviceID == "" || fi.Seq <= 0 {
 				allCovered = false
 				break
@@ -204,9 +223,9 @@ func (s *Server) enrichChange(project string, ev *changeEvent) {
 	}
 	ev.Files = make([]changeFileDelta, 0, len(ev.Paths))
 	for _, p := range ev.Paths {
-		if fi, ok := snap.files[p]; ok {
+		if fi, ok := files[p]; ok {
 			ev.Files = append(ev.Files, changeFileDelta{
-				Path: p, Op: "put", Size: fi.Size, Time: fi.Time,
+				Path: p, Op: "put", Sha: fi.Blob, Seq: fi.Seq, Size: fi.Size, Time: fi.Time,
 				User: fi.User, UserName: fi.UserName, Author: fi.Author,
 				Device: fi.Device, Link: fi.Link,
 			})

@@ -60,9 +60,10 @@ func secpathPushOp(t *testing.T, h http.Handler, id, dev string, op map[string]a
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+id+"/store/object?key=journal/"+dev+".jsonl",
-		strings.NewReader(string(line)+"\n"))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+id+"/sync/push",
+		strings.NewReader(string(jsonlToSyncPushBody(string(line)+"\n"))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", dev)
 	if cookie != nil {
 		req.AddCookie(cookie)

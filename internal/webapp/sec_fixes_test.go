@@ -610,8 +610,8 @@ func TestSec_Path_ValidBlobHashStaysInsideItsProject(t *testing.T) {
 	}
 	line, _ := json.Marshal(op)
 	secRegisterDevice(t, h, p.ID, c["bob"], "bobdev", "bob-box", "linux")
-	if rec := secfixDo(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/bobdev.jsonl",
-		append(line, '\n'), c["bob"], map[string]string{"X-Bdrive-Device": "bobdev"}); rec.Code != 200 {
+	if rec := secfixDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		jsonlToSyncPushBody(string(line)), c["bob"], map[string]string{"X-Bdrive-Device": "bobdev", "Content-Type": "application/json"}); rec.Code != 200 {
 		t.Fatalf("bob pushes his own journal: %d %s", rec.Code, rec.Body)
 	}
 
@@ -666,8 +666,8 @@ func TestSec_Path_HostileBlobCannotRepointALiveShare(t *testing.T) {
 	}
 	line, _ := json.Marshal(op)
 	secRegisterDevice(t, h, p.ID, c["bob"], "bobdev", "bob-box", "linux")
-	if rec := secfixDo(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/bobdev.jsonl",
-		append(line, '\n'), c["bob"], map[string]string{"X-Bdrive-Device": "bobdev"}); rec.Code != 200 {
+	if rec := secfixDo(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		jsonlToSyncPushBody(string(line)), c["bob"], map[string]string{"X-Bdrive-Device": "bobdev", "Content-Type": "application/json"}); rec.Code != 200 {
 		t.Fatalf("bob pushes: %d %s", rec.Code, rec.Body)
 	}
 	// Force a fresh fold of the journals.

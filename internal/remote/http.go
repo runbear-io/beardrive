@@ -245,6 +245,41 @@ func refuseOffOriginRedirect(req *http.Request, via []*http.Request) error {
 // compatible. Setting the header here turns that off silently: the hub would
 // still answer `Content-Encoding: gzip`, nothing would inflate it, and every
 // blob would fail its sha check while looking like a corrupt hub.
+// ClientVersionHeader identifies the running bdrive CLI release version on HTTP
+// hub requests so operators can measure fleet upgrade adoption cleanly.
+const ClientVersionHeader = "X-Bdrive-Version"
+
+var clientVersionPtr atomic.Pointer[string]
+
+// SetClientVersion configures the version reported in X-Bdrive-Version and the
+// default User-Agent on outbound hub requests.
+func SetClientVersion(v string) {
+	v = strings.TrimSpace(v)
+	clientVersionPtr.Store(&v)
+}
+
+func clientVersion() string {
+	p := clientVersionPtr.Load()
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// ApplyClientVersionHeaders sets X-Bdrive-Version and a default User-Agent on
+// outbound HTTP requests to a BearDrive hub when SetClientVersion was set.
+func ApplyClientVersionHeaders(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if v := clientVersion(); v != "" {
+		req.Header.Set(ClientVersionHeader, v)
+		if req.Header.Get("User-Agent") == "" {
+			req.Header.Set("User-Agent", "beardrive/"+v)
+		}
+	}
+}
+
 // PermsCapability is what a client sends to say it understands a hub that
 // serves per-account filtered journals: it tracks the scope tag from the store
 // listing and re-pulls from zero when it changes. A hub with folder rules
@@ -264,6 +299,7 @@ func (b *httpBackend) doWith(hc *http.Client, req *http.Request) (*http.Response
 		req.Header.Set("Authorization", "Bearer "+b.token)
 	}
 	req.Header.Set(PermsCapability, "1")
+	ApplyClientVersionHeaders(req)
 	if b.device.ID != "" {
 		// A journal request already named its device (nameJournalDevice); the
 		// name and OS describe this machine either way.
@@ -297,17 +333,92 @@ func (b *httpBackend) endpoint(name string, q url.Values) string {
 	return s
 }
 
+func (b *httpBackend) syncEndpoint(name string, q url.Values) string {
+	s := b.base + "/api/p/" + b.project + "/sync/" + name
+	if len(q) > 0 {
+		s += "?" + q.Encode()
+	}
+	return s
+}
+
 // httpError turns a non-2xx response into an error carrying the server's
-// message. A 403 additionally wraps ErrForbidden: only the hub's own
-// endpoints go through here, so that status is always an authorization
-// answer, never a storage hiccup.
+// message. A 403 additionally wraps ErrForbidden; a 426 wraps ErrUpgradeRequired.
 func httpError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	err := fmt.Errorf("server: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
-	if resp.StatusCode == http.StatusForbidden {
+	switch resp.StatusCode {
+	case http.StatusForbidden:
 		return fmt.Errorf("%w: %w", ErrForbidden, err)
+	case http.StatusUpgradeRequired:
+		return fmt.Errorf("%w: %w", ErrUpgradeRequired, err)
 	}
 	return err
+}
+
+func (b *httpBackend) PushOps(ctx context.Context, device string, ops []journal.Op) (PushOpsResult, error) {
+	var res PushOpsResult
+	payload, err := json.Marshal(struct {
+		Ops []journal.Op `json:"ops"`
+	}{Ops: ops})
+	if err != nil {
+		return res, err
+	}
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	if _, err := zw.Write(payload); err != nil {
+		return res, err
+	}
+	if err := zw.Close(); err != nil {
+		return res, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.syncEndpoint("push", nil), bytes.NewReader(gzBuf.Bytes()))
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	if device != "" {
+		req.Header.Set("X-Bdrive-Device", device)
+	}
+	resp, err := b.do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound && resp.Header.Get("X-Bdrive-Sync") == "" {
+		return res, ErrOpSyncUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return res, httpError(resp)
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, maxJSONBytes)).Decode(&res)
+	return res, err
+}
+
+func (b *httpBackend) PullOps(ctx context.Context, afterSeq int64, limit int) (PullOpsPage, error) {
+	var page PullOpsPage
+	q := url.Values{"after_seq": {strconv.FormatInt(afterSeq, 10)}}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.syncEndpoint("pull", q), nil)
+	if err != nil {
+		return page, err
+	}
+	resp, err := b.do(req)
+	if err != nil {
+		return page, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound && resp.Header.Get("X-Bdrive-Sync") == "" {
+		return page, ErrOpSyncUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return page, httpError(resp)
+	}
+	// Limit pull page to 64 MiB (10k ops JSON is typically ~2-4 MiB).
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&page)
+	return page, err
 }
 
 func (b *httpBackend) List(ctx context.Context, prefix string) ([]Object, error) {

@@ -134,6 +134,16 @@ type dataHub struct {
 func newDataHub(t *testing.T, x *DataIndex) *dataHub {
 	t.Helper()
 	h, srv, cookies, p := permHub(t)
+	if x != nil && x.d == dialectPostgres {
+		if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+			ops, err := OpenOpStore("pgx", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ops.Close() })
+			srv.Ops = ops
+		}
+	}
 	srv.Data = x
 	d := &dataHub{t: t, h: h, srv: srv, cookies: cookies, p: p}
 	files := map[string]string{

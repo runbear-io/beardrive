@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -267,6 +268,13 @@ type dataKnown struct {
 // refused because the index already held a newer one. Chunked so the
 // initial build of a large project is not one transaction.
 func (x *DataIndex) write(ctx context.Context, project string, rows []dataRow) (refused int, err error) {
+	if len(rows) > 1 {
+		// Sort by path so concurrent hub writes lock data_items in a fixed order and avoid PG 40P01 deadlocks.
+		rows = slices.Clone(rows)
+		slices.SortFunc(rows, func(a, b dataRow) int {
+			return strings.Compare(a.path, b.path)
+		})
+	}
 	docParam := "?"
 	if x.d == dialectPostgres {
 		docParam = "CAST(? AS JSONB)"

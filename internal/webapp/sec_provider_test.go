@@ -72,8 +72,7 @@ func secprovHub(t *testing.T) (http.Handler, *Server, *secprovAuth, Project) {
 func secprovPush(t *testing.T, h http.Handler, project, dev string) *httptest.ResponseRecorder {
 	t.Helper()
 	body := secaudOpLine(1, dev, "put", "notes.md", strings.Repeat("a", 64))
-	return secfx4Store(t, h, "PUT",
-		"/api/p/"+project+"/store/object?key=journal/"+dev+".jsonl", body, nil, dev)
+	return pushSyncRaw(t, h, project, dev, jsonlToSyncPushBody(body), nil)
 }
 
 // The regression itself: a provider that is not BuiltinAuth must be able to

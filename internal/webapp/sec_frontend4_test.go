@@ -168,8 +168,7 @@ func TestSec_History_UnicodeLineSeparatorsAcceptedInANote(t *testing.T) {
 
 	push := func(seq int, note string) *httptest.ResponseRecorder {
 		line := sec14feOpWithNote(seq, dev, "notes.md", strings.Repeat("a", 64), note)
-		return secfx4Store(t, h, "PUT",
-			"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", line, c["alice"], dev)
+		return pushSyncRaw(t, h, p.ID, dev, jsonlToSyncPushBody(line), c["alice"])
 	}
 
 	// Control: a plain note is accepted, so a refusal below is the rune.

@@ -19,10 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v3"
-
-	"github.com/runbear-io/beardrive/internal/journal"
 )
 
 // ---- the applier ----
@@ -79,13 +76,15 @@ func (s *Server) dataApplyAsync(id string) {
 	}
 	st.queued = true
 	st.qmu.Unlock()
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		st.qmu.Lock()
 		st.queued = false
 		st.qmu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(s.collabContext(), 10*time.Minute)
 		defer cancel()
 		if err := s.dataApplyLocked(ctx, id, st); err != nil {
 			log.Printf("beardrive: data index for %s: %v (retried on the next change)", id, err)
@@ -124,16 +123,37 @@ func (s *Server) dataBoot() {
 		return
 	}
 	projects := s.Projects.List()
+	baseCtx := s.collabContext()
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		dataBootSem <- struct{}{}
 		defer func() { <-dataBootSem }()
 		for _, p := range projects {
+			if baseCtx.Err() != nil {
+				return
+			}
 			if !p.Data {
 				continue
 			}
+			if ops := s.opStore(); ops != nil {
+				ctx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
+				complete := false
+				if tx, err := s.Data.readTx(ctx); err == nil {
+					complete, _, _ = s.Data.state(ctx, tx, p.ID)
+					_ = tx.Rollback()
+				}
+				if !complete {
+					if rs := s.projectRemote(p.ID); rs != nil {
+						_ = ops.EnsureBackfilled(ctx, p.ID, rs.Backend)
+					}
+					_ = ops.MarkAllDataFilesDirty(ctx, p.ID)
+				}
+				cancel()
+			}
 			st := s.dataProjectState(p.ID)
 			st.mu.Lock()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
 			err := s.dataApplyLocked(ctx, p.ID, st)
 			cancel()
 			st.mu.Unlock()
@@ -209,177 +229,114 @@ func (s *Server) dataPass(ctx context.Context, id string, st *dataProject) error
 	if !ok {
 		return nil
 	}
-	snap, staleFallback, err := v.snapshotCoveringFresh(ctx, v.acceptedNow())
+	if ops := s.opStore(); ops != nil {
+		return s.dataPassOpStore(ctx, id, rs, ops, st, missing, gen, epoch)
+	}
+	return nil
+}
+
+func (s *Server) projectRemote(id string) *RemoteSource {
+	_, v, err := s.projectVolume(id)
 	if err != nil {
+		return nil
+	}
+	rs, _ := v.source.(*RemoteSource)
+	return rs
+}
+
+func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, st *dataProject, missing bool, gen, epoch int64) error {
+	if err := ops.EnsureBackfilled(ctx, id, rs.Backend); err != nil {
 		return err
 	}
-	// A sibling's off/on rebuild can leave only part of the old rows in SQL.
-	// Reload at each build epoch rather than trusting a non-empty index to
-	// mean our cached winners still exist.
-	if missing || st.known == nil || st.knownEpoch != epoch {
-		st.known = nil
-		if st.known, err = s.Data.known(ctx, id); err != nil {
+	if missing || st.knownEpoch == 0 || st.knownEpoch != epoch {
+		known, err := s.Data.known(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := ops.ReconcileDataDirty(ctx, id, known); err != nil {
 			return err
 		}
 		st.knownEpoch = epoch
 	}
-
-	type put struct {
-		path string
-		fi   FileInfo
-		win  []byte
-	}
-	var puts []put
-	for path, fi := range snap.files {
-		if !isDataFile(path, fi) {
-			continue
-		}
-		win := winKey(fi.winOp(path))
-		if k, ok := st.known[path]; ok && k.win == string(win) {
-			continue
-		}
-		puts = append(puts, put{path, fi, win})
-	}
-	var gone []string
-	for path, k := range st.known {
-		if fi, ok := snap.files[path]; k.deleted || (ok && isDataFile(path, fi)) {
-			continue
-		}
-		gone = append(gone, path)
-	}
-
-	// Fetched, decoded and written a slice at a time, so a first build of a
-	// large project holds one slice of documents in memory, not all of them.
-	// A stale read is useful to the viewer, but cannot certify this index's
-	// generation complete when storage failed to refresh its source fold.
-	complete := !staleFallback
-	for len(puts) > 0 {
-		n, bytes := 0, int64(0)
-		for n < len(puts) && n < dataApplyChunkFiles && bytes < dataApplyChunkBytes {
-			bytes += min(puts[n].fi.Size, dataMaxFile)
-			n++
-		}
-		rows := make([]dataRow, n)
-		fetched := make([]bool, n)
-		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(journalFetchConcurrency)
-		for i, pt := range puts[:n] {
-			g.Go(func() error {
-				row := dataRow{
-					path: pt.path, win: pt.win, sha: pt.fi.Blob, changedAt: pt.fi.Time,
-					changedBy: firstNonEmpty(pt.fi.User, pt.fi.Author),
-				}
-				if pt.fi.Size > dataMaxFile {
-					row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
-				} else {
-					rc, err := rs.OpenBlob(gctx, pt.fi.Blob)
-					if err != nil {
-						return nil // retried next pass; this one is incomplete
-					}
-					b, err := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
-					rc.Close()
-					if err != nil {
-						return nil
-					}
-					row.doc, row.err = decodeData(pt.path, b)
-				}
-				rows[i], fetched[i] = row, true
-				return nil
-			})
-		}
-		g.Wait()
-		var write []dataRow
-		for i := range rows {
-			if fetched[i] {
-				write = append(write, rows[i])
-			} else {
-				complete = false
-			}
-		}
+	complete := true
+	for {
 		if !s.dataOn(id) {
 			return nil
 		}
-		if err := s.dataWriteKnown(ctx, id, st, write); err != nil {
-			return err
-		}
-		puts = puts[n:]
-	}
-
-	// A path that stopped being data is a tombstone keyed on the op that ended
-	// it, so an older fold can never put it back. A path still in the fold is
-	// no longer data because its winner is something else (a link): that
-	// winner is the key. A path absent from the fold ends in a delete, and
-	// every delete takes effect, so its key is the greatest delete of the path.
-	// An absent path with no delete at all is a row from a fold newer than this
-	// pass's (another process indexed it), so it is left for a pass that has
-	// read one: removing it would drop the only fence against older folds.
-	var write []dataRow
-	var absent []string
-	for _, path := range gone {
-		if fi, ok := snap.files[path]; ok {
-			win := fi.winOp(path)
-			write = append(write, dataRow{
-				path: path, win: winKey(win), changedAt: win.Time,
-				changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
-			})
-			continue
-		}
-		absent = append(absent, path)
-	}
-	if gone = absent; len(gone) > 0 {
-		want := map[string]bool{}
-		for _, path := range gone {
-			if w, ok := rs.tombstoneFor(path); ok {
-				op := w.op(path, journal.KindDelete)
-				write = append(write, dataRow{
-					path: path, win: winKey(op), changedAt: op.Time,
-					deleted: true,
-				})
-				continue
-			}
-			want[path] = true
-		}
-		if len(want) > 0 {
-			journals, err := rs.loadSourcedJournals(ctx)
-			if err != nil {
-				return err
-			}
-			last := map[string]journal.Op{}
-			for j := range journals {
-				s := journals[j].Ops
-				for i := range s {
-					op := &s[i]
-					if op.Kind != journal.KindDelete || !want[op.Path] {
-						continue
-					}
-					if prev, ok := last[op.Path]; !ok || journal.Less(prev, *op) {
-						last[op.Path] = *op
-					}
+		var processed int
+		var passComplete = true
+		n, err := ops.RunDirtyDataPass(ctx, id, dataApplyChunkFiles, func(txPaths []string) ([]string, error) {
+			rows := make([]dataRow, 0, len(txPaths))
+			done := make([]string, 0, len(txPaths))
+			for _, p := range txPaths {
+				if !s.dataOn(id) {
+					return nil, nil
 				}
-			}
-			for path := range want {
-				op, ok := last[path]
-				if !ok {
+				fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
+				if err != nil {
+					passComplete = false
 					continue
 				}
-				write = append(write, dataRow{
-					path: path, win: winKey(op), changedAt: op.Time,
-					changedBy: firstNonEmpty(op.User, op.Author), deleted: true,
-				})
+				if !exists {
+					done = append(done, p)
+					continue
+				}
+				if deleted || !isDataFile(p, fi) {
+					rows = append(rows, dataRow{
+						path: p, win: win, changedAt: fi.Time,
+						changedBy: firstNonEmpty(fi.User, fi.Author), deleted: true,
+					})
+					done = append(done, p)
+					continue
+				}
+				row := dataRow{
+					path: p, win: win, sha: fi.Blob, changedAt: fi.Time,
+					changedBy: firstNonEmpty(fi.User, fi.Author),
+				}
+				if fi.Size > dataMaxFile {
+					row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
+				} else {
+					rc, oerr := rs.OpenBlob(ctx, fi.Blob)
+					if oerr != nil {
+						passComplete = false
+						continue
+					}
+					b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
+					rc.Close()
+					if rerr != nil {
+						passComplete = false
+						continue
+					}
+					row.doc, row.err = decodeData(p, b)
+				}
+				rows = append(rows, row)
+				done = append(done, p)
 			}
+			if !s.dataOn(id) {
+				return nil, nil
+			}
+			if len(rows) > 0 {
+				if _, werr := s.Data.write(ctx, id, rows); werr != nil {
+					return nil, werr
+				}
+			}
+			return done, nil
+		})
+		if err != nil {
+			return err
 		}
-	}
-
-	if !s.dataOn(id) {
-		return nil
-	}
-	if err := s.dataWriteKnown(ctx, id, st, write); err != nil {
-		return err
+		processed = n
+		if !passComplete {
+			complete = false
+		}
+		if processed == 0 || !passComplete {
+			break
+		}
 	}
 	if !complete {
 		return s.Data.lower(ctx, id)
 	}
-	_, err = s.Data.finish(ctx, id, gen, epoch, time.Now())
+	_, err := s.Data.finish(ctx, id, gen, epoch, time.Now())
 	return err
 }
 
@@ -559,6 +516,15 @@ func (s *Server) handleProjectData(w http.ResponseWriter, r *http.Request) {
 		if err := s.Data.start(r.Context(), id); err != nil {
 			storageErr(w, http.StatusBadGateway, "could not start the data index", err)
 			return
+		}
+		if ops := s.opStore(); ops != nil {
+			if rs := s.projectRemote(id); rs != nil {
+				_ = ops.EnsureBackfilled(r.Context(), id, rs.Backend)
+			}
+			if err := ops.MarkAllDataFilesDirty(r.Context(), id); err != nil {
+				storageErr(w, http.StatusBadGateway, "could not queue project files for indexing", err)
+				return
+			}
 		}
 		s.dataApplyAsync(id)
 	} else {

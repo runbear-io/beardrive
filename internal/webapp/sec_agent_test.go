@@ -195,8 +195,8 @@ func TestSec_Devices_MemberCannotHijackAnotherDevicesRecord(t *testing.T) {
 	// hijack to be attempted at all. The attack below is unchanged.
 	secRegisterDevice(t, h, p.ID, c["alice"], victimDev, "Alice MacBook", "darwin")
 	alice := map[string]string{"X-Bdrive-Device": victimDev, "X-Bdrive-Device-Name": "Alice MacBook", "X-Bdrive-Os": "darwin"}
-	if rec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["alice"], alice); rec.Code != 200 {
-		t.Fatalf("alice store/list: %d %s", rec.Code, rec.Body)
+	if rec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["alice"], alice); rec.Code != 200 {
+		t.Fatalf("alice sync/pull: %d %s", rec.Code, rec.Body)
 	}
 	if info, ok := srv.Devices.Get(victimDev); !ok || info.Name != "Alice MacBook" || info.User != "alice@x.io" {
 		t.Fatalf("control: alice's device did not register: %+v", info)
@@ -215,8 +215,9 @@ func TestSec_Devices_MemberCannotHijackAnotherDevicesRecord(t *testing.T) {
 	// the SAME labels alice registered under — secfx4Store relabels the row
 	// "machine-<id>", which is alice legitimately renaming her own machine and
 	// would leave the control asserting on a name she no longer uses.
-	seed := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+victimDev+".jsonl",
-		bytes.NewReader(ops))
+	seed := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push",
+		bytes.NewReader(jsonlToSyncPushBody(string(ops))))
+	seed.Header.Set("Content-Type", "application/json")
 	seed.AddCookie(c["alice"])
 	for k, v := range alice {
 		seed.Header.Set(k, v)
@@ -232,8 +233,8 @@ func TestSec_Devices_MemberCannotHijackAnotherDevicesRecord(t *testing.T) {
 
 	// bob claims alice's device id.
 	bob := map[string]string{"X-Bdrive-Device": victimDev, "X-Bdrive-Device-Name": "Bob's Server (compromised)", "X-Bdrive-Os": "linux"}
-	if rec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["bob"], bob); rec.Code != 200 {
-		t.Fatalf("bob store/list: %d %s", rec.Code, rec.Body)
+	if rec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"], bob); rec.Code != 200 {
+		t.Fatalf("bob sync/pull: %d %s", rec.Code, rec.Body)
 	}
 
 	info, _ := srv.Devices.Get(victimDev)

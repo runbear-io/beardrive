@@ -282,7 +282,18 @@ func (s *Server) handleUndoRun(v *volume, w http.ResponseWriter, r *http.Request
 		}
 	}
 	sel := undoSel{Device: req.Device, Session: req.Session, Note: req.Note}
-	journals, err := rs.loadSourcedJournals(r.Context())
+	var journals []sourcedJournal
+	var err error
+	if rs.ops != nil {
+		project := r.PathValue("project")
+		if err = rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
+			return
+		}
+		journals, err = rs.ops.LoadRunOps(r.Context(), project, sel)
+	} else {
+		journals, err = rs.loadSourcedJournals(r.Context())
+	}
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
 		return
@@ -367,6 +378,7 @@ func (s *Server) handleUndoRun(v *volume, w http.ResponseWriter, r *http.Request
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
 	s.dataWrote(r.Context(), projectID(r))
+	s.scheduleArchive(projectID(r), rs.Backend)
 	// captureChange's contract is that EVERY write path calls it, so that
 	// "how many files changed" stays one number instead of a per-route set
 	// that "silently misses whichever route someone forgets" — this was that

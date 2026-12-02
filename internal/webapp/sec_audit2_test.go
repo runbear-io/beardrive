@@ -446,8 +446,7 @@ func TestSec_Row11_AnOpWithABogusBlobDoesNotMaskTheLastGoodVersion(t *testing.T)
 
 	push := func(body string) {
 		t.Helper()
-		if rec := secfx4Store(t, h, "PUT",
-			"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", body, c["alice"], dev); rec.Code != 200 {
+		if rec := pushSyncRaw(t, h, p.ID, dev, jsonlToSyncPushBody(body), c["alice"]); rec.Code != 200 {
 			t.Fatalf("pushing the journal: %d %s", rec.Code, rec.Body)
 		}
 	}

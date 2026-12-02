@@ -23,6 +23,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/runbear-io/beardrive/internal/journal"
 )
 
 // ErrForbidden marks a refusal by the hub's authorization — the device asked
@@ -127,7 +129,33 @@ type Backend interface {
 var (
 	ErrJournalAppendUnsupported = errors.New("journal append not supported by remote")
 	ErrJournalPrefixMismatch    = errors.New("journal prefix mismatch")
+	ErrUpgradeRequired          = errors.New("server requires upgraded bdrive CLI (brew upgrade beardrive)")
+	ErrOpSyncUnsupported        = errors.New("sync/pull not supported by server")
 )
+
+// PushOpsResult summarizes one atomic /sync/push commit on the hub.
+type PushOpsResult struct {
+	Committed int    `json:"committed"`
+	Skipped   int    `json:"skipped"`
+	Seq       int64  `json:"seq"`
+	Rev       int64  `json:"rev"`
+	Receipt   string `json:"receipt"`
+}
+
+// PullOpsPage holds one paginated batch of ops returned by /sync/pull.
+type PullOpsPage struct {
+	Ops      []journal.Op `json:"ops"`
+	NextSeq  int64        `json:"next_seq"`
+	HasMore  bool         `json:"has_more"`
+	ScopeTag string       `json:"scope_tag"`
+}
+
+// OpSyncer replaces whole-journal object reads and writes with paginated
+// server-seq pulls and transactional batched op pushes.
+type OpSyncer interface {
+	PushOps(ctx context.Context, device string, ops []journal.Op) (PushOpsResult, error)
+	PullOps(ctx context.Context, afterSeq int64, limit int) (PullOpsPage, error)
+}
 
 // JournalAppendRequest extends one device's journal only if its stored prefix
 // still matches the bytes that device previously pushed.

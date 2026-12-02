@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -162,7 +164,15 @@ bdrive init --project <id>.`,
 				return err
 			}
 			defer be.Close()
-			if existing, err := be.List(cmd.Context(), "journal/"); err != nil {
+			if osync, ok := be.(remote.OpSyncer); ok {
+				page, err := osync.PullOps(cmd.Context(), 0, 1)
+				if err != nil {
+					return fmt.Errorf("cannot read target project: %w", err)
+				}
+				if len(page.Ops) > 0 || page.NextSeq > 0 {
+					return fmt.Errorf("project %q (%s) on %s already has content — import needs an empty project (pass --name to create a fresh one)", p.Name, p.ID, settings.Server)
+				}
+			} else if existing, err := be.List(cmd.Context(), "journal/"); err != nil {
 				return fmt.Errorf("cannot read target project: %w", err)
 			} else if len(existing) > 0 {
 				return fmt.Errorf("project %q (%s) on %s already has content — import needs an empty project (pass --name to create a fresh one)", p.Name, p.ID, settings.Server)
@@ -200,7 +210,50 @@ func exportStore(ctx context.Context, be remote.Backend, w io.Writer, man export
 	if err := writeTarFile(tw, manifestName, mb); err != nil {
 		return 0, 0, 0, err
 	}
-	for _, prefix := range []string{"journal/", "blobs/", "chunks/", "manifests/"} {
+	prefixes := []string{"journal/", "blobs/", "chunks/", "manifests/"}
+	if osync, ok := be.(remote.OpSyncer); ok {
+		byDev := map[string][]journal.Op{}
+		var after int64
+		for {
+			page, err := osync.PullOps(ctx, after, 5000)
+			if err != nil {
+				return blobs, journals, size, fmt.Errorf("pull ops: %w", err)
+			}
+			for _, op := range page.Ops {
+				dev := op.Device
+				if dev == "" {
+					dev = "hub"
+				}
+				byDev[dev] = append(byDev[dev], op)
+			}
+			after = page.NextSeq
+			if !page.HasMore {
+				break
+			}
+		}
+		devs := make([]string, 0, len(byDev))
+		for dev := range byDev {
+			devs = append(devs, dev)
+		}
+		sort.Strings(devs)
+		for _, dev := range devs {
+			key := "journal/" + dev + ".jsonl"
+			if !journalKeyRe.MatchString(key) {
+				return blobs, journals, size, fmt.Errorf("export: unsupported device id %q for journal archive", dev)
+			}
+			raw, err := journal.Marshal(byDev[dev])
+			if err != nil {
+				return blobs, journals, size, fmt.Errorf("marshal %s: %w", key, err)
+			}
+			if err := writeTarFile(tw, key, raw); err != nil {
+				return blobs, journals, size, err
+			}
+			journals++
+			size += int64(len(raw))
+		}
+		prefixes = []string{"blobs/", "chunks/", "manifests/"}
+	}
+	for _, prefix := range prefixes {
 		objs, err := be.List(ctx, prefix)
 		if err != nil {
 			return blobs, journals, size, fmt.Errorf("list %s: %w", prefix, err)
@@ -300,14 +353,43 @@ func importStore(ctx context.Context, be remote.Backend, tr *tar.Reader, first *
 			if err != nil {
 				return blobs, journals, size, err
 			}
-			if ops, err := readJournalOps(jtmp); err == nil {
+			ops, perr := readJournalOps(jtmp)
+			if perr == nil {
 				for _, op := range ops {
 					if op.Kind == journal.KindPut && op.Blob != "" {
 						referenced[op.Blob] = op.Path
 					}
 				}
 			}
-			err = be.Put(ctx, key, jtmp, n)
+			if osync, ok := be.(remote.OpSyncer); ok {
+				if perr != nil {
+					jtmp.Close()
+					os.Remove(jtmp.Name())
+					return blobs, journals, size, fmt.Errorf("parse %s: %w", key, perr)
+				}
+				for i, op := range ops {
+					if op.Seq <= 0 {
+						jtmp.Close()
+						os.Remove(jtmp.Name())
+						return blobs, journals, size, fmt.Errorf("import %s: op #%d has invalid seq %d (must be > 0)", key, i+1, op.Seq)
+					}
+				}
+				dev := strings.TrimSuffix(strings.TrimPrefix(key, "journal/"), ".jsonl")
+				for rem := ops; len(rem) > 0; {
+					chunk := min(1000, len(rem))
+					if _, err := osync.PushOps(ctx, dev, rem[:chunk]); err != nil {
+						jtmp.Close()
+						os.Remove(jtmp.Name())
+						if errors.Is(err, remote.ErrForbidden) && strings.Contains(err.Error(), "hub's own journal") {
+							return blobs, journals, size, fmt.Errorf("import %s: device id %q collides with the target hub's own Device.ID: %w", key, dev, err)
+						}
+						return blobs, journals, size, fmt.Errorf("push %s: %w", key, err)
+					}
+					rem = rem[chunk:]
+				}
+			} else {
+				err = be.Put(ctx, key, jtmp, n)
+			}
 			jtmp.Close()
 			os.Remove(jtmp.Name())
 			if err != nil {

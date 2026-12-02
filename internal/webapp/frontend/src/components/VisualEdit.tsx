@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Y from "yjs";
-import { openSharedFile, type SaveState, type SharedFile } from "../lib/sharedfile";
+import { openSharedFile, sha256Hex, type SaveState, type SharedFile } from "../lib/sharedfile";
 import { diffSplices, merge3PreferRight } from "../lib/merge3";
 import { frameChannel, saveLocked } from "../lib/frameflush";
 import { type CollabStatus } from "../lib/collab";
@@ -59,22 +59,7 @@ function canonicalHTML(raw: string): string {
   return tpl.innerHTML;
 }
 
-/* A hash of the document, when the browser will give us one.
-
-   crypto.subtle is only defined in a secure context, so a self-hosted hub
-   reached over plain HTTP on a LAN — which BearDrive supports and documents —
-   has no WebCrypto at all. Returning null there is deliberate: the caller
-   falls back to comparing lengths, which is weaker but real, rather than
-   throwing and leaving click-to-edit silently inert on those hubs. */
-async function sha256Hex(s: string): Promise<string | null> {
-  if (!globalThis.crypto?.subtle) return null;
-  try {
-    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  } catch {
-    return null;
-  }
-}
+// sha256Hex is shared from ../lib/sharedfile.
 
 /* Automatic re-renders after the frame's ranges stopped describing the
    document, per (project, file, base version). A page whose served bytes

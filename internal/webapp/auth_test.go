@@ -142,7 +142,7 @@ func TestAuthenticateOncePerRequest(t *testing.T) {
 	for _, u := range []string{
 		"/api/config", "/api/orgs", "/api/projects",
 		base + "tree?slim=1", base + "folders", base + "shares",
-		base + "store/list?prefix=journal/",
+		base + "store/list?prefix=blobs/", base + "sync/pull?after_seq=0",
 	} {
 		auth.calls.Store(0)
 		req := httptest.NewRequest("GET", u, nil)
@@ -534,7 +534,7 @@ func TestSyncBackendWithToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.List(context.Background(), "journal/"); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, err := be.List(context.Background(), "blobs/"); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("unauthenticated list = %v, want 401", err)
 	}
 	be.Close()
@@ -546,8 +546,11 @@ func TestSyncBackendWithToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer be.Close()
-	if _, err := be.List(context.Background(), "journal/"); err != nil {
-		t.Fatalf("authenticated list: %v", err)
+	if _, err := be.List(context.Background(), "blobs/"); err != nil {
+		t.Fatalf("authenticated blobs list: %v", err)
+	}
+	if _, err := be.(remote.OpSyncer).PullOps(context.Background(), 0, 10); err != nil {
+		t.Fatalf("authenticated sync/pull: %v", err)
 	}
 	content := "authed content"
 	if err := be.Put(context.Background(), "blobs/"+shaOf(content), strings.NewReader(content), int64(len(content))); err != nil {

@@ -418,9 +418,11 @@ type Result struct {
 	// them into nextHints so a consumed watcher event is retried on the next
 	// tick instead of waiting for the safety full scan.
 	RetryPaths []string
-	ReadOnly   bool // the hub refused our push: pull-only from here
-	NoAccess   bool // the hub refused our pull: sync paused, nothing touched
-	AccessErr  error
+	ReadOnly        bool // the hub refused our push: pull-only from here
+	NoAccess        bool // the hub refused our pull: sync paused, nothing touched
+	AccessErr       error
+	UpgradeRequired bool // hub returned 426 Upgrade Required (brew upgrade beardrive)
+	UpgradeErr      error
 }
 
 // accessReason renders a hub refusal as the sentence a person can act on. The
@@ -723,6 +725,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		// What this account may see has changed. Every peer journal on disk
 		// was filtered under the OLD scope, so it is neither a prefix of nor
 		// the same length as what the hub will serve now.
+		st.AfterSeq = 0
 		s.forgetPeerJournals()
 	}
 
@@ -783,7 +786,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	blocked := false
 	var pulled, gone []journal.Op
 	if s.Backend != nil {
-		pulled, gone, err = s.pull(ctx, cache)
+		pulled, gone, err = s.pullWithState(ctx, &st, cache)
 		// Before the switch, not after it: pull WRITES each peer journal to
 		// disk as it goes, and the ErrForbidden arm returns without ever
 		// reaching an absorb that sat below it — so a pull that died partway
@@ -812,6 +815,12 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			// The scan already claimed these files in the state cache, which
 			// finish is about to persist — journal them or the next scan sees
 			// nothing changed and this folder's content is never captured.
+			if cerr := commitLocal(); cerr != nil {
+				return nil, cerr
+			}
+			return res, s.finish(cache, st, loadedSync, sec, s.cacheDirty)
+		case errors.Is(err, remote.ErrUpgradeRequired):
+			res.UpgradeRequired, res.UpgradeErr = true, err
 			if cerr := commitLocal(); cerr != nil {
 				return nil, cerr
 			}
@@ -1095,6 +1104,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			// self-heals).
 			res.ReadOnly, res.AccessErr = true, err
 			st.Access, st.AccessReason = store.AccessReadOnly, accessReason(err)
+		case errors.Is(err, remote.ErrUpgradeRequired):
+			res.UpgradeRequired, res.UpgradeErr = true, err
+			blocked = true
 		default:
 			res.Offline = true
 			res.OfflineErr = err
@@ -1665,6 +1677,16 @@ func isTransientOrServerTailErr(err error) bool {
 // cache[path].Blob is the version of a file this device currently holds, and
 // its chunks source a chunked pull locally (fetchChunked).
 func (s *Session) pull(ctx context.Context, cache map[string]store.CachedFile) ([]journal.Op, []journal.Op, error) {
+	return s.pullWithState(ctx, nil, cache)
+}
+
+func (s *Session) pullWithState(ctx context.Context, st *store.SyncState, cache map[string]store.CachedFile) ([]journal.Op, []journal.Op, error) {
+	if osync, ok := s.Backend.(remote.OpSyncer); ok {
+		ops, gone, err := s.pullOpSyncer(ctx, osync, st, cache)
+		if !errors.Is(err, remote.ErrOpSyncUnsupported) {
+			return ops, gone, err
+		}
+	}
 	objs, err := s.Backend.List(ctx, "journal/")
 	if err != nil {
 		return nil, nil, err
@@ -1871,7 +1893,182 @@ func (s *Session) pull(ctx context.Context, cache map[string]store.CachedFile) (
 		gone = append(gone, withdrawn(all, applied)...)
 		newOps = append(newOps, fresh...)
 	}
+	return s.finishPull(ctx, newOps, gone, cache)
+}
 
+func (s *Session) snapshotPeerOps() []journal.Op {
+	dir := filepath.Join(s.Store.Dir(), "journal")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	own := s.Store.JournalPath(s.Device.ID)
+	var out []journal.Op
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		dev := strings.TrimSuffix(e.Name(), ".jsonl")
+		if strings.EqualFold(dev, s.Device.ID) || sameJournalFile(p, own) {
+			continue
+		}
+		if ops, err := s.Store.DeviceOps(dev); err == nil {
+			out = append(out, ops...)
+		}
+	}
+	return out
+}
+
+func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *store.SyncState, cache map[string]store.CachedFile) ([]journal.Op, []journal.Op, error) {
+	var localSt store.SyncState
+	ownState := false
+	if st == nil {
+		localSt, _ = s.Store.LoadSync()
+		st = &localSt
+		ownState = true
+	}
+
+	own := s.Store.JournalPath(s.Device.ID)
+	remainingBudget := maxPeerJournals
+	if ents, err := os.ReadDir(filepath.Join(s.Store.Dir(), "journal")); err == nil {
+		remainingBudget -= len(ents)
+	}
+	var newOps, priorPeerOps []journal.Op
+	bySlotCache := map[string]map[string]string{}
+	pendingByDev := map[string][]journal.Op{}
+	var pendingOrder []string
+	seenDev := map[string]bool{}
+	pulledSet := map[string]bool{}
+	curSeq := st.AfterSeq
+	curTag := st.ScopeTag
+	restarted := false
+	needForget := false
+
+	for {
+		page, err := osync.PullOps(ctx, curSeq, 5000)
+		if err != nil {
+			return nil, nil, err
+		}
+		if page.ScopeTag != curTag {
+			if !restarted && (curSeq > 0 || curTag != "") {
+				priorPeerOps = s.snapshotPeerOps()
+				curTag = page.ScopeTag
+				curSeq = 0
+				needForget = true
+				remainingBudget = maxPeerJournals
+				if _, statErr := os.Stat(own); statErr == nil {
+					remainingBudget--
+				}
+				clear(bySlotCache)
+				pendingByDev = map[string][]journal.Op{}
+				pendingOrder = nil
+				seenDev = map[string]bool{}
+				newOps = nil
+				pulledSet = map[string]bool{}
+				restarted = true
+				continue
+			}
+			curTag = page.ScopeTag
+		}
+		if len(page.Ops) > 0 {
+			byDev := map[string][]journal.Op{}
+			var devOrder []string
+			for _, op := range page.Ops {
+				dev := op.Device
+				if !safeDevice(dev) {
+					continue
+				}
+				if _, exists := byDev[dev]; !exists {
+					devOrder = append(devOrder, dev)
+				}
+				byDev[dev] = append(byDev[dev], op)
+			}
+			for _, dev := range devOrder {
+				lp := s.Store.JournalPath(dev)
+				if strings.EqualFold(dev, s.Device.ID) || sameJournalFile(lp, own) {
+					continue
+				}
+				if !seenDev[dev] {
+					isOnDisk := false
+					if !needForget {
+						_, statErr := os.Stat(lp)
+						isOnDisk = statErr == nil
+					}
+					if !isOnDisk {
+						if remainingBudget <= 0 {
+							continue
+						}
+						remainingBudget--
+					}
+					seenDev[dev] = true
+				}
+				bySlot, cached := bySlotCache[dev]
+				if !cached {
+					if needForget {
+						bySlot = map[string]string{}
+					} else {
+						existing, _ := s.Store.DeviceOps(dev)
+						bySlot = make(map[string]string, len(existing))
+						for _, eop := range existing {
+							bySlot[opSlot(eop)] = opID(eop)
+						}
+					}
+					bySlotCache[dev] = bySlot
+				}
+				var toAppend []journal.Op
+				for _, op := range byDev[dev] {
+					slot := opSlot(op)
+					id := opID(op)
+					pulledSet[slot] = true
+					if prevID, exists := bySlot[slot]; exists {
+						if prevID != id {
+							continue
+						}
+						continue
+					}
+					bySlot[slot] = id
+					toAppend = append(toAppend, op)
+					newOps = append(newOps, op)
+				}
+				if len(toAppend) > 0 {
+					if _, exists := pendingByDev[dev]; !exists {
+						pendingOrder = append(pendingOrder, dev)
+					}
+					pendingByDev[dev] = append(pendingByDev[dev], toAppend...)
+				}
+			}
+		}
+		curSeq = page.NextSeq
+		if !page.HasMore {
+			break
+		}
+	}
+	if needForget {
+		s.forgetPeerJournals()
+	}
+	for _, dev := range pendingOrder {
+		if err := s.Store.AppendOps(dev, pendingByDev[dev]); err != nil {
+			return nil, nil, err
+		}
+	}
+	st.AfterSeq = curSeq
+	st.ScopeTag = curTag
+	if ownState {
+		_ = s.Store.SaveSync(*st)
+	}
+	var gone []journal.Op
+	if len(priorPeerOps) > 0 {
+		for _, op := range priorPeerOps {
+			if !pulledSet[opSlot(op)] {
+				gone = append(gone, op)
+			}
+		}
+	}
+	return s.finishPull(ctx, newOps, gone, cache)
+}
+
+func (s *Session) finishPull(ctx context.Context, newOps, gone []journal.Op, cache map[string]store.CachedFile) ([]journal.Op, []journal.Op, error) {
 	fold, foldErr := s.Store.ReplayFold()
 	if foldErr != nil {
 		return newOps, gone, foldErr
@@ -1921,7 +2118,7 @@ func (s *Session) pull(ctx context.Context, cache map[string]store.CachedFile) (
 			}
 		}
 	}
-	_, err = s.fetchBlobs(ctx, fetchList, cache)
+	_, err := s.fetchBlobs(ctx, fetchList, cache)
 	return newOps, gone, err
 }
 
@@ -2994,6 +3191,26 @@ func (s *Session) push(ctx context.Context, myOps []journal.Op, st *store.SyncSt
 	}
 	if err := g.Wait(); err != nil {
 		return err
+	}
+
+	if osync, ok := s.Backend.(remote.OpSyncer); ok {
+		pending := myOps[st.PushedOps:]
+		unsupported := false
+		for len(pending) > 0 {
+			n := min(1000, len(pending))
+			if _, err := osync.PushOps(ctx, s.Device.ID, pending[:n]); err != nil {
+				if errors.Is(err, remote.ErrOpSyncUnsupported) {
+					unsupported = true
+					break
+				}
+				return err
+			}
+			st.PushedOps += int64(n)
+			pending = pending[n:]
+		}
+		if !unsupported {
+			return nil
+		}
 	}
 
 	if st.PushedOps > 0 && st.PushedOps < int64(len(myOps)) {

@@ -2493,6 +2493,14 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				lastAccess = store.AccessReadOnly
 			}
 			lastRemote = time.Now()
+		case res.UpgradeRequired:
+			logger.Printf("hub requires newer bdrive CLI (run `brew upgrade beardrive`): %v", res.UpgradeErr)
+			if be != nil {
+				be.Close()
+				be = nil
+			}
+			stopWatch()
+			lastRemote = time.Now()
 		case res.Offline:
 			logger.Printf("offline, will retry: %v", res.OfflineErr)
 			if be != nil {

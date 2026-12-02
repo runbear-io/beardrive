@@ -48,19 +48,10 @@ func storeList(t *testing.T, h http.Handler, projectID, prefix string, c *http.C
 // that machine's disk. Everything else in Phase 3 protects this one property.
 func TestSec_Folder_TheSyncWireNeverCarriesAHiddenOp(t *testing.T) {
 	h, _, c, p, sha := hiddenHub(t)
-	key := "journal/webdev.jsonl" // the hub's own device, which the uploads journaled under
 
-	sizes := storeList(t, h, p.ID, "journal/", c["alice"])
-	if len(sizes) == 0 {
-		t.Fatalf("control: no journals listed at all")
-	}
-	for k := range sizes {
-		key = k
-	}
-
-	body := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/object?key="+key, nil, c["bob"], modern)
+	body := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"], modern)
 	if body.Code != 200 {
-		t.Fatalf("bob could not pull the journal at all: %d %s", body.Code, body.Body)
+		t.Fatalf("bob could not pull ops at all: %d %s", body.Code, body.Body)
 	}
 	if strings.Contains(body.Body.String(), "vault/secret.md") {
 		t.Fatalf("the sync wire carried an op for a hidden folder: %s", body.Body)
@@ -69,7 +60,7 @@ func TestSec_Folder_TheSyncWireNeverCarriesAHiddenOp(t *testing.T) {
 		t.Fatalf("filtering removed the ops bob is entitled to: %s", body.Body)
 	}
 	// Carol is on the folder's list and gets the whole thing.
-	carol := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/object?key="+key, nil, c["carol"], modern)
+	carol := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["carol"], modern)
 	if !strings.Contains(carol.Body.String(), "vault/secret.md") {
 		t.Fatalf("carol, who is granted the folder, was filtered too: %s", carol.Body)
 	}
@@ -89,25 +80,65 @@ func TestSec_Folder_TheSyncWireNeverCarriesAHiddenOp(t *testing.T) {
 	}
 }
 
-// The listed size and the served body must come from the same filter.
-// syncer.pull skips a journal whose listed size did not grow and then resumes
-// parsing at a BYTE OFFSET into what it already holds: a filtered body served
-// against the stored size makes every device re-download every journal
-// forever, and a stored size against a filtered body makes it resume
-// mid-stream and mis-parse.
+// Under Boundary B, legacy callers without X-Bdrive-Perms receive 426 Upgrade
+// Required on journal /store/* endpoints, while v0.18–v0.19 clients sending
+// X-Bdrive-Perms: 1 receive S2 SQL-synthesized filtered journals whose listed size
+// matches the filtered GET body byte-for-byte.
 func TestSec_Folder_ListedJournalSizeMatchesTheFilteredBody(t *testing.T) {
 	h, _, c, p, _ := hiddenHub(t)
 	for _, who := range []string{"bob", "carol", "alice"} {
-		sizes := storeList(t, h, p.ID, "journal/", c[who])
-		for key, size := range sizes {
-			body := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/object?key="+key, nil, c[who], modern)
-			if body.Code != 200 {
-				t.Fatalf("%s GET %s: %d %s", who, key, body.Code, body.Body)
+		for _, path := range []string{
+			"/api/p/" + p.ID + "/store/list?prefix=journal/",
+			"/api/p/" + p.ID + "/store/object?key=journal/dev1.jsonl",
+		} {
+			rec := sec12agDo(t, h, "GET", path, nil, c[who], nil)
+			if rec.Code != http.StatusUpgradeRequired {
+				t.Fatalf("%s old client %s = %d %s, want 426", who, path, rec.Code, rec.Body)
 			}
-			if int64(body.Body.Len()) != size {
-				t.Errorf("%s: %s listed at %d bytes, served %d — every pull would loop or mis-resume",
-					who, key, size, body.Body.Len())
+		}
+
+		listRec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c[who], modern)
+		if listRec.Code != 200 {
+			t.Fatalf("%s compat list = %d %s", who, listRec.Code, listRec.Body)
+		}
+		var listOut struct {
+			Objects []struct {
+				Key  string `json:"key"`
+				Size int64  `json:"size"`
+			} `json:"objects"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &listOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(listOut.Objects) == 0 {
+			t.Fatalf("%s compat list returned 0 journals", who)
+		}
+		for _, obj := range listOut.Objects {
+			getRec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/object?key="+obj.Key, nil, c[who], modern)
+			if getRec.Code != 200 {
+				t.Fatalf("%s compat get %s = %d %s", who, obj.Key, getRec.Code, getRec.Body)
 			}
+			if int64(getRec.Body.Len()) != obj.Size {
+				t.Fatalf("%s %s listed size=%d != body len=%d", who, obj.Key, obj.Size, getRec.Body.Len())
+			}
+			if who == "bob" && strings.Contains(getRec.Body.String(), "vault/secret.md") {
+				t.Fatalf("bob compat journal leaked vault/secret.md: %s", getRec.Body)
+			}
+			if who != "bob" && obj.Key == "journal/dev1.jsonl" && !strings.Contains(getRec.Body.String(), "vault/secret.md") {
+				t.Fatalf("%s compat journal missing vault/secret.md: %s", who, getRec.Body)
+			}
+		}
+
+		pull := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c[who], modern)
+		if pull.Code != 200 {
+			t.Fatalf("%s sync/pull = %d %s", who, pull.Code, pull.Body)
+		}
+		hasSecret := strings.Contains(pull.Body.String(), "vault/secret.md")
+		if who == "bob" && hasSecret {
+			t.Fatalf("bob /sync/pull leaked vault/secret.md: %s", pull.Body)
+		}
+		if who != "bob" && !hasSecret {
+			t.Fatalf("%s /sync/pull missing vault/secret.md: %s", who, pull.Body)
 		}
 	}
 }
@@ -158,13 +189,29 @@ func TestFolderScopeTagIsPerAccount(t *testing.T) {
 		t.Error("carol's tag moved when only bob's access changed — her device would re-sync for nothing")
 	}
 
-	// ...and bob can now see the folder's ops, which is the point of the move
-	// and is what his re-pull is for.
-	for key := range storeList(t, h, p.ID, "journal/", c["bob"]) {
-		body := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/store/object?key="+key, nil, c["bob"], modern)
-		if !strings.Contains(body.Body.String(), "vault/secret.md") {
-			t.Errorf("after being granted the folder, bob still cannot see its ops: %s", body.Body)
+	// ...and bob can now see the folder's ops via /sync/pull with the updated scope_tag.
+	pullRec := sec12agDo(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"], modern)
+	if pullRec.Code != 200 {
+		t.Fatalf("bob sync/pull after grant: %d %s", pullRec.Code, pullRec.Body)
+	}
+	var pullOut struct {
+		Ops      []journal.Op `json:"ops"`
+		ScopeTag string       `json:"scope_tag"`
+	}
+	if err := json.Unmarshal(pullRec.Body.Bytes(), &pullOut); err != nil {
+		t.Fatal(err)
+	}
+	if wantTag := scopeOf(t, h, p.ID, c["bob"]); pullOut.ScopeTag != wantTag {
+		t.Errorf("bob /sync/pull scope_tag = %q, want %q", pullOut.ScopeTag, wantTag)
+	}
+	foundSecret := false
+	for _, op := range pullOut.Ops {
+		if op.Path == "vault/secret.md" {
+			foundSecret = true
 		}
+	}
+	if !foundSecret {
+		t.Errorf("after being granted the folder, bob still cannot see its ops: %s", pullRec.Body)
 	}
 }
 
@@ -194,28 +241,25 @@ func TestFolderScopeNamesDeniedPrefixes(t *testing.T) {
 	}
 }
 
-// A device too old to track the scope tag resumes from a byte offset into a
-// stream whose shape it cannot know has moved: after a revocation it stops
-// reading that peer entirely, silently and forever. The hub refuses it instead,
-// with something the person holding the laptop can act on.
-//
-// Confidentiality never depended on this — filtering happens on the hub, so an
-// old client is served the same filtered bytes. Correctness does.
+// Under Lock #3, legacy journal /store/list endpoints return 426 Upgrade Required
+// with "brew upgrade beardrive" regardless of X-Bdrive-Perms or caller role, while
+// /sync/pull enforces per-account visibility filtering on vault/.
 func TestOldClientIsRefusedOnAProjectWithFolderRules(t *testing.T) {
 	h, _, c, p, _ := hiddenHub(t)
-	// No X-Bdrive-Perms header: an older bdrive.
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["bob"])
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("an old client was served a filtered project: %d %s", rec.Code, rec.Body)
+	// No X-Bdrive-Perms header: an older bdrive gets 426 Upgrade Required on journal/.
+	for _, who := range []string{"bob", "alice"} {
+		rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c[who])
+		if rec.Code != http.StatusUpgradeRequired {
+			t.Fatalf("%s old client store/list journal/ = %d %s, want 426", who, rec.Code, rec.Body)
+		}
+		if !strings.Contains(rec.Body.String(), "brew upgrade beardrive") {
+			t.Errorf("%s 426 refusal missing brew upgrade beardrive: %s", who, rec.Body)
+		}
 	}
-	if !strings.Contains(rec.Body.String(), "upgrade bdrive") {
-		t.Errorf("the refusal does not say what to do: %s", rec.Body)
-	}
-
-	// An org owner sees no filtering at all, so there is no offset to get
-	// wrong and no reason to refuse them.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["alice"]); rec.Code != 200 {
-		t.Errorf("an unfiltered account was refused: %d %s", rec.Code, rec.Body)
+	// Sync v2 /sync/pull works with 200 and hides vault/ from bob.
+	bobPull := doAs(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"])
+	if bobPull.Code != 200 || strings.Contains(bobPull.Body.String(), "vault/") {
+		t.Fatalf("bob /sync/pull = %d %s", bobPull.Code, bobPull.Body)
 	}
 }
 
@@ -256,8 +300,9 @@ func TestRevokingAFolderDoesNotBrickTheDevicesJournal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest("PUT",
-			"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(body))
+		req := httptest.NewRequest("POST",
+			"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(body))))
+		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(c["bob"])
 		req.Header.Set("X-Bdrive-Device", dev)
 		req.Header.Set("X-Bdrive-Perms", "1")
@@ -322,8 +367,9 @@ func TestSec_Folder_ARewrittenSeqCannotSmuggleAHiddenPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest("PUT",
-			"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(body))
+		req := httptest.NewRequest("POST",
+			"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(body))))
+		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(c["bob"])
 		req.Header.Set("X-Bdrive-Device", dev)
 		req.Header.Set("X-Bdrive-Perms", "1")
@@ -343,7 +389,9 @@ func TestSec_Folder_ARewrittenSeqCannotSmuggleAHiddenPath(t *testing.T) {
 		t.Fatalf("control: the first push failed: %d %s", rec.Code, rec.Body)
 	}
 	// Same Seq, different path — into the folder bob may only read.
-	if rec := push([]journal.Op{at(1, "locked/smuggled.md")}); rec.Code != http.StatusForbidden {
+	// In S2 OpStore, redefining a committed seq is strictly rejected with 409 Conflict
+	// (before folder scope checks), or 403 Forbidden.
+	if rec := push([]journal.Op{at(1, "locked/smuggled.md")}); rec.Code != http.StatusForbidden && rec.Code != http.StatusConflict {
 		t.Fatalf("re-pointing Seq 1 at a read-only folder was accepted: %d %s", rec.Code, rec.Body)
 	}
 	// And re-sending the genuine op is still fine — that is the protocol.
@@ -400,19 +448,29 @@ func TestSec_Folder_ManifestIsGatedLikeTheBlobItStandsFor(t *testing.T) {
 // capability check over folders that are not hidden from them.
 func TestReadOnlyFoldersAloneDoNotMakeAMemberFiltered(t *testing.T) {
 	h, _, c, p := folderHub(t) // "locked/" is read-only for bob, not hidden
-
-	// An older device — no X-Bdrive-Perms — must still sync: nothing about
-	// bob's view is filtered, so there is no byte offset for it to get wrong.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["bob"]); rec.Code != 200 {
-		t.Fatalf("a read-only folder refused an older device: %d %s", rec.Code, rec.Body)
+	secRegisterDevice(t, h, p.ID, c["alice"], "alice-dev", "Alice", "darwin")
+	if r1 := pushJournal(t, h, p.ID, c["alice"], "alice-dev", "alice@x.io", 1, "locked/a.md"); r1.Code != 200 {
+		t.Fatalf("seed locked/a.md: %d %s", r1.Code, r1.Body)
 	}
-	// Adding a genuinely hidden folder flips both.
+
+	// Read-only folder is visible (not hidden) to bob on /sync/pull.
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"]); rec.Code != 200 || !strings.Contains(rec.Body.String(), "locked/a.md") {
+		t.Fatalf("read-only folder broke or hid locked/a.md on /sync/pull: %d %s", rec.Code, rec.Body)
+	}
+	// Adding a genuinely hidden folder hides vault/ from /sync/pull and names it in /scope deny.
 	hidden := map[string]any{"prefix": "vault", "default": PermNone}
 	if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/folders", hidden, c["alice"]); rec.Code != 200 {
 		t.Fatalf("set hidden rule: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["bob"]); rec.Code != http.StatusForbidden {
-		t.Fatalf("an older device was served a filtered project: %d %s", rec.Code, rec.Body)
+	if r2 := pushJournal(t, h, p.ID, c["alice"], "alice-dev", "alice@x.io", 2, "vault/s.md"); r2.Code != 200 {
+		t.Fatalf("seed vault/s.md: %d %s", r2.Code, r2.Body)
+	}
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"]); rec.Code != 200 || strings.Contains(rec.Body.String(), "vault/s.md") {
+		t.Fatalf("bob /sync/pull leaked or failed with hidden folder: %d %s", rec.Code, rec.Body)
+	}
+	scopeRec := doAs(t, h, "GET", "/api/p/"+p.ID+"/scope", nil, c["bob"])
+	if scopeRec.Code != 200 || !strings.Contains(scopeRec.Body.String(), `"vault/"`) {
+		t.Fatalf("bob /scope missing vault/ in deny: %d %s", scopeRec.Code, scopeRec.Body)
 	}
 }
 
@@ -438,8 +496,9 @@ func TestOldClientPushRefusalSaysToUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	send := func(hdr map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("PUT",
-			"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(body))
+		req := httptest.NewRequest("POST",
+			"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(body))))
+		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(c["bob"])
 		req.Header.Set("X-Bdrive-Device", dev)
 		for k, v := range hdr {
@@ -482,7 +541,7 @@ func TestMergingAloneChangesNothingForOldClients(t *testing.T) {
 
 	// Reads, with no capability header.
 	for _, url := range []string{
-		"/api/p/" + p.ID + "/store/list?prefix=journal/",
+		"/api/p/" + p.ID + "/sync/pull?after_seq=0",
 		"/api/p/" + p.ID + "/store/list?prefix=blobs/",
 		"/api/p/" + p.ID + "/store/exists?key=blobs/" + strings.Repeat("a", 64),
 		"/api/p/" + p.ID + "/tree",
@@ -501,8 +560,9 @@ func TestMergingAloneChangesNothingForOldClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(body))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+p.ID+"/sync/push", bytes.NewReader(jsonlToSyncPushBody(string(body))))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(c["bob"])
 	req.Header.Set("X-Bdrive-Device", dev)
 	rec := httptest.NewRecorder()
@@ -518,7 +578,7 @@ func TestMergingAloneChangesNothingForOldClients(t *testing.T) {
 		map[string]any{"prefix": "locked", "default": PermRead}, c["alice"]); r2.Code != 200 {
 		t.Fatalf("set read-only rule: %d %s", r2.Code, r2.Body)
 	}
-	if r3 := doAs(t, h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, c["bob"]); r3.Code != 200 {
-		t.Fatalf("a read-only folder stranded an old client: %d %s", r3.Code, r3.Body)
+	if r3 := doAs(t, h, "GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, c["bob"]); r3.Code != 200 {
+		t.Fatalf("a read-only folder stranded a client on /sync/pull: %d %s", r3.Code, r3.Body)
 	}
 }

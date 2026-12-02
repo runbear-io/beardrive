@@ -80,6 +80,19 @@ const INLINE_BASE_MAX = 32_000;
 // snapshot of this room coming back through the change stream (merge()).
 const SEEN_ROOM_TEXTS = 32;
 
+/* A hash of the document, when the browser will give us one.
+   crypto.subtle is only defined in a secure context; returning null on plain HTTP
+   LAN origins lets callers fall back cleanly. */
+export async function sha256Hex(s: string): Promise<string | null> {
+  if (!globalThis.crypto?.subtle) return null;
+  try {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
+
 export type SharedFile = {
   readonly collab: CollabDoc;
   /** Text as it stands, whether the relay ever answered or not. */
@@ -109,8 +122,36 @@ export type SharedFile = {
       member of a room keeps saving against a base the hub has moved past, and
       is refused for a conflict that does not exist. */
   rebase(sha?: string): void;
+  /** Verify whether a committed hub delta.sha matches the live room buffer and
+      confirm "clean" in place without refetching /file. */
+  confirmSha(sha: string): Promise<{ matched: boolean; text: string }>;
   destroy(): void;
 };
+
+const activeFiles = new Map<string, Set<SharedFile>>();
+
+function activeFileKey(apiBase: string, path: string): string {
+  return apiBase + "\u0000" + path;
+}
+
+export function hasActiveSharedFile(apiBase: string, path: string): boolean {
+  const set = activeFiles.get(activeFileKey(apiBase, path));
+  return !!set && set.size > 0;
+}
+
+export async function confirmActiveSharedFile(
+  apiBase: string,
+  path: string,
+  sha: string,
+): Promise<{ matched: boolean; text: string }> {
+  const set = activeFiles.get(activeFileKey(apiBase, path));
+  if (!set || set.size === 0) return { matched: false, text: "" };
+  for (const handle of [...set]) {
+    const res = await handle.confirmSha(sha);
+    if (res.matched) return res;
+  }
+  return { matched: false, text: "" };
+}
 
 export type SharedFileOptions = {
   apiBase: string;
@@ -1577,11 +1618,27 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     window.addEventListener("pageshow", onPageShow);
   }
 
-  return {
+  const confirmSha = async (sha: string): Promise<{ matched: boolean; text: string }> => {
+    if (gone || !sha || !hubHoldsIt) return { matched: false, text: "" };
+    const cur = current();
+    const hex = await sha256Hex(cur);
+    if (!hex || hex !== sha || gone || !hubHoldsIt || current() !== cur) {
+      return { matched: false, text: "" };
+    }
+    adopt(cur, sha);
+    roomCaughtUp();
+    setState("clean");
+    opts.onSaved?.(cur);
+    return { matched: true, text: cur };
+  };
+
+  const key = activeFileKey(opts.apiBase, opts.path);
+  const handle: SharedFile = {
     collab,
     current,
     merge,
     rebase,
+    confirmSha,
     saveNow,
     askingShrink: () => asking !== null,
     settled: () => {
@@ -1589,6 +1646,11 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       return { text, sha: text === saved ? base : undefined, clean: !owesSave() && asking === null };
     },
     destroy() {
+      const set = activeFiles.get(key);
+      if (set) {
+        set.delete(handle);
+        if (set.size === 0) activeFiles.delete(key);
+      }
       if (typeof window !== "undefined") {
         window.removeEventListener("pagehide", onPageHide);
         window.removeEventListener("pageshow", onPageShow);
@@ -1609,4 +1671,11 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       collab.destroy();
     },
   };
+  let set = activeFiles.get(key);
+  if (!set) {
+    set = new Set();
+    activeFiles.set(key, set);
+  }
+  set.add(handle);
+  return handle;
 }

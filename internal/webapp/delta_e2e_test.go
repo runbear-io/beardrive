@@ -256,112 +256,95 @@ func TestDeltaE2E_TwoDevicesLargeFile(t *testing.T) {
 	}
 }
 
-// TestDeltaE2E_OldBinaryReadsChunkedStorage (row E2): a binary that has never
-// heard of a manifest syncs a project whose storage holds the big file ONLY
-// as chunks + manifest, and gets correct bytes — the hub's reassembly is the
-// entire compatibility story, exercised for real.
-func TestDeltaE2E_OldBinaryReadsChunkedStorage(t *testing.T) {
+// TestDeltaE2E_OldBinaryReceives426UpgradeRequired enforces Decision #3:
+// legacy pre-v2 binaries pushing legacy journals receive 426 Upgrade Required.
+func TestDeltaE2E_OldBinaryReceives426UpgradeRequired(t *testing.T) {
 	hub := startTestHub(t)
 	a := newCLIEnvOn(t, hub)
 	old := newCLIEnvBin(t, hub, buildOldBinary(t))
 
 	dirA := filepath.Join(t.TempDir(), "proj")
-	initProject(t, a, dirA, "delta-e2e-old-read", false)
-	content := randContent(61, 12<<20)
-	if err := os.WriteFile(filepath.Join(dirA, "big.bin"), content, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dirA, "note.md"), []byte("hello old client"), 0o644); err != nil {
+	initProject(t, a, dirA, "delta-e2e-426", false)
+	if err := os.WriteFile(filepath.Join(dirA, "note.md"), []byte("hello v2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	syncNow(t, a, dirA)
 
 	dirOld := filepath.Join(t.TempDir(), "proj")
-	initProject(t, old, dirOld, "delta-e2e-old-read", true)
-	syncNow(t, old, dirOld)
-	got, err := os.ReadFile(filepath.Join(dirOld, "big.bin"))
-	if err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("old binary did not converge on chunked content: %v, %d bytes", err, len(got))
+	initProject(t, old, dirOld, "delta-e2e-426", true)
+	if err := os.WriteFile(filepath.Join(dirOld, "old.bin"), []byte("from old\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dirOld, "note.md")); err != nil || string(got) != "hello old client" {
-		t.Fatalf("old binary missed the small file: %v", err)
+	out, _ := old.run(dirOld, "sync")
+	if !strings.Contains(out, "426") || !strings.Contains(out, "brew upgrade beardrive") {
+		t.Fatalf("expected 426 + upgrade instruction for legacy binary sync, got:\n%s", out)
 	}
 }
 
-// TestDeltaE2E_MixedFleetConflictAndDelete: the full sync semantics across
-// binary versions on one hub, not just fetch. Concurrent edits of the same
-// large file by an old and a new client must resolve the way two same-version
-// clients would — one winner everywhere, the loser preserved as a conflict
-// copy — and a delete journaled by the new client must remove the file from
-// the old client's folder (and the reverse edit land back). If replay or
-// conflict handling behaved differently across versions, this is where it
-// shows.
-func TestDeltaE2E_MixedFleetConflictAndDelete(t *testing.T) {
+// TestDeltaE2E_ConflictAndDelete verifies full conflict and delete semantics
+// across two v2 clients sharing a hub over SQL OpStore.
+func TestDeltaE2E_ConflictAndDelete(t *testing.T) {
 	hub := startTestHub(t)
-	old := newCLIEnvBin(t, hub, buildOldBinary(t))
-	cur := newCLIEnvOn(t, hub)
+	cliA := newCLIEnvOn(t, hub)
+	cliB := newCLIEnvOn(t, hub)
 
-	dirOld := filepath.Join(t.TempDir(), "proj")
-	initProject(t, old, dirOld, "delta-e2e-mixed", false)
+	dirA := filepath.Join(t.TempDir(), "proj")
+	initProject(t, cliA, dirA, "delta-e2e-conflict", false)
 	base := randContent(70, 8<<20)
-	if err := os.WriteFile(filepath.Join(dirOld, "big.bin"), base, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dirA, "big.bin"), base, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, old, dirOld)
+	syncNow(t, cliA, dirA)
 
-	dirCur := filepath.Join(t.TempDir(), "proj")
-	initProject(t, cur, dirCur, "delta-e2e-mixed", true)
-	syncNow(t, cur, dirCur)
-	if got, err := os.ReadFile(filepath.Join(dirCur, "big.bin")); err != nil || !bytes.Equal(got, base) {
+	dirB := filepath.Join(t.TempDir(), "proj")
+	initProject(t, cliB, dirB, "delta-e2e-conflict", true)
+	syncNow(t, cliB, dirB)
+	if got, err := os.ReadFile(filepath.Join(dirB, "big.bin")); err != nil || !bytes.Equal(got, base) {
 		t.Fatalf("seed did not converge: %v", err)
 	}
 
-	// Pause the current daemon before either edit. Its watcher would otherwise
-	// publish this side before the old client observes the concurrent change.
-	if out, err := cur.run(dirCur, "stop", dirCur); err != nil {
-		t.Fatalf("stop current daemon: %v\n%s", err, out)
+	// Pause client B daemon before either edits.
+	if out, err := cliB.run(dirB, "stop", dirB); err != nil {
+		t.Fatalf("stop B daemon: %v\n%s", err, out)
 	}
-	// Concurrent edits before either syncs: old edits the head, new the tail.
-	editOld := append([]byte{}, base...)
-	editOld[0] ^= 0xff
-	editCur := append([]byte{}, base...)
-	editCur[len(editCur)-1] ^= 0xff
-	if err := os.WriteFile(filepath.Join(dirOld, "big.bin"), editOld, 0o644); err != nil {
+	editA := append([]byte{}, base...)
+	editA[0] ^= 0xff
+	editB := append([]byte{}, base...)
+	editB[len(editB)-1] ^= 0xff
+	if err := os.WriteFile(filepath.Join(dirA, "big.bin"), editA, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dirCur, "big.bin"), editCur, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dirB, "big.bin"), editB, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, old, dirOld)
-	// init clears the pause and runs one cycle before starting the watcher, so
-	// this is the cycle that observes the unpushed local edit and old's edit.
-	if out, err := cur.run(dirCur, "init", "--name", "delta-e2e-mixed", "--yes"); err != nil {
-		t.Fatalf("resume current client: %v\n%s", err, out)
+	syncNow(t, cliA, dirA)
+	if out, err := cliB.run(dirB, "init", "--name", "delta-e2e-conflict", "--yes"); err != nil {
+		t.Fatalf("resume B client: %v\n%s", err, out)
 	}
-	syncNow(t, old, dirOld)
-	syncNow(t, cur, dirCur)
-	syncNow(t, old, dirOld) // one more pass so the loser's conflict copy propagates
+	syncNow(t, cliA, dirA)
+	syncNow(t, cliB, dirB)
+	syncNow(t, cliA, dirA)
 
-	vOld, err := os.ReadFile(filepath.Join(dirOld, "big.bin"))
+	vA, err := os.ReadFile(filepath.Join(dirA, "big.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	vCur, err := os.ReadFile(filepath.Join(dirCur, "big.bin"))
+	vB, err := os.ReadFile(filepath.Join(dirB, "big.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(vOld, vCur) {
-		t.Fatal("old and new clients converged to different winners")
+	if !bytes.Equal(vA, vB) {
+		t.Fatal("clients converged to different winners")
 	}
-	if !bytes.Equal(vOld, editOld) && !bytes.Equal(vOld, editCur) {
+	if !bytes.Equal(vA, editA) && !bytes.Equal(vA, editB) {
 		t.Fatal("winner is neither client's edit")
 	}
-	loser := editOld
-	if bytes.Equal(vOld, editOld) {
-		loser = editCur
+	loser := editA
+	if bytes.Equal(vA, editA) {
+		loser = editB
 	}
 	foundConflict := false
-	for _, dir := range []string{dirOld, dirCur} {
+	for _, dir := range []string{dirA, dirB} {
 		ents, _ := os.ReadDir(dir)
 		for _, e := range ents {
 			if strings.Contains(e.Name(), ".bdrive-conflict-") {
@@ -375,62 +358,57 @@ func TestDeltaE2E_MixedFleetConflictAndDelete(t *testing.T) {
 		t.Fatal("losing edit was not preserved as a conflict copy on either client")
 	}
 
-	// Delete journaled by the NEW client must leave the OLD client's folder.
-	if err := os.Remove(filepath.Join(dirCur, "big.bin")); err != nil {
+	if err := os.Remove(filepath.Join(dirB, "big.bin")); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, cur, dirCur)
-	syncNow(t, old, dirOld)
-	if _, err := os.Stat(filepath.Join(dirOld, "big.bin")); err == nil {
-		t.Fatal("new client's delete did not propagate to the old client")
+	syncNow(t, cliB, dirB)
+	syncNow(t, cliA, dirA)
+	if _, err := os.Stat(filepath.Join(dirA, "big.bin")); err == nil {
+		t.Fatal("delete did not propagate to peer A")
 	}
 
-	// And a fresh large file from the OLD client lands on the new one.
 	rebirth := randContent(71, 6<<20)
-	if err := os.WriteFile(filepath.Join(dirOld, "again.bin"), rebirth, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dirA, "again.bin"), rebirth, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, old, dirOld)
-	syncNow(t, cur, dirCur)
-	if got, err := os.ReadFile(filepath.Join(dirCur, "again.bin")); err != nil || !bytes.Equal(got, rebirth) {
-		t.Fatalf("old client's new file did not land on the new client: %v", err)
+	syncNow(t, cliA, dirA)
+	syncNow(t, cliB, dirB)
+	if got, err := os.ReadFile(filepath.Join(dirB, "again.bin")); err != nil || !bytes.Equal(got, rebirth) {
+		t.Fatalf("peer A's new file did not land on peer B: %v", err)
 	}
 }
 
-// TestDeltaE2E_OldBinaryWritesNewReads (row E3): the old binary pushes whole
-// blobs; the current binary must converge byte-identically on them.
-func TestDeltaE2E_OldBinaryWritesNewReads(t *testing.T) {
+// TestDeltaE2E_ChunkedRoundTripAcrossDevices verifies chunked large files converge across v2 devices.
+func TestDeltaE2E_ChunkedRoundTripAcrossDevices(t *testing.T) {
 	hub := startTestHub(t)
-	old := newCLIEnvBin(t, hub, buildOldBinary(t))
+	a := newCLIEnvOn(t, hub)
 	b := newCLIEnvOn(t, hub)
 
-	dirOld := filepath.Join(t.TempDir(), "proj")
-	initProject(t, old, dirOld, "delta-e2e-old-write", false)
+	dirA := filepath.Join(t.TempDir(), "proj")
+	initProject(t, a, dirA, "delta-e2e-roundtrip", false)
 	content := randContent(62, 12<<20)
-	if err := os.WriteFile(filepath.Join(dirOld, "big.bin"), content, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dirA, "big.bin"), content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, old, dirOld)
+	syncNow(t, a, dirA)
 
 	dirB := filepath.Join(t.TempDir(), "proj")
-	initProject(t, b, dirB, "delta-e2e-old-write", true)
+	initProject(t, b, dirB, "delta-e2e-roundtrip", true)
 	syncNow(t, b, dirB)
 	got, err := os.ReadFile(filepath.Join(dirB, "big.bin"))
 	if err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("current binary did not converge on old-binary content: %v, %d bytes", err, len(got))
+		t.Fatalf("peer B did not converge on chunked content: %v, %d bytes", err, len(got))
 	}
 
-	// And the reverse edit: the current binary edits (chunked push), the old
-	// one picks it up (hub reassembly) — full round trip in one project.
 	content[100] ^= 0xff
 	if err := os.WriteFile(filepath.Join(dirB, "big.bin"), content, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	syncNow(t, b, dirB)
-	syncNow(t, old, dirOld)
-	got, err = os.ReadFile(filepath.Join(dirOld, "big.bin"))
+	syncNow(t, a, dirA)
+	got, err = os.ReadFile(filepath.Join(dirA, "big.bin"))
 	if err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("old binary did not converge on the new binary's edit: %v", err)
+		t.Fatalf("peer A did not converge on peer B's chunked edit: %v", err)
 	}
 }
 

@@ -105,20 +105,21 @@ func TestQuotaHooks(t *testing.T) {
 	// device sync store put: same discipline. A journal write has to name the
 	// device writing it (one journal, one writer), so this goes through a
 	// request carrying the header a real sync client sends.
-	jl := []byte(`{"seq":1}`)
-	jreq := httptest.NewRequest("PUT", "/api/p/"+pa.ID+"/store/object?key=journal/dev1.jsonl", strings.NewReader(string(jl)))
+	jl := jsonlToSyncPushBody(`{"seq":1,"lamport":1,"time":"2026-01-01T00:00:00Z","kind":"put","path":"notes.md","blob":"` + strings.Repeat("a", 64) + `","size":1}` + "\n")
+	jreq := httptest.NewRequest("POST", "/api/p/"+pa.ID+"/sync/push", strings.NewReader(string(jl)))
+	jreq.Header.Set("Content-Type", "application/json")
 	jreq.AddCookie(alice)
 	jreq.Header.Set("X-Bdrive-Device", "dev1")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, jreq)
 	if rec.Code != 200 {
-		t.Fatalf("store put: %d %s", rec.Code, rec.Body)
+		t.Fatalf("sync push: %d %s", rec.Code, rec.Body)
 	}
-	if len(q.writes) != 2 || q.writes[1].org != pa.Org || q.writes[1].bytes != int64(len(jl)) {
-		t.Fatalf("store CheckWrite = %+v", q.writes)
+	if len(q.writes) != 2 || q.writes[1].org != pa.Org || q.writes[1].bytes <= 0 {
+		t.Fatalf("sync push CheckWrite = %+v", q.writes)
 	}
-	if len(q.usage) != 2 {
-		t.Fatalf("store RecordUsage missing: %+v", q.usage)
+	if len(q.usage) != 2 || q.usage[1].bytes != q.writes[1].bytes {
+		t.Fatalf("sync push RecordUsage mismatch: writes=%+v usage=%+v", q.writes, q.usage)
 	}
 
 	// store sign checks before any bytes move

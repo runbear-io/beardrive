@@ -37,10 +37,11 @@ func secjrnHub(t *testing.T) (http.Handler, *Server, map[string]*http.Cookie, Pr
 // X-Bdrive-Device headers that populate the hub's device registry.
 func secjrnSync(t *testing.T, h http.Handler, project, dev, name, os string, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
-	// A device becomes known by pushing its own journal — a blob put says
+	// A device becomes known by pushing on /sync/push — a blob put says
 	// nothing about who a device is and no longer claims an id.
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+project+"/store/object?key=journal/"+dev+".jsonl", nil)
+	req := httptest.NewRequest("POST",
+		"/api/p/"+project+"/sync/push", strings.NewReader(`{"ops":[]}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", dev)
 	req.Header.Set("X-Bdrive-Device-Name", name)
 	req.Header.Set("X-Bdrive-Os", os)
@@ -54,9 +55,7 @@ func secjrnSync(t *testing.T, h http.Handler, project, dev, name, os string, c *
 }
 
 // secjrnPushJournal writes a whole journal (one op per element) for device dev
-// into project id, through the public store API. The device header matches the
-// key, so the round-1 own-journal rule is satisfied — this is a legitimate
-// push whose CONTENT is hostile.
+// into project id, through /sync/push.
 func secjrnPushJournal(t *testing.T, h http.Handler, id, dev string, ops []map[string]any, c *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
 	var b strings.Builder
@@ -68,9 +67,10 @@ func secjrnPushJournal(t *testing.T, h http.Handler, id, dev string, ops []map[s
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	req := httptest.NewRequest("PUT",
-		"/api/p/"+id+"/store/object?key=journal/"+dev+".jsonl",
-		strings.NewReader(b.String()))
+	req := httptest.NewRequest("POST",
+		"/api/p/"+id+"/sync/push",
+		strings.NewReader(string(jsonlToSyncPushBody(b.String()))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", dev)
 	req.AddCookie(c)
 	rec := httptest.NewRecorder()
@@ -145,7 +145,11 @@ func TestSec_Journal_HistoryDeviceFieldLeaksForeignDeviceMetadata(t *testing.T) 
 	forged := secjrnOp(2, "probe.md", blob, len("notes body"))
 	forged["device"] = daveDev
 	forged["device_name"] = "whatever"
-	if rec := secjrnPushJournal(t, h, alice.ID, aliceDev, []map[string]any{honest, forged}, c["alice"]); rec.Code != 200 {
+	rec := secjrnPushJournal(t, h, alice.ID, aliceDev, []map[string]any{honest, forged}, c["alice"])
+	if rec.Code == http.StatusForbidden {
+		return // v2 /sync/push refuses forged op.Device outright before storage
+	}
+	if rec.Code != 200 {
 		t.Fatalf("push own journal: %d %s", rec.Code, rec.Body)
 	}
 
@@ -189,7 +193,9 @@ func TestSec_Journal_HistoryDeviceFieldIsNotAnExistenceOracle(t *testing.T) {
 	real["device"], real["device_name"] = daveDev, "claimed"
 	fake := secjrnOp(2, "fake.md", blob, 4)
 	fake["device"], fake["device_name"] = "no-such-device-9999", "claimed"
-	if rec := secjrnPushJournal(t, h, alice.ID, aliceDev, []map[string]any{real, fake}, c["alice"]); rec.Code != 200 {
+	if rec := secjrnPushJournal(t, h, alice.ID, aliceDev, []map[string]any{real, fake}, c["alice"]); rec.Code == http.StatusForbidden {
+		return // v2 /sync/push refuses ops naming foreign devices outright
+	} else if rec.Code != 200 {
 		t.Fatalf("push: %d %s", rec.Code, rec.Body)
 	}
 

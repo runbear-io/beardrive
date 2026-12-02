@@ -53,8 +53,9 @@ func secfx3PushJournal(t *testing.T, h http.Handler, projectID, dev string, ops 
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	req := httptest.NewRequest("PUT", "/api/p/"+projectID+"/store/object?key=journal/"+dev+".jsonl",
-		strings.NewReader(b.String()))
+	req := httptest.NewRequest("POST", "/api/p/"+projectID+"/sync/push",
+		strings.NewReader(string(jsonlToSyncPushBody(b.String()))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", dev)
 	req.AddCookie(c)
 	rec := httptest.NewRecorder()
@@ -299,8 +300,8 @@ func TestSec_Store_MemberCannotWriteAPeersJournalByRenamingItself(t *testing.T) 
 
 	// Control: bob writing HIS OWN journal is legitimate and must keep working.
 	secRegisterDevice(t, h, p.ID, c["bob"], "bob-laptop-0001", "bob-laptop", "linux")
-	bobOK := secfx3Do(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/bob-laptop-0001.jsonl",
-		nil, c["bob"], map[string]string{"X-Bdrive-Device": "bob-laptop-0001"})
+	bobOK := secfx3Do(t, h, "POST", "/api/p/"+p.ID+"/sync/push",
+		map[string]any{"ops": []any{}}, c["bob"], map[string]string{"X-Bdrive-Device": "bob-laptop-0001"})
 	if bobOK.Code != 200 {
 		t.Fatalf("control: bob cannot write his own journal: %d %s", bobOK.Code, bobOK.Body)
 	}
@@ -308,8 +309,9 @@ func TestSec_Store_MemberCannotWriteAPeersJournalByRenamingItself(t *testing.T) 
 	// The attack: bob renames himself to alice's device and writes her journal.
 	forged := `{"seq":99,"lamport":99999,"time":"2026-12-31T00:00:00Z","kind":"delete","path":"notes.md","device":"` + aliceDev + `"}` + "\n" +
 		`{"seq":100,"lamport":100000,"time":"2026-12-31T00:00:01Z","kind":"put","path":"policy.md","blob":"` + blob + `","size":13,"device":"` + aliceDev + `"}` + "\n"
-	req := httptest.NewRequest("PUT", "/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl",
-		strings.NewReader(forged))
+	req := httptest.NewRequest("POST", "/api/p/"+p.ID+"/sync/push",
+		strings.NewReader(string(jsonlToSyncPushBody(forged))))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Bdrive-Device", aliceDev)
 	req.AddCookie(c["bob"])
 	rec := httptest.NewRecorder()

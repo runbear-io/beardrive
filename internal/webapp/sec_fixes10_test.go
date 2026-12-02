@@ -232,8 +232,7 @@ func TestSec_Device_ADeviceIdSpelledInAnotherCaseIsNotASecondJournal(t *testing.
 		t.Fatalf("alice's sign-in: %d %s", rec.Code, rec.Body)
 	}
 	mine := secaudOpLine(1, aliceDev, "put", "quarterly-plan.md", strings.Repeat("a", 64))
-	if rec := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl", mine, c["alice"], aliceDev); rec.Code != 200 {
+	if rec := pushSyncRaw(t, h, p.ID, aliceDev, jsonlToSyncPushBody(mine), c["alice"]); rec.Code != 200 {
 		t.Fatalf("control: alice writes her own journal: %d %s", rec.Code, rec.Body)
 	}
 
@@ -241,25 +240,19 @@ func TestSec_Device_ADeviceIdSpelledInAnotherCaseIsNotASecondJournal(t *testing.
 	bind := secRegisterDevice(t, h, p.ID, c["bob"], shouted, "bobs-box", "linux")
 	t.Logf("bob's sign-in naming %q (alice owns %q): %d", shouted, aliceDev, bind.Code)
 	forged := secaudOpLine(1, shouted, "delete", "quarterly-plan.md", "")
-	push := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+shouted+".jsonl", forged, c["bob"], shouted)
-	t.Logf("bob's PUT of journal/%s.jsonl: %d %s", shouted, push.Code, strings.TrimSpace(push.Body.String()))
+	push := pushSyncRaw(t, h, p.ID, shouted, jsonlToSyncPushBody(forged), c["bob"])
+	t.Logf("bob's push of %s: %d %s", shouted, push.Code, strings.TrimSpace(push.Body.String()))
 
-	// Whatever the hub decided about ownership, alice's journal object must
-	// still hold alice's ops.
+	// Whatever the hub decided about ownership, alice's ops must still hold.
 	got := secfx4Store(t, h, "GET",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl", "", c["alice"], aliceDev)
+		"/api/p/"+p.ID+"/sync/pull?after_seq=0", "", c["alice"], aliceDev)
 	if got.Code != 200 {
-		t.Fatalf("alice can no longer read her own journal: %d %s", got.Code, got.Body)
+		t.Fatalf("alice can no longer pull her own ops: %d %s", got.Code, got.Body)
 	}
 	if !strings.Contains(got.Body.String(), `"quarterly-plan.md"`) ||
 		!strings.Contains(got.Body.String(), `"put"`) {
-		t.Errorf("bob replaced alice's journal object by spelling her device id %q as %q: "+
-			"journal/%s.jsonl now reads %q.\n"+
-			"Nothing on the hub compares a device id case-insensitively (Bind, OwnerOf and "+
-			"ownJournal are all byte compares) while the store underneath folds case — which is "+
-			"round 10's device-side critical with the hub holding the lever.",
-			aliceDev, shouted, aliceDev, strings.TrimSpace(got.Body.String()))
+		t.Errorf("bob replaced alice's device ops by spelling her device id %q as %q: pull now reads %q",
+			aliceDev, shouted, strings.TrimSpace(got.Body.String()))
 	}
 }
 
@@ -301,8 +294,7 @@ func TestSec_Device_ADeviceTokenCannotBindAnUnownedId(t *testing.T) {
 
 	// And the write door still refuses it, so there is no self-heal there either.
 	body := secaudOpLine(1, unowned, "put", "x.md", strings.Repeat("c", 64))
-	push := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+unowned+".jsonl", body, c["bob"], unowned)
+	push := pushSyncRaw(t, h, p.ID, unowned, jsonlToSyncPushBody(body), c["bob"])
 	if push.Code != http.StatusForbidden {
 		t.Errorf("an unowned id is writable without a binding: %d %s", push.Code, push.Body)
 	}

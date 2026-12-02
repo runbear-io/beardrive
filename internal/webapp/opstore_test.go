@@ -1,0 +1,673 @@
+package webapp
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
+)
+
+func testSHA(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+func forEachOpStoreBackend(t *testing.T, fn func(t *testing.T, ops *OpStore, driver string)) {
+	t.Helper()
+	t.Run("sqlite", func(t *testing.T) {
+		ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+		if err != nil {
+			t.Fatalf("open sqlite opstore: %v", err)
+		}
+		t.Cleanup(func() { _ = ops.Close() })
+		fn(t, ops, "sqlite")
+	})
+	if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+		t.Run("postgres", func(t *testing.T) {
+			ops, err := OpenOpStore("pgx", dsn)
+			if err != nil {
+				t.Fatalf("open postgres opstore: %v", err)
+			}
+			t.Cleanup(func() { _ = ops.Close() })
+			fn(t, ops, "postgres")
+		})
+	}
+}
+
+func uniqueProject(prefix string) string {
+	return fmt.Sprintf("p-%s-%d", prefix, time.Now().UnixNano())
+}
+
+func TestOpStoreCommitCASAndConcurrency(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("cas")
+		sha1 := testSHA("v1")
+		sha2 := testSHA("v2")
+		hubID := Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"}
+
+		// 1. Stamp + commit new file.
+		res, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops: []journal.Op{{
+				Kind:     journal.KindPut,
+				Path:     "notes/a.md",
+				Blob:     sha1,
+				Size:     2,
+				User:     "alice@x.io",
+				UserName: "Alice",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("initial commit: %v", err)
+		}
+		if res.Seq != 1 || res.Rev != 1 || res.Receipt != "hub01:1" {
+			t.Fatalf("unexpected commit result: %+v", res)
+		}
+
+		fi, ok, err := ops.LiveFile(ctx, proj, "notes/a.md")
+		if err != nil || !ok || fi.Blob != sha1 || fi.Time.IsZero() {
+			t.Fatalf("LiveFile mismatch: ok=%v err=%v fi=%+v", ok, err, fi)
+		}
+
+		// 2. mustBeAbsent rejects overwrite with different blob.
+		_, err = ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Base:        &commitBase{path: "notes/a.md", mustBeAbsent: true, blob: sha2},
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "notes/a.md", Blob: sha2, Size: 2,
+			}},
+		})
+		var stale *staleWriteError
+		if !errors.As(err, &stale) || stale.head != sha1 {
+			t.Fatalf("expected staleWriteError head=%s, got %v", sha1, err)
+		}
+
+		// 3. Stale If-Match rejected; matching If-Match succeeds.
+		_, err = ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Base:        &commitBase{path: "notes/a.md", sha: testSHA("wrong"), blob: sha2},
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "notes/a.md", Blob: sha2, Size: 2,
+			}},
+		})
+		if !errors.As(err, &stale) || stale.head != sha1 {
+			t.Fatalf("expected stale base mismatch head=%s, got %v", sha1, err)
+		}
+
+		res2, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Base:        &commitBase{path: "notes/a.md", sha: sha1, blob: sha2},
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "notes/a.md", Blob: sha2, Base: sha1, Size: 2, User: "alice@x.io",
+			}},
+		})
+		if err != nil || res2.Rev != 2 {
+			t.Fatalf("expected v2 commit success, got res=%+v err=%v", res2, err)
+		}
+
+		// 4. Symlink mustBeAbsent reports target in staleWriteError.head.
+		_, err = ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "link.txt", Link: "target.txt", User: "alice@x.io",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("commit symlink: %v", err)
+		}
+		_, err = ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Base:        &commitBase{path: "link.txt", mustBeAbsent: true, writeLink: "other.txt"},
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "link.txt", Link: "other.txt",
+			}},
+		})
+		if !errors.As(err, &stale) || stale.head != "target.txt" {
+			t.Fatalf("expected symlink stale head='target.txt', got %v", err)
+		}
+
+		// 5. Client-stamped op: idempotent replay skips, conflicting redefine rejects.
+		clientOp := journal.Op{
+			Seq:     1,
+			Lamport: 10,
+			Time:    time.Now().UTC().Truncate(time.Microsecond),
+			Device:  "devA",
+			Kind:    journal.KindPut,
+			Path:    "docs/b.md",
+			Blob:    sha1,
+			Size:    2,
+			User:    "alice@x.io",
+		}
+		c1, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "devA", Ops: []journal.Op{clientOp}})
+		if err != nil || len(c1.Committed) != 1 || c1.Skipped != 0 {
+			t.Fatalf("client push 1 failed: res=%+v err=%v", c1, err)
+		}
+		c2, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "devA", Ops: []journal.Op{clientOp}})
+		if err != nil || len(c2.Committed) != 0 || c2.Skipped != 1 {
+			t.Fatalf("idempotent replay expected Skipped=1, got res=%+v err=%v", c2, err)
+		}
+		tampered := clientOp
+		tampered.Blob = sha2
+		_, err = ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "devA", Ops: []journal.Op{tampered}})
+		if !errors.Is(err, errRedefinesOp) {
+			t.Fatalf("expected errRedefinesOp, got %v", err)
+		}
+
+		// 6. Concurrent CommitOps across 16 goroutines serialize cleanly.
+		var wg sync.WaitGroup
+		errs := make(chan error, 16)
+		for i := range 16 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, err := ops.CommitOps(ctx, CommitOpsRequest{
+					Project:     proj,
+					StampDevice: hubID,
+					Ops: []journal.Op{{
+						Kind: journal.KindPut,
+						Path: fmt.Sprintf("conc/%02d.md", idx),
+						Blob: testSHA(fmt.Sprintf("conc-%d", idx)),
+						Size: 10,
+						User: "alice@x.io",
+					}},
+				})
+				if err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent commit failed: %v", err)
+		}
+		seq, _, err := ops.ProjectState(ctx, proj)
+		if err != nil || seq != 20 { // 4 previous + 16 concurrent
+			t.Fatalf("expected seq=20, got seq=%d err=%v", seq, err)
+		}
+	})
+}
+
+func TestOpStoreBackfillPullHistoryAndArchive(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		be, err := remote.Open(ctx, "file://"+t.TempDir())
+		if err != nil {
+			t.Fatalf("open local backend: %v", err)
+		}
+		proj := uniqueProject("bf")
+		t0 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+		shaA := testSHA("hello world")
+		shaB := testSHA("hello world v2")
+		shaEmptied := testSHA("emptied source")
+		shaEmpty := testSHA("")
+
+		devAOps := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "old.md", Blob: shaA, Size: 11},
+			{Seq: 2, Lamport: 2, Time: t0.Add(2 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindDelete, Path: "old.md"},
+			{Seq: 3, Lamport: 3, Time: t0.Add(3 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "new.md", Blob: shaA, Size: 11},
+			{Seq: 4, Lamport: 4, Time: t0.Add(5 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "new.md", Blob: shaB, Size: 14, Session: "sess-1"},
+			{Seq: 5, Lamport: 5, Time: t0.Add(6 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "secret/hidden.md", Blob: shaB, Size: 14},
+			{Seq: 6, Lamport: 6, Time: t0.Add(7 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "emptied.md", Blob: shaEmptied, Size: 14},
+			{Seq: 7, Lamport: 7, Time: t0.Add(8 * time.Second), Device: "devA", DeviceName: "Mac", User: "alice@x.io", Kind: journal.KindPut, Path: "emptied.md", Blob: shaEmpty, Size: 0},
+		}
+		rawA, err := journal.Marshal(devAOps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.Put(ctx, "journal/devA.jsonl", bytes.NewReader(rawA), int64(len(rawA))); err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := ops.BackfillFromBackend(ctx, proj, be)
+		if err != nil {
+			t.Fatalf("BackfillFromBackend: %v", err)
+		}
+		if stats.Journals != 1 || stats.Ops != 7 || stats.Files != 3 {
+			t.Fatalf("unexpected backfill stats: %+v", stats)
+		}
+		// EnsureBackfilled is idempotent no-op afterwards.
+		if err := ops.EnsureBackfilled(ctx, proj, be); err != nil {
+			t.Fatalf("EnsureBackfilled repeat: %v", err)
+		}
+		stats2, err := ops.BackfillFromBackend(ctx, proj, be)
+		if err != nil || stats2.Ops != 0 {
+			t.Fatalf("second BackfillFromBackend should be no-op, got %+v err=%v", stats2, err)
+		}
+
+		// LiveFiles check.
+		live, err := ops.LiveFiles(ctx, proj)
+		if err != nil || len(live) != 3 || live["new.md"].Blob != shaB {
+			t.Fatalf("LiveFiles mismatch: len=%d new=%+v err=%v", len(live), live["new.md"], err)
+		}
+
+		// ChainSegments tracks move from old.md -> new.md.
+		segs, err := ops.ChainSegments(ctx, proj, "new.md")
+		if err != nil || len(segs) != 2 {
+			t.Fatalf("expected 2 segments across rename old.md->new.md, got %+v err=%v", segs, err)
+		}
+
+		// QueryHistory across rename chain + cursor pagination.
+		h1, err := ops.QueryHistory(ctx, proj, "new.md", "", 2, histFilter{}, journal.Op{}, false, pathFilter{}, nil, nil)
+		if err != nil || len(h1.Entries) != 2 || h1.NextCursor == "" {
+			t.Fatalf("QueryHistory page 1 mismatch: %+v err=%v", h1, err)
+		}
+		curOp, derr := decodeCursor(h1.NextCursor)
+		if derr != nil {
+			t.Fatalf("invalid cursor %q: %v", h1.NextCursor, derr)
+		}
+		h2, err := ops.QueryHistory(ctx, proj, "new.md", "", 10, histFilter{}, curOp, true, pathFilter{}, nil, nil)
+		if err != nil || len(h2.Entries) != 1 || h2.NextCursor != "" {
+			t.Fatalf("QueryHistory page 2 mismatch (expected remaining 1 rename hop): %+v err=%v", h2, err)
+		}
+
+		// pathFilter hiding secret/ prevents VisibleSHA leak and skips hidden ops in PullOps while advancing NextSeq.
+		hiddenFilter := pathFilter{
+			project: Project{
+				ID:      proj,
+				Folders: []FolderRule{{Prefix: "secret/", Perms: map[string]string{"alice@x.io": PermNone}}},
+			},
+			email: "alice@x.io",
+			base:  PermWrite,
+			on:    true,
+		}
+		if vis, err := ops.VisibleSHA(ctx, proj, shaA, hiddenFilter); err != nil || !vis {
+			t.Fatalf("VisibleSHA shaA should be true, got %v err=%v", vis, err)
+		}
+		if vis, err := ops.VisibleSHA(ctx, proj, testSHA("never"), hiddenFilter); err != nil || vis {
+			t.Fatalf("VisibleSHA unknown should be false, got %v err=%v", vis, err)
+		}
+		pull1, err := ops.PullOps(ctx, proj, 0, 4, hiddenFilter)
+		if err != nil || !pull1.HasMore || pull1.NextSeq != 4 || len(pull1.Ops) != 4 {
+			t.Fatalf("PullOps page 1 mismatch: %+v err=%v", pull1, err)
+		}
+		pull2, err := ops.PullOps(ctx, proj, pull1.NextSeq, 10, hiddenFilter)
+		if err != nil || pull2.HasMore || pull2.NextSeq != 7 || len(pull2.Ops) != 2 {
+			t.Fatalf("PullOps page 2 should skip secret/hidden.md (seq 5) & advance NextSeq=7: %+v err=%v", pull2, err)
+		}
+
+		// HistoryEmptied detects emptied.md across visible paths.
+		emptied, err := ops.HistoryEmptied(ctx, proj, hiddenFilter)
+		if err != nil || len(emptied) != 1 || emptied[0] != "emptied.md" {
+			t.Fatalf("HistoryEmptied mismatch: %+v err=%v", emptied, err)
+		}
+
+		// Legacy backfilled ops are already durable in journal/*.jsonl, so EnsureBackfilled advances
+		// the archive watermark past seq 7 without re-archiving them.
+		nArch0, err := ops.ArchiveBatch(ctx, proj, be, 100)
+		if err != nil || nArch0 != 0 {
+			t.Fatalf("ArchiveBatch immediately after backfill should be 0, got %d err=%v", nArch0, err)
+		}
+
+		// New ops committed via CommitOps are archived into immutable gzipped JSONL objects.
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: Identity{ID: "hub-bf", Name: "Hub", Author: "alice@x.io"},
+			Ops: []journal.Op{{
+				Kind: journal.KindPut, Path: "new.md", Blob: shaB, Size: 14, Mode: 0o644,
+			}},
+		}); err != nil {
+			t.Fatalf("CommitOps post-backfill: %v", err)
+		}
+		nArch, err := ops.ArchiveBatch(ctx, proj, be, 100)
+		if err != nil || nArch != 1 {
+			t.Fatalf("ArchiveBatch mismatch: n=%d err=%v", nArch, err)
+		}
+		nArch2, err := ops.ArchiveBatch(ctx, proj, be, 100)
+		if err != nil || nArch2 != 0 {
+			t.Fatalf("ArchiveBatch second run should be 0, got %d err=%v", nArch2, err)
+		}
+		rc, err := be.Get(ctx, "archive/ops/000000000008-000000000008.jsonl.gz")
+		if err != nil {
+			t.Fatalf("open archive object: %v", err)
+		}
+		gz, err := gzip.NewReader(rc)
+		if err != nil {
+			rc.Close()
+			t.Fatalf("gzip reader: %v", err)
+		}
+		archRaw, err := io.ReadAll(gz)
+		gz.Close()
+		rc.Close()
+		if err != nil {
+			t.Fatalf("read archive: %v", err)
+		}
+		archOps, err := journal.Parse(archRaw)
+		if err != nil || len(archOps) != 1 || archOps[0].Path != "new.md" {
+			t.Fatalf("archive parse mismatch: ops=%+v err=%v", archOps, err)
+		}
+	})
+}
+
+func TestOpStoreDirtyDataPassNonBlocking(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("dirty")
+		hubID := Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"}
+
+		_, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops: []journal.Op{
+				{Kind: journal.KindPut, Path: "a.md", Blob: testSHA("a1"), Size: 2},
+				{Kind: journal.KindPut, Path: "b.json", Blob: testSHA("b1"), Size: 2},
+				{Kind: journal.KindPut, Path: "c.txt", Blob: testSHA("c1"), Size: 2}, // non-data ignored
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		concurrentDone := make(chan error, 1)
+		n, err := ops.RunDirtyDataPass(ctx, proj, 10, func(txPaths []string) ([]string, error) {
+			if len(txPaths) != 2 {
+				return nil, fmt.Errorf("expected 2 dirty paths (a.md, b.json), got %v", txPaths)
+			}
+			// Concurrent CommitOps MUST complete immediately while fn is running (no write tx held!).
+			go func() {
+				_, cerr := ops.CommitOps(ctx, CommitOpsRequest{
+					Project:     proj,
+					StampDevice: hubID,
+					Ops: []journal.Op{
+						{Kind: journal.KindPut, Path: "a.md", Blob: testSHA("a2"), Size: 2},
+						{Kind: journal.KindPut, Path: "d.md", Blob: testSHA("d1"), Size: 2},
+					},
+				})
+				concurrentDone <- cerr
+			}()
+			select {
+			case cerr := <-concurrentDone:
+				if cerr != nil {
+					return nil, fmt.Errorf("concurrent commit inside RunDirtyDataPass failed: %w", cerr)
+				}
+			case <-time.After(3 * time.Second):
+				return nil, fmt.Errorf("concurrent CommitOps blocked by RunDirtyDataPass")
+			}
+			return txPaths, nil
+		})
+		if err != nil || n != 2 {
+			t.Fatalf("RunDirtyDataPass failed: n=%d err=%v", n, err)
+		}
+
+		// b.json should be drained; a.md (gen bumped concurrently) and d.md must remain dirty!
+		var rem []string
+		n2, err := ops.RunDirtyDataPass(ctx, proj, 10, func(txPaths []string) ([]string, error) {
+			rem = append([]string(nil), txPaths...)
+			return txPaths, nil
+		})
+		if err != nil || n2 != 2 {
+			t.Fatalf("second RunDirtyDataPass failed: n=%d err=%v", n2, err)
+		}
+		if len(rem) != 2 || rem[0] != "a.md" || rem[1] != "d.md" {
+			t.Fatalf("expected remaining dirty [a.md d.md], got %v", rem)
+		}
+	})
+}
+
+func TestOpStoreUnicodePrefixTombstoneAndRawPath(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("utf8tomb")
+		hubID := Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"}
+		baseT := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+		rawPath := "bad-\xff-name.md"
+		rawSHA := testSHA("raw1")
+		_, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops: []journal.Op{
+				{Kind: journal.KindPut, Path: "한글폴더/메모.md", Blob: testSHA("kr1"), Size: 5, Time: baseT},
+				{Kind: journal.KindPut, Path: "gone.md", Blob: testSHA("g1"), Size: 4, Time: baseT.Add(time.Second)},
+				{Kind: journal.KindDelete, Path: "gone.md", Time: baseT.Add(2 * time.Second)},
+				{Kind: journal.KindPut, Path: rawPath, Blob: rawSHA, Size: 3, Time: baseT.Add(3 * time.Second)},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) Multi-byte UTF-8 folder prefix in QueryHistory and HistorySummary.
+		loc := time.UTC
+		hq, err := ops.QueryHistory(ctx, proj, "", "한글폴더", 20, histFilter{}, journal.Op{}, false, pathFilter{}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hq.Entries) != 1 || hq.Entries[0].Path != "한글폴더/메모.md" {
+			t.Fatalf("QueryHistory multibyte prefix mismatch: %+v", hq.Entries)
+		}
+		sum, err := ops.HistorySummary(ctx, proj, "한글폴더", histFilter{}, true, time.Time{}, 7, 2026, 12, 2, loc, pathFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Total != 1 {
+			t.Fatalf("HistorySummary multibyte prefix Total=%d, want 1", sum.Total)
+		}
+
+		// (c) Non-UTF-8 op.Path roundtrip via PullOps, QueryHistory, and VisibleSHA.
+		pullRes, err := ops.PullOps(ctx, proj, 0, 50, pathFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotRaw bool
+		for _, po := range pullRes.Ops {
+			if po.Path == rawPath && po.Blob == rawSHA {
+				gotRaw = true
+			}
+		}
+		if !gotRaw {
+			t.Fatalf("PullOps did not preserve raw non-UTF-8 path %q: %+v", rawPath, pullRes.Ops)
+		}
+		hqRaw, err := ops.QueryHistory(ctx, proj, rawPath, "", 10, histFilter{}, journal.Op{}, false, pathFilter{}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hqRaw.Entries) != 1 || hqRaw.Entries[0].Path != rawPath {
+			t.Fatalf("QueryHistory raw path mismatch: %+v", hqRaw.Entries)
+		}
+		visOK, err := ops.VisibleSHA(ctx, proj, rawSHA, pathFilter{})
+		if err != nil || !visOK {
+			t.Fatalf("VisibleSHA raw path got (%v, %v), want (true, nil)", visOK, err)
+		}
+		hiddenRawFilter := pathFilter{
+			project: Project{
+				ID:      proj,
+				Folders: []FolderRule{{Prefix: "bad-", Perms: map[string]string{"alice@x.io": PermNone}}},
+			},
+			email: "alice@x.io",
+			base:  PermWrite,
+			on:    true,
+		}
+		if visHidden, err := ops.VisibleSHA(ctx, proj, rawSHA, hiddenRawFilter); err != nil || visHidden {
+			t.Fatalf("VisibleSHA hidden raw path should be false, got (%v, %v)", visHidden, err)
+		}
+
+		// CAS precondition (checkBaseTx) must use sqlPathKey so non-UTF-8 paths succeed with matching base and return staleWriteError on mismatch.
+		var staleErr *staleWriteError
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: rawPath, Blob: testSHA("raw-wrong"), Size: 5, Time: baseT.Add(4 * time.Second)}},
+			Base:        &commitBase{path: rawPath, sha: testSHA("other-sha"), blob: testSHA("raw-wrong")},
+		}); !errors.As(err, &staleErr) || staleErr.head != rawSHA {
+			t.Fatalf("expected staleWriteError(head=%s) on non-UTF-8 CAS mismatch, got err=%v stale=%+v", rawSHA, err, staleErr)
+		}
+		rawSHA2 := testSHA("raw2")
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: hubID,
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: rawPath, Blob: rawSHA2, Size: 6, Time: baseT.Add(5 * time.Second)}},
+			Base:        &commitBase{path: rawPath, sha: rawSHA, blob: rawSHA2},
+		}); err != nil {
+			t.Fatalf("CAS update on non-UTF-8 path failed: %v", err)
+		}
+		if vis2, err := ops.VisibleSHA(ctx, proj, rawSHA2, pathFilter{}); err != nil || !vis2 {
+			t.Fatalf("VisibleSHA after non-UTF-8 CAS update got (%v, %v), want (true, nil)", vis2, err)
+		}
+
+		// (b) Deleted-tombstone project_files metadata parity between CommitOps and EnsureBackfilled.
+		liveFi, liveDel, liveOK, liveWin, err := ops.FileRecord(ctx, proj, "gone.md")
+		if err != nil || !liveOK || !liveDel {
+			t.Fatalf("FileRecord live deleted mismatch: del=%v ok=%v err=%v", liveDel, liveOK, err)
+		}
+
+		// Re-backfill the committed ops into a fresh OpStore using file backend.
+		be, err := remote.Open(ctx, "file://"+t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jBytes, err := journal.Marshal(pullRes.Ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.Put(ctx, "journal/"+hubID.ID+".jsonl", bytes.NewReader(jBytes), int64(len(jBytes))); err != nil {
+			t.Fatal(err)
+		}
+		freshDSN := "file:" + filepath.Join(t.TempDir(), "fresh.db")
+		freshOps, err := OpenOpStore("sqlite", freshDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer freshOps.Close()
+		bfProj := uniqueProject("bf-tomb")
+		if err := freshOps.EnsureBackfilled(ctx, bfProj, be); err != nil {
+			t.Fatal(err)
+		}
+		bfFi, bfDel, bfOK, bfWin, err := freshOps.FileRecord(ctx, bfProj, "gone.md")
+		if err != nil || !bfOK || !bfDel {
+			t.Fatalf("FileRecord backfill deleted mismatch: del=%v ok=%v err=%v", bfDel, bfOK, err)
+		}
+		if !bytes.Equal(liveWin, bfWin) || liveFi.Device != bfFi.Device || liveFi.DeviceID != bfFi.DeviceID ||
+			liveFi.Seq != bfFi.Seq || liveFi.Lamport != bfFi.Lamport || liveFi.User != bfFi.User {
+			t.Fatalf("tombstone parity mismatch: live=%+v bf=%+v", liveFi, bfFi)
+		}
+	})
+}
+
+func TestOpStoreBatchedBackfillSingleflightSetMaxConnsAndFailClosedGuard(t *testing.T) {
+	ctx := context.Background()
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ops.SetMaxConns(2, 2)
+
+		be, err := remote.Open(ctx, "file://"+t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const totalOps = 1250
+		baseT := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+		var rawOps []journal.Op
+		for i := 1; i <= totalOps; i++ {
+			p := fmt.Sprintf("batch/dir-%02d/file-%04d.json", i%10, i)
+			rawOps = append(rawOps, journal.Op{
+				Seq:     int64(i),
+				Lamport: int64(i),
+				Time:    baseT.Add(time.Duration(i) * time.Millisecond),
+				Device:  "dev-batch",
+				User:    "alice@x.io",
+				Kind:    journal.KindPut,
+				Path:    p,
+				Blob:    testSHA(p),
+				Size:    12,
+			})
+		}
+		jBytes, err := journal.Marshal(rawOps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.Put(ctx, "journal/dev-batch.jsonl", bytes.NewReader(jBytes), int64(len(jBytes))); err != nil {
+			t.Fatal(err)
+		}
+
+		proj := uniqueProject("bf-batch-" + driver)
+		var wg sync.WaitGroup
+		var okCount atomic.Int32
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				c := ctx
+				var cancel context.CancelFunc
+				if id%2 == 0 {
+					c, cancel = context.WithCancel(ctx)
+					cancel() // simulate caller HTTP client disconnect
+				}
+				if err := ops.EnsureBackfilled(c, proj, be); err == nil {
+					okCount.Add(1)
+				}
+			}(g)
+		}
+		wg.Wait()
+		if err := ops.EnsureBackfilled(ctx, proj, be); err != nil {
+			t.Fatalf("final EnsureBackfilled: %v", err)
+		}
+		if got := okCount.Load(); got == 0 {
+			t.Fatalf("expected non-canceled callers to succeed, got okCount=0")
+		}
+		live, err := ops.LiveFiles(ctx, proj)
+		if err != nil || len(live) != totalOps {
+			t.Fatalf("LiveFiles after batched backfill = %d (%v), want %d", len(live), err, totalOps)
+		}
+		jobs, err := ops.ListJournals(ctx, proj)
+		if err != nil || len(jobs) != 1 || jobs[0].Key != "journal/dev-batch.jsonl" || jobs[0].Size != int64(len(jBytes)) {
+			t.Fatalf("ListJournals mismatch: jobs=%+v len(jBytes)=%d err=%v", jobs, len(jBytes), err)
+		}
+	})
+
+	if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+		dx, err := OpenDataIndex("pgx", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dx.Close()
+		meta, err := OpenSQLStore("pgx", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer meta.Close()
+		projDB, err := NewProjectDB(meta.Projects())
+		if err != nil {
+			t.Fatal(err)
+		}
+		be, err := remote.Open(ctx, "file://"+t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &Server{
+			Root:     be,
+			Projects: projDB,
+			Data:     dx,
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			srv.Handler()
+		}()
+		if !panicked {
+			t.Fatalf("expected Handler() with Postgres DataIndex and nil Ops to fail closed")
+		}
+	}
+}

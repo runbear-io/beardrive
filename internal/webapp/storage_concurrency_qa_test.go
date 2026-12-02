@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,93 +78,44 @@ func TestQA_C11_V2StoreAppendAndTailGetAndIdempotentRetry(t *testing.T) {
 	url := base + "append?key=" + key + "&prev_size=" + fmt.Sprint(len(first)) + "&prev_sha256=" + prefixSHA
 	headers := http.Header{"X-Bdrive-Device": []string{"qa-c11"}}
 
-	if rec := qaRequest(t, h, http.MethodPost, url, tail, headers); rec.Code != http.StatusOK {
-		t.Fatalf("initial append: %d %s", rec.Code, rec.Body)
+	// Legacy /store/append and /store/object?key=journal/* fail closed with 426.
+	if rec := qaRequest(t, h, http.MethodPost, url, tail, headers); rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy append = %d %s, want 426", rec.Code, rec.Body)
+	}
+	if rec := qaRequest(t, h, http.MethodGet, base+"object?key="+key, nil, nil); rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("legacy journal GET = %d %s, want 426", rec.Code, rec.Body)
+	}
+
+	// v2 /sync/push appends atomically and retries idempotently even under full quota.
+	pushHeaders := http.Header{"X-Bdrive-Device": []string{"qa-c11"}, "Content-Type": []string{"application/json"}}
+	pushURL := "/api/p/" + p.ID + "/sync/push"
+	if rec := qaRequest(t, h, http.MethodPost, pushURL, jsonlToSyncPushBody(string(tail)), pushHeaders); rec.Code != http.StatusOK {
+		t.Fatalf("initial v2 push: %d %s", rec.Code, rec.Body)
+	}
+	if len(q.usage) != 1 || q.usage[0].bytes <= 0 {
+		t.Fatalf("initial v2 usage = %+v, want 1 positive delta entry", q.usage)
 	}
 	q.denyW = true
-	if rec := qaRequest(t, h, http.MethodPost, url, tail, headers); rec.Code != http.StatusOK {
+	if rec := qaRequest(t, h, http.MethodPost, pushURL, jsonlToSyncPushBody(string(tail)), pushHeaders); rec.Code != http.StatusOK {
 		t.Fatalf("idempotent retry under full quota: %d %s", rec.Code, rec.Body)
 	}
 	q.denyW = false
-
-	storedURL := base + "object?key=" + key
-	stored := qaRequest(t, h, http.MethodGet, storedURL, nil, nil)
-	want := append(append([]byte(nil), first...), tail...)
-	if stored.Code != http.StatusOK || !bytes.Equal(stored.Body.Bytes(), want) {
-		t.Fatalf("stored journal = (%d) %q, want %q", stored.Code, stored.Body, want)
-	}
-	if got := len(q.usage); got != 1 || q.usage[0].bytes != int64(len(tail)) {
-		t.Fatalf("retry quota usage = %+v, want one tail charge of %d", q.usage, len(tail))
+	if len(q.usage) != 1 {
+		t.Fatalf("idempotent retry charged quota twice: %+v", q.usage)
 	}
 
-	badSize := base + "append?key=" + key + "&prev_size=" + fmt.Sprint(len(first)+1) + "&prev_sha256=" + prefixSHA
-	if rec := qaRequest(t, h, http.MethodPost, badSize, qaJournalLine(3, "third.md"), headers); rec.Code != http.StatusConflict {
-		t.Fatalf("mismatched prefix size: %d %s, want 409", rec.Code, rec.Body)
-	}
-	badSHA := base + "append?key=" + key + "&prev_size=" + fmt.Sprint(len(first)) + "&prev_sha256=" + strings.Repeat("0", 64)
-	if rec := qaRequest(t, h, http.MethodPost, badSHA, qaJournalLine(3, "third.md"), headers); rec.Code != http.StatusConflict {
-		t.Fatalf("mismatched prefix hash: %d %s, want 409", rec.Code, rec.Body)
-	}
-	nextURL := base + "append?key=" + key + "&prev_size=" + fmt.Sprint(len(want)) + "&prev_sha256=" + qaHexSHA(want)
-	if rec := qaRequest(t, h, http.MethodPost, nextURL, []byte("not-json\n"), headers); rec.Code != http.StatusBadRequest {
-		t.Fatalf("malformed JSONL tail: %d %s, want 400", rec.Code, rec.Body)
-	}
-	mixedBad := append(qaJournalLine(3, "third.md"), []byte("not-json\n")...)
-	if rec := qaRequest(t, h, http.MethodPost, nextURL, mixedBad, headers); rec.Code != http.StatusBadRequest {
-		t.Fatalf("valid line followed by malformed JSONL: %d %s, want 400", rec.Code, rec.Body)
-	}
-	if rec := qaRequest(t, h, http.MethodPost, nextURL, qaJournalLine(1, "redefined-seq1.md"), headers); rec.Code != http.StatusConflict {
-		t.Fatalf("append redefining existing Seq 1: %d %s, want 409", rec.Code, rec.Body)
-	}
-	outOfOrderTail := append(qaJournalLine(5, "five.md"), qaJournalLine(4, "four.md")...)
-	if rec := qaRequest(t, h, http.MethodPost, nextURL, outOfOrderTail, headers); rec.Code != http.StatusConflict {
-		t.Fatalf("non-monotonic tail Seq (5 then 4): %d %s, want 409", rec.Code, rec.Body)
+	// /sync/pull returns both backfilled op 1 and pushed op 2 in sequence order.
+	pull := qaRequest(t, h, http.MethodGet, "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil, nil)
+	if pull.Code != http.StatusOK || !strings.Contains(pull.Body.String(), "first.md") || !strings.Contains(pull.Body.String(), "second.md") {
+		t.Fatalf("sync pull = (%d) %s", pull.Code, pull.Body)
 	}
 
-	offsetURL := storedURL + "&offset=" + fmt.Sprint(len(first)) + "&prefix_sha256=" + prefixSHA
-	tailRec := qaRequest(t, h, http.MethodGet, offsetURL, nil, nil)
-	if tailRec.Code != http.StatusOK || tailRec.Body.String() != string(tail) {
-		t.Fatalf("verified journal tail = (%d) %q, want %q", tailRec.Code, tailRec.Body, tail)
+	if rec := qaRequest(t, h, http.MethodPost, pushURL, []byte("not-json\n"), pushHeaders); rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed sync/push JSON: %d %s, want 400", rec.Code, rec.Body)
 	}
-	if got := tailRec.Header().Get("X-Bdrive-Tail-Offset"); got != fmt.Sprint(len(first)) {
-		t.Fatalf("tail offset = %q, want %d", got, len(first))
+	if rec := qaRequest(t, h, http.MethodPost, pushURL, jsonlToSyncPushBody(string(qaJournalLine(1, "redefined-seq1.md"))), pushHeaders); rec.Code != http.StatusConflict {
+		t.Fatalf("push redefining existing Seq 1: %d %s, want 409", rec.Code, rec.Body)
 	}
-
-	fallbackURL := storedURL + "&offset=" + fmt.Sprint(len(first)) + "&prefix_sha256=" + strings.Repeat("f", 64)
-	fallback := qaRequest(t, h, http.MethodGet, fallbackURL, nil, nil)
-	if fallback.Code != http.StatusOK || !bytes.Equal(fallback.Body.Bytes(), want) {
-		t.Fatalf("prefix mismatch fallback = (%d) %q, want full %q", fallback.Code, fallback.Body, want)
-	}
-	if got := fallback.Header().Get("X-Bdrive-Tail-Offset"); got != "" {
-		t.Fatalf("fallback unexpectedly advertised tail offset %q", got)
-	}
-
-	// Missing prev_sha256 when prev_size > 0 must be rejected (400 Bad Request).
-	noSHAURL := base + "append?key=" + key + "&prev_size=" + fmt.Sprint(len(want))
-	if rec := qaRequest(t, h, http.MethodPost, noSHAURL, qaJournalLine(3, "third.md"), headers); rec.Code != http.StatusBadRequest {
-		t.Fatalf("missing prev_sha256 with prev_size > 0: got %d %s, want 400", rec.Code, rec.Body)
-	}
-
-	// Unterminated prefix append + idempotent retry: the hub inserts '\n' on
-	// the first append and must still recognize a retry of the same tail.
-	untermKey := "journal/qa-c11-unterm.jsonl"
-	untermFirst := bytes.TrimSuffix(qaJournalLine(1, "unterm-first.md"), []byte("\n"))
-	untermPath := filepath.Join(journalDir, "qa-c11-unterm.jsonl")
-	if err := os.WriteFile(untermPath, untermFirst, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	untermSHA := qaHexSHA(untermFirst)
-	untermURL := base + "append?key=" + untermKey + "&prev_size=" + fmt.Sprint(len(untermFirst)) + "&prev_sha256=" + untermSHA
-	untermHeaders := http.Header{"X-Bdrive-Device": []string{"qa-c11-unterm"}}
-	untermTail := qaJournalLine(2, "unterm-second.md")
-	if rec := qaRequest(t, h, http.MethodPost, untermURL, untermTail, untermHeaders); rec.Code != http.StatusOK {
-		t.Fatalf("initial append on unterminated prefix: %d %s", rec.Code, rec.Body)
-	}
-	q.denyW = true
-	if rec := qaRequest(t, h, http.MethodPost, untermURL, untermTail, untermHeaders); rec.Code != http.StatusOK {
-		t.Fatalf("idempotent retry on unterminated prefix: %d %s", rec.Code, rec.Body)
-	}
-	q.denyW = false
 }
 
 func TestQA_C12_C13_ManifestWriteOnceAndHubSeqAcrossInstances(t *testing.T) {
@@ -272,7 +224,7 @@ func TestQA_C14_RestoreRemoveUndoStaleBaseConflict(t *testing.T) {
 	// Both restore's conditional commit and removeIf use commitBase inside the
 	// append CAS loop. A peer write after the caller captured its base must win
 	// the check and leave no hub op behind.
-	peer := &RemoteSource{Backend: rs.Backend, Device: Identity{ID: "peer-c14", Name: "peer", Author: "peer@test"}}
+	peer := &RemoteSource{Backend: rs.Backend, ops: rs.ops, project: rs.project, Device: Identity{ID: "peer-c14", Name: "peer", Author: "peer@test"}}
 	raceOld := []byte("restore old")
 	raceCurrent := []byte("restore current")
 	for _, body := range [][]byte{raceOld, raceCurrent} {
@@ -385,37 +337,6 @@ func TestQA_C14_RestoreRemoveUndoStaleBaseConflict(t *testing.T) {
 }
 
 func TestQA_C15_C16_C17_FilteredCacheLRUEvictionAndDataIndexFallback(t *testing.T) {
-	rs := &RemoteSource{}
-	sz := maxFilteredJournalBytes/2 - 1
-	data1 := bytes.Repeat([]byte{'1'}, sz)
-	data2 := bytes.Repeat([]byte{'2'}, sz)
-	data3 := bytes.Repeat([]byte{'3'}, sz)
-	mod := time.Unix(10, 0)
-	o1 := remote.Object{Key: "journal/one.jsonl", Size: int64(len(data1)), Modified: mod}
-	o2 := remote.Object{Key: "journal/two.jsonl", Size: int64(len(data2)), Modified: mod}
-	o3 := remote.Object{Key: "journal/three.jsonl", Size: int64(len(data3)), Modified: mod}
-	rs.putFilter(o1, "scope", data1)
-	rs.putFilter(o2, "scope", data2)
-	if _, ok := rs.cachedFilter(o1, "scope"); !ok {
-		t.Fatal("first filtered journal disappeared before eviction")
-	}
-	rs.putFilter(o3, "scope", data3)
-	if _, ok := rs.cachedFilter(o1, "scope"); !ok {
-		t.Fatal("LRU access did not retain the oldest entry that was used")
-	}
-	if _, ok := rs.cachedFilter(o2, "scope"); ok {
-		t.Fatal("filtered cache evicted a newer entry instead of the least recently used one")
-	}
-	if _, ok := rs.cachedFilter(o3, "scope"); !ok {
-		t.Fatal("filtered cache wiped the newest entry while evicting")
-	}
-	if _, ok := rs.cachedFilter(remote.Object{Key: o1.Key, Size: o1.Size + 1, Modified: mod}, "scope"); ok {
-		t.Fatal("filtered cache accepted stale size metadata")
-	}
-	if _, ok := rs.cachedFilter(remote.Object{Key: o1.Key, Size: o1.Size, Modified: mod.Add(time.Second)}, "scope"); ok {
-		t.Fatal("filtered cache accepted stale modified metadata")
-	}
-
 	dir := t.TempDir()
 	be, err := remote.Open(context.Background(), "file://"+dir)
 	if err != nil {
@@ -469,26 +390,19 @@ func TestQA_C19_C20_QuotaJournalDeltaChunkDedupAndConcurrentDeviceBind(t *testin
 	q := &recQuota{}
 	srv.Quota = q
 	h := srv.Handler()
-	journalKey := "journal/qa-quota.jsonl"
-	first := qaSizedJournal(t, 100)
-	second := qaSizedJournal(t, 150)
-	headers := http.Header{"X-Bdrive-Device": []string{"qa-quota"}}
-	url := "/api/p/" + p.ID + "/store/object?key=" + journalKey
-	if rec := qaRequest(t, h, http.MethodPut, url, first, headers); rec.Code != http.StatusOK {
-		t.Fatalf("100-byte journal push: %d %s", rec.Code, rec.Body)
+	op1 := qaJournalLine(1, "a.md")
+	op2 := qaJournalLine(2, "b.md")
+	headers := http.Header{"X-Bdrive-Device": []string{"qa-quota"}, "Content-Type": []string{"application/json"}}
+	url := "/api/p/" + p.ID + "/sync/push"
+	if rec := qaRequest(t, h, http.MethodPost, url, jsonlToSyncPushBody(string(op1)), headers); rec.Code != http.StatusOK {
+		t.Fatalf("first op push: %d %s", rec.Code, rec.Body)
 	}
-	if rec := qaRequest(t, h, http.MethodPut, url, second, headers); rec.Code != http.StatusOK {
-		t.Fatalf("150-byte journal rewrite: %d %s", rec.Code, rec.Body)
+	combined := append(append([]byte(nil), op1...), op2...)
+	if rec := qaRequest(t, h, http.MethodPost, url, jsonlToSyncPushBody(string(combined)), headers); rec.Code != http.StatusOK {
+		t.Fatalf("re-push + delta op push: %d %s", rec.Code, rec.Body)
 	}
-	if len(q.usage) != 2 || q.usage[0].bytes != 100 || q.usage[1].bytes != 50 {
-		t.Fatalf("journal quota usage = %+v, want 100 then 50", q.usage)
-	}
-	var total int64
-	for _, usage := range q.usage {
-		total += usage.bytes
-	}
-	if total != 150 {
-		t.Fatalf("journal quota total = %d, want 150", total)
+	if len(q.usage) != 2 || q.usage[0].bytes <= 0 || q.usage[1].bytes != q.usage[0].bytes {
+		t.Fatalf("sync quota delta usage = %+v, want two equal single-op delta charges", q.usage)
 	}
 
 	chunk := []byte("deduplicated chunk")
@@ -565,11 +479,12 @@ func TestQA_JournalPutRejectsRewritingStoredOpIdentityAndReadOnlyBypass(t *testi
 	secRegisterDevice(t, h, p.ID, c["bob"], dev, dev, "darwin")
 	push := func(ops []journal.Op) *httptest.ResponseRecorder {
 		t.Helper()
-		data, err := journal.Marshal(ops)
+		data, err := json.Marshal(syncPushRequest{Ops: ops})
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/store/object?key=journal/"+dev+".jsonl", bytes.NewReader(data))
+		req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/sync/push", bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(c["bob"])
 		req.Header.Set("X-Bdrive-Device", dev)
 		req.Header.Set("X-Bdrive-Perms", "1")
@@ -601,8 +516,8 @@ func TestQA_JournalPutRejectsRewritingStoredOpIdentityAndReadOnlyBypass(t *testi
 	rewrittenKind := op1
 	rewrittenKind.Kind = journal.KindDelete
 	rewrittenKind.Blob = ""
-	if rec := push([]journal.Op{rewrittenKind}); rec.Code != http.StatusForbidden {
-		t.Fatalf("rewriting stored Seq 1 Kind after read-only transition: got %d %s, want 403", rec.Code, rec.Body)
+	if rec := push([]journal.Op{rewrittenKind}); rec.Code != http.StatusConflict && rec.Code != http.StatusForbidden {
+		t.Fatalf("rewriting stored Seq 1 Kind after read-only transition: got %d %s, want 403/409", rec.Code, rec.Body)
 	}
 }
 

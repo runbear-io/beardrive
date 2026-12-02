@@ -131,15 +131,13 @@ func TestSec_Audit_PermHubRefusesAForeignJournalOutOfTheBox(t *testing.T) {
 		t.Fatalf("control: alice's own sync: %d %s", rec.Code, rec.Body)
 	}
 	body := secaudOpLine(1, aliceDev, "put", "quarterly-plan.md", strings.Repeat("a", 64))
-	if rec := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl", body, c["alice"], aliceDev); rec.Code != 200 {
+	if rec := pushSyncRaw(t, h, p.ID, aliceDev, jsonlToSyncPushBody(body), c["alice"]); rec.Code != 200 {
 		t.Fatalf("control: alice writes her own journal: %d %s", rec.Code, rec.Body)
 	}
 
 	// Bob is an ordinary member of the same org. Same request, wrong account.
 	forged := secaudOpLine(2, aliceDev, "delete", "quarterly-plan.md", "")
-	rec := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl", forged, c["bob"], aliceDev)
+	rec := pushSyncRaw(t, h, p.ID, aliceDev, jsonlToSyncPushBody(forged), c["bob"])
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("bob replaced journal/%s.jsonl through permHub: %d %s\n"+
 			"permHub builds a Server with Devices == nil, so ownJournal returns before the account\n"+
@@ -186,8 +184,7 @@ func TestSec_Audit_OwnerlessLegacyRowStillClaimsTheDeviceId(t *testing.T) {
 	// A device is registered when its machine signs in, so bob's does.
 	secRegisterDevice(t, h, p.ID, c["bob"], bobDev, "bob-desktop", "linux")
 	mine := secaudOpLine(1, bobDev, "put", "bobs-notes.md", strings.Repeat("b", 64))
-	if rec := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+bobDev+".jsonl", mine, c["bob"], bobDev); rec.Code != 200 {
+	if rec := pushSyncRaw(t, h, p.ID, bobDev, jsonlToSyncPushBody(mine), c["bob"]); rec.Code != 200 {
 		t.Fatalf("control: bob writes his own journal: %d %s", rec.Code, rec.Body)
 	}
 
@@ -195,8 +192,7 @@ func TestSec_Audit_OwnerlessLegacyRowStillClaimsTheDeviceId(t *testing.T) {
 	// every op names that device, so the first-claim rule has no objection and
 	// only OwnerOf can refuse.
 	forged := secaudOpLine(1, aliceDev, "delete", "quarterly-plan.md", "")
-	rec := secfx4Store(t, h, "PUT",
-		"/api/p/"+p.ID+"/store/object?key=journal/"+aliceDev+".jsonl", forged, c["bob"], aliceDev)
+	rec := pushSyncRaw(t, h, p.ID, aliceDev, jsonlToSyncPushBody(forged), c["bob"])
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("bob replaced journal/%s.jsonl on a hub upgraded from before device rows had owners: %d %s\n"+
 			"a row with no user must still mark the id as KNOWN, or the id reads as unclaimed and the\n"+

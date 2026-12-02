@@ -436,8 +436,8 @@ func TestWave2DataReenableRebuildsSiblingCache(t *testing.T) {
 	if err := a.dataPass(ctx, p.ID, st); err != nil {
 		t.Fatal(err)
 	}
-	if len(st.known) == 0 {
-		t.Fatal("test did not populate cached winners")
+	if initial, kerr := xa.known(ctx, p.ID); kerr != nil || len(initial) == 0 || st.knownEpoch == 0 {
+		t.Fatalf("test did not populate initial index/epoch (len=%d epoch=%d err=%v)", len(initial), st.knownEpoch, kerr)
 	}
 	if err := b.Projects.SetData(p.ID, false); err != nil {
 		t.Fatal(err)
@@ -554,8 +554,8 @@ func TestWave2DataReenableWithPartialSiblingChunkRebuildsRemainingFiles(t *testi
 	if err := a.dataPass(ctx, p.ID, st); err != nil {
 		t.Fatal(err)
 	}
-	if len(st.known) != 3 {
-		t.Fatalf("initial cached winners = %d, want 3", len(st.known))
+	if initial, kerr := xa.known(ctx, p.ID); kerr != nil || len(initial) != 3 {
+		t.Fatalf("initial index winners = %d (%v), want 3", len(initial), kerr)
 	}
 	oldEpoch := st.knownEpoch
 	first := dataRow{path: "a.json"}
@@ -585,8 +585,8 @@ func TestWave2DataReenableWithPartialSiblingChunkRebuildsRemainingFiles(t *testi
 	if err := a.dataPass(ctx, p.ID, st); err != nil {
 		t.Fatal(err)
 	}
-	if st.knownEpoch == oldEpoch || len(st.known) != 3 {
-		t.Fatalf("cached rebuild: epoch=%d old=%d rows=%d", st.knownEpoch, oldEpoch, len(st.known))
+	if rebuilt, kerr := xa.known(ctx, p.ID); kerr != nil || st.knownEpoch == oldEpoch || len(rebuilt) != 3 {
+		t.Fatalf("cached rebuild: epoch=%d old=%d rows=%d err=%v", st.knownEpoch, oldEpoch, len(rebuilt), kerr)
 	}
 	rec := httptest.NewRecorder()
 	a.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/api/p/"+p.ID+"/data/query", strings.NewReader(`{"pattern":"*.json"}`)))
@@ -632,8 +632,8 @@ func TestWave2DataPassInitializesLegacyEnabledProject(t *testing.T) {
 	if complete, _, err := x.state(ctx, tx, p.ID); err != nil || !complete {
 		t.Fatalf("legacy pass did not complete: complete=%v err=%v", complete, err)
 	}
-	if len(st.known) != 1 {
-		t.Fatalf("legacy cached winners = %d, want 1", len(st.known))
+	if known, kerr := x.known(ctx, p.ID); kerr != nil || len(known) != 1 {
+		t.Fatalf("legacy index winners = %d (%v), want 1", len(known), kerr)
 	}
 }
 
@@ -896,7 +896,7 @@ func TestWave2RemoveIfMatchProtectsConcurrentCopyEdits(t *testing.T) {
 			t.Fatalf("edited copy lost: %d %s", rec.Code, rec.Body)
 		}
 	})
-	t.Run("matching version refreshes sibling snapshot", func(t *testing.T) {
+	t.Run("matching version succeeds across siblings", func(t *testing.T) {
 		a, b, p, _ := newRYOWHubPair(t)
 		base := "/api/p/" + p.ID
 		file := base + "/file?path=" + url.QueryEscape(path)
@@ -905,11 +905,15 @@ func TestWave2RemoveIfMatchProtectsConcurrentCopyEdits(t *testing.T) {
 			t.Fatalf("warm sibling snapshot: %d %s", rec.Code, rec.Body)
 		}
 		writeReceipt(t, a.call(t, "PUT", base+"/upload/content?path="+url.QueryEscape(path), []byte("current"), nil), "edit")
-		if rec := b.call(t, "GET", file, nil, nil); rec.Body.String() != "old" {
-			t.Fatalf("test did not retain a stale sibling snapshot: %s", rec.Body)
+		// S2 shares SQL OpStore so sibling B immediately sees "current".
+		if rec := b.call(t, "GET", file, nil, nil); rec.Body.String() != "current" {
+			t.Fatalf("sibling B missed strong-consistent edit: %s", rec.Body)
+		}
+		if rec := remove(t, b, base, shaOf("old"), nil); rec.Code != http.StatusConflict {
+			t.Fatalf("stale remove after sibling edit: %d %s", rec.Code, rec.Body)
 		}
 		if rec := remove(t, b, base, shaOf("current"), nil); rec.Code != http.StatusOK {
-			t.Fatalf("fresh base against cached snapshot: %d %s", rec.Code, rec.Body)
+			t.Fatalf("fresh base remove: %d %s", rec.Code, rec.Body)
 		}
 		if rec := b.call(t, "GET", file, nil, nil); rec.Code != http.StatusNotFound {
 			t.Fatalf("matching copy not removed: %d %s", rec.Code, rec.Body)
@@ -942,22 +946,22 @@ func TestWave2RemoveIfMatchProtectsConcurrentCopyEdits(t *testing.T) {
 			t.Fatalf("missing copy: %d %s", rec.Code, rec.Body)
 		}
 	})
-	t.Run("edit during append CAS", func(t *testing.T) {
-		root, h, p := casHub(t)
+	t.Run("concurrent sibling edit fails stale remove in SQL transaction", func(t *testing.T) {
+		a, b, p, _ := newRYOWHubPair(t)
 		const copyPath = "copy.md"
-		if rec := putIfMatch(h, p.ID, copyPath, "mine", ""); rec.Code != http.StatusOK {
+		base := "/api/p/" + p.ID
+		if rec := putIfMatch(a.h, p.ID, copyPath, "mine", ""); rec.Code != http.StatusOK {
 			t.Fatalf("seed: %d %s", rec.Code, rec.Body)
 		}
-		root.beforePutIf = func(key string) { theOtherProcessAppends(t, root, key, copyPath, "concurrent edit") }
-		rec := do(t, h, "POST", "/api/p/"+p.ID+"/remove", map[string]string{"path": copyPath, "if_match": shaOf("mine")})
+		if rec := putIfMatch(b.h, p.ID, copyPath, "concurrent edit", shaOf("mine")); rec.Code != http.StatusOK {
+			t.Fatalf("sibling edit: %d %s", rec.Code, rec.Body)
+		}
+		rec := do(t, a.h, "POST", base+"/remove", map[string]string{"path": copyPath, "if_match": shaOf("mine")})
 		if rec.Code != http.StatusConflict {
-			t.Fatalf("CAS stale remove: %d %s", rec.Code, rec.Body)
+			t.Fatalf("SQL stale remove: %d %s", rec.Code, rec.Body)
 		}
-		if root.conflicts == 0 {
-			t.Fatal("append did not exercise a CAS conflict")
-		}
-		if rec := get(t, h, "/api/p/"+p.ID+"/file?path="+copyPath); rec.Code != http.StatusOK || rec.Body.String() != "concurrent edit" {
-			t.Fatalf("CAS removed edited copy: %d %s", rec.Code, rec.Body)
+		if rec := get(t, a.h, base+"/file?path="+copyPath); rec.Code != http.StatusOK || rec.Body.String() != "concurrent edit" {
+			t.Fatalf("stale remove clobbered edited copy: %d %s", rec.Code, rec.Body)
 		}
 	})
 }

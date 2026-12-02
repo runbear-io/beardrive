@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -224,12 +227,45 @@ func (s *Server) handleYCollab(v *volume, w http.ResponseWriter, r *http.Request
 	// Held for the whole connection: an HTTP sync closing a room it opened
 	// must not delete it from under this socket's join (enter).
 	defer s.rooms().enter(room)()
-	s.ydocs().ServeHTTP(w, r)
+	s.ydocs().ServeHTTP(&deadlineResponseWriter{ResponseWriter: w, timeout: wsReadIdleTimeout}, r)
+}
+
+const wsReadIdleTimeout = 60 * time.Second
+
+type rollingDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *rollingDeadlineConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+type deadlineResponseWriter struct {
+	http.ResponseWriter
+	timeout time.Duration
+}
+
+func (w *deadlineResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *deadlineResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("response writer does not implement http.Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &rollingDeadlineConn{Conn: conn, timeout: w.timeout}, rw, nil
 }
 
 // collabRoomIdleTimeout is how long an empty room stays resident before ygo
 // unloads it. A var so a test need not wait it out.
-var collabRoomIdleTimeout = 2 * time.Minute
+var collabRoomIdleTimeout = 30 * time.Second
 
 // ycollabSyncOrigin marks the updates /ycollab/sync applies to a room. The
 // relay forwards every origin but its own, so a pushed update still reaches
@@ -1499,12 +1535,27 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 	}
 	if have && string(cur) == text {
 		if s.rooms().base(room) != curSha {
-			s.storeRoomHistory(ctx, project, path, curSha, state)
 			s.rooms().rebase(room, curSha)
 			// Written by another process. Its change frame reached only
-			// its own browsers; ours still show the edit as unsaved until
-			// a frame tells them the file now says what they see.
-			s.events().publish(project, changeEvent{Type: "change", Puts: 1, Source: "collab", Paths: []string{path}})
+			// its own browsers; publish the delta with Sha so peers on this
+			// process confirm their save without refetching /file or /history.
+			s.events().publish(project, changeEvent{
+				Type:   "change",
+				Puts:   1,
+				Source: "collab",
+				Paths:  []string{path},
+				Files: []changeFileDelta{{
+					Path:     path,
+					Op:       "put",
+					Sha:      curSha,
+					Size:     curFile.Size,
+					Time:     curFile.Time,
+					User:     curFile.User,
+					UserName: curFile.UserName,
+					Author:   curFile.Author,
+					Device:   curFile.Device,
+				}},
+			})
 		}
 		s.rooms().settled(room)
 		return // the file already says this
@@ -2559,7 +2610,7 @@ The hub is the only writer while a room is live.
 // six seconds (≈0.167/s, six times under GCS's one-write-per-second limit on
 // a single object) and must stay below ycollabSyncDurableWait.
 var (
-	snapshotIdle = 2 * time.Second
+	snapshotIdle = 750 * time.Millisecond
 	snapshotMax  = 6 * time.Second
 )
 
@@ -2943,8 +2994,28 @@ func (s *Server) Close(ctx context.Context) error {
 	if s.collabRelay != nil {
 		s.collabRelay.Close()
 	}
+	s.bgWG.Wait()
 	if err == nil {
 		err = ctx.Err()
+	}
+	return err
+}
+
+// CloseOps closes any lazily-opened OpStore owned by the server and deletes its
+// temporary SQLite directory. Kept separate from Close() so callers that inspect
+// HTTP read endpoints after Server.Close() still succeed until process exit.
+func (s *Server) CloseOps() error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	if s.opsOwned != nil {
+		err = s.opsOwned.Close()
+		s.opsOwned = nil
+	}
+	if s.opsDir != "" {
+		_ = os.RemoveAll(s.opsDir)
+		s.opsDir = ""
 	}
 	return err
 }

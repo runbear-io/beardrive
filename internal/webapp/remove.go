@@ -86,20 +86,34 @@ func (s *Server) handleRemove(v *volume, w http.ResponseWriter, r *http.Request)
 	}
 	// Match the version the caller viewed, refreshing a sibling's cached fold
 	// once before treating a mismatch as a concurrent edit.
-	snap, err := v.snapshotHaving(r.Context(), p)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	fi, ok := snap.files[p]
-	if ifMatch != "" && (!ok || fi.Blob != ifMatch) {
-		v.invalidate()
-		snap, err = v.snapshotHaving(r.Context(), p)
+	var fi FileInfo
+	var ok bool
+	if rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), r.PathValue("project"), rs.Backend); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fi, ok, err = rs.ops.LiveFile(r.Context(), r.PathValue("project"), p)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+	} else {
+		snap, err := v.snapshotHaving(r.Context(), p)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		fi, ok = snap.files[p]
+		if ifMatch != "" && (!ok || fi.Blob != ifMatch) {
+			v.invalidate()
+			snap, err = v.snapshotHaving(r.Context(), p)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			fi, ok = snap.files[p]
+		}
 	}
 	if !ok {
 		http.Error(w, "no such file", http.StatusNotFound)
@@ -128,6 +142,7 @@ func (s *Server) handleRemove(v *volume, w http.ResponseWriter, r *http.Request)
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
 	s.dataWrote(r.Context(), projectID(r))
+	s.scheduleArchive(projectID(r), rs.Backend)
 	s.captureChange(r, "browser", 0, 1)
 	s.publishChange(r, "browser", []string{p}, 0, 1)
 	resp := map[string]any{"ok": true, "path": p}

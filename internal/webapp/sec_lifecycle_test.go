@@ -233,7 +233,7 @@ func TestSec_Lifecycle_ARemovedMembersOtherGrantsAreAllRefused(t *testing.T) {
 		{"read heat", "GET", base + "heat", nil},
 		{"list shares", "GET", base + "shares", nil},
 		{"read the permission map", "GET", base + "permissions", nil},
-		{"pull through the store proxy", "GET", base + "store/list?prefix=journal/", nil},
+		{"pull through sync/pull", "GET", base + "sync/pull?after_seq=0", nil},
 		{"publish", "PUT", base + "upload/content?path=bob2.md", []byte("more")},
 		{"mint a share", "POST", base + "shares", map[string]string{"path": "bob.md"}},
 	}
@@ -441,8 +441,8 @@ func TestSec_Token_RevokingOneCredentialEndsExactlyThatOne(t *testing.T) {
 	if rec := bearer("GET", "/api/auth/me", tok); rec.Code != 200 {
 		t.Fatalf("baseline /api/auth/me: %d %s", rec.Code, rec.Body)
 	}
-	if rec := bearer("GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", tok); rec.Code != 200 {
-		t.Fatalf("baseline store pull: %d %s", rec.Code, rec.Body)
+	if rec := bearer("GET", "/api/p/"+p.ID+"/sync/pull?after_seq=0", tok); rec.Code != 200 {
+		t.Fatalf("baseline sync pull: %d %s", rec.Code, rec.Body)
 	}
 
 	// A cookie is not enough: revocation needs the credential itself, so a
@@ -462,7 +462,7 @@ func TestSec_Token_RevokingOneCredentialEndsExactlyThatOne(t *testing.T) {
 	// The revoked credential reaches nothing...
 	for _, u := range []string{
 		"/api/auth/me",
-		"/api/p/" + p.ID + "/store/list?prefix=journal/",
+		"/api/p/" + p.ID + "/sync/pull?after_seq=0",
 		"/api/p/" + p.ID + "/tree",
 		"/api/projects",
 	} {
