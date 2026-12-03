@@ -275,6 +275,7 @@ func (s *OpStore) migrate() error {
 		)`},
 		{"index", "idx_mhalves_key", `CREATE INDEX IF NOT EXISTS idx_mhalves_key ON project_move_halves (project, dev, blob, half_kind)`},
 		{"index", "idx_mhalves_path", `CREATE INDEX IF NOT EXISTS idx_mhalves_path ON project_move_halves (project, path)`},
+		{"index", "idx_mhalves_blob_cover", `CREATE INDEX IF NOT EXISTS idx_mhalves_blob_cover ON project_move_halves (project, blob, dev, half_kind, path, op_time)`},
 		{"table", "data_dirty", `CREATE TABLE IF NOT EXISTS data_dirty (
 			project TEXT NOT NULL,
 			path ` + pathCol + `,
@@ -2454,6 +2455,327 @@ func (s *OpStore) ChainSegments(ctx context.Context, project, path string) ([]se
 		cur, upper = inbounds[0].from, inbounds[0].hop
 	}
 	return segs, nil
+}
+
+// FollowFileReq describes one (path, since) thread/share origin to trace through moves.
+type FollowFileReq struct {
+	Path  string
+	Since time.Time
+}
+
+// FollowFileResult holds the traced path chain and current liveness for a FollowFileReq.
+type FollowFileResult struct {
+	Last  string
+	Chain []string
+	Live  bool
+	Blob  string
+}
+
+// FollowFilesBatch traces a batch of (path, since) requests through move history
+// without loading the full project file/move snapshot.
+func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []FollowFileReq) ([]FollowFileResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	type followState struct {
+		cur           string
+		since         time.Time
+		seen          map[string]bool
+		chain         []string
+		done          bool
+		needLiveCheck bool
+		live          bool
+		blob          string
+	}
+	type moveKey struct {
+		dev  string
+		blob string
+	}
+	states := make([]followState, len(reqs))
+	for i, req := range reqs {
+		states[i] = followState{
+			cur:   req.Path,
+			since: req.Since,
+			seen:  map[string]bool{req.Path: true},
+			chain: []string{req.Path},
+		}
+	}
+
+	const chunkLimit = 500
+	for hop := 0; hop < maxChain; hop++ {
+		pathSet := map[string]struct{}{}
+		for i := range states {
+			if !states[i].done {
+				pathSet[states[i].cur] = struct{}{}
+			}
+		}
+		if len(pathSet) == 0 {
+			break
+		}
+		curPaths := make([]string, 0, len(pathSet))
+		for p := range pathSet {
+			curPaths = append(curPaths, p)
+		}
+		sort.Strings(curPaths)
+
+		deletesByPath := make(map[string][]moveHalf, len(curPaths))
+		for start := 0; start < len(curPaths); start += chunkLimit {
+			end := min(start+chunkLimit, len(curPaths))
+			batch := curPaths[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT path, blob, dev, op_time FROM project_move_halves WHERE project = ? AND half_kind = 'D' AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var pKey, blob, dev, opTime string
+				if err := rows.Scan(&pKey, &blob, &dev, &opTime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				p := decodeSQLPathKey(pKey)
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				deletesByPath[p] = append(deletesByPath[p], moveHalf{
+					path: p,
+					blob: blob,
+					dev:  dev,
+					at:   ts,
+				})
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+		for p, ds := range deletesByPath {
+			sort.Slice(ds, func(i, j int) bool {
+				if !ds[i].at.Equal(ds[j].at) {
+					return ds[i].at.Before(ds[j].at)
+				}
+				if ds[i].dev != ds[j].dev {
+					return ds[i].dev < ds[j].dev
+				}
+				return ds[i].blob < ds[j].blob
+			})
+			deletesByPath[p] = ds
+		}
+
+		earliestIdx := make([]int, len(states))
+		for i := range earliestIdx {
+			earliestIdx[i] = -1
+		}
+		needBlobsMap := map[string]struct{}{}
+		needKeys := map[moveKey]bool{}
+		for i := range states {
+			st := &states[i]
+			if st.done {
+				continue
+			}
+			ds := deletesByPath[st.cur]
+			foundIdx := -1
+			for j := range ds {
+				if ds[j].at.After(st.since) {
+					foundIdx = j
+					break
+				}
+			}
+			if foundIdx < 0 {
+				st.done = true
+				st.needLiveCheck = true
+				continue
+			}
+			earliestIdx[i] = foundIdx
+			d := ds[foundIdx]
+			needBlobsMap[d.blob] = struct{}{}
+			needKeys[moveKey{dev: d.dev, blob: d.blob}] = true
+		}
+
+		if len(needBlobsMap) == 0 {
+			continue
+		}
+
+		needBlobs := make([]string, 0, len(needBlobsMap))
+		for blob := range needBlobsMap {
+			needBlobs = append(needBlobs, blob)
+		}
+		sort.Strings(needBlobs)
+
+		type bucket struct {
+			creates []moveHalf
+			deletes []moveHalf
+		}
+		buckets := map[moveKey]*bucket{}
+		for start := 0; start < len(needBlobs); start += chunkLimit {
+			end := min(start+chunkLimit, len(needBlobs))
+			batch := needBlobs[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT half_kind, path, blob, dev, op_time FROM project_move_halves WHERE project = ? AND blob IN (`)
+			for i, bl := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, bl)
+			}
+			b.WriteByte(')')
+			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var hk, pKey, blob, dev, opTime string
+				if err := rows.Scan(&hk, &pKey, &blob, &dev, &opTime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				k := moveKey{dev: dev, blob: blob}
+				if !needKeys[k] {
+					continue
+				}
+				bk := buckets[k]
+				if bk == nil {
+					bk = &bucket{}
+					buckets[k] = bk
+				}
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				mh := moveHalf{
+					path: decodeSQLPathKey(pKey),
+					blob: blob,
+					dev:  dev,
+					at:   ts,
+				}
+				if hk == "C" {
+					bk.creates = append(bk.creates, mh)
+				} else {
+					bk.deletes = append(bk.deletes, mh)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+
+		paired := make(map[moveKey]moveIndex, len(buckets))
+		for k, bk := range buckets {
+			if len(bk.creates) > 0 && len(bk.deletes) > 0 {
+				paired[k] = pairMoves(bk.creates, bk.deletes)
+			}
+		}
+
+		for i := range states {
+			j := earliestIdx[i]
+			if j < 0 {
+				continue
+			}
+			st := &states[i]
+			d := deletesByPath[st.cur][j]
+			k := moveKey{dev: d.dev, blob: d.blob}
+			to := ""
+			var at time.Time
+			if mi, ok := paired[k]; ok {
+				for _, ev := range mi[st.cur] {
+					if ev.At.Equal(d.at) {
+						to, at = ev.To, ev.At
+						break
+					}
+				}
+			}
+			if at.IsZero() {
+				at = d.at
+			}
+			if to == "" || st.seen[to] {
+				st.done = true
+				st.live = false
+				continue
+			}
+			st.seen[to] = true
+			st.cur = to
+			st.since = at
+			st.chain = append(st.chain, to)
+		}
+	}
+
+	liveCheckSet := map[string]struct{}{}
+	for i := range states {
+		if states[i].needLiveCheck {
+			liveCheckSet[states[i].cur] = struct{}{}
+		}
+	}
+	liveBlobs := make(map[string]string, len(liveCheckSet))
+	if len(liveCheckSet) > 0 {
+		paths := make([]string, 0, len(liveCheckSet))
+		for p := range liveCheckSet {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		for start := 0; start < len(paths); start += chunkLimit {
+			end := min(start+chunkLimit, len(paths))
+			batch := paths[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT path, blob FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var pKey, blob string
+				if err := rows.Scan(&pKey, &blob); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				liveBlobs[decodeSQLPathKey(pKey)] = blob
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+	}
+
+	out := make([]FollowFileResult, len(states))
+	for i := range states {
+		st := &states[i]
+		if st.needLiveCheck {
+			if blob, ok := liveBlobs[st.cur]; ok {
+				st.live = true
+				st.blob = blob
+			}
+		}
+		out[i] = FollowFileResult{
+			Last:  st.cur,
+			Chain: st.chain,
+			Live:  st.live,
+			Blob:  st.blob,
+		}
+	}
+	return out, nil
 }
 
 // HistoryQueryResult holds paginated history entries matching handleHistory.

@@ -641,6 +641,28 @@ func eventMessage(ev commentEvent) CommentMessage {
 // the comment must be readable. A comment quotes its file, and neither a move
 // out of a hidden folder nor a delete inside one makes what was said about it
 // there public.
+func applyFollowResult(t *CommentThread, last string, chain []string, live bool, liveBlob string, f pathFilter) bool {
+	t.Path, t.Missing = last, !live
+	if live {
+		t.Outdated = t.Sha != "" && liveBlob != t.Sha
+	}
+	for _, p := range chain {
+		if !f.canRead(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortThreads(out []*CommentThread) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Created.Before(out[j].Created)
+	})
+}
+
 func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilter) []*CommentThread {
 	out := make([]*CommentThread, 0, len(threads))
 	for _, t := range threads {
@@ -650,25 +672,16 @@ func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilte
 		// gone or not — a reply written while it sat in a restricted folder
 		// does not become public because the file was then deleted there.
 		last, chain, live := followFile(snap.moves, snap.files, t.origPath, t.Created)
-		t.Path, t.Missing = last, !live
+		liveBlob := ""
 		if live {
-			t.Outdated = t.Sha != "" && snap.files[last].Blob != t.Sha
+			liveBlob = snap.files[last].Blob
 		}
-		visible := true
-		for _, p := range chain {
-			visible = visible && f.canRead(p)
-		}
-		if !visible {
+		if !applyFollowResult(t, last, chain, live, liveBlob, f) {
 			continue
 		}
 		out = append(out, t)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Path != out[j].Path {
-			return out[i].Path < out[j].Path
-		}
-		return out[i].Created.Before(out[j].Created)
-	})
+	sortThreads(out)
 	return out
 }
 
@@ -879,6 +892,57 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		writeJSON(w, map[string]any{"comments": []*CommentThread{}})
 		return
 	}
+	matchesPathPrefix := func(p string) bool {
+		if path != "" && p != path {
+			return false
+		}
+		if prefix != "" && !strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/") && p != prefix {
+			return false
+		}
+		return true
+	}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		// Status comes purely from folded comment events, so pre-filtering avoids
+		// tracing already-resolved threads on the default ?status=open sweep.
+		filtered := make([]*CommentThread, 0, len(threads))
+		reqs := make([]FollowFileReq, 0, len(threads))
+		for _, t := range threads {
+			if (status == "open" && t.Resolved) || (status == "resolved" && !t.Resolved) {
+				continue
+			}
+			filtered = append(filtered, t)
+			reqs = append(reqs, FollowFileReq{Path: t.origPath, Since: t.Created})
+		}
+		if len(filtered) == 0 {
+			writeJSON(w, map[string]any{"comments": []*CommentThread{}})
+			return
+		}
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+		results, err := rs.ops.FollowFilesBatch(r.Context(), project, reqs)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+		vis := s.visibility(r)
+		out := make([]*CommentThread, 0, len(filtered))
+		for i, t := range filtered {
+			res := results[i]
+			if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, vis) {
+				continue
+			}
+			if !matchesPathPrefix(t.Path) {
+				continue
+			}
+			out = append(out, t)
+		}
+		sortThreads(out)
+		writeJSON(w, map[string]any{"comments": out})
+		return
+	}
 	snap, err := v.snapshotWithReceipts(r.Context(), r.Header)
 	if err != nil {
 		snapshotErr(w, err)
@@ -886,10 +950,7 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 	}
 	out := []*CommentThread{}
 	for _, t := range placeThreads(threads, snap, s.visibility(r)) {
-		if path != "" && t.Path != path {
-			continue
-		}
-		if prefix != "" && !strings.HasPrefix(t.Path, strings.TrimSuffix(prefix, "/")+"/") && t.Path != prefix {
+		if !matchesPathPrefix(t.Path) {
 			continue
 		}
 		if (status == "open" && t.Resolved) || (status == "resolved" && !t.Resolved) {
@@ -938,20 +999,35 @@ func (s *Server) handleCommentCreate(v *volume, w http.ResponseWriter, r *http.R
 		http.Error(w, "no such file", http.StatusNotFound)
 		return
 	}
-	snap, err := v.snapshotHaving(r.Context(), p)
-	if err != nil {
-		storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
-		return
-	}
-	fi, ok := snap.files[p]
-	if !ok {
-		// A file just written through another hub process: the receipt the
-		// write answered names it, so this process folds it in now.
-		if snap, err = v.snapshotWithReceipts(r.Context(), r.Header); err != nil {
-			snapshotErr(w, err)
+	var fi FileInfo
+	var ok bool
+	if rs, isRS := v.source.(*RemoteSource); isRS && rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+		fi, ok, err = rs.ops.LiveFile(r.Context(), project, p)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+	} else {
+		snap, err := v.snapshotHaving(r.Context(), p)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
 			return
 		}
 		fi, ok = snap.files[p]
+		if !ok {
+			// A file just written through another hub process: the receipt the
+			// write answered names it, so this process folds it in now.
+			if snap, err = v.snapshotWithReceipts(r.Context(), r.Header); err != nil {
+				snapshotErr(w, err)
+				return
+			}
+			fi, ok = snap.files[p]
+		}
 	}
 	if !ok {
 		http.Error(w, "no such file", http.StatusNotFound)
@@ -1137,14 +1213,32 @@ func (s *Server) visibleThread(v *volume, w http.ResponseWriter, r *http.Request
 		commentsErr(w, err)
 		return nil, false
 	}
-	snap, err := v.snapshotWithReceipts(r.Context(), r.Header)
-	if err != nil {
-		snapshotErr(w, err)
-		return nil, false
-	}
 	t, ok := threads[id]
 	if !ok {
 		http.Error(w, "no such comment", http.StatusNotFound)
+		return nil, false
+	}
+	if rs, isRS := v.source.(*RemoteSource); isRS && rs.ops != nil {
+		project := r.PathValue("project")
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return nil, false
+		}
+		results, err := rs.ops.FollowFilesBatch(r.Context(), project, []FollowFileReq{{Path: t.origPath, Since: t.Created}})
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return nil, false
+		}
+		res := results[0]
+		if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, s.visibility(r)) {
+			http.Error(w, "no such comment", http.StatusNotFound)
+			return nil, false
+		}
+		return t, true
+	}
+	snap, err := v.snapshotWithReceipts(r.Context(), r.Header)
+	if err != nil {
+		snapshotErr(w, err)
 		return nil, false
 	}
 	placed := placeThreads(map[string]*CommentThread{id: t}, snap, s.visibility(r))

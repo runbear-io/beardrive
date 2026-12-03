@@ -1046,6 +1046,79 @@ func TestOpStoreMigrateWithConcurrentLowLamportOldRevisionWrite(t *testing.T) {
 	}
 }
 
+func TestOpStoreFollowFilesBatchParity(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("follow")
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC) // exact second ("Z", no fractional digits)
+		bLive := testSHA("live-body")
+		bMoved := testSHA("moved-body")
+		bRecreated := testSHA("recreated-body")
+		bDeleted := testSHA("deleted-body")
+
+		commit := []journal.Op{
+			// 1. Plain untouched live file.
+			{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "plain.md", Blob: bLive, Size: 9},
+			// 2. Two-hop move a.md -> b.md -> c.md at t0+0.5s and t0+10s.
+			{Seq: 2, Lamport: 2, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "a.md", Blob: bMoved, Size: 10},
+			{Seq: 3, Lamport: 3, Time: t0.Add(500 * time.Millisecond), Device: "d1", Kind: journal.KindDelete, Path: "a.md"},
+			{Seq: 4, Lamport: 4, Time: t0.Add(600 * time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "b.md", Blob: bMoved, Size: 10},
+			{Seq: 5, Lamport: 5, Time: t0.Add(10 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "b.md"},
+			{Seq: 6, Lamport: 6, Time: t0.Add(11 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "c.md", Blob: bMoved, Size: 10},
+			// 3. Deleted then recreated at same path: comment at t0 must see Missing=true (tombstone stops follow).
+			{Seq: 7, Lamport: 7, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "recreated.md", Blob: bDeleted, Size: 12},
+			{Seq: 8, Lamport: 8, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "recreated.md"},
+			{Seq: 9, Lamport: 9, Time: t0.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "recreated.md", Blob: bRecreated, Size: 14},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1", Ops: commit,
+		}); err != nil {
+			t.Fatalf("CommitOps: %v", err)
+		}
+
+		// Verify 100% parity against in-memory followFile(MoveIndex, LiveFiles, ...).
+		files, err := ops.LiveFiles(ctx, proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moves, err := ops.MoveIndex(ctx, proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reqs := []FollowFileReq{
+			{Path: "plain.md", Since: t0},
+			{Path: "a.md", Since: t0},
+			{Path: "b.md", Since: t0.Add(time.Second)},
+			{Path: "recreated.md", Since: t0},
+			{Path: "missing.md", Since: t0},
+		}
+		got, err := ops.FollowFilesBatch(ctx, proj, reqs)
+		if err != nil {
+			t.Fatalf("FollowFilesBatch: %v", err)
+		}
+		if len(got) != len(reqs) {
+			t.Fatalf("len(got)=%d, want %d", len(got), len(reqs))
+		}
+		for i, req := range reqs {
+			wantLast, wantChain, wantLive := followFile(moves, files, req.Path, req.Since)
+			wantBlob := ""
+			if wantLive {
+				wantBlob = files[wantLast].Blob
+			}
+			if got[i].Last != wantLast || got[i].Live != wantLive || got[i].Blob != wantBlob || len(got[i].Chain) != len(wantChain) {
+				t.Fatalf("req[%d] %+v: got=%+v, want last=%q chain=%v live=%v blob=%q",
+					i, req, got[i], wantLast, wantChain, wantLive, wantBlob)
+			}
+			for j := range wantChain {
+				if got[i].Chain[j] != wantChain[j] {
+					t.Fatalf("req[%d] chain[%d]=%q, want %q", i, j, got[i].Chain[j], wantChain[j])
+				}
+			}
+		}
+	})
+}
+
 func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {

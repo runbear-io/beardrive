@@ -452,3 +452,31 @@ func TestCommentCapsBoundWhatIsRead(t *testing.T) {
 		t.Fatalf("author cap read = %+v, want bob's oldest and carol's", got)
 	}
 }
+
+func TestCommentsS2DoNotLoadFullSnapshot(t *testing.T) {
+	h, srv, c, p, _ := commentHub(t)
+	_, v, err := srv.projectVolume(p.ID)
+	if err != nil || v == nil {
+		t.Fatalf("projectVolume: %v", err)
+	}
+	v.mu.Lock()
+	v.snap = nil
+	v.snapSeq, v.snapRev = 0, 0
+	v.mu.Unlock()
+
+	th := postComment(t, h, p.ID, map[string]any{"path": "wiki/report.md", "body": "no full load"}, c["bob"])
+	_ = listComments(t, h, p.ID, "?status=all", c["alice"])
+	if rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments/"+th.ID, map[string]string{"action": "reply", "body": "ack"}, c["alice"]); rec.Code != 200 {
+		t.Fatalf("reply: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, "DELETE", "/api/p/"+p.ID+"/comments/"+th.ID, nil, c["alice"]); rec.Code != 204 {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+
+	v.mu.Lock()
+	snap := v.snap
+	v.mu.Unlock()
+	if snap != nil {
+		t.Fatalf("comment operations on S2 unexpectedly loaded full project snapshot")
+	}
+}
