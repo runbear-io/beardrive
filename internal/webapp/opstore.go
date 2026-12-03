@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -275,6 +276,7 @@ func (s *OpStore) migrate() error {
 		)`},
 		{"index", "idx_mhalves_key", `CREATE INDEX IF NOT EXISTS idx_mhalves_key ON project_move_halves (project, dev, blob, half_kind)`},
 		{"index", "idx_mhalves_path", `CREATE INDEX IF NOT EXISTS idx_mhalves_path ON project_move_halves (project, path)`},
+		{"index", "idx_mhalves_blob_cover", `CREATE INDEX IF NOT EXISTS idx_mhalves_blob_cover ON project_move_halves (project, blob, dev, half_kind, path, op_time)`},
 		{"table", "data_dirty", `CREATE TABLE IF NOT EXISTS data_dirty (
 			project TEXT NOT NULL,
 			path ` + pathCol + `,
@@ -2100,7 +2102,11 @@ func (s *OpStore) ProjectState(ctx context.Context, project string) (seq, rev in
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).
 func (s *OpStore) LiveFiles(ctx context.Context, project string) (map[string]FileInfo, error) {
-	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq
+	return s.liveFilesWith(ctx, s.r, project)
+}
+
+func (s *OpStore) liveFilesWith(ctx context.Context, q opQuerier, project string) (map[string]FileInfo, error) {
+	rows, err := q.QueryContext(ctx, s.q(`SELECT path, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq
 		FROM project_files WHERE project = ? AND deleted = 0`), project)
 	if err != nil {
 		return nil, err
@@ -2121,6 +2127,202 @@ func (s *OpStore) LiveFiles(ctx context.Context, project string) (map[string]Fil
 		out[decodeSQLPathKey(p)] = fi
 	}
 	return out, rows.Err()
+}
+
+// SnapshotDeltaResult holds a consistent (files, moves, cov) view and state watermark.
+type SnapshotDeltaResult struct {
+	Seq       int64
+	Rev       int64
+	Files     map[string]FileInfo
+	Moves     moveIndex
+	Cov       *seqCoverage
+	Unchanged bool
+	FullLoad  bool
+}
+
+const maxSnapshotDeltaOps = 2000
+
+// beginReadSnapshotTx starts a read-only snapshot transaction (REPEATABLE READ on Postgres).
+func (s *OpStore) beginReadSnapshotTx(ctx context.Context) (*sql.Tx, error) {
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if s.d == dialectPostgres {
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+	return s.r.BeginTx(ctx, txOpts)
+}
+
+// LoadSnapshotDelta advances (prevFiles, prevMoves, prevCov) from (prevSeq, prevRev)
+// inside one snapshot-isolated read-only SQL transaction, falling back to a full load
+// when the cache is cold, regressed, or the delta exceeds maxSnapshotDeltaOps.
+func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq, prevRev int64, prevFiles map[string]FileInfo, prevMoves moveIndex, prevCov *seqCoverage) (SnapshotDeltaResult, error) {
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return SnapshotDeltaResult{}, err
+	}
+	defer tx.Rollback()
+
+	var curSeq, curRev int64
+	err = tx.QueryRowContext(ctx, s.q(`SELECT seq, rev FROM project_seq WHERE project = ?`), project).Scan(&curSeq, &curRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		curSeq, curRev = 0, 0
+	} else if err != nil {
+		return SnapshotDeltaResult{}, err
+	}
+
+	if prevFiles != nil && prevMoves != nil && prevCov != nil && curSeq == prevSeq && curRev == prevRev {
+		_ = tx.Commit()
+		return SnapshotDeltaResult{
+			Seq: curSeq, Rev: curRev, Files: prevFiles, Moves: prevMoves, Cov: prevCov, Unchanged: true,
+		}, nil
+	}
+
+	fullLoad := func() (SnapshotDeltaResult, error) {
+		files, err := s.liveFilesWith(ctx, tx, project)
+		if err != nil {
+			return SnapshotDeltaResult{}, err
+		}
+		moves, err := s.moveIndexWith(ctx, tx, project)
+		if err != nil {
+			return SnapshotDeltaResult{}, err
+		}
+		seqs, err := s.deviceSeqCoverageWith(ctx, tx, project)
+		if err != nil {
+			return SnapshotDeltaResult{}, err
+		}
+		_ = tx.Commit()
+		return SnapshotDeltaResult{
+			Seq: curSeq, Rev: curRev, Files: files, Moves: moves, Cov: &seqCoverage{seqs: seqs}, FullLoad: true,
+		}, nil
+	}
+
+	if prevFiles == nil || prevMoves == nil || prevCov == nil || prevSeq <= 0 ||
+		curSeq < prevSeq || curRev < prevRev || (curSeq == prevSeq && curRev != prevRev) ||
+		curSeq-prevSeq > maxSnapshotDeltaOps {
+		return fullLoad()
+	}
+
+	opRows, err := tx.QueryContext(ctx, s.q(`SELECT kind, path, path_raw, device, dev_seq, lamport, op_time, blob, link
+		FROM journal_ops WHERE project = ? AND server_seq > ? AND server_seq <= ?`), project, prevSeq, curSeq)
+	if err != nil {
+		return SnapshotDeltaResult{}, err
+	}
+	touchedSet := map[string]struct{}{}
+	needMoveIndex := false
+	for opRows.Next() {
+		var kind, rawP, pathRaw, dev, opTime, blob, link string
+		var devSeq, lamport int64
+		if err := opRows.Scan(&kind, &rawP, &pathRaw, &dev, &devSeq, &lamport, &opTime, &blob, &link); err != nil {
+			opRows.Close()
+			return SnapshotDeltaResult{}, err
+		}
+		p := decodeOpPath(rawP, pathRaw)
+		touchedSet[p] = struct{}{}
+		if !needMoveIndex {
+			prevFI, wasLive := prevFiles[p]
+			if kind != journal.KindPut || link != "" || !isBlobSHA(blob) || !wasLive || prevFI.Link != "" || !isBlobSHA(prevFI.Blob) {
+				needMoveIndex = true
+			} else {
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				op := journal.Op{
+					Kind:    kind,
+					Path:    p,
+					Device:  dev,
+					Seq:     devSeq,
+					Lamport: lamport,
+					Time:    ts,
+				}
+				if !journal.Less(prevFI.winOp(p), op) {
+					needMoveIndex = true
+				}
+			}
+		}
+	}
+	if err := opRows.Err(); err != nil {
+		opRows.Close()
+		return SnapshotDeltaResult{}, err
+	}
+	opRows.Close()
+
+	newFiles := maps.Clone(prevFiles)
+	if len(touchedSet) > 0 {
+		touched := make([]string, 0, len(touchedSet))
+		for p := range touchedSet {
+			touched = append(touched, p)
+		}
+		sort.Strings(touched)
+		const chunkLimit = 500
+		seen := make(map[string]bool, len(touched))
+		for start := 0; start < len(touched); start += chunkLimit {
+			end := min(start+chunkLimit, len(touched))
+			batch := touched[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT path, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted FROM project_files WHERE project = ? AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			pfRows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return SnapshotDeltaResult{}, err
+			}
+			for pfRows.Next() {
+				var pKey, opTime string
+				var fi FileInfo
+				var mode, deleted int64
+				if err := pfRows.Scan(&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime, &fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq, &deleted); err != nil {
+					pfRows.Close()
+					return SnapshotDeltaResult{}, err
+				}
+				p := decodeSQLPathKey(pKey)
+				seen[p] = true
+				if deleted == 0 {
+					if opTime != "" {
+						fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+					}
+					fi.Mode = uint32(mode)
+					newFiles[p] = fi
+				} else {
+					delete(newFiles, p)
+				}
+			}
+			if err := pfRows.Err(); err != nil {
+				pfRows.Close()
+				return SnapshotDeltaResult{}, err
+			}
+			pfRows.Close()
+		}
+		for _, p := range touched {
+			if !seen[p] {
+				delete(newFiles, p)
+			}
+		}
+	}
+
+	newMoves := prevMoves
+	if needMoveIndex {
+		newMoves, err = s.moveIndexWith(ctx, tx, project)
+		if err != nil {
+			return SnapshotDeltaResult{}, err
+		}
+	}
+	seqs, err := s.deviceSeqCoverageWith(ctx, tx, project)
+	if err != nil {
+		return SnapshotDeltaResult{}, err
+	}
+	_ = tx.Commit()
+	return SnapshotDeltaResult{
+		Seq:   curSeq,
+		Rev:   curRev,
+		Files: newFiles,
+		Moves: newMoves,
+		Cov:   &seqCoverage{seqs: seqs},
+	}, nil
 }
 
 // LiveFile performs an O(1) lookup for one live path.
@@ -2343,11 +2545,23 @@ func (s *OpStore) VisibleSHAs(ctx context.Context, project string, vis pathFilte
 	return out, rows.Err()
 }
 
-// MoveIndex derives the project's moveIndex from project_move_halves (proportional
-// to creates+deletes, avoiding scanning full op history).
+// MoveIndex derives the project's moveIndex from project_move_halves using a
+// del_keys CTE join on idx_mhalves_blob_cover (proportional to deleted pairs
+// rather than scanning all historical create halves).
 func (s *OpStore) MoveIndex(ctx context.Context, project string) (moveIndex, error) {
-	rows, err := s.r.QueryContext(ctx, s.q(`SELECT half_kind, path, blob, dev, op_unix, op_nsec, op_time
-		FROM project_move_halves WHERE project = ?`), project)
+	return s.moveIndexWith(ctx, s.r, project)
+}
+
+func (s *OpStore) moveIndexWith(ctx context.Context, q opQuerier, project string) (moveIndex, error) {
+	rows, err := q.QueryContext(ctx, s.q(`WITH del_keys AS (
+		SELECT DISTINCT dev, blob
+		FROM project_move_halves
+		WHERE project = ? AND half_kind = 'D'
+	)
+	SELECT m.half_kind, m.path, m.blob, m.dev, m.op_time
+	FROM del_keys d
+	JOIN project_move_halves m
+	  ON m.project = ? AND m.blob = d.blob AND m.dev = d.dev`), project, project)
 	if err != nil {
 		return nil, err
 	}
@@ -2355,14 +2569,14 @@ func (s *OpStore) MoveIndex(ctx context.Context, project string) (moveIndex, err
 	var creates, deletes []moveHalf
 	for rows.Next() {
 		var hk, p, b, d, opTime string
-		var unix int64
-		var nsec int32
-		if err := rows.Scan(&hk, &p, &b, &d, &unix, &nsec, &opTime); err != nil {
+		if err := rows.Scan(&hk, &p, &b, &d, &opTime); err != nil {
 			return nil, err
 		}
-		ts := time.Unix(unix, int64(nsec)).UTC()
-		if parsed, perr := time.Parse(time.RFC3339Nano, opTime); perr == nil {
-			ts = parsed.UTC()
+		var ts time.Time
+		if opTime != "" {
+			if parsed, perr := time.Parse(time.RFC3339Nano, opTime); perr == nil {
+				ts = parsed.UTC()
+			}
 		}
 		mh := moveHalf{path: decodeSQLPathKey(p), blob: b, dev: d, at: ts}
 		if hk == "C" {
@@ -2374,7 +2588,7 @@ func (s *OpStore) MoveIndex(ctx context.Context, project string) (moveIndex, err
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(creates) == 0 || len(deletes) == 0 {
+	if len(deletes) == 0 {
 		return moveIndex{}, nil
 	}
 	return pairMoves(creates, deletes), nil
@@ -2454,6 +2668,341 @@ func (s *OpStore) ChainSegments(ctx context.Context, project, path string) ([]se
 		cur, upper = inbounds[0].from, inbounds[0].hop
 	}
 	return segs, nil
+}
+
+// FollowFileReq describes one (path, since) thread/share origin to trace through moves.
+type FollowFileReq struct {
+	Path  string
+	Since time.Time
+}
+
+// FollowFileResult holds the traced path chain and current liveness for a FollowFileReq.
+type FollowFileResult struct {
+	Last  string
+	Chain []string
+	Live  bool
+	Blob  string
+}
+
+// FollowFilesBatch traces a batch of (path, since) requests through move history
+// inside one snapshot-isolated read-only transaction without loading the full snapshot.
+func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []FollowFileReq) ([]FollowFileResult, error) {
+	return s.followFilesBatch(ctx, project, reqs, nil)
+}
+
+func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []FollowFileReq, beforeLiveHook func()) ([]FollowFileResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	type followState struct {
+		cur           string
+		since         time.Time
+		seen          map[string]bool
+		chain         []string
+		done          bool
+		needLiveCheck bool
+		live          bool
+		blob          string
+	}
+	type moveKey struct {
+		dev  string
+		blob string
+	}
+	states := make([]followState, len(reqs))
+	for i, req := range reqs {
+		states[i] = followState{
+			cur:   req.Path,
+			since: req.Since,
+			seen:  map[string]bool{req.Path: true},
+			chain: []string{req.Path},
+		}
+	}
+
+	const chunkLimit = 500
+	for hop := 0; hop < maxChain; hop++ {
+		pathSet := map[string]struct{}{}
+		for i := range states {
+			if !states[i].done {
+				pathSet[states[i].cur] = struct{}{}
+			}
+		}
+		if len(pathSet) == 0 {
+			break
+		}
+		curPaths := make([]string, 0, len(pathSet))
+		for p := range pathSet {
+			curPaths = append(curPaths, p)
+		}
+		sort.Strings(curPaths)
+
+		deletesByPath := make(map[string][]moveHalf, len(curPaths))
+		for start := 0; start < len(curPaths); start += chunkLimit {
+			end := min(start+chunkLimit, len(curPaths))
+			batch := curPaths[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT path, blob, dev, op_time FROM project_move_halves WHERE project = ? AND half_kind = 'D' AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var pKey, blob, dev, opTime string
+				if err := rows.Scan(&pKey, &blob, &dev, &opTime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				p := decodeSQLPathKey(pKey)
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				deletesByPath[p] = append(deletesByPath[p], moveHalf{
+					path: p,
+					blob: blob,
+					dev:  dev,
+					at:   ts,
+				})
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+		for p, ds := range deletesByPath {
+			sort.Slice(ds, func(i, j int) bool {
+				if !ds[i].at.Equal(ds[j].at) {
+					return ds[i].at.Before(ds[j].at)
+				}
+				if ds[i].dev != ds[j].dev {
+					return ds[i].dev < ds[j].dev
+				}
+				return ds[i].blob < ds[j].blob
+			})
+			deletesByPath[p] = ds
+		}
+
+		earliestIdx := make([]int, len(states))
+		for i := range earliestIdx {
+			earliestIdx[i] = -1
+		}
+		needBlobsMap := map[string]struct{}{}
+		needKeys := map[moveKey]bool{}
+		for i := range states {
+			st := &states[i]
+			if st.done {
+				continue
+			}
+			ds := deletesByPath[st.cur]
+			foundIdx := -1
+			for j := range ds {
+				if ds[j].at.After(st.since) {
+					foundIdx = j
+					break
+				}
+			}
+			if foundIdx < 0 {
+				st.done = true
+				st.needLiveCheck = true
+				continue
+			}
+			earliestIdx[i] = foundIdx
+			d := ds[foundIdx]
+			needBlobsMap[d.blob] = struct{}{}
+			needKeys[moveKey{dev: d.dev, blob: d.blob}] = true
+		}
+
+		if len(needBlobsMap) == 0 {
+			continue
+		}
+
+		needBlobs := make([]string, 0, len(needBlobsMap))
+		for blob := range needBlobsMap {
+			needBlobs = append(needBlobs, blob)
+		}
+		sort.Strings(needBlobs)
+
+		type bucket struct {
+			creates []moveHalf
+			deletes []moveHalf
+		}
+		buckets := map[moveKey]*bucket{}
+		for start := 0; start < len(needBlobs); start += chunkLimit {
+			end := min(start+chunkLimit, len(needBlobs))
+			batch := needBlobs[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT half_kind, path, blob, dev, op_time FROM project_move_halves WHERE project = ? AND blob IN (`)
+			for i, bl := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, bl)
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var hk, pKey, blob, dev, opTime string
+				if err := rows.Scan(&hk, &pKey, &blob, &dev, &opTime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				k := moveKey{dev: dev, blob: blob}
+				if !needKeys[k] {
+					continue
+				}
+				bk := buckets[k]
+				if bk == nil {
+					bk = &bucket{}
+					buckets[k] = bk
+				}
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				mh := moveHalf{
+					path: decodeSQLPathKey(pKey),
+					blob: blob,
+					dev:  dev,
+					at:   ts,
+				}
+				if hk == "C" {
+					bk.creates = append(bk.creates, mh)
+				} else {
+					bk.deletes = append(bk.deletes, mh)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+
+		paired := make(map[moveKey]moveIndex, len(buckets))
+		for k, bk := range buckets {
+			if len(bk.creates) > 0 && len(bk.deletes) > 0 {
+				paired[k] = pairMoves(bk.creates, bk.deletes)
+			}
+		}
+
+		for i := range states {
+			j := earliestIdx[i]
+			if j < 0 {
+				continue
+			}
+			st := &states[i]
+			d := deletesByPath[st.cur][j]
+			k := moveKey{dev: d.dev, blob: d.blob}
+			to := ""
+			var at time.Time
+			if mi, ok := paired[k]; ok {
+				for _, ev := range mi[st.cur] {
+					if ev.At.Equal(d.at) {
+						to, at = ev.To, ev.At
+						break
+					}
+				}
+			}
+			if at.IsZero() {
+				at = d.at
+			}
+			if to == "" || st.seen[to] {
+				st.done = true
+				st.live = false
+				continue
+			}
+			st.seen[to] = true
+			st.cur = to
+			st.since = at
+			st.chain = append(st.chain, to)
+		}
+	}
+
+	if beforeLiveHook != nil {
+		beforeLiveHook()
+	}
+
+	liveCheckSet := map[string]struct{}{}
+	for i := range states {
+		if states[i].needLiveCheck {
+			liveCheckSet[states[i].cur] = struct{}{}
+		}
+	}
+	liveBlobs := make(map[string]string, len(liveCheckSet))
+	if len(liveCheckSet) > 0 {
+		paths := make([]string, 0, len(liveCheckSet))
+		for p := range liveCheckSet {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		for start := 0; start < len(paths); start += chunkLimit {
+			end := min(start+chunkLimit, len(paths))
+			batch := paths[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT path, blob FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var pKey, blob string
+				if err := rows.Scan(&pKey, &blob); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				liveBlobs[decodeSQLPathKey(pKey)] = blob
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+	}
+	_ = tx.Commit()
+
+	out := make([]FollowFileResult, len(states))
+	for i := range states {
+		st := &states[i]
+		if st.needLiveCheck {
+			if blob, ok := liveBlobs[st.cur]; ok {
+				st.live = true
+				st.blob = blob
+			}
+		}
+		out[i] = FollowFileResult{
+			Last:  st.cur,
+			Chain: st.chain,
+			Live:  st.live,
+			Blob:  st.blob,
+		}
+	}
+	return out, nil
 }
 
 // HistoryQueryResult holds paginated history entries matching handleHistory.
@@ -3166,7 +3715,11 @@ func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Ba
 // for a project from journal_dev_heads so causal receipt checks avoid scanning
 // full journal_ops.
 func (s *OpStore) DeviceSeqCoverage(ctx context.Context, project string) (map[string]int64, error) {
-	rows, err := s.r.QueryContext(ctx, s.q(`SELECT journal_dev, max_dev_seq FROM journal_dev_heads WHERE project = ? AND max_dev_seq > 0`), project)
+	return s.deviceSeqCoverageWith(ctx, s.r, project)
+}
+
+func (s *OpStore) deviceSeqCoverageWith(ctx context.Context, q opQuerier, project string) (map[string]int64, error) {
+	rows, err := q.QueryContext(ctx, s.q(`SELECT journal_dev, max_dev_seq FROM journal_dev_heads WHERE project = ? AND max_dev_seq > 0`), project)
 	if err != nil {
 		return nil, err
 	}

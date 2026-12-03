@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import { diffBase } from "../lib/activity";
 import { diffText, type DiffLine } from "../lib/diff";
-import { blobURL, useBlobText } from "../hooks/useBlob";
+import { blobURL, fetchBlobText, useBlobText, type BlobText } from "../hooks/useBlob";
 import type { Node } from "../api/types";
 import { handleLinkClick, transformHTML } from "./FileView";
 import { navigate } from "../nav";
@@ -140,9 +140,66 @@ export function DiffView({
    its lines. Shares DiffView's blob cache, so opening the diff afterwards
    costs nothing. `base` is diffBase's answer: "" counts every line as added
    (a first version), undefined counts nothing (a predecessor nobody named). */
+const MAX_DIFF_STAT_INFLIGHT = 4;
+let diffStatInflight = 0;
+const diffStatQueue: Array<() => void> = [];
+
+function drainDiffStatQueue() {
+  while (diffStatInflight < MAX_DIFF_STAT_INFLIGHT && diffStatQueue.length > 0) {
+    const start = diffStatQueue.shift()!;
+    start();
+  }
+}
+
+function withDiffStatLimit<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  if (diffStatInflight < MAX_DIFF_STAT_INFLIGHT) {
+    diffStatInflight += 1;
+    return run().finally(() => {
+      diffStatInflight -= 1;
+      drainDiffStatQueue();
+    });
+  }
+  return new Promise<T>((resolve, reject) => {
+    let active = true;
+    const onAbort = () => {
+      if (!active) return;
+      active = false;
+      const idx = diffStatQueue.indexOf(kick);
+      if (idx >= 0) diffStatQueue.splice(idx, 1);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const kick = () => {
+      signal?.removeEventListener("abort", onAbort);
+      if (!active) return;
+      active = false;
+      diffStatInflight += 1;
+      run()
+        .then(resolve, reject)
+        .finally(() => {
+          diffStatInflight -= 1;
+          drainDiffStatQueue();
+        });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    diffStatQueue.push(kick);
+  });
+}
+
+function useDiffStatBlob(apiBase: string, sha: string | undefined, enabled: boolean) {
+  return useQuery<BlobText>({
+    queryKey: ["blob", apiBase, sha],
+    queryFn: ({ signal }) => withDiffStatLimit(() => fetchBlobText(blobURL(apiBase, sha!), false, signal), signal),
+    enabled: enabled && !!sha,
+    staleTime: Infinity,
+    gcTime: 5 * 60_000,
+    retry: false,
+  });
+}
+
 export function useDiffStat(apiBase: string, base: string | undefined, cur: string | undefined, enabled: boolean) {
-  const a = useBlobText(apiBase, base, enabled && !!base);
-  const b = useBlobText(apiBase, cur, enabled && base !== undefined);
+  const a = useDiffStatBlob(apiBase, base, enabled && !!base);
+  const b = useDiffStatBlob(apiBase, cur, enabled && base !== undefined);
   return useMemo(() => {
     if (base === undefined || b.data?.kind !== "text") return null;
     if (!base) return diffText("", b.data.text);

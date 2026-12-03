@@ -4,7 +4,8 @@ import { coversProjectReceipts, recordProjectReceipt } from "../api/http";
 import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
 import { applyTreeDeltas } from "./useBrowse";
 import { confirmActiveSharedFile, hasActiveSharedFile } from "../lib/sharedfile";
-import type { ChangeFileDelta, HistoryEntry, Node } from "../api/types";
+import { commentFileKey, commentOpenKey } from "./useComments";
+import type { ChangeFileDelta, HistoryEntry, Node, RenderDoc } from "../api/types";
 /* Live change notification.
    The hub streams "these paths changed" over server-sent events, so a
    teammate's edit lands in about a second — and an OPEN file updates at all,
@@ -219,7 +220,14 @@ export function useProjectEvents(
       // Somebody commented: the file is untouched, so this is not a change
       // an open editor should hear about — only the comment lists refetch.
       if (ev.type === "comments") {
-        qc.invalidateQueries({ queryKey: ["comments", apiBase] });
+        if (ev.paths?.length && !ev.more) {
+          for (const p of ev.paths) {
+            qc.invalidateQueries({ queryKey: commentFileKey(apiBase, p) });
+          }
+          qc.invalidateQueries({ queryKey: commentOpenKey(apiBase) });
+        } else {
+          qc.invalidateQueries({ queryKey: ["comments", apiBase] });
+        }
         return;
       }
       if (ev.type === "scope") {
@@ -351,20 +359,35 @@ export function useProjectEvents(
               qc.setQueryData(textKey, nextText);
               patchEditRailHistory(delta);
               if (canPatchTree) invalidateHistory(p);
-              if (shaChanged) {
+              const renderDoc = qc.getQueryData<RenderDoc>(["render", apiBase, p, ""]);
+              if (shaChanged && renderDoc?.sha !== sha) {
                 void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
               }
               return;
             }
+            if (res.stale) return;
             if (canPatchTree) invalidateHistory();
             void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
             void qc.invalidateQueries({ queryKey: ["text", url] });
           });
           continue;
         }
+        const url = fileURLFor(apiBase, p);
+        const putSha = delta?.op === "put" ? delta.sha : undefined;
         if (canPatchTree) invalidateHistory();
-        qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
-        qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
+        if (!putSha) {
+          qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
+          qc.invalidateQueries({ queryKey: ["text", url] });
+        } else {
+          const renderDoc = qc.getQueryData<RenderDoc>(["render", apiBase, p, ""]);
+          if (renderDoc?.sha !== putSha) {
+            qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
+          }
+          const prevText = qc.getQueryData(textQueryOptions(url).queryKey);
+          if (prevText?.kind !== "text" || prevText.sha !== putSha) {
+            qc.invalidateQueries({ queryKey: ["text", url] });
+          }
+        }
       }
     };
 

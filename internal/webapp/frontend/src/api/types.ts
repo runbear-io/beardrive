@@ -209,6 +209,8 @@ export interface FrontmatterPair {
 export interface RenderDoc {
   path: string;
   html: string;
+  // Content hash of the markdown source the server rendered.
+  sha?: string;
   // Absent when the document has none: no field, no panel.
   frontmatter?: FrontmatterPair[];
   size: number;

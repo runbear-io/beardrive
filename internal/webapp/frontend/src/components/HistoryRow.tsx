@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { HistoryEntry } from "../api/types";
-import { absTime, displayName, humanSize, whoChanged } from "../util";
+import { IMG_EXT, PDF_EXT, absTime, displayName, humanSize, whoChanged } from "../util";
+import { MAX_BYTES } from "../lib/sniff";
 import { Icon } from "./shell";
 import { DiffStat, DiffView, useDiffStat } from "./DiffView";
 import { parseConflict } from "../lib/conflict";
@@ -110,7 +111,35 @@ export function HistoryRow({
 }) {
   const [noteOpen, setNoteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
   const kind = e.kind === "put" ? "edit" : e.kind; // older servers report raw "put" ops
+  const statEligible =
+    !!stat &&
+    kind !== "delete" &&
+    !!e.blob &&
+    !IMG_EXT.test(e.path) &&
+    !PDF_EXT.test(e.path) &&
+    (e.size ?? 0) <= MAX_BYTES;
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (!statEligible || visible) return;
+    const el = rowRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const ob = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          ob.disconnect();
+        }
+      },
+      { rootMargin: "100px" },
+    );
+    ob.observe(el);
+    return () => ob.disconnect();
+  }, [statEligible, visible]);
   const who = whoChanged(e);
   const dev = [e.device.name || e.device.id, e.device.os].filter(Boolean).join(" · ");
   const clickable = kind !== "delete";
@@ -135,7 +164,7 @@ export function HistoryRow({
   const when = absTime(e.time);
   const dl = apiBase + "blob?sha=" + e.blob + "&name=" + encodeURIComponent(base) + "&download=1";
   const toggleDiff = () => setDiffOpen(!diffOpen);
-  const counts = useDiffStat(apiBase, diffBase(kind, diff?.prev), e.blob, !!stat && kind !== "delete" && !!e.blob);
+  const counts = useDiffStat(apiBase, diffBase(kind, diff?.prev), e.blob, statEligible && visible);
   // A conflict copy still on disk: the copy's own page explains it and links
   // the version that kept the name, which is where resolving starts.
   const conflict = kind !== "delete" ? parseConflict(e.path) : null;
@@ -145,6 +174,7 @@ export function HistoryRow({
   };
   return (
     <div
+      ref={rowRef}
       className={"hentry " + kind + (clickable ? " clickable" : "") + (selected ? " sel" : "")}
       data-agent={isAgent(e) ? "" : undefined}
       data-hidx={idx}

@@ -1,7 +1,8 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
-import type { HeatMap, HistoryEntry, Node } from "../api/types";
+import type { ChangeFileDelta, HeatMap, HistoryEntry, Node } from "../api/types";
+import { applyTreeDeltas } from "../lib/treedelta";
 /* The volume's file tree.
 
    NOT polled for freshness: useProjectEvents holds an SSE stream that names
@@ -23,7 +24,7 @@ export function useTree(apiBase: string, enabled = true) {
     // re-send 480 KB of derivable strings (22% of this response even after
     // gzip) was paying for the same information twice. An older hub ignores
     // the parameter and sends them, which costs nothing but the bytes.
-    queryFn: () => getJSON<Node>(apiBase + "tree?slim=1"),
+    queryFn: ({ signal }) => getJSON<Node>(apiBase + "tree?slim=1", signal),
     enabled,
     refetchInterval: 300_000,
   });
@@ -83,7 +84,22 @@ export function useFolderHistory(apiBase: string, prefix: string, enabled: boole
   return q.data?.entries ?? null;
 }
 
+/* Cancel any in-flight /tree read that predates a mutation, apply optimistic
+   deltas immediately when cached, and revalidate in the background with the
+   mutation's recorded receipt so full server metadata is restored. */
+export async function patchTreeAndRevalidate(
+  qc: QueryClient,
+  apiBase: string,
+  deltas: ChangeFileDelta[] = [],
+): Promise<void> {
+  await qc.cancelQueries({ queryKey: ["tree", apiBase] });
+  if (deltas.length && qc.getQueryData<Node>(["tree", apiBase])) {
+    qc.setQueryData<Node>(["tree", apiBase], (t) => (t ? applyTreeDeltas(t, deltas) : t));
+  }
+  void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+}
+
 /* The heat arithmetic itself is pure and lives in lib/heat.ts (unit-tested
    without React); re-exported here so import sites don't care. */
-export { applyTreeDeltas } from "../lib/treedelta";
+export { applyTreeDeltas };
 export { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "../lib/heat";

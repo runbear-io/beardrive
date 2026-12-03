@@ -51,7 +51,7 @@ export function bootRequests(route: BootRoute, isMarkdown: (path: string) => boo
   // The key the reading views and the editor both read (textQueryOptions).
   const text: BootRequest = { kind: "blob", queryKey: ["text", fileURL], url: fileURL };
   const render: BootRequest = { queryKey: ["render", apiBase, path, ""], url: apiBase + "render?path=" + q };
-  const comments: BootRequest = { queryKey: ["comments", apiBase, path], url: apiBase + "comments?status=all&path=" + q };
+  const comments: BootRequest = { queryKey: ["comments", apiBase, "file", path], url: apiBase + "comments?status=all&path=" + q };
   if (route.editing) {
     // The editor is seeded from the bytes; Markdown's preview and rail want
     // the render and the threads beside it.

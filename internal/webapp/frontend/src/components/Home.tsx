@@ -78,7 +78,7 @@ export function Home(props: {
   });
   // Same key and request as the sidebar's pin badges, so it is one fetch.
   const comments = useQuery({
-    queryKey: ["comments", apiBase, "open-all"],
+    queryKey: ["comments", apiBase, "open"],
     queryFn: () => getJSON<{ comments: CommentThread[] }>(apiBase + "comments?status=open"),
     enabled: props.comments && flatFiles.length > 0,
     retry: false,

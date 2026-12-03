@@ -113,13 +113,18 @@ func (s *Server) holdLease(ctx context.Context, room string) bool {
 	if err != nil {
 		if ctx.Err() == nil {
 			delete(r.leases, room)
+			s.setFlushSub(room, false)
 		}
 		if !errors.Is(err, remote.ErrVersionMismatch) {
 			log.Printf("bdrive: taking lease for %s: %v", room, err)
 		}
 		return false
 	}
+	wasNil := held == nil
 	r.leases[room] = &roomLease{version: v, until: now.Add(leaseTTL)}
+	if wasNil {
+		s.setFlushSub(room, true)
+	}
 	return true
 }
 
@@ -138,11 +143,13 @@ func (s *Server) releaseLease(ctx context.Context, room string) {
 	be, ok := s.projectBackend(project)
 	if !ok {
 		delete(r.leases, room)
+		s.setFlushSub(room, false)
 		return
 	}
 	cond, ok := be.(remote.ConditionalPutter)
 	if !ok {
 		delete(r.leases, room)
+		s.setFlushSub(room, false)
 		return
 	}
 	body, _ := json.Marshal(leaseRecord{Holder: s.nodeID()})
@@ -151,6 +158,7 @@ func (s *Server) releaseLease(ctx context.Context, room string) {
 		return
 	}
 	delete(r.leases, room)
+	s.setFlushSub(room, false)
 }
 
 // keepLease renews a room's lease for as long as the room lives — a quiet

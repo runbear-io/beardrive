@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { postJSON, putText } from "../api/http";
+import type { ChangeFileDelta } from "../api/types";
 import type { Conflict } from "../lib/conflict";
+import { patchTreeAndRevalidate } from "../hooks/useBrowse";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { DiffView } from "./DiffView";
@@ -58,16 +60,16 @@ export function ConflictBanner(props: {
   const orig = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflict.original)), enabled: compare });
   const copy = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflictPath || "")), enabled: compare });
 
-  const invalidateChanges = () => {
-    qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+  const invalidateChanges = async (deltas: ChangeFileDelta[] = []) => {
+    if (apiBase) await patchTreeAndRevalidate(qc, apiBase, deltas);
     qc.invalidateQueries({ queryKey: ["history", apiBase] });
     qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
   };
 
-  const removeCopy = async (sha: string) => {
+  const removeCopy = async (sha: string, extraDeltas: ChangeFileDelta[] = []) => {
     if (!apiBase || !conflictPath) throw new Error("No conflict copy selected.");
     await postJSON(apiBase + "remove", { path: conflictPath, if_match: sha });
-    invalidateChanges();
+    await invalidateChanges([...extraDeltas, { path: conflictPath, op: "delete" }]);
   };
 
   const beginRemove = async () => {
@@ -96,7 +98,7 @@ export function ConflictBanner(props: {
       if (viewedCopySha && mine.sha !== viewedCopySha) {
         setViewedCopy({ url: copyURL, sha: mine.sha });
         qc.invalidateQueries({ queryKey: ["text", copyURL] });
-        invalidateChanges();
+        await invalidateChanges();
         toast("The conflict copy changed since you opened it — review the updated version before keeping it", true);
         return;
       }
@@ -111,10 +113,11 @@ export function ConflictBanner(props: {
         false,
         !origHead.exists,
       );
-      qc.invalidateQueries({ queryKey: ["text"] });
+      qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, conflict.original)] });
+      qc.invalidateQueries({ queryKey: ["text", copyURL] });
       qc.invalidateQueries({ queryKey: ["render", apiBase, conflict.original] });
       if (res.merged || res.parked || (res.path && res.path !== conflict.original)) {
-        invalidateChanges();
+        await invalidateChanges();
         toast(
           res.parked
             ? `The original changed meanwhile — saved as ${res.parked} and kept this copy`
@@ -124,9 +127,9 @@ export function ConflictBanner(props: {
         return;
       }
       try {
-        await removeCopy(mine.sha);
+        await removeCopy(mine.sha, [{ path: conflict.original, op: "put", sha: res.sha, time: new Date().toISOString() }]);
       } catch {
-        invalidateChanges();
+        await invalidateChanges();
         toast("Updated the original, but kept the conflict copy because it changed meanwhile", true);
         return;
       }

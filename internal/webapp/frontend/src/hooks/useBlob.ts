@@ -21,13 +21,13 @@ export function blobURL(apiBase: string, sha: string, name?: string, download?: 
 // `quiet` is for the boot prefetch, which must never navigate: a refusal is
 // a plain error left in the cache, and the mounting hook's own read (not
 // quiet) is what sends a signed-out visitor to sign in.
-export async function fetchBlobText(url: string, quiet = false): Promise<BlobText> {
+export async function fetchBlobText(url: string, quiet = false, signal?: AbortSignal): Promise<BlobText> {
   let r: Response;
   if (quiet) {
-    r = await fetch(url);
+    r = await fetch(url, { signal });
     if (!r.ok) throw new Error(url + ": " + r.status);
   } else {
-    r = await getResponse(url);
+    r = await getResponse(url, signal ? { signal } : undefined);
   }
   // Cheap out before reading the body when the server tells us the size.
   // Content-Length is a hint, not a guarantee (a chunked or proxied
@@ -93,14 +93,14 @@ export function isTransientBlobError(e: unknown): boolean {
 export function textQueryOptions(url: string, immutable = false) {
   return queryOptions({
     queryKey: ["text", url] as const,
-    queryFn: () => fetchBlobText(url),
+    queryFn: ({ signal }) => fetchBlobText(url, false, signal),
     ...textPolicy(immutable),
   });
 }
 
 function textPolicy(immutable: boolean) {
   return {
-    ...(immutable ? { staleTime: Infinity, gcTime: Infinity } : {}),
+    ...(immutable ? { staleTime: Infinity, gcTime: 5 * 60_000 } : {}),
     // A pinned ?v= URL is content-addressed: if it failed it failed, and
     // there is no editor open on it to protect. A LIVE path is different —
     // one 429 used to end an editing session (see EditView), so it backs off
@@ -111,7 +111,7 @@ function textPolicy(immutable: boolean) {
 }
 
 export function useTextAt(url: string, key: unknown[], enabled: boolean, immutable: boolean) {
-  return useQuery({ queryKey: key, queryFn: () => fetchBlobText(url), enabled, ...textPolicy(immutable) });
+  return useQuery({ queryKey: key, queryFn: ({ signal }) => fetchBlobText(url, false, signal), enabled, ...textPolicy(immutable) });
 }
 
 export function useBlobText(apiBase: string, sha: string | undefined, enabled: boolean) {

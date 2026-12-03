@@ -1612,3 +1612,90 @@ func TestS2VolumeInvalidateNonBlockingAndReceiptSnapSeq(t *testing.T) {
 		t.Fatalf("expected cache hit reusing snap1: snap2==snap1:%v stale=%v err=%v", snap2 == snap1, stale, err)
 	}
 }
+
+func TestS2TreeEarly304AndRebuildLoopUpdatesSnapSeq(t *testing.T) {
+	h, srv, p, cookies := readsHub(t)
+	ops := srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore")
+	}
+	_, v, err := srv.projectVolume(p.ID)
+	if err != nil || v == nil {
+		t.Fatalf("projectVolume: %v", err)
+	}
+	// Restrict secret folder so alice (admin) and bob (member) get distinct scopeTags.
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/folders", map[string]any{"prefix": "secret", "default": "none"}, cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("put folders: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=secret/hidden.md", "hidden", cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("put hidden: %d %s", rec.Code, rec.Body)
+	}
+
+	reqTree := func(slim bool, etag string, c *http.Cookie) *httptest.ResponseRecorder {
+		u := "/api/p/" + p.ID + "/tree"
+		if slim {
+			u += "?slim=1"
+		}
+		r := httptest.NewRequest(http.MethodGet, u, nil)
+		r.AddCookie(c)
+		if etag != "" {
+			r.Header.Set("If-None-Match", etag)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// 1. Fetch initial ETags for slim=1 (alice), slim=0 (alice), and slim=1 (bob).
+	rSlim := reqTree(true, "", cookies["alice"])
+	rFull := reqTree(false, "", cookies["alice"])
+	rBob := reqTree(true, "", cookies["bob"])
+	if rSlim.Code != 200 || rFull.Code != 200 || rBob.Code != 200 {
+		t.Fatalf("initial tree fetches: slim=%d full=%d bob=%d", rSlim.Code, rFull.Code, rBob.Code)
+	}
+	etagSlim := rSlim.Header().Get("ETag")
+	etagFull := rFull.Header().Get("ETag")
+	etagBob := rBob.Header().Get("ETag")
+	if etagSlim == "" || etagSlim == etagFull || etagSlim == etagBob {
+		t.Fatalf("expected distinct ETags for slim/full/scope: slim=%q full=%q bob=%q", etagSlim, etagFull, etagBob)
+	}
+
+	// 2. Evict in-memory v.snap to simulate cold pod; matching If-None-Match must return 304
+	//    WITHOUT rebuilding v.snap.
+	v.mu.Lock()
+	v.snap = nil
+	v.snapSeq, v.snapRev = 0, 0
+	v.mu.Unlock()
+
+	r304 := reqTree(true, etagSlim, cookies["alice"])
+	if r304.Code != http.StatusNotModified {
+		t.Fatalf("expected early 304, got %d %s", r304.Code, r304.Body)
+	}
+	v.mu.Lock()
+	snapAfter304 := v.snap
+	v.mu.Unlock()
+	if snapAfter304 != nil {
+		t.Fatal("early /tree 304 unexpectedly loaded full project snapshot")
+	}
+	// Wrong-slim ETag must NOT get 304.
+	if rMiss := reqTree(false, etagSlim, cookies["alice"]); rMiss.Code != 200 {
+		t.Fatalf("slim ETag on full /tree got %d, want 200", rMiss.Code)
+	}
+
+	// 3. rebuildLoop (used when refresh > 0) must update v.snapSeq/v.snapRev so
+	//    subsequent snapshotCoveringFresh hits cache with zero extra load.
+	v.refresh = time.Hour
+	done := make(chan struct{})
+	v.refreshThen(func() { close(done) })
+	<-done
+	seq, rev, err := ops.ProjectState(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.mu.Lock()
+	gotSeq, gotRev := v.snapSeq, v.snapRev
+	v.mu.Unlock()
+	if gotSeq != seq || gotRev != rev {
+		t.Fatalf("after rebuildLoop: (snapSeq, snapRev)=(%d,%d), want (%d,%d)", gotSeq, gotRev, seq, rev)
+	}
+}
