@@ -468,8 +468,10 @@ type treeCacheEntry struct {
 }
 
 type snapshot struct {
-	gen   uint64
-	files map[string]FileInfo
+	gen         uint64
+	seq, rev    int64
+	hasOpsState bool
+	files       map[string]FileInfo
 	// moves is the derived rename index (see moves.go), cached with the
 	// listing it was replayed alongside. Nil for a source that has no
 	// journals to derive it from — every resolver then answers "not found",
@@ -580,11 +582,14 @@ func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snaps
 		}
 		return nil, false, err
 	}
-	v.install(files, moves, cov, gen, acc)
 	if loadedOK {
+		v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, true)
 		v.snapSeq, v.snapRev = loadedSeq, loadedRev
 	} else if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		v.installState(files, moves, cov, gen, acc, opsSeq, opsRev, true)
 		v.snapSeq, v.snapRev = opsSeq, opsRev
+	} else {
+		v.installState(files, moves, cov, gen, acc, 0, 0, false)
 	}
 	return v.snap, false, nil
 }
@@ -615,6 +620,12 @@ func (v *volume) loadState(ctx context.Context) (map[string]FileInfo, moveIndex,
 // install makes a rebuild the current snapshot unless a newer one already is.
 // Callers hold mu.
 func (v *volume) install(files map[string]FileInfo, moves moveIndex, cov *seqCoverage, gen, acc uint64) {
+	v.installState(files, moves, cov, gen, acc, 0, 0, false)
+}
+
+// installState is install carrying optional S2 (opsSeq, opsRev) state metadata.
+// Callers hold mu; existing *snapshot structs are never mutated in place.
+func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *seqCoverage, gen, acc uint64, opsSeq, opsRev int64, hasOps bool) {
 	if gen < v.snapGen {
 		return
 	}
@@ -627,19 +638,25 @@ func (v *volume) install(files map[string]FileInfo, moves moveIndex, cov *seqCov
 	// and with it everything already encoded from it.
 	if v.snap != nil && sameMap(v.snap.files, files) {
 		v.at = at
+		nextCov := v.snap.cov
 		if cov != nil && cov != v.snap.cov {
-			// Same listing, better coverage (an exact fold replacing a lazy
-			// one): swap only the coverage, keeping gen — the filtered tree
-			// cache is keyed on it — and the encoded full trees.
+			nextCov = cov
+		}
+		if nextCov != v.snap.cov || v.snap.hasOpsState != hasOps || v.snap.seq != opsSeq || v.snap.rev != opsRev {
+			// Same listing, updated coverage or S2 seq/rev: clone container so
+			// previously published *snapshot pointers stay immutable for readers.
 			old := v.snap
 			old.treeMu.Lock()
 			tree := maps.Clone(old.tree)
 			old.treeMu.Unlock()
-			v.snap = &snapshot{gen: old.gen, files: old.files, moves: old.moves, cov: cov, tree: tree}
+			v.snap = &snapshot{
+				gen: old.gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
+				files: old.files, moves: old.moves, cov: nextCov, tree: tree,
+			}
 		}
 		return
 	}
-	v.snap, v.at = &snapshot{gen: gen, files: files, moves: moves, cov: cov}, at
+	v.snap, v.at = &snapshot{gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps, files: files, moves: moves, cov: cov}, at
 }
 
 // backgroundRebuildTimeout bounds one rebuild that no request is waiting on.
@@ -711,7 +728,7 @@ func (v *volume) rebuildLoop() {
 		gen, acc := v.gen, v.acceptedNow()
 		v.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), backgroundRebuildTimeout)
-		files, moves, cov, err := v.load(ctx)
+		files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
 		cancel()
 		if err != nil {
 			// The batch is kept for a retry: telling watchers now would send
@@ -725,7 +742,12 @@ func (v *volume) rebuildLoop() {
 			continue
 		}
 		v.mu.Lock()
-		v.install(files, moves, cov, gen, acc)
+		if gen >= v.snapGen {
+			v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
+			if loadedOK {
+				v.snapSeq, v.snapRev = loadedSeq, loadedRev
+			}
+		}
 		v.mu.Unlock()
 		for _, f := range batch {
 			f()
@@ -873,6 +895,8 @@ type RemoteSource struct {
 
 	foldMu         sync.Mutex // guards the last fold, reused while the journals are unchanged
 	foldFP         string
+	foldSeq        int64
+	foldRev        int64
 	foldFiles      map[string]FileInfo
 	foldTombstones map[string]winOp
 	foldMoves      moveIndex
@@ -1706,34 +1730,36 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			files map[string]FileInfo
 			moves moveIndex
 			cov   *seqCoverage
+			seq   int64
+			rev   int64
 		}
 		res, err, _ := r.flight.Do("fold\x00"+fp, func() (any, error) {
 			if files, moves, cov, ok := r.cachedFold(fp); ok {
-				return opFold{files, moves, cov}, nil
+				return opFold{files, moves, cov, seq, rev}, nil
 			}
-			files, err := r.ops.LiveFiles(ctx, r.project)
-			if err != nil {
-				return nil, err
-			}
-			moves, err := r.ops.MoveIndex(ctx, r.project)
-			if err != nil {
-				return nil, err
-			}
-			seqs, err := r.ops.DeviceSeqCoverage(ctx, r.project)
-			if err != nil {
-				return nil, err
-			}
-			cov := &seqCoverage{seqs: seqs}
 			r.foldMu.Lock()
-			r.foldFP, r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = fp, files, nil, moves, cov
+			prevSeq, prevRev := r.foldSeq, r.foldRev
+			prevFiles, prevMoves, prevCov := r.foldFiles, r.foldMoves, r.foldCov
 			r.foldMu.Unlock()
-			return opFold{files, moves, cov}, nil
+
+			delta, err := r.ops.LoadSnapshotDelta(ctx, r.project, prevSeq, prevRev, prevFiles, prevMoves, prevCov)
+			if err != nil {
+				return nil, err
+			}
+			r.foldMu.Lock()
+			if r.foldFiles == nil || delta.Seq > r.foldSeq || (delta.Seq == r.foldSeq && delta.Rev > r.foldRev) {
+				r.foldSeq, r.foldRev = delta.Seq, delta.Rev
+				r.foldFP = fmt.Sprintf("ops:%d:%d", delta.Seq, delta.Rev)
+				r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = delta.Files, nil, delta.Moves, delta.Cov
+			}
+			r.foldMu.Unlock()
+			return opFold{delta.Files, delta.Moves, delta.Cov, delta.Seq, delta.Rev}, nil
 		})
 		if err != nil {
 			return nil, nil, nil, 0, 0, false, err
 		}
 		f := res.(opFold)
-		return f.files, f.moves, f.cov, seq, rev, true, nil
+		return f.files, f.moves, f.cov, f.seq, f.rev, true, nil
 	}
 	keep, err := r.listJournals(ctx)
 	if err != nil {
@@ -2606,8 +2632,29 @@ type Node struct {
 	Children []*Node `json:"children,omitempty"`
 }
 
+func treeStateETag(seq, rev int64, scopeTag string, slim bool) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("s2-tree:%d:%d:%t:%s", seq, rev, slim, scopeTag)))
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
 func (s *Server) handleTree(v *volume, w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", receiptHeader)
+	vis := s.visibility(r)
+	slim := r.URL.Query().Get("slim") == "1"
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" && len(parseReceipts(r)) == 0 {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err == nil {
+			if seq, rev, err := rs.ops.ProjectState(r.Context(), rs.project); err == nil {
+				etag := treeStateETag(seq, rev, vis.tag, slim)
+				if etagMatches(r.Header.Get("If-None-Match"), etag) {
+					h := w.Header()
+					h.Set("ETag", etag)
+					h.Set("Cache-Control", "no-cache")
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+	}
 	snap, err := v.snapshotForRequest(r)
 	if err != nil {
 		if errors.Is(err, errReceiptUnavailable) {
@@ -2617,23 +2664,21 @@ func (s *Server) handleTree(v *volume, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	vis := s.visibility(r)
-	slim := r.URL.Query().Get("slim") == "1"
+	var enc *encodedJSON
 	if !vis.hides() {
-		enc, err := snap.fullTree(slim)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeEncodedJSON(w, r, enc)
-		return
+		enc, err = snap.fullTree(slim)
+	} else {
+		enc, err = v.filteredTree(snap, vis, slim)
 	}
-	enc, err := v.filteredTree(snap, vis, slim)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeEncodedJSON(w, r, enc)
+	etag := enc.etag
+	if snap.hasOpsState {
+		etag = treeStateETag(snap.seq, snap.rev, vis.tag, slim)
+	}
+	writeEncodedJSONWithETag(w, r, enc, etag)
 }
 
 func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encodedJSON, error) {
@@ -3289,10 +3334,14 @@ func writeJSONCached(w http.ResponseWriter, r *http.Request, v any) {
 // gzip middleware passes a body that already carries Content-Encoding through
 // untouched, so the compressed bytes are served as they are.
 func writeEncodedJSON(w http.ResponseWriter, r *http.Request, enc *encodedJSON) {
+	writeEncodedJSONWithETag(w, r, enc, enc.etag)
+}
+
+func writeEncodedJSONWithETag(w http.ResponseWriter, r *http.Request, enc *encodedJSON, etag string) {
 	h := w.Header()
-	h.Set("ETag", enc.etag)
+	h.Set("ETag", etag)
 	h.Set("Cache-Control", "no-cache")
-	if etagMatches(r.Header.Get("If-None-Match"), enc.etag) {
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -3600,7 +3649,7 @@ func (v *volume) snapshotForShareMiss(ctx context.Context, token string, seen *s
 		log.Printf("beardrive: refold for a share link: %v", err)
 		return nil, false
 	}
-	v.install(files, moves, cov, gen, acc)
+	v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
 	if loadedOK {
 		v.snapSeq, v.snapRev = loadedSeq, loadedRev
 	}
@@ -3656,7 +3705,7 @@ func (v *volume) snapshotForReceipts(ctx context.Context, rcs []journalReceipt) 
 		log.Printf("beardrive: refold for a receipt: %v", err)
 		return nil, errReceiptUnavailable
 	}
-	v.install(files, moves, cov, gen, acc)
+	v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
 	if loadedOK {
 		v.snapSeq, v.snapRev = loadedSeq, loadedRev
 	}

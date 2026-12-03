@@ -1119,6 +1119,138 @@ func TestOpStoreFollowFilesBatchParity(t *testing.T) {
 	})
 }
 
+func TestOpStoreMoveIndexCTEAndEditedDeleteTombstone(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := uniqueProject("mcte")
+		t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+		b1, b2, b3 := testSHA("v1"), testSHA("v2"), testSHA("v3")
+
+		// Edited before deletion -> C half has b1, D half has b2, and recreating uses b3:
+		// CTE returns 1 D row and 0 C rows (len(creates)==0); MoveIndex must still emit tombstone.
+		commit := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "doc.md", Blob: b1, Size: 2},
+			{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "doc.md", Blob: b2, Size: 2},
+			{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "doc.md"},
+			{Seq: 4, Lamport: 4, Time: t0.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "doc.md", Blob: b3, Size: 2},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: commit}); err != nil {
+			t.Fatal(err)
+		}
+		mi, err := ops.MoveIndex(ctx, proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs := mi["doc.md"]
+		if len(evs) != 1 || evs[0].To != "" || !evs[0].At.Equal(t0.Add(2*time.Second)) {
+			t.Fatalf("MoveIndex for edited+deleted file = %+v, want 1 empty-To tombstone event", evs)
+		}
+
+		if driver == "sqlite" {
+			rows, err := ops.r.QueryContext(ctx, `EXPLAIN QUERY PLAN WITH del_keys AS (
+				SELECT DISTINCT dev, blob FROM project_move_halves WHERE project = ? AND half_kind = 'D'
+			)
+			SELECT m.half_kind, m.path, m.blob, m.dev, m.op_time
+			FROM del_keys d
+			JOIN project_move_halves m ON m.project = ? AND m.blob = d.blob AND m.dev = d.dev`, proj, proj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var plans []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plans = append(plans, detail)
+			}
+			joined := strings.Join(plans, "\n")
+			if !strings.Contains(joined, "idx_mhalves_blob_cover") {
+				t.Fatalf("expected idx_mhalves_blob_cover covering index scan in EXPLAIN QUERY PLAN, got:\n%s", joined)
+			}
+		}
+	})
+}
+
+func TestOpStoreLoadSnapshotDelta(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("delta")
+		t0 := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC)
+		bA1, bA2, bB := testSHA("a1"), testSHA("a2"), testSHA("b")
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "a.md", Blob: bA1, Size: 2},
+				{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "b.md", Blob: bB, Size: 1},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Cold load -> FullLoad = true.
+		d1, err := ops.LoadSnapshotDelta(ctx, proj, 0, 0, nil, nil, nil)
+		if err != nil || !d1.FullLoad || len(d1.Files) != 2 {
+			t.Fatalf("cold LoadSnapshotDelta = %+v err=%v", d1, err)
+		}
+
+		// 2. Unchanged -> Unchanged = true, reuses Files map.
+		dSame, err := ops.LoadSnapshotDelta(ctx, proj, d1.Seq, d1.Rev, d1.Files, d1.Moves, d1.Cov)
+		if err != nil || !dSame.Unchanged {
+			t.Fatalf("unchanged LoadSnapshotDelta = %+v err=%v", dSame, err)
+		}
+
+		// 3. Forward overwrite of existing regular file: incremental, does NOT mutate d1.Files.
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "a.md", Blob: bA2, Size: 3},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d2, err := ops.LoadSnapshotDelta(ctx, proj, d1.Seq, d1.Rev, d1.Files, d1.Moves, d1.Cov)
+		if err != nil || d2.FullLoad || d2.Unchanged {
+			t.Fatalf("overwrite LoadSnapshotDelta = %+v err=%v", d2, err)
+		}
+		if d1.Files["a.md"].Blob != bA1 {
+			t.Fatalf("LoadSnapshotDelta mutated prevFiles in place! prev=%s", d1.Files["a.md"].Blob)
+		}
+		if d2.Files["a.md"].Blob != bA2 || d2.Files["b.md"].Blob != bB {
+			t.Fatalf("updated d2.Files mismatch: %+v", d2.Files)
+		}
+
+		// 4. Delete moves trigger MoveIndex recomputation and remove file from newFiles.
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 4, Lamport: 4, Time: t0.Add(3 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "b.md"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d3, err := ops.LoadSnapshotDelta(ctx, proj, d2.Seq, d2.Rev, d2.Files, d2.Moves, d2.Cov)
+		if err != nil || d3.FullLoad {
+			t.Fatalf("delete LoadSnapshotDelta = %+v err=%v", d3, err)
+		}
+		if _, exists := d3.Files["b.md"]; exists {
+			t.Fatalf("deleted b.md still present in d3.Files")
+		}
+		if len(d3.Moves["b.md"]) != 1 {
+			t.Fatalf("expected b.md move/delete event in d3.Moves, got %+v", d3.Moves)
+		}
+
+		// 5. Regressed seq falls back cleanly to FullLoad.
+		dReg, err := ops.LoadSnapshotDelta(ctx, proj, d3.Seq+10, d3.Rev, d3.Files, d3.Moves, d3.Cov)
+		if err != nil || !dReg.FullLoad || len(dReg.Files) != 1 {
+			t.Fatalf("regressed LoadSnapshotDelta = %+v err=%v", dReg, err)
+		}
+	})
+}
+
 func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {
