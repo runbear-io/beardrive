@@ -1440,11 +1440,119 @@ func TestLegacyJournalStreamCapsAtCompleteLineBoundary(t *testing.T) {
 		t.Fatalf("assembled journal mismatch: got %d bytes, want %d", len(assembled), len(fullBytes))
 	}
 
-	// Even when cap < single line size, at least one line is emitted so cold pulls never stall.
+	// Un-offsetted Backend.Get preserves full-object semantics even with a small stream cap.
 	maxLegacyJournalStreamBytes = 10
-	single := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl", p.ID, dev))
+	fullGet := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl", p.ID, dev))
+	if fullGet.Code != http.StatusOK || !bytes.Equal(fullGet.Body.Bytes(), fullBytes) {
+		t.Fatalf("un-offsetted GET must return full object: code=%d len=%d want=%d", fullGet.Code, fullGet.Body.Len(), len(fullBytes))
+	}
+
+	// Tail-negotiated requests still emit at least one complete line when cap < line size.
+	single := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, dev, midThirdLine, truncHash))
 	if single.Code != http.StatusOK || !bytes.Equal(single.Body.Bytes(), fullBytes[:firstNL+1]) {
 		t.Fatalf("tiny cap must emit 1 full line: code=%d len=%d want=%d", single.Code, single.Body.Len(), firstNL+1)
+	}
+}
+
+func TestLegacyJournalStreamFilteredMemberTailProgress(t *testing.T) {
+	h, srv, p, cookies := readsHub(t)
+	ops := srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore")
+	}
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/folders", map[string]any{"prefix": "secret", "default": "none"}, cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("put folders: %d %s", rec.Code, rec.Body)
+	}
+
+	ctx := context.Background()
+	const dev = "dev-filt"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	var commitOps []journal.Op
+	for i := 1; i <= 8; i++ {
+		path := fmt.Sprintf("public/%d.md", i)
+		if i%2 == 0 {
+			path = fmt.Sprintf("secret/%d.md", i)
+		}
+		body := fmt.Sprintf("filtered-%d-%s", i, strings.Repeat("y", 40))
+		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		commitOps = append(commitOps, journal.Op{
+			Seq: int64(i), Lamport: int64(i), Time: now.Add(time.Duration(i) * time.Second),
+			Device: dev, User: "alice@x.io", Kind: journal.KindPut,
+			Path: path, Blob: sum, Size: int64(len(body)),
+		})
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: p.ID, JournalDev: dev, Ops: commitOps,
+	}); err != nil {
+		t.Fatalf("CommitOps: %v", err)
+	}
+
+	pNow, ok := srv.Projects.Get(p.ID)
+	if !ok {
+		t.Fatal("project not found after folders update")
+	}
+	bobFilter := pathFilter{project: pNow, email: "bob@x.io", base: PermWrite, on: true}
+	var visBuf bytes.Buffer
+	if err := ops.StreamJournalOps(ctx, p.ID, dev, 0, bobFilter, func(line []byte) error {
+		visBuf.Write(line)
+		return nil
+	}); err != nil {
+		t.Fatalf("StreamJournalOps filtered: %v", err)
+	}
+	visBytes := visBuf.Bytes()
+	if strings.Contains(string(visBytes), "secret/") {
+		t.Fatalf("filtered stream unexpectedly contained secret path: %s", visBytes)
+	}
+	firstNL := bytes.IndexByte(visBytes, '\n')
+	secondNL := firstNL + 1 + bytes.IndexByte(visBytes[firstNL+1:], '\n')
+	midSecond := (firstNL + 1 + secondNL) / 2
+
+	prevCap := maxLegacyJournalStreamBytes
+	maxLegacyJournalStreamBytes = int64(midSecond)
+	t.Cleanup(func() { maxLegacyJournalStreamBytes = prevCap })
+
+	reqBob := func(url string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, url, nil)
+		r.AddCookie(cookies["bob"])
+		r.Header.Set(remote.PermsCapability, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Un-offsetted GET preserves full filtered journal even with cap enabled.
+	fullBob := reqBob(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl", p.ID, dev))
+	if fullBob.Code != http.StatusOK || !bytes.Equal(fullBob.Body.Bytes(), visBytes) {
+		t.Fatalf("un-offsetted filtered GET mismatch: code=%d len=%d want=%d", fullBob.Code, fullBob.Body.Len(), len(visBytes))
+	}
+
+	// Truncated mid-line probe on a folder-restricted member recovers cleanly without looping
+	// and subsequent offset+prefix_sha256 requests page forward to the full visible journal.
+	truncHash := fmt.Sprintf("%x", sha256.Sum256(visBytes[:midSecond]))
+	p1 := reqBob(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, dev, midSecond, truncHash))
+	if p1.Code != http.StatusOK || p1.Header().Get("X-Bdrive-Tail-Offset") != "" {
+		t.Fatalf("filtered chunk1: code=%d tailHdr=%q", p1.Code, p1.Header().Get("X-Bdrive-Tail-Offset"))
+	}
+	assembled := append([]byte(nil), p1.Body.Bytes()...)
+	if len(assembled) == 0 || len(assembled) > midSecond || assembled[len(assembled)-1] != '\n' {
+		t.Fatalf("filtered chunk1 bad line boundary len=%d", len(assembled))
+	}
+	for len(assembled) < len(visBytes) {
+		pfxHash := fmt.Sprintf("%x", sha256.Sum256(assembled))
+		next := reqBob(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, dev, len(assembled), pfxHash))
+		if next.Code != http.StatusOK {
+			t.Fatalf("filtered tail code=%d body=%s", next.Code, next.Body.String())
+		}
+		if got := next.Header().Get("X-Bdrive-Tail-Offset"); got != fmt.Sprint(len(assembled)) {
+			t.Fatalf("filtered tail header = %q, want %d", got, len(assembled))
+		}
+		if next.Body.Len() == 0 {
+			t.Fatal("filtered tail stopped making progress")
+		}
+		assembled = append(assembled, next.Body.Bytes()...)
+	}
+	if !bytes.Equal(assembled, visBytes) {
+		t.Fatalf("filtered assembled mismatch: got %d want %d", len(assembled), len(visBytes))
 	}
 }
 

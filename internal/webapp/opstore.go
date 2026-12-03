@@ -3280,6 +3280,46 @@ func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, off
 	return 0, 0, "", false, false, err
 }
 
+// FindFilteredJournalTail resolves (offset, prefixSHA) against the visibility-filtered
+// canonical JSONL stream for (project, jdev).
+func (s *OpStore) FindFilteredJournalTail(ctx context.Context, project, jdev string, offset int64, prefixSHA string, filter pathFilter) (afterSeq, headBytes int64, headSHA string, exists, tailHit bool, err error) {
+	_, headBytes, headSHA, exists, err = s.JournalHead(ctx, project, jdev)
+	if err != nil || !exists || headBytes == 0 {
+		return 0, 0, "", exists && headBytes > 0, false, err
+	}
+	if offset <= 0 || prefixSHA == "" {
+		return 0, headBytes, headSHA, true, false, nil
+	}
+	var errTailMatch = errors.New("filtered tail matched")
+	var errTailMiss = errors.New("filtered tail missed")
+	h := sha256.New()
+	var total, lastMatchedSeq int64
+	streamErr := s.streamJournalOpsBoundedSeq(ctx, project, jdev, 0, filter, headBytes >= largeLegacyJournalBytes, func(seq int64, line []byte) error {
+		next := total + int64(len(line))
+		if next > offset {
+			return errTailMiss
+		}
+		_, _ = h.Write(line)
+		total = next
+		lastMatchedSeq = seq
+		if total == offset {
+			if strings.EqualFold(hex.EncodeToString(h.Sum(nil)), prefixSHA) {
+				return errTailMatch
+			}
+			return errTailMiss
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(streamErr, errTailMatch):
+		return lastMatchedSeq, headBytes, headSHA, true, true, nil
+	case streamErr == nil || errors.Is(streamErr, errTailMiss):
+		return 0, headBytes, headSHA, true, false, nil
+	default:
+		return 0, 0, "", false, false, streamErr
+	}
+}
+
 // StreamJournalOps streams canonical JSONL lines for (project, jdev) with
 // dev_seq > afterSeq in bounded 5,000-row keyset pages, applying filter when set.
 func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
@@ -3290,6 +3330,12 @@ func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, af
 // holds the per-store large-page slot strictly around each SQL page query (never
 // across fn(line) network writes).
 func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(line []byte) error) error {
+	return s.streamJournalOpsBoundedSeq(ctx, project, jdev, afterSeq, filter, limitLargeSQL, func(_ int64, line []byte) error {
+		return fn(line)
+	})
+}
+
+func (s *OpStore) streamJournalOpsBoundedSeq(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(seq int64, line []byte) error) error {
 	const pageSize = 5000
 	cursor := afterSeq
 	hiding := filter.hides()
@@ -3349,7 +3395,7 @@ func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev str
 			if merr != nil {
 				return merr
 			}
-			if werr := fn(line); werr != nil {
+			if werr := fn(op.Seq, line); werr != nil {
 				return werr
 			}
 		}
