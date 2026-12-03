@@ -677,6 +677,15 @@ function EditView(props: Parameters<typeof FileView>[0]) {
           let applied = false;
           await reconcileRestoreHead(out, {
             cancelQueries: () => qc.cancelQueries({ queryKey: textKey }),
+            querySnapshot: () => {
+              const st = qc.getQueryState(textKey);
+              const d = st?.data as BlobText | undefined;
+              return {
+                updatedAt: st?.dataUpdatedAt ?? 0,
+                sha: d?.sha,
+                fetching: st?.fetchStatus === "fetching",
+              };
+            },
             fetchHead: (inline) => fetchBlobTextRevalidated(fileURL, inline),
             applyHead: (head, held) => {
               if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) return;

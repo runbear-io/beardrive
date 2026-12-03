@@ -3277,6 +3277,7 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
           events.push("cancel");
           cancelled = true;
         },
+        querySnapshot: () => ({ updatedAt: 100, sha: cache.sha, fetching: false }),
         fetchHead: async (inline) => {
           events.push("fetch");
           assert.deepEqual(inline, { sha: "sha-restored", text: "restored body" });
@@ -3300,7 +3301,45 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
     assert.deepEqual(events, ["cancel", "fetch", "apply"]);
     assert.deepEqual(cache, { kind: "text", text: "restored body", sha: "sha-restored" });
 
-    // Concurrent write after server head_blob check returns 200 OK with newer ETag:
+    // 2. Concurrent write & newer read settling AFTER 304 was generated but BEFORE
+    // delayed 304 lands: delayed 304 must be discarded and re-fetched with held=false.
+    let snap = { updatedAt: 100, sha: "sha-v1", fetching: false };
+    let callCount = 0;
+    const seqEvents: string[] = [];
+    let finalHead: unknown;
+    let finalHeld = true;
+    await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {
+          seqEvents.push("cancel");
+        },
+        querySnapshot: () => ({ ...snap }),
+        fetchHead: async (inline) => {
+          callCount++;
+          if (callCount === 1) {
+            seqEvents.push("fetch-304");
+            assert.deepEqual(inline, { sha: "sha-restored", text: "restored body" });
+            // Simulate concurrent save & newer read finishing before this delayed 304 arrives.
+            snap = { updatedAt: 200, sha: "sha-after-304", fetching: false };
+            return { kind: "text", text: "restored body", sha: "sha-restored" };
+          }
+          seqEvents.push("fetch-fresh");
+          assert.equal(inline, undefined);
+          return { kind: "text", text: "newer after 304", sha: "sha-after-304" };
+        },
+        applyHead: (head, held) => {
+          seqEvents.push("apply");
+          finalHead = head;
+          finalHeld = held;
+        },
+      },
+    );
+    assert.deepEqual(seqEvents, ["cancel", "fetch-304", "cancel", "fetch-fresh", "apply"]);
+    assert.equal(finalHeld, false);
+    assert.deepEqual(finalHead, { kind: "text", text: "newer after 304", sha: "sha-after-304" });
+
+    // 3. Concurrent write before conditional GET returns 200 OK with newer ETag:
     // inline restored text is ignored and held must be false so newer edit is preserved.
     globalThis.fetch = (async () =>
       new Response("newer peer edit", {
@@ -3314,6 +3353,7 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
       { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
       {
         cancelQueries: async () => {},
+        querySnapshot: () => ({ updatedAt: 100, sha: "sha-v1", fetching: false }),
         fetchHead: async (inline) => {
           const res = await getConditionalResponse("/api/p/p1/file?path=a.md", `"${inline!.sha}"`);
           assert.equal(res.notModified, false);
@@ -3333,13 +3373,14 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
     assert.equal(appliedHeld, false);
     assert.deepEqual(appliedHead, { kind: "text", text: "newer peer edit", sha: "sha-newer" });
 
-    // When folded is false or head_blob != blob, inline text is not passed at all.
+    // 4. When folded is false or head_blob != blob, inline text is not passed at all.
     for (const answer of [
       { folded: false, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
       { folded: true, blob: "sha-restored", head_blob: "sha-moved", text: "restored body" },
     ]) {
       await reconcileRestoreHead(answer, {
         cancelQueries: async () => {},
+        querySnapshot: () => ({ updatedAt: 100, sha: "sha-v1", fetching: false }),
         fetchHead: async (inline) => {
           assert.equal(inline, undefined);
           return { kind: "text", text: "latest head", sha: "sha-moved" };
