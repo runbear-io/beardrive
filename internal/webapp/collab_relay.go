@@ -341,9 +341,10 @@ func (s *Server) handleCollabRPC(bg context.Context, room string, req collabRPCR
 
 		sha := ""
 		durableText := ""
+		haveDurable := false
 		if s.apiMux != nil {
 			var fail *snapFailure
-			sha, durableText, fail = s.syncDurableLockedHolder(bg, room, out.text, out.synced)
+			sha, durableText, haveDurable, fail = s.syncDurableLockedHolder(bg, room, out.text, out.synced)
 			if fail != nil {
 				s.publishCollabRPCResp(bg, req.ReqID, collabRPCResp{
 					Kind:        "result",
@@ -354,8 +355,11 @@ func (s *Server) handleCollabRPC(bg context.Context, room string, req collabRPCR
 				return
 			}
 		}
+		if testAfterSyncDurableHook != nil {
+			testAfterSyncDurableHook(room)
+		}
 		finalText := out.text
-		if durableText != "" {
+		if haveDurable {
 			finalText = durableText
 		} else if doc, _, ok := s.rooms().get(room); ok {
 			if t, rok := replayed(doc.EncodeStateAsUpdate()); rok {

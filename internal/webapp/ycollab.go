@@ -520,6 +520,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 	}
 	sha := ""
 	durableText := ""
+	haveDurable := false
 	if s.apiMux != nil {
 		// ok means durable, and durable is proven on storage, never inferred
 		// from the room: a snapshot that met an outside write merges it into
@@ -528,7 +529,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		// nothing at all (moveDoc), and the request's edit lives only in
 		// memory. Until storage holds it the browser keeps its edits.
 		var fail *snapFailure
-		sha, durableText, fail = s.syncDurableWithMeta(ctx, room, text, synced, req.ConfirmShrink, writer)
+		sha, durableText, haveDurable, fail = s.syncDurableWithMeta(ctx, room, text, synced, req.ConfirmShrink, writer)
 		if fail != nil {
 			/* The room holds the text and the file does not: quota (403), an
 			   unconfirmed sharp shrink (422) or storage (502). Saying ok here
@@ -547,6 +548,9 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	if testAfterSyncDurableHook != nil {
+		testAfterSyncDurableHook(room)
+	}
 	// The receipt of the op that made the file say sha, when syncDurable
 	// proved it on storage and this process's fold already names that op: a
 	// reader on another hub process echoing it then sees the synced text.
@@ -563,7 +567,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 	if sha == "" {
 		sha = s.rooms().base(room)
 	}
-	if durableText != "" {
+	if haveDurable {
 		text = durableText
 	} else if doc, _, held := s.rooms().get(room); held {
 		text, _ = replayed(doc.EncodeStateAsUpdate())
@@ -822,14 +826,16 @@ for the browser to keep its edits by.
 	this process's to take: each second it snapshots again, and a write it
 	makes itself, or a refusal it gets, ends the wait.
 */
+var testAfterSyncDurableHook func(room string)
+
 func (s *Server) awaitDurable(ctx context.Context, room, text string, synced []byte, elsewhere bool) (string, *snapFailure) {
-	sha, _, fail := s.awaitDurableWithMeta(ctx, room, text, synced, elsewhere, false, User{})
+	sha, _, _, fail := s.awaitDurableWithMeta(ctx, room, text, synced, elsewhere, false, User{})
 	return sha, fail
 }
 
-func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, synced []byte, elsewhere, confirmShrink bool, writer User) (string, string, *snapFailure) {
+func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, synced []byte, elsewhere, confirmShrink bool, writer User) (string, string, bool, *snapFailure) {
 	if elsewhere && s.collabRelay == nil {
-		return "", "", unwrittenSync("another process writes this file and cannot receive this edit")
+		return "", "", false, unwrittenSync("another process writes this file and cannot receive this edit")
 	}
 	wait := ycollabSyncDurableWait
 	if dl, ok := ctx.Deadline(); ok {
@@ -869,34 +875,34 @@ func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, sy
 	project, _, _ := strings.Cut(room, "/")
 	for {
 		if sha, dText, ok := s.syncIsDurableOnStorageWithText(ctx, room, text, synced); ok {
-			return sha, dText, nil
+			return sha, dText, true, nil
 		}
 		now := time.Now()
 		if now.After(deadline) {
-			return "", "", unwrittenSync("the edit is not written yet")
+			return "", "", false, unwrittenSync("the edit is not written yet")
 		}
 		if now.After(nextSnap) {
 			nextSnap = now.Add(time.Second)
 			if _, _, _, fail := s.snapshotWithProof(ctx, room, false); fail != nil && !fail.elsewhere {
-				return "", "", fail
+				return "", "", false, fail
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return "", "", unwrittenSync("the edit is not written yet")
+			return "", "", false, unwrittenSync("the edit is not written yet")
 		case resp := <-rpcCh:
 			if resp.Kind != "result" {
 				continue
 			}
 			if resp.Status != http.StatusOK && resp.Status != 0 {
-				return "", "", &snapFailure{code: resp.Status, body: resp.ErrBody}
+				return "", "", false, &snapFailure{code: resp.Status, body: resp.ErrBody}
 			}
 			if resp.SHA != "" {
 				if resp.Text == text || len(synced) == 0 {
-					return resp.SHA, resp.Text, nil
+					return resp.SHA, resp.Text, true, nil
 				}
 				if h := s.roomHistory(ctx, project, resp.SHA); h != nil && knows(h, synced) {
-					return resp.SHA, resp.Text, nil
+					return resp.SHA, resp.Text, true, nil
 				}
 			}
 		case <-tick.C:
@@ -911,7 +917,7 @@ func unwrittenSync(msg string) *snapFailure {
 	return &snapFailure{code: http.StatusServiceUnavailable, body: body}
 }
 
-func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, synced []byte, confirmShrink bool, writer User) (string, string, *snapFailure) {
+func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, synced []byte, confirmShrink bool, writer User) (string, string, bool, *snapFailure) {
 	project, _, _ := strings.Cut(room, "/")
 	for range 3 {
 		wroteSha, dText, confirmed, fail := s.snapshotWithProof(ctx, room, false)
@@ -919,24 +925,24 @@ func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, syn
 			if fail.elsewhere {
 				return s.awaitDurableWithMeta(ctx, room, text, synced, true, confirmShrink, writer)
 			}
-			return "", "", fail
+			return "", "", false, fail
 		}
 		if confirmed && wroteSha != "" {
 			if dText == text || len(synced) == 0 {
-				return wroteSha, dText, nil
+				return wroteSha, dText, true, nil
 			}
 			if h := s.roomHistory(ctx, project, wroteSha); h != nil && knows(h, synced) {
-				return wroteSha, dText, nil
+				return wroteSha, dText, true, nil
 			}
 		}
 		if sha, dText, ok := s.syncIsDurableOnStorageWithText(ctx, room, text, synced); ok {
-			return sha, dText, nil
+			return sha, dText, true, nil
 		}
 	}
 	return s.awaitDurableWithMeta(ctx, room, text, synced, false, confirmShrink, writer)
 }
 
-func (s *Server) syncDurableLockedHolder(ctx context.Context, room, text string, synced []byte) (string, string, *snapFailure) {
+func (s *Server) syncDurableLockedHolder(ctx context.Context, room, text string, synced []byte) (string, string, bool, *snapFailure) {
 	return s.syncDurableWithMeta(ctx, room, text, synced, false, User{})
 }
 

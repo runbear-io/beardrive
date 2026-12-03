@@ -666,7 +666,7 @@ func TestYCollabColdBRPCTwoSubscribersMissThenDelayedHolderExecution(t *testing.
 				time.Sleep(15 * time.Millisecond)
 				// Simulate new holder finishing remote sync and publishing result (without needing separate Ack arrival first).
 				out := a.applyYCollabSyncToDoc(context.Background(), room2, p.ID, path2, coEditor, nil, r.Base, *r.BaseText, r.Text, nil, false, false)
-				wroteSha, dText, _ := a.syncDurableWithMeta(context.Background(), room2, out.text, out.synced, false, coEditor)
+				wroteSha, dText, _, _ := a.syncDurableWithMeta(context.Background(), room2, out.text, out.synced, false, coEditor)
 				a.publishCollabRPCResp(context.Background(), r.ReqID, collabRPCResp{
 					Kind:   "result",
 					Status: http.StatusOK,
@@ -694,4 +694,64 @@ func TestYCollabColdBRPCTwoSubscribersMissThenDelayedHolderExecution(t *testing.
 	if _, _, heldB := b.rooms().get(room2); heldB {
 		t.Fatal("B opened local room despite remote subscriber claiming RPC")
 	}
+}
+
+func TestYCollabEmptyDocumentDurableTextMatchesSHAOnConcurrentRoomEdit(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	ah := a.Handler()
+	bh := b.Handler()
+
+	// Case 1: Holder sync clears file to "" (confirm_shrink: true) and room is mutated
+	// right after durable proof before assembling the HTTP response.
+	const pathLocal = "notes/empty-local.md"
+	roomLocal, shaLocal := openHolderRoomWithLease(t, a, p, pathLocal, "non-empty content before clear\n")
+	leaveLocal := a.rooms().enter(roomLocal)
+	defer leaveLocal()
+
+	// Case 2: Cold-B Redis RPC sync clears file on remote holder A to "" with concurrent room mutation.
+	const pathRPC = "notes/empty-rpc.md"
+	roomRPC, shaRPC := openHolderRoomWithLease(t, a, p, pathRPC, "non-empty content before rpc clear\n")
+	leaveRPC := a.rooms().enter(roomRPC)
+	defer leaveRPC()
+
+	origHook := testAfterSyncDurableHook
+	t.Cleanup(func() { testAfterSyncDurableHook = origHook })
+	testAfterSyncDurableHook = func(r string) {
+		doc, _, ok := a.rooms().get(r)
+		if ok {
+			typeInto(doc, "concurrent-unflushed-edit\n")
+		}
+	}
+
+	assertEmptyMatchesSHA := func(label string, h http.Handler, path, baseSHA, baseText string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"base":           baseSHA,
+			"base_text":      baseText,
+			"text":           "",
+			"confirm_shrink": true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+path, bytes.NewReader(payload))
+		req = withUser(req, coEditor)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d %s", label, rec.Code, rec.Body)
+		}
+		var out struct {
+			SHA  string `json:"sha"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s: decode: %v", label, err)
+		}
+		sum := sha256.Sum256([]byte(out.Text))
+		gotHash := hex.EncodeToString(sum[:])
+		if gotHash != out.SHA || out.Text != "" {
+			t.Fatalf("%s: empty durable text/SHA mismatch! text=%q sha256(text)=%s resp.sha=%s", label, out.Text, gotHash, out.SHA)
+		}
+	}
+
+	assertEmptyMatchesSHA("local-holder", ah, pathLocal, shaLocal, "non-empty content before clear\n")
+	assertEmptyMatchesSHA("cold-b-rpc", bh, pathRPC, shaRPC, "non-empty content before rpc clear\n")
 }
