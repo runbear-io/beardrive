@@ -44,16 +44,28 @@ func (b *gcsBackend) key(key string) string {
 	return path.Join(b.prefix, key)
 }
 
-func (b *gcsBackend) Put(ctx context.Context, key string, r io.Reader, _ int64) error {
+func (b *gcsBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	_, err := b.PutVersioned(ctx, key, r, size)
+	return err
+}
+
+func (b *gcsBackend) PutVersioned(ctx context.Context, key string, r io.Reader, _ int64) (Version, error) {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	w := b.bucket.Object(b.key(key)).NewWriter(wctx)
 	if _, err := io.Copy(w, r); err != nil {
 		cancel()
 		_ = w.CloseWithError(err)
-		return err
+		return VersionAbsent, err
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return VersionAbsent, err
+	}
+	attrs := w.Attrs()
+	if attrs == nil || attrs.Generation == 0 {
+		return VersionAbsent, nil
+	}
+	return gcsVersion(attrs.Generation), nil
 }
 
 // SignPut mints a V4 signed PUT URL. Signing needs credentials that can sign
@@ -225,8 +237,21 @@ func (b *gcsBackend) GetVersionedRangeWithMeta(ctx context.Context, key string, 
 }
 
 func (b *gcsBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, Version, error) {
-	rc, meta, err := b.GetVersionedWithMeta(ctx, key)
-	return rc, meta.Version, err
+	// Single-GET path: ReaderObjectAttrs populates Generation atomically for
+	// the streamed object without a separate Attrs metadata round-trip.
+	rc, err := b.bucket.Object(b.key(key)).NewReader(ctx)
+	if err != nil {
+		return nil, VersionAbsent, err
+	}
+	if rc.Attrs.Decompressed {
+		_ = rc.Close()
+		return nil, VersionAbsent, fmt.Errorf("unexpected decompressed response for %s", key)
+	}
+	if rc.Attrs.Generation == 0 {
+		_ = rc.Close()
+		return nil, VersionAbsent, fmt.Errorf("missing object generation for %s", key)
+	}
+	return rc, gcsVersion(rc.Attrs.Generation), nil
 }
 
 func (b *gcsBackend) GetVersionedWithMeta(ctx context.Context, key string) (io.ReadCloser, ObjectMeta, error) {

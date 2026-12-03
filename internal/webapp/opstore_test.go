@@ -1339,3 +1339,322 @@ func TestOpStoreFollowFilesBatchSnapshotIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestOpStoreYDocHeadsAndHasBlob(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("ydoc-heads")
+		path := "notes/sub.md"
+
+		if _, _, found, err := ops.GetYDocHead(ctx, proj, path); err != nil || found {
+			t.Fatalf("initial GetYDocHead = (found=%v, err=%v), want false/nil", found, err)
+		}
+
+		// Monotonic insert & advance.
+		ok, err := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0001")
+		if err != nil || !ok {
+			t.Fatalf("UpsertYDocHeadMonotonic initial = (%v, %v)", ok, err)
+		}
+		// Stale win must be rejected.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha0", "0000")
+		if err != nil || ok {
+			t.Fatalf("stale UpsertYDocHeadMonotonic = (%v, %v), want false/nil", ok, err)
+		}
+		// Equal win + different sha must be rejected.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha-other", "0001")
+		if err != nil || ok {
+			t.Fatalf("equal-win UpsertYDocHeadMonotonic = (%v, %v), want false/nil", ok, err)
+		}
+		// Higher win advances.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha2", "0002")
+		if err != nil || !ok {
+			t.Fatalf("advance UpsertYDocHeadMonotonic = (%v, %v)", ok, err)
+		}
+		// Advance to A@0003, then verify delayed A@0001 cannot regress fence to 0001
+		// and allow a stale B@0002 to overwrite A@0003.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0003")
+		if err != nil || !ok {
+			t.Fatalf("re-advance to sha1@0003 = (%v, %v)", ok, err)
+		}
+		if regressed, rerr := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0001"); rerr != nil || regressed {
+			t.Fatalf("delayed same-sha downgrade UpsertYDocHeadMonotonic(sha1@0001) = (%v, %v), want false/nil", regressed, rerr)
+		}
+		if overwrote, oerr := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha2", "0002"); oerr != nil || overwrote {
+			t.Fatalf("delayed sha2@0002 after delayed sha1@0001 = (%v, %v), want false/nil", overwrote, oerr)
+		}
+		sha, win, found, err := ops.GetYDocHead(ctx, proj, path)
+		if err != nil || !found || sha != "sha1" || win != "0003" {
+			t.Fatalf("GetYDocHead = (%q, %q, %v, %v), want (sha1, 0003, true, nil)", sha, win, found, err)
+		}
+
+		// Empty-win CAS path.
+		ins, err := ops.InsertYDocHeadIfAbsent(ctx, proj, "cas.md", "c1", "")
+		if err != nil || !ins {
+			t.Fatalf("InsertYDocHeadIfAbsent = (%v, %v)", ins, err)
+		}
+		swappedBad, err := ops.CompareAndSwapYDocHead(ctx, proj, "cas.md", "wrong", "", "c2", "")
+		if err != nil || swappedBad {
+			t.Fatalf("wrong expected CAS = (%v, %v), want false/nil", swappedBad, err)
+		}
+		swappedOK, err := ops.CompareAndSwapYDocHead(ctx, proj, "cas.md", "c1", "", "c2", "")
+		if err != nil || !swappedOK {
+			t.Fatalf("valid CAS = (%v, %v), want true/nil", swappedOK, err)
+		}
+
+		// Fill empty win for same sha via UpsertYDocHeadMonotonic.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, "cas.md", "c2", "0005")
+		if err != nil || !ok {
+			t.Fatalf("fill empty win for same sha = (%v, %v)", ok, err)
+		}
+
+		// HasBlob checks journal_ops via idx_jops_blob.
+		blobH := testSHA("blob-present")
+		if has, err := ops.HasBlob(ctx, proj, blobH); err != nil || has {
+			t.Fatalf("HasBlob before commit = (%v, %v)", has, err)
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    proj,
+			JournalDev: "d1",
+			Ops: []journal.Op{{
+				Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "d1",
+				Kind: journal.KindPut, Path: path, Blob: blobH, Size: 5,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if has, err := ops.HasBlob(ctx, proj, blobH); err != nil || !has {
+			t.Fatalf("HasBlob after commit = (%v, %v), want true/nil", has, err)
+		}
+	})
+}
+
+func TestOpStorePathFoldAndTargetedQueries(t *testing.T) {
+	// Verify Go pathFold matches Unicode SimpleFold equivalence classes and NOT PG LOWER().
+	if pathFold("K") != pathFold("k") || pathFold("K") != pathFold("\u212a") {
+		t.Fatalf("pathFold Kelvin equivalence mismatch: %q %q %q", pathFold("K"), pathFold("k"), pathFold("\u212a"))
+	}
+	if pathFold("S") != pathFold("s") || pathFold("S") != pathFold("\u017f") {
+		t.Fatalf("pathFold long-s equivalence mismatch: %q %q %q", pathFold("S"), pathFold("s"), pathFold("\u017f"))
+	}
+	if pathFold("ß") == pathFold("ss") {
+		t.Fatalf("pathFold should not fold ß to ss (Go strings.EqualFold keeps them distinct)")
+	}
+	if pathFold("Cafe\u0301.md") != pathFold("Café.md") {
+		t.Fatalf("pathFold NFC normalization mismatch: %q vs %q", pathFold("Cafe\u0301.md"), pathFold("Café.md"))
+	}
+
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-b2-%s-%d", driver, time.Now().UnixNano())
+		baseT := time.Now().UTC().Add(-time.Hour)
+
+		seedOps := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: baseT, Device: "d1", Kind: journal.KindPut, Path: "Docs/Plan.md", Blob: testSHA("plan"), Size: 10},
+			{Seq: 2, Lamport: 2, Time: baseT.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/Café.md", Blob: testSHA("cafe"), Size: 12},
+			{Seq: 3, Lamport: 3, Time: baseT.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/kelvin.md", Blob: testSHA("kelvin"), Size: 8},
+			{Seq: 4, Lamport: 4, Time: baseT.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/ß.md", Blob: testSHA("eszett"), Size: 6},
+			{Seq: 5, Lamport: 5, Time: baseT.Add(4 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "sub/a/b/deep.md", Blob: testSHA("deep"), Size: 4},
+			{Seq: 6, Lamport: 6, Time: baseT.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "sub/top.md", Blob: testSHA("top"), Size: 3},
+			{Seq: 7, Lamport: 7, Time: baseT.Add(6 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "zdir/inside.md", Blob: testSHA("inside"), Size: 6},
+			{Seq: 8, Lamport: 8, Time: baseT.Add(7 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/hidden.md", Blob: testSHA("hidden"), Size: 6},
+			{Seq: 9, Lamport: 9, Time: baseT.Add(8 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "Docs/old-share.md"},
+			{Seq: 10, Lamport: 10, Time: baseT.Add(8*time.Second + 100*time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "Docs/moved-share.md", Blob: testSHA("share"), Size: 42},
+		}
+		// Seed Docs/old-share.md first so the move leaves it live at Docs/moved-share.md.
+		shareSeed := journal.Op{Seq: 1, Lamport: 1, Time: baseT.Add(-time.Minute), Device: "d0", Kind: journal.KindPut, Path: "Docs/old-share.md", Blob: testSHA("share"), Size: 42}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d0", Ops: []journal.Op{shareSeed}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: seedOps}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate pre-B.2 legacy rows with empty path_fold to exercise lazy chunked backfill.
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_files SET path_fold = '' WHERE project = ? AND path IN (?, ?)`),
+			proj, "Docs/Plan.md", "Docs/kelvin.md"); err != nil {
+			t.Fatalf("clear path_fold: %v", err)
+		}
+
+		cases := []struct {
+			probe string
+			want  string
+		}{
+			{"Docs/Plan.md", ""},
+			{"docs/plan.md", "Docs/Plan.md"},
+			{"Docs/PLAN.MD", "Docs/Plan.md"},
+			{"Docs/Cafe\u0301.md", "Docs/Café.md"},
+			{"Docs/\u212aelvin.md", "Docs/kelvin.md"},
+			{"Docs/SS.md", ""},
+		}
+		for _, tc := range cases {
+			got, err := ops.FindLiveTwin(ctx, proj, tc.probe)
+			if err != nil {
+				t.Fatalf("FindLiveTwin(%q): %v", tc.probe, err)
+			}
+			if got != tc.want {
+				t.Fatalf("FindLiveTwin(%q) = %q, want %q", tc.probe, got, tc.want)
+			}
+		}
+
+		// Folder visibility filter hiding secret/.
+		vis := pathFilter{
+			project: Project{
+				ID: proj,
+				Folders: []FolderRule{{
+					Prefix:  "secret/",
+					Default: PermNone,
+				}},
+			},
+			email: "reader@example.com",
+			base:  PermRead,
+			on:    true,
+		}
+
+		if first, fi, ok, err := ops.FirstLiveFileUnder(ctx, proj, "secret/", vis); err != nil || ok || first != "" || fi.Blob != "" {
+			t.Fatalf("FirstLiveFileUnder(secret/) = (%q, %v, %v), want empty/false", first, ok, err)
+		}
+		if first, fi, ok, err := ops.FirstLiveFileUnder(ctx, proj, "sub/", vis); err != nil || !ok || first != "sub/a/b/deep.md" || fi.Size != 4 {
+			t.Fatalf("FirstLiveFileUnder(sub/) = (%q, size=%d, %v, %v)", first, fi.Size, ok, err)
+		}
+
+		// FollowFileResult.File for shares.
+		fres, err := ops.FollowFilesBatch(ctx, proj, []FollowFileReq{{Path: "Docs/old-share.md", Since: baseT.Add(-2 * time.Minute)}})
+		if err != nil || len(fres) != 1 || !fres[0].Live || fres[0].Last != "Docs/moved-share.md" || fres[0].File.Blob != testSHA("share") || fres[0].File.Size != 42 {
+			t.Fatalf("FollowFilesBatch = %+v, err=%v", fres, err)
+		}
+
+		// LiveFilesBatch & HasLivePrefix respect visibility.
+		batch, err := ops.LiveFilesBatch(ctx, proj, []string{"Docs/Plan.md", "secret/hidden.md", "missing.md"}, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) != 1 || batch["Docs/Plan.md"].Size != 10 {
+			t.Fatalf("LiveFilesBatch = %+v", batch)
+		}
+		if hasSec, err := ops.HasLivePrefix(ctx, proj, "secret/", vis); err != nil || hasSec {
+			t.Fatalf("HasLivePrefix(secret/) = (%v, %v), want false", hasSec, err)
+		}
+		if hasSub, err := ops.HasLivePrefix(ctx, proj, "sub/", vis); err != nil || !hasSub {
+			t.Fatalf("HasLivePrefix(sub/) = (%v, %v), want true", hasSub, err)
+		}
+
+		// ListLiveDir skip-scan across depth=1 and depth=2.
+		dirs, entries, trunc, err := ops.ListLiveDir(ctx, proj, "", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trunc || len(entries) != 0 || strings.Join(dirs, ",") != "Docs/,sub/,zdir/" {
+			t.Fatalf("ListLiveDir(root, depth=1) = dirs=%v entries=%v trunc=%v", dirs, entries, trunc)
+		}
+		dirs2, entries2, _, err := ops.ListLiveDir(ctx, proj, "sub/", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(dirs2, ",") != "a/" || len(entries2) != 1 || entries2[0].Name != "top.md" {
+			t.Fatalf("ListLiveDir(sub/, depth=1) = dirs=%v entries=%+v", dirs2, entries2)
+		}
+
+		// MaxEntries truncation still discovers later subdirs (zdir/).
+		dirsT, entriesT, truncT, err := ops.ListLiveDir(ctx, proj, "", 1, 1, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if truncT || len(entriesT) != 0 || strings.Join(dirsT, ",") != "Docs/,sub/,zdir/" {
+			t.Fatalf("ListLiveDir(root, max=1) = dirs=%v entries=%v trunc=%v", dirsT, entriesT, truncT)
+		}
+
+		// ScanLiveFilesKeyset respects visibility and stops early.
+		var seen []string
+		if err := ops.ScanLiveFilesKeyset(ctx, proj, "", vis, func(path string, fi FileInfo) (bool, error) {
+			seen = append(seen, path)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range seen {
+			if strings.HasPrefix(p, "secret/") {
+				t.Fatalf("ScanLiveFilesKeyset leaked hidden path %q", p)
+			}
+		}
+	})
+}
+
+func TestOpStoreNonUTF8PrefixQueries(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-nonutf8-%s-%d", driver, time.Now().UnixNano())
+		baseT := time.Now().UTC().Add(-time.Hour)
+
+		opsIn := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: baseT, Device: "d1", Kind: journal.KindPut, Path: "docs/a.md", Blob: testSHA("a"), Size: 1},
+			{Seq: 2, Lamport: 2, Time: baseT.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/\xff.txt", Blob: testSHA("raw1"), Size: 2},
+			{Seq: 3, Lamport: 3, Time: baseT.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/sub\xfe/leaf.md", Blob: testSHA("rawsub"), Size: 3},
+			{Seq: 4, Lamport: 4, Time: baseT.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/z.md", Blob: testSHA("z"), Size: 4},
+			{Seq: 5, Lamport: 5, Time: baseT.Add(4 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "onlyraw/\xff.txt", Blob: testSHA("onlyraw"), Size: 5},
+			{Seq: 6, Lamport: 6, Time: baseT.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/\xff.txt", Blob: testSHA("secraw"), Size: 6},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: opsIn}); err != nil {
+			t.Fatal(err)
+		}
+
+		vis := pathFilter{
+			project: Project{
+				ID:      proj,
+				Folders: []FolderRule{{Prefix: "secret/", Default: PermNone}},
+			},
+			email: "reader@example.com",
+			base:  PermRead,
+			on:    true,
+		}
+
+		if has, err := ops.HasLivePrefix(ctx, proj, "onlyraw/", vis); err != nil || !has {
+			t.Fatalf("HasLivePrefix(onlyraw/) = (%v, %v), want true", has, err)
+		}
+		if has, err := ops.HasLivePrefix(ctx, proj, "secret/", vis); err != nil || has {
+			t.Fatalf("HasLivePrefix(secret/) = (%v, %v), want false", has, err)
+		}
+
+		if first, _, ok, err := ops.FirstLiveFileUnder(ctx, proj, "onlyraw/", vis); err != nil || !ok || first != "onlyraw/\xff.txt" {
+			t.Fatalf("FirstLiveFileUnder(onlyraw/) = (%q, %v, %v)", first, ok, err)
+		}
+
+		paths, err := ops.ListLivePathsPrefix(ctx, proj, "docs/", vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDocs := []string{"docs/a.md", "docs/sub\xfe/leaf.md", "docs/z.md", "docs/\xff.txt"}
+		if strings.Join(paths, "|") != strings.Join(wantDocs, "|") {
+			t.Fatalf("ListLivePathsPrefix(docs/) = %q, want %q", paths, wantDocs)
+		}
+
+		dirs, entries, _, err := ops.ListLiveDir(ctx, proj, "docs/", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dirs) != 1 || dirs[0] != "sub\xfe/" {
+			t.Fatalf("ListLiveDir(docs/) dirs = %q, want [sub\\xfe/]", dirs)
+		}
+		if len(entries) != 3 || entries[0].Name != "a.md" || entries[1].Name != "z.md" || entries[2].Name != "\xff.txt" {
+			t.Fatalf("ListLiveDir(docs/) entries = %+v", entries)
+		}
+
+		times, err := ops.ListLivePathTimesPrefix(ctx, proj, "docs", vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(times) != 4 || times[3].Path != "docs/\xff.txt" {
+			t.Fatalf("ListLivePathTimesPrefix(docs) = %+v", times)
+		}
+
+		var scanned []string
+		if err := ops.ScanLiveFilesKeyset(ctx, proj, "docs", vis, func(path string, _ FileInfo) (bool, error) {
+			scanned = append(scanned, path)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(scanned, "|") != strings.Join(wantDocs, "|") {
+			t.Fatalf("ScanLiveFilesKeyset(docs) = %q, want %q", scanned, wantDocs)
+		}
+	})
+}

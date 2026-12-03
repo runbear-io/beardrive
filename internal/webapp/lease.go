@@ -187,6 +187,20 @@ func (s *Server) keepLease(room string) {
 			r.renewing--
 			r.mu.Unlock()
 		}()
+		// Eagerly take the lease on connect when a relay is attached so this
+		// instance subscribes to bdrive:collab:flush:<room> immediately instead
+		// of waiting the first leaseTTL/3 ticker interval (10s). Read-only
+		// viewers (who.Email == "") never claim the lease.
+		if s.collabRelay != nil && !s.holdsLease(room) {
+			if _, who, ok := r.get(room); ok && who.Email != "" {
+				if s.holdLease(bg, room) {
+					if _, _, stillOpen := r.get(room); !stillOpen {
+						s.releaseLease(bg, room)
+						return
+					}
+				}
+			}
+		}
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {

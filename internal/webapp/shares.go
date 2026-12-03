@@ -293,40 +293,68 @@ func (s *Server) handleShareCreate(v *volume, w http.ResponseWriter, r *http.Req
 	if !s.writablePath(w, r, p) {
 		return
 	}
-	// current, not the cached snapshot: the credential scan below must read
-	// the version the link will serve, including one a device has just pushed.
-	snap, err := v.current(r.Context())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	if _, ok := snap.files[p]; !ok {
-		// snap.files maps FILES, so a fully synced folder misses here just like
-		// a path that does not exist. Tell those apart before answering, or the
-		// user goes off to fix a sync fault that isn't there.
-		//
-		// The hint NAMES a file, so it is filtered. Two ways it leaked: a
-		// visible folder containing a hidden subfolder, and — the sharper one
-		// — the hidden folder itself, because a rule on "vault/" does not
-		// match the bare path "vault" (correctly: a FILE named "vault" is not
-		// inside it), so writablePath above lets the request through and this
-		// line used to answer "try a file inside it, e.g. vault/secret.md".
-		if inside := firstFileUnder(snap.files, p, s.visibility(r)); inside != "" {
-			http.Error(w, fmt.Sprintf("share links are per-file; %s is a folder - try a file inside it, e.g. %s", p, inside), http.StatusBadRequest)
+	// current / OpStore, not the cached snapshot: the credential scan below must
+	// read the version the link will serve, including one a device has just pushed.
+	var fileInfo FileInfo
+	var hasFile bool
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		http.Error(w, fmt.Sprintf("%s is not synced to this project yet", p), http.StatusNotFound)
-		return
+		var err error
+		fileInfo, hasFile, err = rs.ops.LiveFile(r.Context(), rs.project, p)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if !hasFile {
+			if inside, _, ok, err := rs.ops.FirstLiveFileUnder(r.Context(), rs.project, p+"/", s.visibility(r)); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			} else if ok {
+				http.Error(w, fmt.Sprintf("share links are per-file; %s is a folder - try a file inside it, e.g. %s", p, inside), http.StatusBadRequest)
+				return
+			}
+			http.Error(w, fmt.Sprintf("%s is not synced to this project yet", p), http.StatusNotFound)
+			return
+		}
+	} else {
+		snap, err := v.current(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fileInfo, hasFile = snap.files[p]
+		if !hasFile {
+			// snap.files maps FILES, so a fully synced folder misses here just like
+			// a path that does not exist. Tell those apart before answering, or the
+			// user goes off to fix a sync fault that isn't there.
+			//
+			// The hint NAMES a file, so it is filtered. Two ways it leaked: a
+			// visible folder containing a hidden subfolder, and — the sharper one
+			// — the hidden folder itself, because a rule on "vault/" does not
+			// match the bare path "vault" (correctly: a FILE named "vault" is not
+			// inside it), so writablePath above lets the request through and this
+			// line used to answer "try a file inside it, e.g. vault/secret.md".
+			if inside := firstFileUnder(snap.files, p, s.visibility(r)); inside != "" {
+				http.Error(w, fmt.Sprintf("share links are per-file; %s is a folder - try a file inside it, e.g. %s", p, inside), http.StatusBadRequest)
+				return
+			}
+			http.Error(w, fmt.Sprintf("%s is not synced to this project yet", p), http.StatusNotFound)
+			return
+		}
 	}
 	var ttl time.Duration
 	if req.ExpiresIn != "" {
+		var err error
 		if ttl, err = time.ParseDuration(req.ExpiresIn); err != nil || ttl <= 0 {
 			http.Error(w, "invalid expires_in", http.StatusBadRequest)
 			return
 		}
 	}
 	if !req.Confirm && !s.alreadyPublic(r.PathValue("project"), p) {
-		rc, err := v.source.Open(r.Context(), p, snap.files[p])
+		rc, err := v.source.Open(r.Context(), p, fileInfo)
 		if err != nil {
 			// Fails CLOSED. The repo's "degrade rather than fail" posture is for
 			// sync cycles; minting is a rare interactive action, and a check
@@ -619,34 +647,54 @@ func (s *Server) handleShared(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this link does not exist or was revoked", http.StatusNotFound)
 		return
 	}
-	snap, stale, err := v.snapshotCoveringFresh(r.Context(), 0)
-	if err != nil {
-		http.Error(w, "content temporarily unavailable", http.StatusBadGateway)
-		return
-	}
-	// A share token is a promise about ONE file, so it follows that file
-	// when it moves — the opposite of a viewer URL, which is an address and
-	// always serves whatever lives there now. That also closes a leak: a
-	// share used to serve whatever unrelated file later occupied its path.
-	sp, ok := resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
-	if !ok && !stale {
-		// The cached fold may predate the file: a link minted through a
-		// sibling hub process right after the file was written. One fresh
-		// fold (coalesced, cooled down per token) before answering 404.
-		found := func(n *snapshot) bool {
-			_, hit := resolveShare(n.moves, n.files, sh.Path, sh.Created)
-			return hit
+	var sp string
+	var fi FileInfo
+	ok = false
+	if rs, isRS := v.source.(*RemoteSource); isRS && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			http.Error(w, "content temporarily unavailable", http.StatusBadGateway)
+			return
 		}
-		if fresh, refolded := v.snapshotForShareMiss(r.Context(), sh.Token, snap, found); refolded {
-			snap = fresh
-			sp, ok = resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
+		res, err := rs.ops.FollowFilesBatch(r.Context(), rs.project, []FollowFileReq{{Path: sh.Path, Since: sh.Created}})
+		if err != nil {
+			http.Error(w, "content temporarily unavailable", http.StatusBadGateway)
+			return
+		}
+		if len(res) == 1 && res[0].Live {
+			sp, fi, ok = res[0].Last, res[0].File, true
+		}
+	} else {
+		snap, stale, err := v.snapshotCoveringFresh(r.Context(), 0)
+		if err != nil {
+			http.Error(w, "content temporarily unavailable", http.StatusBadGateway)
+			return
+		}
+		// A share token is a promise about ONE file, so it follows that file
+		// when it moves — the opposite of a viewer URL, which is an address and
+		// always serves whatever lives there now. That also closes a leak: a
+		// share used to serve whatever unrelated file later occupied its path.
+		sp, ok = resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
+		if !ok && !stale {
+			// The cached fold may predate the file: a link minted through a
+			// sibling hub process right after the file was written. One fresh
+			// fold (coalesced, cooled down per token) before answering 404.
+			found := func(n *snapshot) bool {
+				_, hit := resolveShare(n.moves, n.files, sh.Path, sh.Created)
+				return hit
+			}
+			if fresh, refolded := v.snapshotForShareMiss(r.Context(), sh.Token, snap, found); refolded {
+				snap = fresh
+				sp, ok = resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
+			}
+		}
+		if ok {
+			fi = snap.files[sp]
 		}
 	}
 	if !ok {
 		http.Error(w, "the shared file no longer exists", http.StatusNotFound)
 		return
 	}
-	fi := snap.files[sp]
 	// A share hit is external consumption: one audience member reloading is
 	// debounced to a visit, distinct visitors still count.
 	s.Reads.Record(sh.Project, sp, ReadKindShare, s.shareActor(r, sh.Token))

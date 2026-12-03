@@ -1018,6 +1018,11 @@ func (s *Server) handleStorePut(v *volume, w http.ResponseWriter, r *http.Reques
 			storageErr(w, http.StatusBadGateway, "could not store the object", err)
 			return
 		}
+	} else if strings.HasPrefix(key, "blobs/") {
+		if err := rs.putBlob(r.Context(), sum, tmp, size); err != nil {
+			storageErr(w, http.StatusBadGateway, "could not store the object", err)
+			return
+		}
 	} else if err := rs.Backend.Put(r.Context(), key, tmp, size); err != nil {
 		storageErr(w, http.StatusBadGateway, "could not store the object", err)
 		return

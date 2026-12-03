@@ -22,10 +22,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -178,8 +180,10 @@ func (s *OpStore) q(query string) string {
 
 func (s *OpStore) migrate() error {
 	pathCol := "TEXT NOT NULL"
+	pathFoldCol := "TEXT NOT NULL DEFAULT ''"
 	if s.d == dialectPostgres {
 		pathCol = `TEXT COLLATE "C" NOT NULL`
+		pathFoldCol = `TEXT COLLATE "C" NOT NULL DEFAULT ''`
 	}
 	type ddlStmt struct {
 		kind string // "table" or "index"
@@ -260,6 +264,7 @@ func (s *OpStore) migrate() error {
 			dev_seq BIGINT NOT NULL DEFAULT 0,
 			deleted INTEGER NOT NULL DEFAULT 0,
 			ever_blob INTEGER NOT NULL DEFAULT 0,
+			path_fold ` + pathFoldCol + `,
 			PRIMARY KEY (project, path)
 		)`},
 		{"index", "idx_pfiles_live", `CREATE INDEX IF NOT EXISTS idx_pfiles_live ON project_files (project, deleted, path)`},
@@ -294,6 +299,14 @@ func (s *OpStore) migrate() error {
 			name TEXT PRIMARY KEY,
 			owner TEXT NOT NULL,
 			expires_at BIGINT NOT NULL
+		)`},
+		{"table", "ydoc_heads", `CREATE TABLE IF NOT EXISTS ydoc_heads (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			sha TEXT NOT NULL DEFAULT '',
+			win ` + pathCol + ` DEFAULT '',
+			updated_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project, path)
 		)`},
 	}
 
@@ -350,6 +363,48 @@ func (s *OpStore) migrate() error {
 	}
 	if err := s.ensureDataDirtyEpochColumnWith(colExec, colQuery); err != nil {
 		return fmt.Errorf("migrate opstore data_dirty columns: %w", err)
+	}
+	if err := s.ensureProjectFilesFoldColumnWith(colExec, colQuery, pathFoldCol); err != nil {
+		return fmt.Errorf("migrate opstore project_files fold column: %w", err)
+	}
+	if s.d == dialectPostgres {
+		var idxValid bool
+		hasIdx := false
+		idxRows, err := colQuery.Query(`SELECT i.indisvalid
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = 'idx_pfiles_live_fold'`)
+		if err != nil {
+			return fmt.Errorf("migrate opstore fold index check: %w", err)
+		}
+		if idxRows.Next() {
+			hasIdx = true
+			if err := idxRows.Scan(&idxValid); err != nil {
+				idxRows.Close()
+				return fmt.Errorf("migrate opstore fold index scan: %w", err)
+			}
+		}
+		if err := idxRows.Err(); err != nil {
+			idxRows.Close()
+			return fmt.Errorf("migrate opstore fold index rows: %w", err)
+		}
+		idxRows.Close()
+		if hasIdx && !idxValid {
+			if err := ddlExec(`DROP INDEX CONCURRENTLY IF EXISTS idx_pfiles_live_fold`); err != nil {
+				return fmt.Errorf("migrate opstore drop invalid fold index: %w", err)
+			}
+			hasIdx = false
+		}
+		if !hasIdx {
+			if err := ddlExec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
+				return fmt.Errorf("migrate opstore fold index: %w", err)
+			}
+		}
+	} else {
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
+			return fmt.Errorf("migrate opstore fold index: %w", err)
+		}
 	}
 	if s.d == dialectPostgres {
 		if err := s.ensureProjectSeqMaxLamportPG(pgConn); err != nil {
@@ -454,6 +509,12 @@ func (s *OpStore) ensureJournalOffsetColumnsWith(ex, qr sqlOpTarget) error {
 func (s *OpStore) ensureDataDirtyEpochColumnWith(ex, qr sqlOpTarget) error {
 	return s.ensureTableColumnsWith(ex, qr, "data_dirty", []colDef{
 		{"epoch", "BIGINT NOT NULL DEFAULT 0"},
+	})
+}
+
+func (s *OpStore) ensureProjectFilesFoldColumnWith(ex, qr sqlOpTarget, decl string) error {
+	return s.ensureTableColumnsWith(ex, qr, "project_files", []colDef{
+		{"path_fold", decl},
 	})
 }
 
@@ -1608,16 +1669,17 @@ func (s *OpStore) refoldPathsTx(ctx context.Context, tx *sql.Tx, project string,
 			}
 			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_files (
 				project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
-				device, device_id, lamport, dev_seq, deleted, ever_blob
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT (project, path) DO UPDATE SET
 				win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
 				op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
 				author=excluded.author, device=excluded.device, device_id=excluded.device_id,
-				lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob`),
+				lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
+				path_fold=excluded.path_fold`),
 				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
-				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob),
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob), pathFold(p),
 			); err != nil {
 				return nil, fmt.Errorf("upsert project_files: %w", err)
 			}
@@ -2010,7 +2072,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 			fileRows = append(fileRows, []any{
 				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
-				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob),
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob), pathFold(p),
 			})
 		}
 		if dataExt(p) {
@@ -2021,14 +2083,15 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	if err := s.execBatchInsert(ctx, tx,
 		`INSERT INTO project_files (
 			project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
-			device, device_id, lamport, dev_seq, deleted, ever_blob
+			device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold
 		) VALUES `,
-		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		` ON CONFLICT (project, path) DO UPDATE SET
 			win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
 			op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
 			author=excluded.author, device=excluded.device, device_id=excluded.device_id,
-			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob
+			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
+			path_fold=excluded.path_fold
 		WHERE project_files.win < excluded.win`,
 		250, fileRows,
 	); err != nil {
@@ -2682,6 +2745,7 @@ type FollowFileResult struct {
 	Chain []string
 	Live  bool
 	Blob  string
+	File  FileInfo
 }
 
 // FollowFilesBatch traces a batch of (path, since) requests through move history
@@ -2708,6 +2772,7 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 		needLiveCheck bool
 		live          bool
 		blob          string
+		file          FileInfo
 	}
 	type moveKey struct {
 		dev  string
@@ -2943,7 +3008,7 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 			liveCheckSet[states[i].cur] = struct{}{}
 		}
 	}
-	liveBlobs := make(map[string]string, len(liveCheckSet))
+	liveFiles := make(map[string]FileInfo, len(liveCheckSet))
 	if len(liveCheckSet) > 0 {
 		paths := make([]string, 0, len(liveCheckSet))
 		for p := range liveCheckSet {
@@ -2956,7 +3021,7 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 			var b strings.Builder
 			args := make([]any, 0, 1+len(batch))
 			args = append(args, project)
-			b.WriteString(`SELECT path, blob FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
+			b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
 			for i, p := range batch {
 				if i > 0 {
 					b.WriteByte(',')
@@ -2970,12 +3035,12 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 				return nil, err
 			}
 			for rows.Next() {
-				var pKey, blob string
-				if err := rows.Scan(&pKey, &blob); err != nil {
+				p, fi, err := scanLiveFileRow(rows)
+				if err != nil {
 					rows.Close()
 					return nil, err
 				}
-				liveBlobs[decodeSQLPathKey(pKey)] = blob
+				liveFiles[p] = fi
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
@@ -2990,9 +3055,10 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 	for i := range states {
 		st := &states[i]
 		if st.needLiveCheck {
-			if blob, ok := liveBlobs[st.cur]; ok {
+			if fi, ok := liveFiles[st.cur]; ok {
 				st.live = true
-				st.blob = blob
+				st.blob = fi.Blob
+				st.file = fi
 			}
 		}
 		out[i] = FollowFileResult{
@@ -3000,6 +3066,7 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 			Chain: st.chain,
 			Live:  st.live,
 			Blob:  st.blob,
+			File:  st.file,
 		}
 	}
 	return out, nil
@@ -4162,6 +4229,831 @@ func (s *OpStore) FilteredJournalSize(ctx context.Context, project, jdev string,
 func opWinHash(win []byte) string {
 	sum := sha256.Sum256(win)
 	return hex.EncodeToString(sum[:16])
+}
+
+// HasBlob reports whether project already has a committed op referencing blob.
+func (s *OpStore) HasBlob(ctx context.Context, project, blob string) (bool, error) {
+	if blob == "" {
+		return false, nil
+	}
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM journal_ops WHERE project = ? AND blob = ? LIMIT 1`), project, blob).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// GetYDocHead reads the latest durable Yjs room head recorded in SQL for (project, path).
+func (s *OpStore) GetYDocHead(ctx context.Context, project, path string) (sha, win string, found bool, err error) {
+	err = s.r.QueryRowContext(ctx,
+		s.q(`SELECT sha, win FROM ydoc_heads WHERE project = ? AND path = ?`),
+		project, sqlPathKey(path),
+	).Scan(&sha, &win)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return sha, win, true, nil
+}
+
+// UpsertYDocHeadMonotonic inserts or advances ydoc_heads for (project, path)
+// when win strictly advances replay order or fills in the win fence for the
+// same sha. Returns updated=true when the row was inserted or updated.
+func (s *OpStore) UpsertYDocHeadMonotonic(ctx context.Context, project, path, sha, win string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`INSERT INTO ydoc_heads (project, path, sha, win, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (project, path) DO UPDATE
+		SET sha = excluded.sha, win = excluded.win, updated_at = excluded.updated_at
+		WHERE (ydoc_heads.win = '' AND ydoc_heads.sha = excluded.sha AND excluded.win != '')
+		   OR (ydoc_heads.win != '' AND excluded.win > ydoc_heads.win)`),
+		project, sqlPathKey(path), sha, win, nowStr,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// InsertYDocHeadIfAbsent seeds ydoc_heads only if no row currently exists.
+func (s *OpStore) InsertYDocHeadIfAbsent(ctx context.Context, project, path, sha, win string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`INSERT INTO ydoc_heads (project, path, sha, win, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (project, path) DO NOTHING`),
+		project, sqlPathKey(path), sha, win, nowStr,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// CompareAndSwapYDocHead updates ydoc_heads only when (sha, win) matches the expected values.
+func (s *OpStore) CompareAndSwapYDocHead(ctx context.Context, project, path, oldSha, oldWin, newSha, newWin string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`UPDATE ydoc_heads
+		SET sha = ?, win = ?, updated_at = ?
+		WHERE project = ? AND path = ? AND sha = ? AND win = ?`),
+		newSha, newWin, nowStr, project, sqlPathKey(path), oldSha, oldWin,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+const liveFileCols = `path, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq`
+
+func scanLiveFileRow(sc interface{ Scan(...any) error }) (string, FileInfo, error) {
+	var pKey, opTime string
+	var mode int64
+	var fi FileInfo
+	if err := sc.Scan(
+		&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
+		&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+	); err != nil {
+		return "", FileInfo{}, err
+	}
+	if opTime != "" {
+		fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+	}
+	fi.Mode = uint32(mode)
+	return decodeSQLPathKey(pKey), fi, nil
+}
+
+func minSimpleFold(r rune) rune {
+	if r < utf8.RuneSelf {
+		if r >= 'a' && r <= 'z' {
+			return r - 'a' + 'A'
+		}
+		return r
+	}
+	minR := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < minR {
+			minR = f
+		}
+	}
+	return minR
+}
+
+// pathFold computes a canonical NFC + Unicode simple-case-folded lookup key
+// matching Go strings.EqualFold equivalence classes for uploadTwin lookups.
+func pathFold(p string) string {
+	n := norm.NFC.String(p)
+	var b strings.Builder
+	b.Grow(len(n))
+	for _, r := range n {
+		b.WriteRune(minSimpleFold(r))
+	}
+	return sqlPathKey(b.String())
+}
+
+func escapeLikeSQL(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathFilter) {
+	if !vis.hides() {
+		return
+	}
+	otherwise := 0
+	if atLeast(vis.base, PermRead) {
+		otherwise = 1
+	}
+	rules := append([]FolderRule(nil), vis.project.Folders...)
+	sort.SliceStable(rules, func(i, j int) bool { return len(rules[i].Prefix) > len(rules[j].Prefix) })
+	b.WriteString(` AND ((CASE`)
+	for _, r := range rules {
+		v := 0
+		if atLeast(folderLevel(vis.project, vis.email, r.Prefix, vis.base), PermRead) {
+			v = 1
+		}
+		if r.Prefix == "" {
+			otherwise = v
+			continue
+		}
+		if strings.HasSuffix(r.Prefix, "/") {
+			b.WriteString(` WHEN `)
+			b.WriteString(col)
+			b.WriteString(` >= ? AND `)
+			b.WriteString(col)
+			b.WriteString(` < ? THEN `)
+			fmt.Fprintf(b, "%d", v)
+			*args = append(*args, sqlPathKey(r.Prefix), sqlPathKey(prefixUpper(r.Prefix)))
+		} else {
+			b.WriteString(` WHEN `)
+			b.WriteString(col)
+			b.WriteString(` LIKE ? ESCAPE '\' THEN `)
+			fmt.Fprintf(b, "%d", v)
+			*args = append(*args, escapeLikeSQL(r.Prefix)+"%")
+		}
+	}
+	fmt.Fprintf(b, ` ELSE %d END) = 1 OR (%s >= ? AND %s < ?))`, otherwise, col, col)
+	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
+}
+
+const rawPathSQLUpper = "\x01b64;"
+
+type rawLiveEntry struct {
+	path string
+	fi   FileInfo
+}
+
+func appendExcludeRawPathSQL(b *strings.Builder, args *[]any) {
+	b.WriteString(` AND (path < ? OR path >= ?)`)
+	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
+}
+
+func (s *OpStore) listRawLiveFiles(ctx context.Context, project string, vis pathFilter) ([]rawLiveEntry, error) {
+	rows, err := s.r.QueryContext(ctx,
+		s.q(`SELECT `+liveFileCols+` FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ?`),
+		project, rawPathSQLPrefix, rawPathSQLUpper,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []rawLiveEntry
+	for rows.Next() {
+		p, fi, err := scanLiveFileRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		if vis.hides() && !vis.canRead(p) {
+			continue
+		}
+		out = append(out, rawLiveEntry{path: p, fi: fi})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	return out, nil
+}
+
+func appendPathScopeSQL(b *strings.Builder, args *[]any, rest string) {
+	if rest == "" {
+		return
+	}
+	clean := strings.TrimSuffix(rest, "/")
+	b.WriteString(` AND (path = ? OR (path >= ? AND path < ?))`)
+	*args = append(*args, sqlPathKey(clean), sqlPathKey(clean+"/"), sqlPathKey(prefixUpper(clean+"/")))
+}
+
+func (s *OpStore) backfillMissingPathFold(ctx context.Context, project string) error {
+	const batchLimit = 500
+	for {
+		rows, err := s.r.QueryContext(ctx,
+			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path_fold = '' LIMIT ?`),
+			project, batchLimit,
+		)
+		if err != nil {
+			return err
+		}
+		var raws []string
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			raws = append(raws, raw)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(raws) == 0 {
+			return nil
+		}
+		var b strings.Builder
+		args := make([]any, 0, len(raws)*3+1)
+		b.WriteString(`UPDATE project_files SET path_fold = CASE path`)
+		for _, raw := range raws {
+			b.WriteString(` WHEN ? THEN ?`)
+			args = append(args, raw, pathFold(decodeSQLPathKey(raw)))
+		}
+		b.WriteString(` END WHERE project = ? AND path IN (`)
+		args = append(args, project)
+		for i, raw := range raws {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, raw)
+		}
+		b.WriteByte(')')
+		if _, err := s.w.ExecContext(ctx, s.q(b.String()), args...); err != nil {
+			return err
+		}
+		if len(raws) < batchLimit {
+			return nil
+		}
+	}
+}
+
+// FindLiveTwin checks whether project holds a live file whose path matches p
+// modulo NFC normalization or Unicode simple case-folding, returning the
+// lexicographically smallest twin other than p itself.
+func (s *OpStore) FindLiveTwin(ctx context.Context, project, p string) (string, error) {
+	if err := s.backfillMissingPathFold(ctx, project); err != nil {
+		return "", err
+	}
+	fold := pathFold(p)
+	rows, err := s.r.QueryContext(ctx,
+		s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND (path_fold = ? OR path_fold = '')`),
+		project, fold,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	n := norm.NFC.String(p)
+	var hit string
+	hasHit := false
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return "", err
+		}
+		decoded := decodeSQLPathKey(raw)
+		if decoded == p {
+			continue
+		}
+		e := norm.NFC.String(decoded)
+		if (e == n || strings.EqualFold(e, n)) && (!hasHit || decoded < hit) {
+			hit = decoded
+			hasHit = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return hit, nil
+}
+
+// FirstLiveFileUnder returns the lexicographically first visible live file whose
+// path starts with prefix (or any live file when prefix == "").
+func (s *OpStore) FirstLiveFileUnder(ctx context.Context, project, prefix string, vis pathFilter) (string, FileInfo, bool, error) {
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0`)
+	if prefix != "" {
+		b.WriteString(` AND path >= ? AND path < ?`)
+		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+	}
+	appendExcludeRawPathSQL(&b, &args)
+	appendVisiblePathSQL(&b, &args, "path", vis)
+	b.WriteString(` ORDER BY path ASC LIMIT 1`)
+	candP, candFI, err := scanLiveFileRow(s.r.QueryRowContext(ctx, s.q(b.String()), args...))
+	hasCand := true
+	if errors.Is(err, sql.ErrNoRows) {
+		hasCand = false
+	} else if err != nil {
+		return "", FileInfo{}, false, err
+	} else if vis.hides() && !vis.canRead(candP) {
+		hasCand = false
+	}
+
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return "", FileInfo{}, false, err
+	}
+	for _, r := range raws {
+		if prefix != "" && !strings.HasPrefix(r.path, prefix) {
+			continue
+		}
+		if !hasCand || r.path < candP {
+			return r.path, r.fi, true, nil
+		}
+		break
+	}
+	if !hasCand {
+		return "", FileInfo{}, false, nil
+	}
+	return candP, candFI, true, nil
+}
+
+// LiveFilesBatch returns visible live FileInfo rows for the requested paths.
+func (s *OpStore) LiveFilesBatch(ctx context.Context, project string, paths []string, vis pathFilter) (map[string]FileInfo, error) {
+	out := make(map[string]FileInfo, len(paths))
+	if len(paths) == 0 {
+		return out, nil
+	}
+	keySet := make(map[string]struct{}, len(paths))
+	keys := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" || (vis.hides() && !vis.canRead(p)) {
+			continue
+		}
+		k := sqlPathKey(p)
+		if _, seen := keySet[k]; !seen {
+			keySet[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	const chunk = 500
+	for i := 0; i < len(keys); i += chunk {
+		part := keys[i:min(i+chunk, len(keys))]
+		var b strings.Builder
+		args := make([]any, 0, 1+len(part))
+		args = append(args, project)
+		b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
+		for j, k := range part {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, k)
+		}
+		b.WriteByte(')')
+		appendVisiblePathSQL(&b, &args, "path", vis)
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			p, fi, err := scanLiveFileRow(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !vis.hides() || vis.canRead(p) {
+				out[p] = fi
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// HasLivePrefix reports whether at least one visible live file exists under prefix.
+func (s *OpStore) HasLivePrefix(ctx context.Context, project, prefix string, vis pathFilter) (bool, error) {
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT 1 FROM project_files WHERE project = ? AND deleted = 0`)
+	if prefix != "" {
+		b.WriteString(` AND path >= ? AND path < ?`)
+		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+	}
+	appendExcludeRawPathSQL(&b, &args)
+	appendVisiblePathSQL(&b, &args, "path", vis)
+	b.WriteString(` LIMIT 1`)
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(b.String()), args...).Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	raws, rerr := s.listRawLiveFiles(ctx, project, vis)
+	if rerr != nil {
+		return false, rerr
+	}
+	for _, r := range raws {
+		if prefix == "" || strings.HasPrefix(r.path, prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ListLivePathsPrefix returns sorted visible live paths under prefix.
+func (s *OpStore) ListLivePathsPrefix(ctx context.Context, project, prefix string, vis pathFilter) ([]string, error) {
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0`)
+	if prefix != "" {
+		b.WriteString(` AND path >= ? AND path < ?`)
+		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+	}
+	appendExcludeRawPathSQL(&b, &args)
+	appendVisiblePathSQL(&b, &args, "path", vis)
+	b.WriteString(` ORDER BY path ASC`)
+	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		p := decodeSQLPathKey(raw)
+		if prefix != "" && !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		if vis.hides() && !vis.canRead(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range raws {
+		if prefix == "" || strings.HasPrefix(r.path, prefix) {
+			out = append(out, r.path)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// LiveDirEntry holds a relative file entry returned by ListLiveDir.
+type LiveDirEntry struct {
+	Name string
+	Info FileInfo
+}
+
+// ListLiveDir lists directories and direct files under prefix up to depth using
+// index skip-scan jumps over deep subtrees. When maxEntries > 0, up to
+// maxEntries+1 direct files are collected so callers can detect truncation while
+// still discovering all subdirectories.
+func (s *OpStore) ListLiveDir(ctx context.Context, project, prefix string, depth, maxEntries int, vis pathFilter) ([]string, []LiveDirEntry, bool, error) {
+	if depth <= 0 {
+		depth = 1
+	}
+	const pageSize = 256
+	dirSet := map[string]bool{}
+	var entries []LiveDirEntry
+	truncated := false
+	dirsOnly := false
+	hasGE := prefix != ""
+	geRaw := ""
+	if hasGE {
+		geRaw = sqlPathKey(prefix)
+	}
+	hasGT := false
+	gtRaw := ""
+
+	for {
+		var b strings.Builder
+		args := []any{project}
+		b.WriteString(`SELECT ` + liveFileCols + `, path FROM project_files WHERE project = ? AND deleted = 0`)
+		if prefix != "" {
+			b.WriteString(` AND path >= ? AND path < ?`)
+			args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+		}
+		if hasGT {
+			b.WriteString(` AND path > ?`)
+			args = append(args, gtRaw)
+		} else if hasGE {
+			b.WriteString(` AND path >= ?`)
+			args = append(args, geRaw)
+		}
+		if dirsOnly {
+			b.WriteString(` AND path LIKE ? ESCAPE '\'`)
+			args = append(args, escapeLikeSQL(prefix)+"%/%")
+		}
+		appendExcludeRawPathSQL(&b, &args)
+		appendVisiblePathSQL(&b, &args, "path", vis)
+		b.WriteString(` ORDER BY path ASC LIMIT ?`)
+		args = append(args, pageSize)
+
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		count := 0
+		lastRaw := ""
+		jumpedPrefix := ""
+		for rows.Next() {
+			var pKey, opTime, rawKey string
+			var mode int64
+			var fi FileInfo
+			if err := rows.Scan(
+				&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
+				&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+				&rawKey,
+			); err != nil {
+				rows.Close()
+				return nil, nil, false, err
+			}
+			if opTime != "" {
+				fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+			}
+			fi.Mode = uint32(mode)
+			count++
+			lastRaw = rawKey
+			p := decodeSQLPathKey(pKey)
+			if vis.hides() && !vis.canRead(p) {
+				continue
+			}
+			if prefix != "" && !strings.HasPrefix(p, prefix) {
+				continue
+			}
+			if jumpedPrefix != "" && strings.HasPrefix(p, jumpedPrefix) {
+				continue
+			}
+			jumpedPrefix = ""
+			tail := strings.TrimPrefix(p, prefix)
+			parts := strings.Split(tail, "/")
+			if len(parts) > depth {
+				dirRel := strings.Join(parts[:depth], "/") + "/"
+				dirSet[dirRel] = true
+				cand := prefix + dirRel
+				if !strings.HasPrefix(rawKey, rawPathSQLPrefix) && utf8.ValidString(cand) {
+					jumpedPrefix = cand
+				}
+				continue
+			}
+			if !dirsOnly {
+				entries = append(entries, LiveDirEntry{Name: tail, Info: fi})
+				if maxEntries > 0 && len(entries) > maxEntries {
+					truncated = true
+					if !strings.HasPrefix(rawKey, rawPathSQLPrefix) {
+						dirsOnly = true
+					}
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, false, err
+		}
+		rows.Close()
+		if count < pageSize {
+			break
+		}
+		if jumpedPrefix != "" {
+			upper := prefixUpper(jumpedPrefix)
+			if upper > lastRaw {
+				hasGE = true
+				geRaw = upper
+				hasGT = false
+				continue
+			}
+		}
+		hasGT = true
+		gtRaw = lastRaw
+		hasGE = false
+	}
+
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	for _, r := range raws {
+		if prefix != "" && !strings.HasPrefix(r.path, prefix) {
+			continue
+		}
+		tail := strings.TrimPrefix(r.path, prefix)
+		parts := strings.Split(tail, "/")
+		if len(parts) > depth {
+			dirSet[strings.Join(parts[:depth], "/")+"/"] = true
+			continue
+		}
+		entries = append(entries, LiveDirEntry{Name: tail, Info: r.fi})
+		if maxEntries > 0 && len(entries) > maxEntries {
+			truncated = true
+		}
+	}
+
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	return dirs, entries, truncated, nil
+}
+
+// LivePathTime holds path and modification timestamp for mcpGlob without loading full snapshot maps.
+type LivePathTime struct {
+	Path string
+	Time time.Time
+}
+
+// ListLivePathTimesPrefix returns visible live (path, Time) pairs matching rest (exact file or under rest/).
+func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest string, vis pathFilter) ([]LivePathTime, error) {
+	var b strings.Builder
+	args := []any{project}
+	b.WriteString(`SELECT path, op_time FROM project_files WHERE project = ? AND deleted = 0`)
+	appendPathScopeSQL(&b, &args, rest)
+	appendExcludeRawPathSQL(&b, &args)
+	appendVisiblePathSQL(&b, &args, "path", vis)
+	b.WriteString(` ORDER BY path ASC`)
+	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	clean := strings.TrimSuffix(rest, "/")
+	var out []LivePathTime
+	for rows.Next() {
+		var raw, opTime string
+		if err := rows.Scan(&raw, &opTime); err != nil {
+			return nil, err
+		}
+		p := decodeSQLPathKey(raw)
+		if clean != "" && p != clean && !strings.HasPrefix(p, clean+"/") {
+			continue
+		}
+		if vis.hides() && !vis.canRead(p) {
+			continue
+		}
+		var t time.Time
+		if opTime != "" {
+			t, _ = time.Parse(time.RFC3339Nano, opTime)
+		}
+		out = append(out, LivePathTime{Path: p, Time: t})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range raws {
+		if clean != "" && r.path != clean && !strings.HasPrefix(r.path, clean+"/") {
+			continue
+		}
+		out = append(out, LivePathTime{Path: r.path, Time: r.fi.Time})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// ScanLiveFilesKeyset streams visible live files matching rest in sorted path
+// order via keyset pagination, stopping immediately when fn returns stop=true.
+func (s *OpStore) ScanLiveFilesKeyset(ctx context.Context, project, rest string, vis pathFilter, fn func(path string, fi FileInfo) (stop bool, err error)) error {
+	const pageSize = 256
+	clean := strings.TrimSuffix(rest, "/")
+	allRaw, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return err
+	}
+	raws := make([]rawLiveEntry, 0, len(allRaw))
+	for _, r := range allRaw {
+		if clean != "" && r.path != clean && !strings.HasPrefix(r.path, clean+"/") {
+			continue
+		}
+		raws = append(raws, r)
+	}
+	rawIdx := 0
+
+	hasGT := false
+	gtRaw := ""
+	type rowItem struct {
+		path string
+		fi   FileInfo
+	}
+	batch := make([]rowItem, 0, pageSize)
+	for {
+		batch = batch[:0]
+		var b strings.Builder
+		args := []any{project}
+		b.WriteString(`SELECT ` + liveFileCols + `, path FROM project_files WHERE project = ? AND deleted = 0`)
+		appendPathScopeSQL(&b, &args, rest)
+		appendExcludeRawPathSQL(&b, &args)
+		if hasGT {
+			b.WriteString(` AND path > ?`)
+			args = append(args, gtRaw)
+		}
+		appendVisiblePathSQL(&b, &args, "path", vis)
+		b.WriteString(` ORDER BY path ASC LIMIT ?`)
+		args = append(args, pageSize)
+
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return err
+		}
+		count := 0
+		lastRaw := ""
+		for rows.Next() {
+			var pKey, opTime, rawKey string
+			var mode int64
+			var fi FileInfo
+			if err := rows.Scan(
+				&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
+				&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+				&rawKey,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			if opTime != "" {
+				fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+			}
+			fi.Mode = uint32(mode)
+			count++
+			lastRaw = rawKey
+			p := decodeSQLPathKey(pKey)
+			if clean != "" && p != clean && !strings.HasPrefix(p, clean+"/") {
+				continue
+			}
+			if vis.hides() && !vis.canRead(p) {
+				continue
+			}
+			batch = append(batch, rowItem{path: p, fi: fi})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, item := range batch {
+			for rawIdx < len(raws) && raws[rawIdx].path < item.path {
+				stop, err := fn(raws[rawIdx].path, raws[rawIdx].fi)
+				if err != nil {
+					return err
+				}
+				if stop {
+					return nil
+				}
+				rawIdx++
+			}
+			stop, err := fn(item.path, item.fi)
+			if err != nil {
+				return err
+			}
+			if stop {
+				return nil
+			}
+		}
+		if count < pageSize {
+			break
+		}
+		hasGT = true
+		gtRaw = lastRaw
+	}
+	for rawIdx < len(raws) {
+		stop, err := fn(raws[rawIdx].path, raws[rawIdx].fi)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
+		rawIdx++
+	}
+	return nil
 }
 
 // Keep unused imports clean; opWinHash uses sha256+hex and winKey uses binary.

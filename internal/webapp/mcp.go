@@ -473,6 +473,95 @@ func (s *Server) visibleIn(ctx context.Context, id, level string) (map[string]Fi
 	return visibleFiles(snap.files, s.visibility(req)), req, nil
 }
 
+func (s *Server) projectOpReq(ctx context.Context, id, level string) (*volume, *http.Request, Project, *RemoteSource, error) {
+	v, req, p, err := s.projectReq(ctx, id, level)
+	if err != nil {
+		return nil, nil, Project{}, nil, err
+	}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return nil, nil, Project{}, nil, err
+		}
+		return v, req, p, rs, nil
+	}
+	return v, req, p, nil, nil
+}
+
+func (s *Server) mcpLookupFile(ctx context.Context, project, p string) (FileInfo, bool, *http.Request, error) {
+	v, req, _, rs, err := s.projectOpReq(ctx, project, PermRead)
+	if err != nil {
+		return FileInfo{}, false, nil, err
+	}
+	vis := s.visibility(req)
+	if rs != nil {
+		if vis.hides() && !vis.canRead(p) {
+			return FileInfo{}, false, req, nil
+		}
+		fi, ok, err := rs.ops.LiveFile(ctx, rs.project, p)
+		return fi, ok, req, err
+	}
+	snap, err := v.snapshot(ctx)
+	if err != nil {
+		return FileInfo{}, false, nil, err
+	}
+	fi, ok := visibleFiles(snap.files, vis)[p]
+	return fi, ok, req, nil
+}
+
+func (s *Server) mcpHasVisiblePrefix(ctx context.Context, project, prefix string) (bool, error) {
+	v, req, _, rs, err := s.projectOpReq(ctx, project, PermRead)
+	if err != nil {
+		return false, err
+	}
+	vis := s.visibility(req)
+	if rs != nil {
+		return rs.ops.HasLivePrefix(ctx, rs.project, prefix, vis)
+	}
+	snap, err := v.snapshot(ctx)
+	if err != nil {
+		return false, err
+	}
+	return hasPrefixIn(visibleFiles(snap.files, vis), prefix), nil
+}
+
+func (s *Server) mcpVisibleBatch(ctx context.Context, project string, paths []string) (map[string]FileInfo, *http.Request, error) {
+	v, req, _, rs, err := s.projectOpReq(ctx, project, PermRead)
+	if err != nil {
+		return nil, nil, err
+	}
+	vis := s.visibility(req)
+	if rs != nil {
+		files, err := rs.ops.LiveFilesBatch(ctx, rs.project, paths, vis)
+		return files, req, err
+	}
+	snap, err := v.snapshot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return visibleFiles(snap.files, vis), req, nil
+}
+
+func guideCandidatesFor(p string) []string {
+	var out []string
+	for dir := path.Dir(p); ; dir = path.Dir(dir) {
+		if dir == "." {
+			dir = ""
+		}
+		for _, n := range guideNames {
+			g := n
+			if dir != "" {
+				g = dir + "/" + n
+			}
+			if g != p {
+				out = append(out, g)
+			}
+		}
+		if dir == "" {
+			return out
+		}
+	}
+}
+
 // grantProjects is the projects this caller may actually reach right now: in
 // the grant, still resolvable, and still readable BY THE ACCOUNT.
 //
@@ -787,8 +876,8 @@ func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
 					access = "\t(read-only)"
 				}
 			}
-			// Which projects have a map, from the cached tree — no blob read.
-			if files, _, err := s.visibleIn(ctx, p.ID, PermRead); err == nil {
+			// Which projects have a map, from the cached tree or OpStore — no blob read.
+			if files, _, err := s.mcpVisibleBatch(ctx, p.ID, guideNames); err == nil {
 				var gs []string
 				for _, n := range guideNames {
 					if _, ok := files[n]; ok {
@@ -811,10 +900,6 @@ func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	files, req, err := s.visibleIn(ctx, project, PermRead)
-	if err != nil {
-		return "", err
-	}
 	depth := in.Depth
 	if depth <= 0 {
 		depth = 1
@@ -824,45 +909,81 @@ func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
 		prefix = rest + "/"
 	}
 
-	dirs := map[string]bool{}
 	type row struct {
 		name string
 		fi   FileInfo
 	}
+	var names []string
 	var rows []row
-	for p, fi := range files {
-		if prefix != "" && !strings.HasPrefix(p, prefix) {
-			continue
-		}
-		tail := strings.TrimPrefix(p, prefix)
-		parts := strings.Split(tail, "/")
-		if len(parts) > depth {
-			dirs[strings.Join(parts[:depth], "/")+"/"] = true
-			continue
-		}
-		rows = append(rows, row{tail, fi})
+	var files map[string]FileInfo
+	v, req, _, rs, err := s.projectOpReq(ctx, project, PermRead)
+	if err != nil {
+		return "", err
 	}
-	if len(rows) == 0 && len(dirs) == 0 {
-		// Listing a FILE is a thing agents do constantly (they cannot tell
-		// from a path which it is). "Nothing at /p/a.md" reads as "it does not
-		// exist" and sends the agent looking for it; say what it actually is.
-		if fi, ok := files[rest]; ok {
-			return fmt.Sprintf("%s is a file (%s, sha %s), not a folder. Use read to see it.",
-				in.Path, humanSize(fi.Size), short(fi.Blob)), nil
+	vis := s.visibility(req)
+	if rs != nil {
+		var dirEntries []LiveDirEntry
+		names, dirEntries, _, err = rs.ops.ListLiveDir(ctx, rs.project, prefix, depth, maxListEntries, vis)
+		if err != nil {
+			return "", err
 		}
-		// An empty project is a normal state and the FIRST thing an agent
-		// sees in a new one; "Nothing at X" made it read like a typo.
-		if rest == "" {
-			return fmt.Sprintf("%s is empty — no files yet. Write one to get started.", in.Path), nil
+		if len(dirEntries) == 0 && len(names) == 0 {
+			if rest != "" {
+				if fi, ok, err := rs.ops.LiveFile(ctx, rs.project, rest); err == nil && ok && vis.canRead(rest) {
+					return fmt.Sprintf("%s is a file (%s, sha %s), not a folder. Use read to see it.",
+						in.Path, humanSize(fi.Size), short(fi.Blob)), nil
+				}
+			}
+			if rest == "" {
+				return fmt.Sprintf("%s is empty — no files yet. Write one to get started.", in.Path), nil
+			}
+			return fmt.Sprintf("Nothing at %s (no such folder, and no file by that name)", in.Path), nil
 		}
-		return fmt.Sprintf("Nothing at %s (no such folder, and no file by that name)", in.Path), nil
+		rows = make([]row, len(dirEntries))
+		for i, e := range dirEntries {
+			rows[i] = row{name: e.Name, fi: e.Info}
+		}
+	} else {
+		snap, err := v.snapshot(ctx)
+		if err != nil {
+			return "", err
+		}
+		files = visibleFiles(snap.files, vis)
+		dirs := map[string]bool{}
+		for p, fi := range files {
+			if prefix != "" && !strings.HasPrefix(p, prefix) {
+				continue
+			}
+			tail := strings.TrimPrefix(p, prefix)
+			parts := strings.Split(tail, "/")
+			if len(parts) > depth {
+				dirs[strings.Join(parts[:depth], "/")+"/"] = true
+				continue
+			}
+			rows = append(rows, row{tail, fi})
+		}
+		if len(rows) == 0 && len(dirs) == 0 {
+			// Listing a FILE is a thing agents do constantly (they cannot tell
+			// from a path which it is). "Nothing at /p/a.md" reads as "it does not
+			// exist" and sends the agent looking for it; say what it actually is.
+			if fi, ok := files[rest]; ok {
+				return fmt.Sprintf("%s is a file (%s, sha %s), not a folder. Use read to see it.",
+					in.Path, humanSize(fi.Size), short(fi.Blob)), nil
+			}
+			// An empty project is a normal state and the FIRST thing an agent
+			// sees in a new one; "Nothing at X" made it read like a typo.
+			if rest == "" {
+				return fmt.Sprintf("%s is empty — no files yet. Write one to get started.", in.Path), nil
+			}
+			return fmt.Sprintf("Nothing at %s (no such folder, and no file by that name)", in.Path), nil
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
+		names = make([]string, 0, len(dirs))
+		for d := range dirs {
+			names = append(names, d)
+		}
+		sort.Strings(names)
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
-	names := make([]string, 0, len(dirs))
-	for d := range dirs {
-		names = append(names, d)
-	}
-	sort.Strings(names)
 
 	var b strings.Builder
 	for _, d := range names {
@@ -883,7 +1004,14 @@ func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
 		n++
 	}
 	if rest == "" {
-		b.WriteString(s.rootGuides(ctx, project, files, req))
+		if files == nil && rs != nil {
+			if gfiles, gerr := rs.ops.LiveFilesBatch(ctx, rs.project, guideNames, vis); gerr == nil {
+				files = gfiles
+			}
+		}
+		if files != nil {
+			b.WriteString(s.rootGuides(ctx, project, files, req))
+		}
 	} else {
 		b.WriteString(s.guideLine(ctx, project, files, prefix))
 	}
@@ -895,15 +1023,14 @@ func (s *Server) mcpRead(ctx context.Context, in readIn) ([]mcp.Content, error) 
 	if err != nil {
 		return nil, err
 	}
-	files, req, err := s.visibleIn(ctx, project, PermRead)
+	fi, ok, req, err := s.mcpLookupFile(ctx, project, rest)
 	if err != nil {
 		return nil, err
 	}
-	fi, ok := files[rest]
 	if !ok {
 		// Same wrong-shape error delete used to give: "no such file" about a
 		// path the agent just saw listed as a folder.
-		if hasPrefixIn(files, rest+"/") {
+		if hasSub, herr := s.mcpHasVisiblePrefix(ctx, project, rest+"/"); herr == nil && hasSub {
 			return nil, fmt.Errorf("%s is a folder; use list to see what is in it", in.Path)
 		}
 		return nil, fmt.Errorf("no such file: %s", in.Path)
@@ -1067,7 +1194,7 @@ func (s *Server) mcpRead(ctx context.Context, in readIn) ([]mcp.Content, error) 
 		}
 		fmt.Fprintf(&b, "url: %s\n", u)
 	}
-	b.WriteString(s.guideLine(ctx, project, files, rest))
+	b.WriteString(s.guideLine(ctx, project, nil, rest))
 	for i, line := range window {
 		fmt.Fprintf(&b, "%6d\t%s\n", start+i, line)
 	}
@@ -1110,7 +1237,42 @@ func (s *Server) mcpGlob(ctx context.Context, in globIn) (string, error) {
 	}
 	labels := s.projectLabels(ctx)
 	var hits []hit
-	err := s.eachProject(ctx, in.Path, func(p Project, rest string, files map[string]FileInfo, _ *http.Request) error {
+	targets, rest, err := s.resolveSearchTargets(ctx, in.Path)
+	if err != nil {
+		return "", err
+	}
+	scoped := 0
+	for _, p := range targets {
+		v, req, _, rs, err := s.projectOpReq(ctx, p.ID, PermRead)
+		if err != nil {
+			continue
+		}
+		vis := s.visibility(req)
+		if rs != nil {
+			items, err := rs.ops.ListLivePathTimesPrefix(ctx, rs.project, rest, vis)
+			if err != nil {
+				continue
+			}
+			if rest != "" && len(items) > 0 {
+				scoped++
+			}
+			for _, it := range items {
+				if matchGlob(in.Pattern, relTo(rest, it.Path)) {
+					hits = append(hits, hit{labelPath(labels, p.ID, it.Path), it.Time, urlCol(ctx, p.ID, it.Path)})
+				}
+			}
+			continue
+		}
+		snap, err := v.snapshot(ctx)
+		if err != nil {
+			continue
+		}
+		files := visibleFiles(snap.files, vis)
+		if rest != "" {
+			if _, isFile := files[rest]; isFile || hasPrefixIn(files, rest+"/") {
+				scoped++
+			}
+		}
 		for f, fi := range files {
 			if rest != "" && !strings.HasPrefix(f, rest+"/") && f != rest {
 				continue
@@ -1124,10 +1286,9 @@ func (s *Server) mcpGlob(ctx context.Context, in globIn) (string, error) {
 				hits = append(hits, hit{labelPath(labels, p.ID, f), fi.Time, urlCol(ctx, p.ID, f)})
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return "", err
+	}
+	if rest != "" && scoped == 0 {
+		return "", fmt.Errorf("no such folder: %s (check the path with list)", in.Path)
 	}
 	if len(hits) == 0 {
 		return fmt.Sprintf("No files match %s.", in.Pattern), nil
@@ -1179,40 +1340,33 @@ func (s *Server) mcpGrep(ctx context.Context, in grepIn) (string, error) {
 		unreadableFiles []string
 		totalMatches    int
 	)
-	err = s.eachProject(ctx, in.Path, func(p Project, rest string, files map[string]FileInfo, _ *http.Request) error {
-		_, v, err := s.projectVolume(p.ID)
+	targets, rest, err := s.resolveSearchTargets(ctx, in.Path)
+	if err != nil {
+		return "", err
+	}
+	scoped := 0
+	for _, p := range targets {
+		v, req, _, rs, err := s.projectOpReq(ctx, p.ID, PermRead)
 		if err != nil {
-			return nil
+			continue
 		}
-		// Deterministic order so a truncated grep truncates the same way
-		// twice — an agent re-running a search and getting a different
-		// prefix of the answer has no way to tell progress from noise.
-		paths := make([]string, 0, len(files))
-		for f := range files {
-			paths = append(paths, f)
-		}
-		sort.Strings(paths)
-
-		for _, f := range paths {
+		vis := s.visibility(req)
+		grepOne := func(f string, fi FileInfo) bool {
 			if truncated {
-				return nil
-			}
-			if rest != "" && !strings.HasPrefix(f, rest+"/") && f != rest {
-				continue
+				return true
 			}
 			if in.Glob != "" && !matchGlob(in.Glob, relTo(rest, f)) {
-				continue
+				return false
 			}
-			fi := files[f]
 			if scanned >= maxGrepFiles || bytesRead >= maxGrepBytes {
 				truncated = true
-				return nil
+				return true
 			}
 			scanned++
 			bytesRead += fi.Size
 			rc, err := v.source.Open(ctx, f, fi)
 			if err != nil {
-				continue // a blob we cannot fetch is skipped, never fatal
+				return false // a blob we cannot fetch is skipped, never fatal
 			}
 			found, isBin, cut := scanBlob(rc, re, in.Context, func(line int, text string, isMatch bool) bool {
 				if in.FilesOnly {
@@ -1246,11 +1400,61 @@ func (s *Server) mcpGrep(ctx context.Context, in grepIn) (string, error) {
 			if matches >= maxGrepMatches {
 				truncated = true
 			}
+			return false
 		}
-		return nil
-	})
-	if err != nil {
-		return "", err
+		if rs != nil {
+			if truncated {
+				if rest != "" {
+					if _, ok, _ := rs.ops.LiveFile(ctx, rs.project, rest); ok && vis.canRead(rest) {
+						scoped++
+					} else if hasSub, _ := rs.ops.HasLivePrefix(ctx, rs.project, rest+"/", vis); hasSub {
+						scoped++
+					}
+				}
+				continue
+			}
+			sawAny := false
+			if err := rs.ops.ScanLiveFilesKeyset(ctx, rs.project, rest, vis, func(f string, fi FileInfo) (bool, error) {
+				sawAny = true
+				return grepOne(f, fi), nil
+			}); err != nil {
+				continue
+			}
+			if rest != "" && sawAny {
+				scoped++
+			}
+			continue
+		}
+		snap, err := v.snapshot(ctx)
+		if err != nil {
+			continue
+		}
+		files := visibleFiles(snap.files, vis)
+		if rest != "" {
+			if _, isFile := files[rest]; isFile || hasPrefixIn(files, rest+"/") {
+				scoped++
+			}
+		}
+		// Deterministic order so a truncated grep truncates the same way
+		// twice — an agent re-running a search and getting a different
+		// prefix of the answer has no way to tell progress from noise.
+		paths := make([]string, 0, len(files))
+		for f := range files {
+			paths = append(paths, f)
+		}
+		sort.Strings(paths)
+
+		for _, f := range paths {
+			if rest != "" && !strings.HasPrefix(f, rest+"/") && f != rest {
+				continue
+			}
+			if grepOne(f, files[f]) {
+				break
+			}
+		}
+	}
+	if rest != "" && scoped == 0 {
+		return "", fmt.Errorf("no such folder: %s (check the path with list)", in.Path)
 	}
 
 	var b strings.Builder
@@ -1372,16 +1576,14 @@ func scanBlob(rc io.Reader, re *regexp.Regexp, ctx int, onMatch func(line int, t
 	return found, false, cutLines
 }
 
-// eachProject runs fn over every project the search path selects: one when
-// the path names a project, all connected ones at the root.
-func (s *Server) eachProject(ctx context.Context, searchPath string,
-	fn func(p Project, rest string, files map[string]FileInfo, req *http.Request) error) error {
+// resolveSearchTargets resolves the project slice and sub-path for search tools.
+func (s *Server) resolveSearchTargets(ctx context.Context, searchPath string) ([]Project, string, error) {
 	project, rest := splitMCPPath(searchPath)
 	targets := s.grantProjects(ctx)
 	if project != "" {
 		id, err := s.resolveProject(ctx, project)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		project = id
 		found := false
@@ -1392,33 +1594,12 @@ func (s *Server) eachProject(ctx context.Context, searchPath string,
 			}
 		}
 		if !found {
-			return fmt.Errorf("no such project %q", project)
+			return nil, "", fmt.Errorf("no such project %q", project)
 		}
 	} else {
 		rest = ""
 	}
-	scoped := 0
-	for _, p := range targets {
-		files, req, err := s.visibleIn(ctx, p.ID, PermRead)
-		if err != nil {
-			continue // a project that will not resolve is skipped, not fatal
-		}
-		if rest != "" {
-			if _, isFile := files[rest]; isFile || hasPrefixIn(files, rest+"/") {
-				scoped++
-			}
-		}
-		if err := fn(p, rest, files, req); err != nil {
-			return err
-		}
-	}
-	// A search scoped to a folder that does not exist answered "no matches",
-	// which is indistinguishable from a clean negative — the same silent-wrong
-	// -answer family as a skipped file. list already knew; now these do too.
-	if rest != "" && scoped == 0 {
-		return fmt.Errorf("no such folder: %s (check the path with list)", searchPath)
-	}
-	return nil
+	return targets, rest, nil
 }
 
 // ---- write-side tools (through the hub's own endpoints) ----
@@ -1493,11 +1674,10 @@ func (s *Server) checkStale(ctx context.Context, project, rest, want, shown stri
 		return "", fmt.Errorf("%q is not a sha; pass one exactly as read or history printed it "+
 			"(hex, at least 6 characters)", want)
 	}
-	files, _, err := s.visibleIn(ctx, project, PermRead)
+	fi, ok, _, err := s.mcpLookupFile(ctx, project, rest)
 	if err != nil {
 		return "", err
 	}
-	fi, ok := files[rest]
 	if !ok {
 		return "", fmt.Errorf("no such file: %s (you passed a sha, so this expected an existing file)", shown)
 	}
@@ -1575,13 +1755,12 @@ func (s *Server) mcpEdit(ctx context.Context, in editIn) (string, error) {
 	if in.OldString == "" {
 		return "", fmt.Errorf("old_string is required; use write to replace a whole file")
 	}
-	files, _, err2 := s.visibleIn(ctx, project, PermRead)
+	fi, ok, _, err2 := s.mcpLookupFile(ctx, project, rest)
 	if err2 != nil {
 		return "", err2
 	}
-	fi, ok := files[rest]
 	if !ok {
-		if hasPrefixIn(files, rest+"/") {
+		if hasSub, herr := s.mcpHasVisiblePrefix(ctx, project, rest+"/"); herr == nil && hasSub {
 			return "", fmt.Errorf("%s is a folder; edit works on one file. Use list to see what is in it", in.Path)
 		}
 		return "", fmt.Errorf("no such file: %s", in.Path)
@@ -1687,29 +1866,41 @@ func (s *Server) mcpDelete(ctx context.Context, in pathIn) (string, error) {
 	}
 	var targets []string
 	if strings.HasSuffix(in.Path, "/") {
-		files, _, err := s.visibleIn(ctx, project, PermRead)
+		v, req, _, rs, err := s.projectOpReq(ctx, project, PermRead)
 		if err != nil {
 			return "", err
 		}
-		for f := range files {
-			if strings.HasPrefix(f, rest+"/") {
-				targets = append(targets, f)
+		vis := s.visibility(req)
+		if rs != nil {
+			targets, err = rs.ops.ListLivePathsPrefix(ctx, rs.project, rest+"/", vis)
+			if err != nil {
+				return "", err
 			}
+		} else {
+			snap, err := v.snapshot(ctx)
+			if err != nil {
+				return "", err
+			}
+			for f := range visibleFiles(snap.files, vis) {
+				if strings.HasPrefix(f, rest+"/") {
+					targets = append(targets, f)
+				}
+			}
+			sort.Strings(targets)
 		}
 		if len(targets) == 0 {
 			return "", fmt.Errorf("nothing under %s", in.Path)
 		}
-		sort.Strings(targets)
 	} else {
 		// "no such file: /p/scratch" directly contradicts the listing that
 		// just showed six files under scratch/. Name the actual fix.
-		files, _, err := s.visibleIn(ctx, project, PermRead)
-		if err != nil {
+		if _, isFile, _, err := s.mcpLookupFile(ctx, project, rest); err != nil {
 			return "", err
-		}
-		if _, isFile := files[rest]; !isFile && hasPrefixIn(files, rest+"/") {
-			return "", fmt.Errorf("%s is a folder. Pass %s/ (with a trailing slash) to delete everything under it",
-				in.Path, strings.TrimSuffix(in.Path, "/"))
+		} else if !isFile {
+			if hasSub, herr := s.mcpHasVisiblePrefix(ctx, project, rest+"/"); herr == nil && hasSub {
+				return "", fmt.Errorf("%s is a folder. Pass %s/ (with a trailing slash) to delete everything under it",
+					in.Path, strings.TrimSuffix(in.Path, "/"))
+			}
 		}
 		targets = []string{rest}
 	}
@@ -1771,15 +1962,15 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if fromR == toR {
 		return fmt.Sprintf("%s is already at that path; nothing to do", in.From), nil
 	}
-	files, _, err2 := s.visibleIn(ctx, fromP, PermRead)
+	pair, _, err2 := s.mcpVisibleBatch(ctx, fromP, []string{fromR, toR})
 	if err2 != nil {
 		return "", err2
 	}
-	fi, ok := files[fromR]
+	fi, ok := pair[fromR]
 	if !ok {
 		// A folder is a plausible thing to try to move, and "no such file"
 		// contradicts the listing the agent just saw.
-		if hasPrefixIn(files, fromR+"/") {
+		if hasSub, herr := s.mcpHasVisiblePrefix(ctx, fromP, fromR+"/"); herr == nil && hasSub {
 			return "", fmt.Errorf("%s is a folder; move handles one file at a time. "+
 				"List it and move each file, or write the files at their new paths", in.From)
 		}
@@ -1807,7 +1998,7 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if err := s.checkNoCollision(ctx, toP, toR, in.To); err != nil {
 		return "", err
 	}
-	if victim, taken := files[toR]; taken {
+	if victim, taken := pair[toR]; taken {
 		return "", fmt.Errorf("%s already exists (%s, sha %s). "+
 			"Delete it first if you mean to replace it, or move to a different path",
 			in.To, humanSize(victim.Size), short(victim.Blob))
@@ -1874,12 +2065,11 @@ func (s *Server) mcpHistory(ctx context.Context, in historyIn) (string, error) {
 		// "No history for X" reads as a factual claim that X is unversioned.
 		// For a folder, every file under it HAS history; for a typo, the file
 		// does not exist. Both were answered the same way.
-		files, _, ferr := s.visibleIn(ctx, project, PermRead)
-		if ferr == nil {
-			if hasPrefixIn(files, rest+"/") {
+		if hasSub, herr := s.mcpHasVisiblePrefix(ctx, project, rest+"/"); herr == nil {
+			if hasSub {
 				return "", fmt.Errorf("%s is a folder; history is per file. Use list to see what is in it", in.Path)
 			}
-			if _, ok := files[rest]; !ok {
+			if _, ok, _, ferr := s.mcpLookupFile(ctx, project, rest); ferr == nil && !ok {
 				return "", fmt.Errorf("no such file: %s", in.Path)
 			}
 		}
@@ -2149,7 +2339,7 @@ func guidesFor(files map[string]FileInfo, p string) []string {
 func (s *Server) guideLine(ctx context.Context, project string, files map[string]FileInfo, p string) string {
 	if files == nil {
 		var err error
-		if files, _, err = s.visibleIn(ctx, project, PermRead); err != nil {
+		if files, _, err = s.mcpVisibleBatch(ctx, project, guideCandidatesFor(p)); err != nil {
 			return ""
 		}
 	}
@@ -2399,27 +2589,40 @@ func firstBytes(b []byte, n int) []byte {
 // where that state cannot exist — so accepting it produces a project that
 // looks fine through this door and breaks every teammate's device.
 func (s *Server) checkNoCollision(ctx context.Context, project, rest, shown string) error {
-	files, _, err := s.visibleIn(ctx, project, PermRead)
-	if err != nil {
+	if hasSub, err := s.mcpHasVisiblePrefix(ctx, project, rest+"/"); err != nil {
 		return err
-	}
-	if hasPrefixIn(files, rest+"/") {
+	} else if hasSub {
 		return fmt.Errorf("%s is a folder; name a file inside it instead (e.g. %s/<name>)",
 			shown, strings.TrimSuffix(shown, "/"))
 	}
-	// And the reverse: writing under something that is already a file.
+	var ancestors []string
 	for seg := rest; ; {
 		i := strings.LastIndexByte(seg, '/')
 		if i < 0 {
-			return nil
+			break
 		}
 		seg = seg[:i]
+		ancestors = append(ancestors, seg)
+	}
+	if len(ancestors) == 0 {
+		return nil
+	}
+	files, err := func() (map[string]FileInfo, error) {
+		f, _, err := s.mcpVisibleBatch(ctx, project, ancestors)
+		return f, err
+	}()
+	if err != nil {
+		return err
+	}
+	// And the reverse: writing under something that is already a file.
+	for _, seg := range ancestors {
 		if _, isFile := files[seg]; isFile {
 			labels := s.projectLabels(ctx)
 			return fmt.Errorf("cannot write %s: %s is a file, so it cannot also be a folder. "+
 				"Delete or rename it first", shown, labelPath(labels, project, seg))
 		}
 	}
+	return nil
 }
 
 // grepCaveats names what the search could NOT read. It rides on every answer,

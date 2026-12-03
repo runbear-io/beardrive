@@ -3,7 +3,8 @@ import { Button } from "@/components/ui/button";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import type { HeatMap, Node, RenderDoc } from "../api/types";
-import { fetchBlobText, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
+import { fetchBlobTextRevalidated, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
+import { reconcileRestoreHead } from "../lib/restoreHead";
 import type { SharedFile } from "../lib/sharedfile";
 import {
   CSV_EXT,
@@ -672,18 +673,41 @@ function EditView(props: Parameters<typeof FileView>[0]) {
       let reconciled = true;
       for (let attempt = 0; ; attempt++) {
         if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
-        await qc.cancelQueries({ queryKey: textKey });
         try {
-          const head = await fetchBlobText(fileURL);
-          if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
-          const f = fileHandle.current;
-          if (head.kind === "text" && f) {
-            const held = folded && !!out?.blob && head.sha === out.blob;
-            setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
+          let applied = false;
+          const reconciledHead = await reconcileRestoreHead(out, {
+            cancelQueries: () => qc.cancelQueries({ queryKey: textKey }),
+            querySnapshot: () => {
+              const st = qc.getQueryState(textKey);
+              const d = st?.data as BlobText | undefined;
+              return {
+                updatedAt: st?.dataUpdatedAt ?? 0,
+                sha: d?.sha,
+                fetching: st?.fetchStatus === "fetching",
+              };
+            },
+            fetchHead: (inline) => fetchBlobTextRevalidated(fileURL, inline),
+            applyHead: (head, held) => {
+              if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) return;
+              const f = fileHandle.current;
+              if (head.kind === "text" && f) {
+                setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
+              }
+              qc.setQueryData(textKey, head);
+              restoreMerged.current = Math.max(restoreMerged.current, mine);
+              setPendingRestore(null);
+              applied = true;
+            },
+          });
+          if (!reconciledHead) {
+            if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
+              setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
+              void qc.invalidateQueries({ queryKey: textKey });
+            }
+            reconciled = false;
+            break;
           }
-          qc.setQueryData(textKey, head);
-          restoreMerged.current = Math.max(restoreMerged.current, mine);
-          setPendingRestore(null);
+          if (!applied) break;
           break;
         } catch (err) {
           if (attempt < 4 && isTransientBlobError(err)) {

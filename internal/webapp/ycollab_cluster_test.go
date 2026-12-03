@@ -354,6 +354,12 @@ func TestCollabClosePropagatesContextToRoomStorage(t *testing.T) {
 			if rec := putContent(t, h, "/api/p/"+p.ID+"/upload/content?path=notes.md", "before\n", ""); rec.Code != http.StatusOK {
 				t.Fatalf("seed: %d", rec.Code)
 			}
+			if step == "room_head" {
+				// Test the S1 object-store ydoc/head/ fallback directly.
+				if rs := srv.projectRemote(p.ID); rs != nil {
+					rs.ops = nil
+				}
+			}
 			doc := openRoom(t, srv, p.ID+"/notes.md")
 			typeInto(doc, "dirty tail\n")
 			blocked.mu.Lock()

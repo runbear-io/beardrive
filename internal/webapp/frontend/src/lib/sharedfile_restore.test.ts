@@ -57,7 +57,9 @@ const { parseConflict } = await import("./conflict.ts");
 const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await import("./merge3.ts");
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
 const { ackEditedSpan, unackedExitPatches, applyRenderPatches, buildExitSaveRequest } = await import("./editbeacon.ts");
-const { coversProjectReceipts, latestProjectReceipt, recordProjectReceipt } = await import("../api/http.ts");
+const { coversProjectReceipts, latestProjectReceipt, recordProjectReceipt, getConditionalResponse } = await import("../api/http.ts");
+const { reconcileRestoreHead } = await import("./restoreHead.ts");
+const { sniffBytes } = await import("./sniff.ts");
 
 /* toEqual's semantics: a property that is undefined is a property that is
    absent. Only plain objects and arrays are rebuilt; anything else (a
@@ -3242,5 +3244,179 @@ test("confirmSha ignores out-of-order stale completion via confirmGen and saveWa
     digestMock?.mock.restore();
     file.destroy();
     connect.mock.restore();
+  }
+});
+
+test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inline text against concurrent writes", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    let cache = { kind: "text" as const, text: "older-inflight", sha: "sha-old" };
+    let cancelled = false;
+    let delayedSettled = false;
+    let resolveDelayed!: () => void;
+    const delayedFetch = new Promise<void>((r) => {
+      resolveDelayed = r;
+    }).then(() => {
+      if (!cancelled) {
+        cache = { kind: "text" as const, text: "stale-delayed", sha: "sha-old" };
+      }
+      delayedSettled = true;
+    });
+
+    globalThis.fetch = (async (_url, init) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      assert.equal(hdrs["If-None-Match"], '"sha-restored"');
+      return new Response(null, { status: 304 });
+    }) as typeof fetch;
+
+    const events: string[] = [];
+    await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {
+          events.push("cancel");
+          cancelled = true;
+        },
+        querySnapshot: () => ({ updatedAt: 100, sha: cache.sha, fetching: false }),
+        fetchHead: async (inline) => {
+          events.push("fetch");
+          assert.deepEqual(inline, { sha: "sha-restored", text: "restored body" });
+          const res = await getConditionalResponse("/api/p/p1/file?path=a.md", `"${inline!.sha}"`);
+          assert.equal(res.notModified, true);
+          return { kind: "text", text: inline!.text, sha: inline!.sha };
+        },
+        applyHead: (head, held) => {
+          events.push("apply");
+          assert.equal(held, true);
+          assert.equal(head.kind, "text");
+          if (head.kind === "text") {
+            cache = { kind: "text", text: head.text, sha: head.sha! };
+          }
+        },
+      },
+    );
+    resolveDelayed();
+    await delayedFetch;
+    assert.equal(delayedSettled, true);
+    assert.deepEqual(events, ["cancel", "fetch", "apply"]);
+    assert.deepEqual(cache, { kind: "text", text: "restored body", sha: "sha-restored" });
+
+    // 2. Concurrent write & newer read settling AFTER 304 was generated but BEFORE
+    // delayed 304 lands: delayed 304 must be discarded and re-fetched with held=false.
+    let snap = { updatedAt: 100, sha: "sha-v1", fetching: false };
+    let callCount = 0;
+    const seqEvents: string[] = [];
+    let finalHead: unknown;
+    let finalHeld = true;
+    const okContended = await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {
+          seqEvents.push("cancel");
+        },
+        querySnapshot: () => ({ ...snap }),
+        fetchHead: async (inline) => {
+          callCount++;
+          if (callCount === 1) {
+            seqEvents.push("fetch-304");
+            assert.deepEqual(inline, { sha: "sha-restored", text: "restored body" });
+            // Simulate concurrent save & newer read finishing before this delayed 304 arrives.
+            snap = { updatedAt: 200, sha: "sha-after-304", fetching: false };
+            return { kind: "text", text: "restored body", sha: "sha-restored" };
+          }
+          seqEvents.push("fetch-fresh");
+          assert.equal(inline, undefined);
+          return { kind: "text", text: "newer after 304", sha: "sha-after-304" };
+        },
+        applyHead: (head, held) => {
+          seqEvents.push("apply");
+          finalHead = head;
+          finalHeld = held;
+        },
+      },
+    );
+    assert.equal(okContended, true);
+    assert.deepEqual(seqEvents, ["cancel", "fetch-304", "cancel", "fetch-fresh", "apply"]);
+    assert.equal(finalHeld, false);
+    assert.deepEqual(finalHead, { kind: "text", text: "newer after 304", sha: "sha-after-304" });
+
+    // 2b. Persistent contention across all 5 attempts (even the final fetch sees a
+    // newer read arrive mid-flight): must NOT apply unconditionally; return false for pending recovery.
+    let cSnap = { updatedAt: 100, sha: "sha-0", fetching: false };
+    let appliedCount = 0;
+    let tries = 0;
+    const okExhausted = await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {},
+        querySnapshot: () => ({ ...cSnap }),
+        fetchHead: async (inline) => {
+          tries++;
+          if (tries > 1) assert.equal(inline, undefined);
+          cSnap = { updatedAt: 100 + tries * 10, sha: `sha-${tries}`, fetching: false };
+          return { kind: "text", text: `stale-${tries}`, sha: "sha-0" };
+        },
+        applyHead: () => {
+          appliedCount++;
+        },
+      },
+    );
+    assert.equal(okExhausted, false);
+    assert.equal(tries, 5);
+    assert.equal(appliedCount, 0);
+
+    // 3. Concurrent write before conditional GET returns 200 OK with newer ETag:
+    // inline restored text is ignored and held must be false so newer edit is preserved.
+    globalThis.fetch = (async () =>
+      new Response("newer peer edit", {
+        status: 200,
+        headers: { ETag: '"sha-newer"' },
+      })) as typeof fetch;
+
+    let appliedHead: unknown;
+    let appliedHeld = true;
+    await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {},
+        querySnapshot: () => ({ updatedAt: 100, sha: "sha-v1", fetching: false }),
+        fetchHead: async (inline) => {
+          const res = await getConditionalResponse("/api/p/p1/file?path=a.md", `"${inline!.sha}"`);
+          assert.equal(res.notModified, false);
+          if (!res.notModified) {
+            const etag = res.response.headers.get("ETag")?.replace(/^W\/|"/g, "");
+            const out = sniffBytes(new Uint8Array(await res.response.arrayBuffer()));
+            return etag ? { ...out, sha: etag } : out;
+          }
+          throw new Error("expected 200 OK");
+        },
+        applyHead: (head, held) => {
+          appliedHead = head;
+          appliedHeld = held;
+        },
+      },
+    );
+    assert.equal(appliedHeld, false);
+    assert.deepEqual(appliedHead, { kind: "text", text: "newer peer edit", sha: "sha-newer" });
+
+    // 4. When folded is false or head_blob != blob, inline text is not passed at all.
+    for (const answer of [
+      { folded: false, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      { folded: true, blob: "sha-restored", head_blob: "sha-moved", text: "restored body" },
+    ]) {
+      await reconcileRestoreHead(answer, {
+        cancelQueries: async () => {},
+        querySnapshot: () => ({ updatedAt: 100, sha: "sha-v1", fetching: false }),
+        fetchHead: async (inline) => {
+          assert.equal(inline, undefined);
+          return { kind: "text", text: "latest head", sha: "sha-moved" };
+        },
+        applyHead: (_head, held) => {
+          assert.equal(held, false);
+        },
+      });
+    }
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

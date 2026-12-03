@@ -341,6 +341,19 @@ export async function getResponse(url: string, init?: RequestInit): Promise<Resp
   return r;
 }
 
+// Conditional GET with If-None-Match that handles 304 Not Modified without
+// failing while still recording project receipts and redirecting on 401.
+export async function getConditionalResponse(
+  url: string,
+  ifNoneMatch: string,
+): Promise<{ notModified: true } | { notModified: false; response: Response }> {
+  const r = await projectFetch(url, { headers: { "If-None-Match": ifNoneMatch } });
+  if (r.status === 401) toLogin();
+  if (r.status === 304) return { notModified: true };
+  if (!r.ok) await fail(r);
+  return { notModified: false, response: r };
+}
+
 /* fetch wrapper for methods without a body-returning helper */
 export async function api<T = unknown>(
   method: string,

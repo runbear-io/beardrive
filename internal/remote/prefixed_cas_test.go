@@ -97,6 +97,11 @@ type metaMem struct {
 	metaKeys []string
 }
 
+func (m *metaMem) PutVersioned(_ context.Context, key string, _ io.Reader, _ int64) (Version, error) {
+	m.metaKeys = append(m.metaKeys, key)
+	return "1", nil
+}
+
 func (m *metaMem) GetRange(_ context.Context, key string, _, _ int64) (io.ReadCloser, error) {
 	m.metaKeys = append(m.metaKeys, key)
 	return io.NopCloser(bytes.NewReader(nil)), nil
@@ -197,6 +202,9 @@ func TestPrefixedCapabilitiesAndContainment(t *testing.T) {
 		}
 		if _, _, err := mb.GetVersionedRangeWithMeta(ctx, "../victim/journal/a.jsonl", 0, -1); err == nil {
 			t.Fatalf("%s: GetVersionedRangeWithMeta accepted escape key", name)
+		}
+		if _, err := mb.PutVersioned(ctx, "../victim/blobs/x", strings.NewReader("x"), 1); err == nil {
+			t.Fatalf("%s: PutVersioned accepted escape key", name)
 		}
 		if rc, _, err := mb.GetVersionedRangeWithMeta(ctx, "journal/a.jsonl", 0, 1); err != nil {
 			t.Fatalf("%s: valid GetVersionedRangeWithMeta failed: %v", name, err)

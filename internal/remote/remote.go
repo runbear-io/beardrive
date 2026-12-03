@@ -69,10 +69,17 @@ type ObjectMeta struct {
 	Metadata map[string]string
 }
 
+// VersionedPutter writes an object and returns the backend revision assigned to
+// the newly stored bytes without an extra stat round-trip.
+type VersionedPutter interface {
+	PutVersioned(ctx context.Context, key string, r io.Reader, size int64) (Version, error)
+}
+
 // VersionedMetaBackend is the optional capability of object stores (GCS, S3)
 // that attach custom metadata atomically to each conditional object revision.
 type VersionedMetaBackend interface {
 	ConditionalPutter
+	VersionedPutter
 	RangeGetter
 	VersionedRangeGetter
 	GetVersionedWithMeta(ctx context.Context, key string) (io.ReadCloser, ObjectMeta, error)

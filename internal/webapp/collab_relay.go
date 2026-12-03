@@ -119,7 +119,7 @@ var (
 
 type collabRPCReq struct {
 	ReqID          string   `json:"req_id"`
-	Op             string   `json:"op"` // "peek", "sync", or "flush"
+	Op             string   `json:"op"` // "peek", "sync", "flush", or "fold"
 	Room           string   `json:"room"`
 	Path           string   `json:"path,omitempty"`
 	Writer         User     `json:"writer,omitempty"`
@@ -132,6 +132,7 @@ type collabRPCReq struct {
 	ConfirmShrink  bool     `json:"confirm_shrink,omitempty"`
 	ConfirmText    string   `json:"confirm_text,omitempty"`
 	ParkOnConflict bool     `json:"park_on_conflict,omitempty"`
+	SHA            string   `json:"sha,omitempty"`
 }
 
 type collabRPCResp struct {
@@ -144,6 +145,7 @@ type collabRPCResp struct {
 	Text        string    `json:"text,omitempty"`
 	Update      []byte    `json:"update,omitempty"`
 	Merged      bool      `json:"merged,omitempty"`
+	Folded      bool      `json:"folded,omitempty"`
 	Parked      string    `json:"parked,omitempty"`
 	Receipt     string    `json:"receipt,omitempty"`
 	File        *FileInfo `json:"file,omitempty"`
@@ -429,7 +431,32 @@ func (s *Server) handleCollabRPC(bg context.Context, room string, req collabRPCR
 			return
 		}
 		s.publishCollabRPCResp(bg, req.ReqID, collabRPCResp{Kind: "miss"})
+
+	case "fold":
+		project, path, _ := strings.Cut(room, "/")
+		if req.Path != "" {
+			path = req.Path
+		}
+		folded := s.foldIntoRoomLocal(bg, project, path, req.SHA)
+		s.publishCollabRPCResp(bg, req.ReqID, collabRPCResp{
+			Kind:   "result",
+			Status: http.StatusOK,
+			Folded: folded,
+		})
 	}
+}
+
+func (s *Server) tryRemoteFoldRPC(ctx context.Context, project, path, sha string) (folded bool, handled bool) {
+	room := project + "/" + path
+	resp, handled, _ := s.tryRemoteYCollabRPC(ctx, room, collabRPCReq{
+		Op:   "fold",
+		Path: path,
+		SHA:  sha,
+	}, 5*time.Second)
+	if !handled {
+		return false, false
+	}
+	return resp.Folded, true
 }
 
 // subscribeCollabReply subscribes to bdrive:collab:flushed:<reqID> and waits for Redis

@@ -8,16 +8,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/reearth/ygo/crdt"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 func connectTestRedisPair(t *testing.T) (*miniredis.Miniredis, *Server, *Server, Project) {
@@ -510,12 +513,19 @@ func (publishErrHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) gore
 }
 
 func TestYCollabColdBRPCPublishErrorFencesAgainstRemoteExecution(t *testing.T) {
-	_, a, b, p := connectTestRedisPair(t)
+	mr, a, b, p := connectTestRedisPair(t)
 	bh := b.Handler()
 
-	// Inject a hook on B's Redis client so PUBLISH actually runs on Redis (reaching A),
-	// then returns an error to B as if the PUBLISH response were lost on the wire.
-	b.collabRedis.AddHook(publishErrHook{})
+	// Use a dedicated Redis client for b.collabRedis with the hook installed before
+	// first use so AddHook never races with Relay.runSubscriber's PubSub init.
+	oldRedis := b.collabRedis
+	hookClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	hookClient.AddHook(publishErrHook{})
+	b.collabRedis = hookClient
+	t.Cleanup(func() {
+		b.collabRedis = oldRedis
+		_ = hookClient.Close()
+	})
 
 	const mdPath = "notes/pub-err-fence.md"
 	room, origSHA := openHolderRoomWithLease(t, a, p, mdPath, "seed\n")
@@ -754,4 +764,282 @@ func TestYCollabEmptyDocumentDurableTextMatchesSHAOnConcurrentRoomEdit(t *testin
 
 	assertEmptyMatchesSHA("local-holder", ah, pathLocal, shaLocal, "non-empty content before clear\n")
 	assertEmptyMatchesSHA("cold-b-rpc", bh, pathRPC, shaRPC, "non-empty content before rpc clear\n")
+}
+
+type ycollabCountBackend struct {
+	remote.Backend
+	blobPuts     atomic.Int64
+	ydocBodyPuts atomic.Int64
+	ydocHeadPuts atomic.Int64
+	ydocHeadGets atomic.Int64
+}
+
+func (b *ycollabCountBackend) countPut(key string) {
+	switch {
+	case strings.Contains(key, "/blobs/"):
+		b.blobPuts.Add(1)
+	case strings.Contains(key, "/ydoc/head/"):
+		b.ydocHeadPuts.Add(1)
+	case strings.Contains(key, "/ydoc/"):
+		b.ydocBodyPuts.Add(1)
+	}
+}
+
+func (b *ycollabCountBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	b.countPut(key)
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func (b *ycollabCountBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.Contains(key, "/ydoc/head/") {
+		b.ydocHeadGets.Add(1)
+	}
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *ycollabCountBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, remote.Version, error) {
+	if strings.Contains(key, "/ydoc/head/") {
+		b.ydocHeadGets.Add(1)
+	}
+	if cp, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return cp.GetVersioned(ctx, key)
+	}
+	rc, err := b.Backend.Get(ctx, key)
+	return rc, "1", err
+}
+
+func (b *ycollabCountBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
+	b.countPut(key)
+	if cp, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return cp.PutIf(ctx, key, r, size, expect)
+	}
+	return "1", b.Backend.Put(ctx, key, r, size)
+}
+
+func TestYCollabSnapshotWritesHistoryOnceInParallelAndUsesSQLHead(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	cb := &ycollabCountBackend{Backend: a.Root}
+	a.Root = cb
+	// Reset project volumes so projectVolume picks up the counting wrapper.
+	a.volsMu.Lock()
+	delete(a.vols, p.ID)
+	a.volsMu.Unlock()
+
+	const mdPath = "notes/single-history.md"
+	room, sha0 := openHolderRoomWithLease(t, a, p, mdPath, "seed\n")
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	cb.blobPuts.Store(0)
+	cb.ydocBodyPuts.Store(0)
+	cb.ydocHeadPuts.Store(0)
+	cb.ydocHeadGets.Store(0)
+
+	bh := b.Handler()
+	payload, _ := json.Marshal(map[string]any{
+		"base":      sha0,
+		"base_text": "seed\n",
+		"text":      "seed\nsingle write\n",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath+"&render=1", bytes.NewReader(payload))
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	bh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync status = %d %s", rec.Code, rec.Body)
+	}
+	if got := cb.ydocBodyPuts.Load(); got != 1 {
+		t.Fatalf("ydoc/<sha> PUT count = %d, want 1 (no duplicate storeRoomHistory)", got)
+	}
+	if got := cb.ydocHeadPuts.Load(); got != 0 {
+		t.Fatalf("ydoc/head/ PUT count = %d, want 0 (stored in SQL ydoc_heads)", got)
+	}
+	if got := cb.ydocHeadGets.Load(); got != 0 {
+		t.Fatalf("ydoc/head/ GET count = %d, want 0 (curSha == base skipped + SQL ydoc_heads)", got)
+	}
+}
+
+func TestYCollabKeepLeaseEagerAcquireEnablesImmediateColdBRPC(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	prevTTL := leaseTTL
+	leaseTTL = 30 * time.Second // ticker interval = 10s; only eager acquire can succeed within 1s
+	t.Cleanup(func() { leaseTTL = prevTTL })
+
+	const mdPath = "notes/eager-lease.md"
+	rec := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "initial\n", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed putContent: %d %s", rec.Code, rec.Body)
+	}
+	var seedOut struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &seedOut)
+
+	room := p.ID + "/" + mdPath
+	a.rooms().writer(room, coEditor)
+	if err := openVia(a, room); err != nil {
+		t.Fatalf("openVia: %v", err)
+	}
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.holdsLease(room) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !a.holdsLease(room) {
+		t.Fatal("keepLease did not eagerly acquire room lease before first 10s ticker")
+	}
+
+	// Cold-B must now succeed immediately via Redis RPC against A.
+	payload, _ := json.Marshal(map[string]any{
+		"base":      seedOut.Sha,
+		"base_text": "initial\n",
+		"text":      "initial\neager\n",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath, bytes.NewReader(payload))
+	req = withUser(req, coEditor)
+	rec2 := httptest.NewRecorder()
+	b.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("Cold-B sync after eager lease = %d %s", rec2.Code, rec2.Body)
+	}
+	if _, _, heldB := b.rooms().get(room); heldB {
+		t.Fatal("Cold-B opened local room instead of forwarding via Redis RPC")
+	}
+}
+
+func TestYCollabColdBRestoreRemoteFoldAndInlineText(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	const mdPath = "notes/restore-rpc.md"
+
+	// Commit v1, then open holder room on A and overwrite with v2 so A holds live room at v2.
+	rec1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "v1 text\n", "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("put v1: %d %s", rec1.Code, rec1.Body)
+	}
+	var out1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &out1)
+
+	_, sha2 := openHolderRoomWithLease(t, a, p, mdPath, "v2 text\n")
+	if sha2 == out1.Sha {
+		t.Fatalf("expected distinct shas for v1 and v2")
+	}
+
+	// Restore to v1 via Cold-B with ?text=1: Cold-B must fold A's live room remotely and return inline text.
+	reqBody, _ := json.Marshal(map[string]string{"path": mdPath, "sha": out1.Sha})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/restore?text=1", bytes.NewReader(reqBody))
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	b.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Cold-B restore?text=1 = %d %s", rec.Code, rec.Body)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res["folded"] != true {
+		t.Fatalf("expected folded=true via remote fold RPC, got %+v", res)
+	}
+	if res["blob"] != out1.Sha {
+		t.Fatalf("expected blob=%q, got %+v", out1.Sha, res)
+	}
+	if res["head_blob"] != out1.Sha {
+		t.Fatalf("expected head_blob=%q, got %+v", out1.Sha, res)
+	}
+	if res["text"] != "v1 text\n" {
+		t.Fatalf("expected inline restored text, got %+v", res)
+	}
+
+	// Binary file restored with ?text=1 must omit text field.
+	const binPath = "assets/bin.dat"
+	bin1 := []byte{0x00, 0x01, 0x02, 0xff}
+	recB1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+binPath, string(bin1), "")
+	if recB1.Code != http.StatusOK {
+		t.Fatalf("put bin1: %d %s", recB1.Code, recB1.Body)
+	}
+	var outB1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(recB1.Body.Bytes(), &outB1)
+	recB2 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+binPath, "non-binary overwrite\n", "")
+	if recB2.Code != http.StatusOK {
+		t.Fatalf("put bin2: %d %s", recB2.Code, recB2.Body)
+	}
+	reqBinBody, _ := json.Marshal(map[string]string{"path": binPath, "sha": outB1.Sha})
+	reqBin := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/restore?text=1", bytes.NewReader(reqBinBody))
+	reqBin = withUser(reqBin, coEditor)
+	recBin := httptest.NewRecorder()
+	b.Handler().ServeHTTP(recBin, reqBin)
+	if recBin.Code != http.StatusOK {
+		t.Fatalf("binary restore?text=1 = %d %s", recBin.Code, recBin.Body)
+	}
+	var resBin map[string]any
+	_ = json.Unmarshal(recBin.Body.Bytes(), &resBin)
+	if _, hasText := resBin["text"]; hasText {
+		t.Fatalf("expected binary restore?text=1 to omit text field, got %+v", resBin)
+	}
+}
+
+func TestYCollabStaleConflictDoesNotOverwriteExistingHistory(t *testing.T) {
+	_, a, _, p := connectTestRedisPair(t)
+	cb := &ycollabCountBackend{Backend: a.Root}
+	a.Root = cb
+	a.volsMu.Lock()
+	delete(a.vols, p.ID)
+	a.volsMu.Unlock()
+
+	const mdPath = "notes/cas-history.md"
+	rec1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "v1\n", "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("put v1: %d %s", rec1.Code, rec1.Body)
+	}
+	var out1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &out1)
+
+	// Open room at v1, then advance head externally to v2 (totally different line so 3-way merge won't resolve silently or just overwrite line 1 differently).
+	rec2 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "conflicting-v2\n", out1.Sha)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("put v2: %d %s", rec2.Code, rec2.Body)
+	}
+
+	// Pre-populate ydoc/<shaTarget> with existing authoritative history for the target text.
+	targetText := "conflicting-v1-branch\n"
+	targetSum := sha256.Sum256([]byte(targetText))
+	targetSha := hex.EncodeToString(targetSum[:])
+	sentinel := []byte("authoritative-ydoc-history-sentinel")
+	be, ok := a.projectBackend(p.ID)
+	if !ok {
+		t.Fatal("missing project backend")
+	}
+	if err := be.Put(context.Background(), historyKey(targetSha), bytes.NewReader(sentinel), int64(len(sentinel))); err != nil {
+		t.Fatalf("seed history sentinel: %v", err)
+	}
+
+	cb.ydocBodyPuts.Store(0)
+	// Stale snapshot write anchored on out1.Sha while current head is conflicting-v2: CAS fails and parks copy instead.
+	w := a.putAsWithState(context.Background(), coEditor, p.ID, mdPath, targetText, out1.Sha, &snapshotPutState{})
+	if w.code == http.StatusOK {
+		t.Fatalf("expected CAS conflict on stale snapshot, got 200")
+	}
+	if got := cb.ydocBodyPuts.Load(); got != 0 {
+		t.Fatalf("stale CAS-rejected upload performed %d ydoc/<blob> PUTs, want 0", got)
+	}
+	rc, err := be.Get(context.Background(), historyKey(targetSha))
+	if err != nil {
+		t.Fatalf("get ydoc/<blob>: %v", err)
+	}
+	defer rc.Close()
+	gotSentinel, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotSentinel, sentinel) {
+		t.Fatalf("existing ydoc/%s was modified: got %q, want %q", targetSha, gotSentinel, sentinel)
+	}
 }

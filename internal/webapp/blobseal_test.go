@@ -352,3 +352,126 @@ func TestYoungBlobTooLargeToKeepIsRefusedUntilSealed(t *testing.T) {
 		t.Fatalf("a sealed blob was not served: %d bytes, %v", len(got), err)
 	}
 }
+
+type versionedSealBackend struct {
+	*sealBackend
+	dir     string
+	mu      sync.Mutex
+	vgets   int
+	stats   int
+	nextGen int64
+	gens    map[string]remote.Version
+}
+
+func (b *versionedSealBackend) curGen(key string) remote.Version {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v, ok := b.gens[key]; ok {
+		return v
+	}
+	b.nextGen++
+	v := remote.Version("g-" + strings.Repeat("0", 4) + string(rune('a'+b.nextGen)))
+	b.gens[key] = v
+	return v
+}
+
+func (b *versionedSealBackend) PutVersioned(ctx context.Context, key string, r io.Reader, size int64) (remote.Version, error) {
+	if err := b.Backend.Put(ctx, key, r, size); err != nil {
+		return remote.VersionAbsent, err
+	}
+	b.mu.Lock()
+	b.nextGen++
+	v := remote.Version(time.Now().Format("150405.000000000") + "-" + string(rune('a'+b.nextGen%26)))
+	b.gens[key] = v
+	b.mu.Unlock()
+	return v, nil
+}
+
+func (b *versionedSealBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, remote.Version, error) {
+	b.mu.Lock()
+	b.vgets++
+	b.mu.Unlock()
+	rc, err := b.Backend.Get(ctx, key)
+	if err != nil {
+		return nil, remote.VersionAbsent, err
+	}
+	return rc, b.curGen(key), nil
+}
+
+func (b *versionedSealBackend) List(ctx context.Context, prefix string) ([]remote.Object, error) {
+	b.mu.Lock()
+	b.stats++
+	b.mu.Unlock()
+	return b.Backend.List(ctx, prefix)
+}
+
+func TestVerifiedGenHitSealsOnceAgedAndCleansUp(t *testing.T) {
+	_, baseBe, dir := sealSource(t, time.Minute)
+	vbe := &versionedSealBackend{sealBackend: baseBe, dir: dir, gens: map[string]remote.Version{}}
+	src := &RemoteSource{Backend: vbe, PresignTTL: time.Minute}
+
+	sha := sealPut(t, vbe.Backend, "young versioned content")
+	// Initially young (not yet eligible to seal).
+	if got := sealRead(t, src, sha); got != "young versioned content" {
+		t.Fatalf("read #1 = %q", got)
+	}
+	if _, ok := src.verifiedGen.Load(sha); !ok {
+		t.Fatal("expected verifiedGen to be populated after first read")
+	}
+	if _, sealed := src.sealed.Load(sha); sealed {
+		t.Fatal("young blob should not be sealed after first read")
+	}
+
+	// Simulate age passing past sealAfter using blobMod without touching storage generation.
+	src.blobMod.Store(sha, time.Now().Add(-(src.sealAfter() + time.Minute)))
+	// Read #2 hits verifiedGen fast path and must now seal + drop verifiedGen entry.
+	if got := sealRead(t, src, sha); got != "young versioned content" {
+		t.Fatalf("read #2 = %q", got)
+	}
+	if _, sealed := src.sealed.Load(sha); !sealed {
+		t.Fatal("expected verifiedGen hit past sealAfter to seal the blob")
+	}
+	if _, ok := src.verifiedGen.Load(sha); ok {
+		t.Fatal("expected verifiedGen entry to be deleted after sealing")
+	}
+	// Read #3 must now use unversioned Backend.Get (sealed fast path).
+	vBefore := vbe.vgets
+	if got := sealRead(t, src, sha); got != "young versioned content" {
+		t.Fatalf("read #3 = %q", got)
+	}
+	if vbe.vgets != vBefore {
+		t.Fatalf("sealed read still called GetVersioned (%d -> %d)", vBefore, vbe.vgets)
+	}
+}
+
+func TestPutBlobRecordsVerifiedGenWithoutPreSealing(t *testing.T) {
+	_, baseBe, dir := sealSource(t, time.Hour)
+	vbe := &versionedSealBackend{sealBackend: baseBe, dir: dir, gens: map[string]remote.Version{}}
+	src := &RemoteSource{Backend: vbe, PresignTTL: time.Hour}
+
+	content := "hub verified bytes"
+	sum := sha256.Sum256([]byte(content))
+	sha := hex.EncodeToString(sum[:])
+
+	if err := src.putBlob(context.Background(), sha, strings.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("putBlob: %v", err)
+	}
+	if _, sealed := src.sealed.Load(sha); sealed {
+		t.Fatal("security invariant violated: putBlob must NEVER pre-seal blobs into r.sealed")
+	}
+	if _, ok := src.verifiedGen.Load(sha); !ok {
+		t.Fatal("expected putBlob to record written generation in verifiedGen")
+	}
+	// Exact generation read succeeds without tampering.
+	if got := sealRead(t, src, sha); got != content {
+		t.Fatalf("sealRead = %q, want %q", got, content)
+	}
+	// Simulate a replayed presigned PUT overwriting the blob with hostile bytes & new generation.
+	vbe.mu.Lock()
+	vbe.gens["blobs/"+sha] = "g-hostile-2"
+	vbe.mu.Unlock()
+	sealTamper(t, dir, sha, "hostile overwrite!", time.Minute)
+	if got, err := sealTryRead(src, sha); err == nil {
+		t.Fatalf("served overwritten blob %q despite generation change", got)
+	}
+}

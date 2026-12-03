@@ -258,7 +258,8 @@ type Server struct {
 	joinMu sync.Mutex
 
 	archMu     sync.Mutex
-	archFlight map[string]bool
+	arch       map[string]*archiveEntry
+	archClosed bool
 	bgWG       sync.WaitGroup
 }
 
@@ -294,45 +295,119 @@ func (s *Server) opStore() *OpStore {
 	return s.opsOwned
 }
 
+var (
+	archiveDebounce = 2 * time.Second
+	archiveMaxWait  = 30 * time.Second
+)
+
+type archiveEntry struct {
+	timer   *time.Timer
+	firstAt time.Time
+	running bool
+	dirty   bool
+	be      remote.Backend
+}
+
 func (s *Server) scheduleArchive(project string, be remote.Backend) {
 	ops := s.opStore()
 	if ops == nil || be == nil || project == "" {
 		return
 	}
 	s.archMu.Lock()
-	if s.archFlight == nil {
-		s.archFlight = map[string]bool{}
+	defer s.archMu.Unlock()
+	if s.archClosed || s.collabContext().Err() != nil {
+		return
 	}
-	if s.archFlight[project] {
+	if s.arch == nil {
+		s.arch = map[string]*archiveEntry{}
+	}
+	ent := s.arch[project]
+	if ent == nil {
+		ent = &archiveEntry{}
+		s.arch[project] = ent
+	}
+	ent.be = be
+	if ent.running {
+		ent.dirty = true
+		return
+	}
+	now := time.Now()
+	if ent.timer != nil {
+		if now.Sub(ent.firstAt) < archiveMaxWait {
+			ent.timer.Reset(archiveDebounce)
+		}
+		return
+	}
+	ent.firstAt = now
+	ent.timer = time.AfterFunc(archiveDebounce, func() { s.runArchive(project, ops) })
+}
+
+func (s *Server) runArchive(project string, ops *OpStore) {
+	s.archMu.Lock()
+	ent := s.arch[project]
+	if s.archClosed || s.collabContext().Err() != nil || ent == nil || ent.running {
+		if ent != nil {
+			ent.timer = nil
+			if !ent.running {
+				delete(s.arch, project)
+			}
+		}
 		s.archMu.Unlock()
 		return
 	}
-	s.archFlight[project] = true
+	ent.timer = nil
+	ent.running = true
+	ent.dirty = false
+	be := ent.be
 	s.bgWG.Add(1)
 	s.archMu.Unlock()
-	go func() {
-		defer s.bgWG.Done()
-		defer func() {
-			s.archMu.Lock()
-			delete(s.archFlight, project)
-			s.archMu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(s.collabContext(), 30*time.Second)
-		defer cancel()
-		for {
-			n, err := ops.ArchiveBatch(ctx, project, be, 1000)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				log.Printf("beardrive: archive batch %s: %v", project, err)
-				return
-			}
-			if n < 1000 {
-				return
+
+	defer func() {
+		s.archMu.Lock()
+		if ent := s.arch[project]; ent != nil {
+			ent.running = false
+			if ent.dirty && !s.archClosed && s.collabContext().Err() == nil {
+				ent.dirty = false
+				ent.firstAt = time.Now()
+				ent.timer = time.AfterFunc(archiveDebounce, func() { s.runArchive(project, ops) })
+			} else {
+				delete(s.arch, project)
 			}
 		}
+		s.archMu.Unlock()
+		s.bgWG.Done()
 	}()
+
+	ctx, cancel := context.WithTimeout(s.collabContext(), 30*time.Second)
+	defer cancel()
+	for {
+		n, err := ops.ArchiveBatch(ctx, project, be, 1000)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("beardrive: archive batch %s: %v", project, err)
+			return
+		}
+		if n < 1000 {
+			return
+		}
+	}
+}
+
+func (s *Server) stopArchiveTimers() {
+	s.archMu.Lock()
+	defer s.archMu.Unlock()
+	s.archClosed = true
+	for project, ent := range s.arch {
+		if ent.timer != nil {
+			ent.timer.Stop()
+			ent.timer = nil
+		}
+		if !ent.running {
+			delete(s.arch, project)
+		}
+	}
 }
 
 // UploadConfig controls whether and how clients may write.
@@ -1273,6 +1348,7 @@ func (r *RemoteSource) verify(ctx context.Context, sha string) (io.ReadCloser, e
 		rc, version, err = vb.GetVersioned(ctx, "blobs/"+sha)
 		if err == nil && version != remote.VersionAbsent {
 			if v, verified := r.verifiedGen.Load(sha); verified && v.(remote.Version) == version {
+				r.maybeSeal(ctx, sha)
 				return rc, nil
 			}
 		}
@@ -1421,7 +1497,57 @@ func (r *RemoteSource) maybeSeal(ctx context.Context, sha string) {
 	if !mod.IsZero() && time.Since(mod) > r.sealAfter() {
 		r.sealed.Store(sha, struct{}{})
 		r.blobMod.Delete(sha)
+		r.verifiedGen.Delete(sha)
 	}
+}
+
+// putBlob writes hub-verified bytes under blobs/<sha> and records the written
+// object generation in verifiedGen (never r.sealed) so reads avoid re-hashing
+// the exact stored generation while remaining protected against any future
+// presigned-PUT overwrite assigning a newer generation.
+func (r *RemoteSource) putBlob(ctx context.Context, sha string, body io.Reader, size int64) error {
+	if vp, ok := r.Backend.(remote.VersionedPutter); ok {
+		ver, err := vp.PutVersioned(ctx, "blobs/"+sha, body, size)
+		if err != nil {
+			return err
+		}
+		if ver != remote.VersionAbsent {
+			r.verifiedGen.Store(sha, ver)
+		}
+		return nil
+	}
+	return r.Backend.Put(ctx, "blobs/"+sha, body, size)
+}
+
+// putBlobCreateFirst writes hub-verified bytes under blobs/<sha>, attempting a
+// conditional create (PutIf VersionAbsent) first when supported so callers know
+// whether the object already existed in storage without a separate Exists probe.
+// On ErrVersionMismatch, it unconditionally overwrites the object with the
+// hub-verified bytes so an unverified presigned-PUT payload can never survive.
+func (r *RemoteSource) putBlobCreateFirst(ctx context.Context, sha string, body io.ReadSeeker, size int64) (existed bool, err error) {
+	if cp, ok := r.Backend.(remote.ConditionalPutter); ok {
+		if _, err := body.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		ver, err := cp.PutIf(ctx, "blobs/"+sha, body, size, remote.VersionAbsent)
+		if err == nil {
+			if ver != remote.VersionAbsent {
+				r.verifiedGen.Store(sha, ver)
+			}
+			return false, nil
+		}
+		if !errors.Is(err, remote.ErrVersionMismatch) {
+			return false, err
+		}
+		if _, serr := body.Seek(0, io.SeekStart); serr != nil {
+			return true, serr
+		}
+		return true, r.putBlob(ctx, sha, body, size)
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	return false, r.putBlob(ctx, sha, body, size)
 }
 
 // sealAfter is how old a stored blob must be before its verification may be
