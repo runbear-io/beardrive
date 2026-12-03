@@ -490,8 +490,29 @@ func (s *Server) tryRemoteYCollabRPC(ctx context.Context, room string, req colla
 	}
 	defer stopSub()
 
+	tryClaimLocal := func() (fallback bool, remoteClaimed bool) {
+		if req.Op != "sync" {
+			return true, false
+		}
+		won, cerr := s.claimCollabRPC(ctx, req.ReqID, "local")
+		if cerr != nil {
+			return false, false
+		}
+		if won {
+			return true, false
+		}
+		return false, true
+	}
+
 	n, err := s.collabRedis.Publish(rpcCtx, flushReqChannelPrefix+room, string(payload)).Result()
-	if err != nil || n == 0 {
+	if err != nil {
+		// PUBLISH may have reached a subscriber before the response failed/timed out.
+		if fb, _ := tryClaimLocal(); fb {
+			return collabRPCResp{}, false, false
+		}
+		return collabRPCResp{}, false, true
+	}
+	if n == 0 {
 		return collabRPCResp{}, false, false
 	}
 
@@ -505,21 +526,34 @@ func (s *Server) tryRemoteYCollabRPC(ctx context.Context, room string, req colla
 		}
 		select {
 		case <-rpcCtx.Done():
-			return collabRPCResp{}, false, acked
-		case <-ackC:
-			if req.Op == "sync" {
-				won, cerr := s.claimCollabRPC(ctx, req.ReqID, "local")
-				if cerr != nil || !won {
-					return collabRPCResp{}, false, true
-				}
+			if acked || req.Op != "sync" {
+				return collabRPCResp{}, false, acked
 			}
-			return collabRPCResp{}, false, false
+			if fb, _ := tryClaimLocal(); fb {
+				return collabRPCResp{}, false, false
+			}
+			return collabRPCResp{}, false, true
+		case <-ackC:
+			if fb, _ := tryClaimLocal(); fb {
+				return collabRPCResp{}, false, false
+			}
+			return collabRPCResp{}, false, true
 		case r := <-replyCh:
 			switch r.Kind {
 			case "ack":
 				acked = true
 			case "miss":
-				return collabRPCResp{}, false, false
+				fb, remoteClaimed := tryClaimLocal()
+				if fb {
+					return collabRPCResp{}, false, false
+				}
+				if remoteClaimed {
+					// Another subscriber already claimed remote execution during lease handoff;
+					// wait for its result rather than falling back locally or aborting early.
+					acked = true
+					continue
+				}
+				return collabRPCResp{}, false, true
 			case "result":
 				return r, true, true
 			}

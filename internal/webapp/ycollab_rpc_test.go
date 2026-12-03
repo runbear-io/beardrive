@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/reearth/ygo/crdt"
 )
 
@@ -486,5 +488,210 @@ func TestYCollabColdBRPCAckTimeoutFencesDelayedHolder(t *testing.T) {
 	bh.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("claimed-by-remote ACK timeout status = %d %s, want 503", rec2.Code, rec2.Body)
+	}
+}
+
+type publishErrHook struct{}
+
+func (publishErrHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (publishErrHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "publish" && len(cmd.Args()) > 1 {
+			if ch, ok := cmd.Args()[1].(string); ok && strings.HasPrefix(ch, flushReqChannelPrefix) {
+				return errors.New("simulated reply read failure after PUBLISH")
+			}
+		}
+		return err
+	}
+}
+func (publishErrHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+func TestYCollabColdBRPCPublishErrorFencesAgainstRemoteExecution(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	bh := b.Handler()
+
+	// Inject a hook on B's Redis client so PUBLISH actually runs on Redis (reaching A),
+	// then returns an error to B as if the PUBLISH response were lost on the wire.
+	b.collabRedis.AddHook(publishErrHook{})
+
+	const mdPath = "notes/pub-err-fence.md"
+	room, origSHA := openHolderRoomWithLease(t, a, p, mdPath, "seed\n")
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	// Part A: deliver normally to A (which wins "remote" before B calls tryClaimLocal, or vice versa).
+	// Either way, B must NEVER duplicate the edit, and if A won "remote", B returns 503 retry=true.
+	const targetText = "seed\nonce\n"
+	body, _ := json.Marshal(map[string]any{
+		"base":      origSHA,
+		"base_text": "seed\n",
+		"text":      targetText,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath, bytes.NewReader(body))
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	bh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK && rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PUBLISH-error fenced sync status = %d %s, want 200 or 503", rec.Code, rec.Body)
+	}
+
+	// Deterministic delayed-delivery check: pause A's sub so B gets Publish err FIRST,
+	// wins "local" fallback, and THEN delayed A invokes handleCollabRPC -> must be fenced out.
+	const mdPath2 = "notes/pub-err-fence-2.md"
+	room2, origSHA2 := openHolderRoomWithLease(t, a, p, mdPath2, "seed2\n")
+	leaveA2 := a.rooms().enter(room2)
+	defer leaveA2()
+	a.setFlushSub(room2, false)
+	sub2 := a.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room2)
+	defer sub2.Close()
+	if _, err := sub2.Receive(context.Background()); err != nil {
+		t.Fatalf("subscribe2: %v", err)
+	}
+	captured := make(chan collabRPCReq, 1)
+	go func() {
+		for msg := range sub2.Channel() {
+			var r collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &r) == nil && r.ReqID != "" {
+				captured <- r
+				return
+			}
+		}
+	}()
+
+	const target2 = "seed2\nonce\n"
+	body2, _ := json.Marshal(map[string]any{
+		"base":      origSHA2,
+		"base_text": "seed2\n",
+		"text":      target2,
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath2, bytes.NewReader(body2))
+	req2 = withUser(req2, coEditor)
+	rec2 := httptest.NewRecorder()
+	bh.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("Publish-err local claim fallback status = %d %s, want 200", rec2.Code, rec2.Body)
+	}
+	a.handleCollabRPC(context.Background(), room2, <-captured)
+	if err := a.ydocs().CloseRoom(room2, false); err != nil {
+		t.Fatalf("CloseRoom2: %v", err)
+	}
+	stored, _, found, err := a.roomBytes(context.Background(), room2)
+	if err != nil || !found {
+		t.Fatalf("roomBytes2: found=%v err=%v", found, err)
+	}
+	if string(stored) != target2 {
+		t.Fatalf("duplicate edit on PUBLISH error + delayed holder: got %q, want %q", string(stored), target2)
+	}
+}
+
+func TestYCollabColdBRPCTwoSubscribersMissThenDelayedHolderExecution(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	bh := b.Handler()
+
+	// Case 1: Old holder emits "miss" before delayed new holder runs -> Cold-B wins "local"
+	// fallback, so delayed new holder is fenced out and edit applies once.
+	const path1 = "notes/two-sub-1.md"
+	room1, sha1 := openHolderRoomWithLease(t, a, p, path1, "start1\n")
+	leaveA1 := a.rooms().enter(room1)
+	defer leaveA1()
+	a.setFlushSub(room1, false)
+
+	subOld1 := a.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room1)
+	defer subOld1.Close()
+	if _, err := subOld1.Receive(context.Background()); err != nil {
+		t.Fatalf("subOld1: %v", err)
+	}
+	delayed1 := make(chan collabRPCReq, 1)
+	go func() {
+		for msg := range subOld1.Channel() {
+			var r collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &r) == nil && r.ReqID != "" {
+				// Stale holder immediately responds "miss".
+				a.publishCollabRPCResp(context.Background(), r.ReqID, collabRPCResp{Kind: "miss"})
+				delayed1 <- r
+				return
+			}
+		}
+	}()
+
+	const target1 = "start1\nend1\n"
+	body1, _ := json.Marshal(map[string]any{
+		"base":      sha1,
+		"base_text": "start1\n",
+		"text":      target1,
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+path1, bytes.NewReader(body1))
+	req1 = withUser(req1, coEditor)
+	rec1 := httptest.NewRecorder()
+	bh.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("two-sub local fallback status = %d %s, want 200", rec1.Code, rec1.Body)
+	}
+	a.handleCollabRPC(context.Background(), room1, <-delayed1)
+	if err := a.ydocs().CloseRoom(room1, false); err != nil {
+		t.Fatalf("CloseRoom1: %v", err)
+	}
+	stored1, _, found1, err := a.roomBytes(context.Background(), room1)
+	if err != nil || !found1 || string(stored1) != target1 {
+		t.Fatalf("two-sub miss+delayed holder: got %q (found=%v err=%v), want %q", string(stored1), found1, err, target1)
+	}
+
+	// Case 2: Two subscribers — stale holder emits "miss" first while new holder claims
+	// "remote" and completes slightly later -> Cold-B ignores stale "miss", awaits new
+	// holder's result, returns 200 OK, and applies once.
+	const path2 = "notes/two-sub-2.md"
+	room2, sha2 := openHolderRoomWithLease(t, a, p, path2, "start2\n")
+	leaveA2 := a.rooms().enter(room2)
+	defer leaveA2()
+	a.setFlushSub(room2, false)
+
+	subOld2 := a.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room2)
+	defer subOld2.Close()
+	if _, err := subOld2.Receive(context.Background()); err != nil {
+		t.Fatalf("subOld2: %v", err)
+	}
+	go func() {
+		for msg := range subOld2.Channel() {
+			var r collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &r) == nil && r.ReqID != "" {
+				// New holder wins "remote" claim BEFORE stale holder emits "miss".
+				won, cerr := a.claimCollabRPC(context.Background(), r.ReqID, "remote")
+				if cerr != nil || !won {
+					return
+				}
+				a.publishCollabRPCResp(context.Background(), r.ReqID, collabRPCResp{Kind: "miss"})
+				time.Sleep(15 * time.Millisecond)
+				// Simulate new holder finishing remote sync and publishing result (without needing separate Ack arrival first).
+				out := a.applyYCollabSyncToDoc(context.Background(), room2, p.ID, path2, coEditor, nil, r.Base, *r.BaseText, r.Text, nil, false, false)
+				wroteSha, dText, _ := a.syncDurableWithMeta(context.Background(), room2, out.text, out.synced, false, coEditor)
+				a.publishCollabRPCResp(context.Background(), r.ReqID, collabRPCResp{
+					Kind:   "result",
+					Status: http.StatusOK,
+					SHA:    wroteSha,
+					Text:   dText,
+				})
+				return
+			}
+		}
+	}()
+
+	const target2 = "start2\nend2\n"
+	body2, _ := json.Marshal(map[string]any{
+		"base":      sha2,
+		"base_text": "start2\n",
+		"text":      target2,
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+path2, bytes.NewReader(body2))
+	req2 = withUser(req2, coEditor)
+	rec2 := httptest.NewRecorder()
+	bh.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("two-sub miss-before-remote-result status = %d %s, want 200", rec2.Code, rec2.Body)
+	}
+	if _, _, heldB := b.rooms().get(room2); heldB {
+		t.Fatal("B opened local room despite remote subscriber claiming RPC")
 	}
 }
