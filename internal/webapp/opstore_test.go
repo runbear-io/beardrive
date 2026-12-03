@@ -1278,3 +1278,64 @@ func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestOpStoreFollowFilesBatchSnapshotIsolation(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("follow-snap")
+		blobA := testSHA("secret-content")
+		blobB := testSHA("recreated-public")
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    proj,
+			JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "public/doc.md", Blob: blobA, Size: 10},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Concurrently move public/doc.md (blobA) -> secret/doc.md and recreate public/doc.md (blobB)
+		// after hop-0 delete scan has started, before the live project_files lookup runs.
+		hookRan := false
+		resSnap, err := ops.followFilesBatch(ctx, proj, []FollowFileReq{{Path: "public/doc.md", Since: t0}}, func() {
+			hookRan = true
+			if _, cerr := ops.CommitOps(ctx, CommitOpsRequest{
+				Project:    proj,
+				JournalDev: "d1",
+				Ops: []journal.Op{
+					{Seq: 2, Lamport: 2, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "public/doc.md"},
+					{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/doc.md", Blob: blobA, Size: 10},
+					{Seq: 4, Lamport: 4, Time: t0.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "public/doc.md", Blob: blobB, Size: 12},
+				},
+			}); cerr != nil {
+				t.Fatalf("concurrent CommitOps: %v", cerr)
+			}
+		})
+		if err != nil {
+			t.Fatalf("followFilesBatch: %v", err)
+		}
+		if !hookRan || len(resSnap) != 1 {
+			t.Fatalf("unexpected follow result: hookRan=%v res=%+v", hookRan, resSnap)
+		}
+		// Must observe the pre-move snapshot consistently (never mix pre-move chain ["public/doc.md"] with post-move blobB).
+		if resSnap[0].Blob == blobB && len(resSnap[0].Chain) == 1 {
+			t.Fatalf("snapshot isolation violated: pre-move chain paired with recreated blobB: %+v", resSnap[0])
+		}
+		if resSnap[0].Last != "public/doc.md" || !resSnap[0].Live || resSnap[0].Blob != blobA {
+			t.Fatalf("expected consistent pre-move snapshot (blobA), got %+v", resSnap[0])
+		}
+
+		// Subsequent FollowFilesBatch sees the committed move chain including secret/doc.md.
+		resPost, err := ops.FollowFilesBatch(ctx, proj, []FollowFileReq{{Path: "public/doc.md", Since: t0}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resPost[0].Last != "secret/doc.md" || !resPost[0].Live || resPost[0].Blob != blobA ||
+			len(resPost[0].Chain) != 2 || resPost[0].Chain[1] != "secret/doc.md" {
+			t.Fatalf("expected post-move chain to secret/doc.md, got %+v", resPost[0])
+		}
+	})
+}

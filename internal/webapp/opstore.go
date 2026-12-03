@@ -2142,15 +2142,20 @@ type SnapshotDeltaResult struct {
 
 const maxSnapshotDeltaOps = 2000
 
-// LoadSnapshotDelta advances (prevFiles, prevMoves, prevCov) from (prevSeq, prevRev)
-// inside one snapshot-isolated read-only SQL transaction, falling back to a full load
-// when the cache is cold, regressed, or the delta exceeds maxSnapshotDeltaOps.
-func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq, prevRev int64, prevFiles map[string]FileInfo, prevMoves moveIndex, prevCov *seqCoverage) (SnapshotDeltaResult, error) {
+// beginReadSnapshotTx starts a read-only snapshot transaction (REPEATABLE READ on Postgres).
+func (s *OpStore) beginReadSnapshotTx(ctx context.Context) (*sql.Tx, error) {
 	txOpts := &sql.TxOptions{ReadOnly: true}
 	if s.d == dialectPostgres {
 		txOpts.Isolation = sql.LevelRepeatableRead
 	}
-	tx, err := s.r.BeginTx(ctx, txOpts)
+	return s.r.BeginTx(ctx, txOpts)
+}
+
+// LoadSnapshotDelta advances (prevFiles, prevMoves, prevCov) from (prevSeq, prevRev)
+// inside one snapshot-isolated read-only SQL transaction, falling back to a full load
+// when the cache is cold, regressed, or the delta exceeds maxSnapshotDeltaOps.
+func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq, prevRev int64, prevFiles map[string]FileInfo, prevMoves moveIndex, prevCov *seqCoverage) (SnapshotDeltaResult, error) {
+	tx, err := s.beginReadSnapshotTx(ctx)
 	if err != nil {
 		return SnapshotDeltaResult{}, err
 	}
@@ -2680,11 +2685,20 @@ type FollowFileResult struct {
 }
 
 // FollowFilesBatch traces a batch of (path, since) requests through move history
-// without loading the full project file/move snapshot.
+// inside one snapshot-isolated read-only transaction without loading the full snapshot.
 func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []FollowFileReq) ([]FollowFileResult, error) {
+	return s.followFilesBatch(ctx, project, reqs, nil)
+}
+
+func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []FollowFileReq, beforeLiveHook func()) ([]FollowFileResult, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	type followState struct {
 		cur           string
 		since         time.Time
@@ -2742,7 +2756,7 @@ func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []F
 				args = append(args, sqlPathKey(p))
 			}
 			b.WriteByte(')')
-			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
 			if err != nil {
 				return nil, err
 			}
@@ -2840,7 +2854,7 @@ func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []F
 				args = append(args, bl)
 			}
 			b.WriteByte(')')
-			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
 			if err != nil {
 				return nil, err
 			}
@@ -2919,6 +2933,10 @@ func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []F
 		}
 	}
 
+	if beforeLiveHook != nil {
+		beforeLiveHook()
+	}
+
 	liveCheckSet := map[string]struct{}{}
 	for i := range states {
 		if states[i].needLiveCheck {
@@ -2947,7 +2965,7 @@ func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []F
 				args = append(args, sqlPathKey(p))
 			}
 			b.WriteByte(')')
-			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
 			if err != nil {
 				return nil, err
 			}
@@ -2966,6 +2984,7 @@ func (s *OpStore) FollowFilesBatch(ctx context.Context, project string, reqs []F
 			rows.Close()
 		}
 	}
+	_ = tx.Commit()
 
 	out := make([]FollowFileResult, len(states))
 	for i := range states {
