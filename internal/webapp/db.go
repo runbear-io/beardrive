@@ -207,17 +207,25 @@ type readAdder interface {
 	AddBatch(deltas []ReadStat) error
 }
 
+// deviceHeartbeatWriter updates last_seen for an existing device row without
+// bumping meta_version('devices'), so per-minute heartbeats do not force every
+// hub process to reload device_rows under lock.
+type deviceHeartbeatWriter interface {
+	TouchLastSeen(user, id string, at time.Time) error
+}
+
 var (
-	_ ownerGuardedOrgRepo = (*fileOrgRepo)(nil)
-	_ ownerGuardedOrgRepo = (*sqlOrgRepo)(nil)
-	_ orgCreator          = (*fileOrgRepo)(nil)
-	_ orgCreator          = (*sqlOrgRepo)(nil)
-	_ projectCreator      = (*fileProjectRepo)(nil)
-	_ projectCreator      = (*sqlProjectRepo)(nil)
-	_ shareExpiryUpdater  = (*fileShareRepo)(nil)
-	_ shareExpiryUpdater  = (*sqlShareRepo)(nil)
-	_ readAdder           = (*fileReadRepo)(nil)
-	_ readAdder           = (*sqlReadRepo)(nil)
+	_ ownerGuardedOrgRepo   = (*fileOrgRepo)(nil)
+	_ ownerGuardedOrgRepo   = (*sqlOrgRepo)(nil)
+	_ orgCreator            = (*fileOrgRepo)(nil)
+	_ orgCreator            = (*sqlOrgRepo)(nil)
+	_ projectCreator        = (*fileProjectRepo)(nil)
+	_ projectCreator        = (*sqlProjectRepo)(nil)
+	_ shareExpiryUpdater    = (*fileShareRepo)(nil)
+	_ shareExpiryUpdater    = (*sqlShareRepo)(nil)
+	_ readAdder             = (*fileReadRepo)(nil)
+	_ readAdder             = (*sqlReadRepo)(nil)
+	_ deviceHeartbeatWriter = (*sqlDeviceRepo)(nil)
 )
 
 // SessionReadRepo persists which paths one agent session read (see
@@ -257,9 +265,66 @@ type Versioned interface {
 // of the last SUCCESSFUL load, so a load that failed never leaves the registry
 // marked fresh. Callers hold the registry's own mutex — refresh() already does.
 type versionGate struct {
-	token string
-	valid bool
-	reads coalescedRead
+	token    string
+	valid    bool
+	localGen uint64
+	reads    coalescedRead
+	loadMu   sync.Mutex
+}
+
+// noteMutation records a local in-memory/repo write under mu so an overlapping
+// unlocked syncLoad never overwrites newer state with an older snapshot.
+func (g *versionGate) noteMutation() { g.localGen++ }
+
+// syncLoad checks whether repo moved since the last load and, if stale, runs
+// loadFn outside mu (serialized by loadMu) before swapping state under mu.
+// Callers hold mu on entry and keep holding mu on return. If loadFn returns
+// err == nil and apply returns true, token is recorded as fresh.
+func (g *versionGate) syncLoad(repo any, mu *sync.Mutex, loadFn func() (apply func() bool, err error)) error {
+	for attempt := 0; attempt < 8; attempt++ {
+		token, stale := g.stale(repo, mu)
+		if !stale {
+			return nil
+		}
+		mu.Unlock()
+		g.loadMu.Lock()
+		mu.Lock()
+		if g.valid && token != "" && g.token == token {
+			g.loadMu.Unlock()
+			return nil
+		}
+		startGen := g.localGen
+		mu.Unlock()
+
+		apply, err := loadFn()
+		var postTok string
+		var postErr error
+		if err == nil && token != "" {
+			if v, ok := repo.(Versioned); ok {
+				postTok, postErr = v.Version()
+			}
+		}
+
+		mu.Lock()
+		if err != nil {
+			g.loadMu.Unlock()
+			return err
+		}
+		// Reject the snapshot if either a local goroutine mutated the registry or
+		// another process bumped the store version while loadFn ran outside mu.
+		if g.localGen != startGen || (token != "" && (postErr != nil || postTok != token)) {
+			g.invalidate()
+			g.loadMu.Unlock()
+			continue
+		}
+		if apply == nil || apply() {
+			g.fresh(token)
+		}
+		g.loadMu.Unlock()
+		return nil
+	}
+	g.invalidate()
+	return fmt.Errorf("concurrent mutations during reload")
 }
 
 // stale reports whether repo may have changed since the last successful load,
@@ -347,9 +412,26 @@ func (g *versionGate) fresh(token string) {
 	}
 }
 
+// versionBefore reads repo's Version token before a constructor Load so the gate
+// starts valid when nothing changed during boot without masking concurrent writes.
+func versionBefore(repo any) string {
+	v, ok := repo.(Versioned)
+	if !ok {
+		return ""
+	}
+	tok, err := v.Version()
+	if err != nil {
+		return ""
+	}
+	return tok
+}
+
 // invalidate forces the next stale() to answer true, for a caller that just
 // learned (from a store-side refusal) that its copy is behind.
-func (g *versionGate) invalidate() { g.valid = false }
+func (g *versionGate) invalidate() {
+	g.valid = false
+	g.localGen++
+}
 
 // ---- what a metadata store will hold ------------------------------------
 

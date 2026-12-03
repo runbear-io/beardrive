@@ -263,3 +263,263 @@ func TestCoalescedReadSharesOnlyLaterReads(t *testing.T) {
 		t.Fatalf("%d reads for %d callers, want 2", n, late+1)
 	}
 }
+
+func TestDeviceTouchLastSeenDoesNotBumpDevicesVersion(t *testing.T) {
+	st, err := OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg, err := NewDeviceRegistry(st.Devices())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := DeviceInfo{ID: "dev-hb-1", Name: "laptop", OS: "darwin", User: "alice@x.io", IP: "10.0.0.1"}
+	reg.Observe(dev)
+
+	verBefore, err := st.Devices().(Versioned).Version()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Backdate lastSav > 1m so next Observe triggers TouchLastSeen.
+	reg.mu.Lock()
+	for k := range reg.lastSav {
+		reg.lastSav[k] = time.Now().Add(-2 * time.Minute)
+	}
+	reg.mu.Unlock()
+
+	reg.Observe(dev)
+
+	verAfter, err := st.Devices().(Versioned).Version()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verAfter != verBefore {
+		t.Fatalf("meta_version('devices') changed on heartbeat: %q -> %q", verBefore, verAfter)
+	}
+}
+
+type blockingShareRepo struct {
+	ShareRepo
+	onFirstLoad func() []Share
+	arm         atomic.Bool
+	ver         atomic.Int64
+}
+
+func (b *blockingShareRepo) Version() (string, error) {
+	return strconv.FormatInt(b.ver.Load(), 10), nil
+}
+
+func (b *blockingShareRepo) Load() ([]Share, error) {
+	if b.arm.Swap(false) && b.onFirstLoad != nil {
+		return b.onFirstLoad(), nil
+	}
+	return b.ShareRepo.Load()
+}
+
+func (b *blockingShareRepo) Delete(token string) error {
+	err := b.ShareRepo.Delete(token)
+	b.ver.Add(1)
+	return err
+}
+
+func (b *blockingShareRepo) Put(s Share) error {
+	err := b.ShareRepo.Put(s)
+	b.ver.Add(1)
+	return err
+}
+
+type blockingAppRepo struct {
+	AppRepo
+	onBlockedLoad func() ([]App, []AppKey)
+	arm           atomic.Bool
+	ver           atomic.Int64
+}
+
+func (b *blockingAppRepo) Version() (string, error) {
+	return strconv.FormatInt(b.ver.Load(), 10), nil
+}
+
+func (b *blockingAppRepo) Load() ([]App, []AppKey, error) {
+	if b.arm.Swap(false) && b.onBlockedLoad != nil {
+		apps, keys := b.onBlockedLoad()
+		return apps, keys, nil
+	}
+	return b.AppRepo.Load()
+}
+
+func (b *blockingAppRepo) DeleteApp(id string) error {
+	err := b.AppRepo.DeleteApp(id)
+	b.ver.Add(1)
+	return err
+}
+
+func TestSyncLoadDiscardsStaleSnapshotAfterConcurrentRevoke(t *testing.T) {
+	t.Run("local_delete_during_load", func(t *testing.T) {
+		st, err := OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		repo := &blockingAppRepo{AppRepo: st.Apps()}
+		repo.ver.Store(1)
+		db, err := NewAppDB(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app, err := db.Create("org-1", "my-app", "alice@x.io")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _, err := db.Mint(app.ID, "alice@x.io")
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleApps, staleKeys, err := st.Apps().Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		repo.onBlockedLoad = func() ([]App, []AppKey) {
+			close(loadStarted)
+			<-releaseLoad
+			return staleApps, staleKeys
+		}
+		repo.arm.Store(true)
+		repo.ver.Add(1) // force next Authenticate to reload via syncLoad
+
+		got := make(chan bool, 1)
+		go func() {
+			_, _, ok := db.Authenticate(tok)
+			got <- ok
+		}()
+
+		<-loadStarted
+		if err := db.Delete(app.ID); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseLoad)
+
+		if <-got {
+			t.Fatal("stale Load() snapshot resurrected locally deleted app")
+		}
+		if _, _, ok := db.Authenticate(tok); ok {
+			t.Fatal("deleted app key still accepted after reload")
+		}
+	})
+
+	t.Run("remote_revoke_during_load", func(t *testing.T) {
+		st, err := OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		repo := &blockingShareRepo{ShareRepo: st.Shares()}
+		repo.ver.Store(1)
+
+		db, err := NewShareDB(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh, err := db.Create("proj-1", "secret.md", "alice@x.io", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleSnap, err := st.Shares().Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.onFirstLoad = func() []Share {
+			close(loadStarted)
+			<-releaseLoad
+			return staleSnap
+		}
+		repo.arm.Store(true)
+		repo.ver.Add(1)
+
+		got := make(chan bool, 1)
+		go func() {
+			_, ok := db.Get(sh.Token)
+			got <- ok
+		}()
+
+		<-loadStarted
+		// Sibling process deletes directly from repo while blockingShareRepo.Load is in flight.
+		if err := repo.Delete(sh.Token); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseLoad)
+
+		if <-got {
+			t.Fatal("stale Load() snapshot resurrected remotely revoked share")
+		}
+		if _, ok := db.Get(sh.Token); ok {
+			t.Fatal("revoked share still readable after syncLoad completed")
+		}
+	})
+}
+
+func TestDeviceReleasePreventsStaleObserveResurrection(t *testing.T) {
+	for _, kind := range []string{"file", "sqlite"} {
+		t.Run(kind, func(t *testing.T) {
+			var repo DeviceRepo
+			var cleanup func() error
+			if kind == "file" {
+				repo = newFileDeviceRepo(filepath.Join(t.TempDir(), "devices.json"))
+			} else {
+				st, err := OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "meta.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanup = st.Close
+				repo = st.Devices()
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+
+			reg, err := NewDeviceRegistry(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dev := DeviceInfo{ID: "dev-rel-1", Name: "laptop", OS: "darwin", User: "alice@x.io", IP: "10.0.0.1"}
+			if err := reg.Bind("alice@x.io", dev, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			for i := 0; i < 20; i++ {
+				devUpdate := DeviceInfo{ID: "dev-rel-1", Name: fmt.Sprintf("laptop-%d", i), OS: "darwin", User: "alice@x.io", IP: "10.0.0.2"}
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					reg.Observe(devUpdate)
+				}()
+				go func() {
+					defer wg.Done()
+					reg.Release("alice@x.io")
+				}()
+				wg.Wait()
+
+				// A final Release with no concurrent writer leaves zero rows on disk/SQL.
+				reg.Release("alice@x.io")
+				rows, err := repo.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					if row.User == "alice@x.io" {
+						t.Fatalf("iter %d: released device row resurrected in %s repo: %+v", i, kind, row)
+					}
+				}
+			}
+		})
+	}
+}

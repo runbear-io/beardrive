@@ -401,11 +401,16 @@ export function useProjectEvents(
     const giveUp = new AbortController();
     let done = false;
     let opened = false;
+    let serverSupportsCursor = false;
 
     const connect = (resyncOnOpen = false) => {
-      es = new EventSource(apiBase + "events");
+      serverSupportsCursor = false;
+      es = new EventSource(apiBase + "events?cursor=1");
+      es.addEventListener("cursor", () => {
+        serverSupportsCursor = true;
+      });
       es.onopen = () => {
-        if (opened || resyncOnOpen) {
+        if ((opened && !serverSupportsCursor) || resyncOnOpen) {
           const frame = JSON.stringify({ type: "resync" });
           chan?.postMessage(frame);
           handle(frame);

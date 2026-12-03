@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { getJSON } from "../api/http";
+import { getJSON, HttpError } from "../api/http";
 import type { HeatMap, Node, RenderDoc } from "../api/types";
 import { fetchBlobTextRevalidated, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
 import { reconcileRestoreHead } from "../lib/restoreHead";
@@ -559,6 +559,13 @@ function EditView(props: Parameters<typeof FileView>[0]) {
      the source editor makes from its own props. */
   const visualSeed = useRef<{ url: string; text: string; sha?: string } | null>(null);
   useEffect(() => {
+    setInfo(null);
+    setPending(0);
+    setEditors([]);
+    setTyping(new Set());
+    visualSeed.current = null;
+  }, [visual, fileURL]);
+  useEffect(() => {
     if (!visual || data?.kind !== "text") return;
     const prev = visualSeed.current;
     visualSeed.current = { url: fileURL, text: data.text, sha: data.sha };
@@ -1085,9 +1092,8 @@ export function renderQuery(apiBase: string, path: string, version?: string) {
         apiBase + "render?path=" + encodeURIComponent(path) + (version ? "&sha=" + version : ""),
         signal,
       ),
-    // A blob that isn't there will not appear on a retry, and the retry's
-    // delay is a blank pane the reader has no explanation for.
-    retry: version ? false : undefined,
+    // A blob that isn't there or exceeds the render limit will not succeed on retry.
+    retry: version ? false : (count: number, err: unknown) => count < 1 && isTransientBlobError(err),
   };
 }
 
@@ -1096,11 +1102,20 @@ export function renderQuery(apiBase: string, path: string, version?: string) {
    stays mounted, hidden, so going back to Write is the same session. */
 function EditPreview(props: Parameters<typeof FileView>[0]) {
   const { apiBase, path, flatFiles, projectId, onOpenFile } = props;
-  const { data: doc } = useQuery(renderQuery(apiBase, path));
+  const { data: doc, error } = useQuery(renderQuery(apiBase, path));
   const html = useMemo(
     () => (doc ? transformHTML(doc.html, path, apiBase, flatFiles, projectId) : ""),
     [doc, path, apiBase, flatFiles, projectId],
   );
+  if (error) {
+    return (
+      <div className="empty">
+        {error instanceof HttpError && error.status === 413
+          ? "Too large to preview."
+          : "Could not load preview: " + (error as Error).message}
+      </div>
+    );
+  }
   if (!doc) return <div className="empty">Loading preview…</div>;
   return (
     <div
@@ -1177,10 +1192,29 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
   // and yank the reader back to the top mid-read (BEA-155). html and diagrams
   // are exactly what the mounted subtree is made of; a diagram landing late
   // now reports itself too, which is the case the retries were written for.
+  const tooLargeRender = error instanceof HttpError && error.status === 413;
   useEffect(() => {
-    if (html) onRendered?.();
-  }, [html, diagrams, onRendered]);
+    if (html || tooLargeRender) onRendered?.();
+  }, [html, diagrams, tooLargeRender, onRendered]);
 
+  if (tooLargeRender) {
+    const fileURL = fileURLFor(apiBase, path, version);
+    const treeSize = !version ? props.flatFiles.find((f) => f.path === path)?.size : undefined;
+    let bodySize = treeSize;
+    if (bodySize === undefined && error instanceof HttpError && error.body) {
+      try {
+        const parsed = JSON.parse(error.body) as { size?: number };
+        if (typeof parsed.size === "number" && parsed.size > 0) bodySize = parsed.size;
+      } catch {
+        // Ignore malformed body.
+      }
+    }
+    return (
+      <FileCard apiBase={apiBase} path={path} version={version} fileURL={fileURL}>
+        {bodySize ? `Too large to preview (${humanSize(bodySize)}).` : "Too large to preview."}
+      </FileCard>
+    );
+  }
   if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!doc) return <FileSkeleton />;
   // Read counts belong to the path, not to one version — showing them beside

@@ -196,7 +196,13 @@ func (s *OpStore) migrate() error {
 			seq BIGINT NOT NULL DEFAULT 0,
 			rev BIGINT NOT NULL DEFAULT 0,
 			backfilled INTEGER NOT NULL DEFAULT 0,
-			max_lamport BIGINT NOT NULL DEFAULT 0
+			max_lamport BIGINT NOT NULL DEFAULT 0,
+			comment_rev BIGINT NOT NULL DEFAULT 0
+		)`},
+		{"table", "comment_intents", `CREATE TABLE IF NOT EXISTS comment_intents (
+			project TEXT NOT NULL,
+			write_id TEXT NOT NULL,
+			PRIMARY KEY (project, write_id)
 		)`},
 		{"table", "journal_ops", `CREATE TABLE IF NOT EXISTS journal_ops (
 			project TEXT NOT NULL,
@@ -380,9 +386,19 @@ func (s *OpStore) migrate() error {
 		if err := s.ensureProjectSeqMaxLamportPG(pgConn); err != nil {
 			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
 		}
+		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
+			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
+		}
 	} else {
 		if err := s.ensureProjectSeqMaxLamportSQLite(); err != nil {
 			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
+		}
+		if err := s.ensureTableColumns("project_seq", []colDef{
+			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
 	}
 	if s.d != dialectPostgres || !existingIndexes["idx_jops_dev_offset"] {
@@ -2220,6 +2236,111 @@ func (s *OpStore) ProjectState(ctx context.Context, project string) (seq, rev in
 		return 0, 0, nil
 	}
 	return seq, rev, err
+}
+
+// EventCursor returns (seq, rev, commentRev, commentDirty) for SSE Last-Event-ID
+// construction and reconnect catch-up in a single primary-key lookup.
+func (s *OpStore) EventCursor(ctx context.Context, project string) (seq, rev, commentRev int64, commentDirty bool, err error) {
+	var dirty int
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT COALESCE(p.seq, 0), COALESCE(p.rev, 0), COALESCE(p.comment_rev, 0),
+		CASE WHEN EXISTS (SELECT 1 FROM comment_intents ci WHERE ci.project = ?) THEN 1 ELSE 0 END
+		FROM (SELECT 1) _unused LEFT JOIN project_seq p ON p.project = ?`), project, project).Scan(&seq, &rev, &commentRev, &dirty)
+	return seq, rev, commentRev, dirty != 0, err
+}
+
+// BeginCommentWrite records a per-write durable intent in comment_intents before
+// writing to object storage so concurrent writes or retries never interfere.
+func (s *OpStore) BeginCommentWrite(ctx context.Context, project, writeID string) error {
+	if s == nil || project == "" || writeID == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, s.q(`INSERT INTO comment_intents (project, write_id) VALUES (?, ?)
+		ON CONFLICT (project, write_id) DO NOTHING`), project, writeID)
+	return err
+}
+
+// CancelCommentWrite removes a specific pending write intent when storage write
+// or cap enforcement aborts before completion.
+func (s *OpStore) CancelCommentWrite(ctx context.Context, project, writeID string) error {
+	if s == nil || project == "" || writeID == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, s.q(`DELETE FROM comment_intents WHERE project = ? AND write_id = ?`), project, writeID)
+	return err
+}
+
+// CompleteCommentWrite idempotently clears writeID's intent and advances
+// project_seq.comment_rev once iff that intent was still present. Retries of an
+// already-committed write see 0 deleted rows and never consume concurrent intents.
+func (s *OpStore) CompleteCommentWrite(ctx context.Context, project, writeID string) (rev int64, advanced bool, err error) {
+	if s == nil || project == "" || writeID == "" {
+		return 0, false, nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, s.q(`DELETE FROM comment_intents WHERE project = ? AND write_id = ?`), project, writeID)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	if n > 0 {
+		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+			ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT COALESCE((SELECT comment_rev FROM project_seq WHERE project = ?), 0)`), project).Scan(&rev); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return rev, n > 0, nil
+}
+
+// BumpCommentRev advances project_seq.comment_rev directly without altering
+// comment_intents (used by internal helpers and tests).
+func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, error) {
+	if s == nil || project == "" {
+		return 0, nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
+		return 0, err
+	}
+	var rev int64
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT comment_rev FROM project_seq WHERE project = ?`), project).Scan(&rev); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// CommentDirty reports whether shared comment_intents has any un-completed
+// writes for project; DB lookup errors fail-safe to true.
+func (s *OpStore) CommentDirty(ctx context.Context, project string) bool {
+	if s == nil || project == "" {
+		return false
+	}
+	var dirty int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT CASE WHEN EXISTS (SELECT 1 FROM comment_intents WHERE project = ?) THEN 1 ELSE 0 END`), project).Scan(&dirty)
+	if err != nil {
+		return true
+	}
+	return dirty != 0
 }
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).

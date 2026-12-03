@@ -7,6 +7,7 @@ import { Icon } from "./shell";
 import { copyText, displayName, whoChanged } from "../util";
 import { toast } from "../toast";
 import { groupRuns, runFileCount, type Run } from "../lib/runs";
+import { minMax } from "../lib/heat";
 import { HistoryFilters, authorsOf, filterChips } from "./HistoryFilters";
 import { hasHistoryFilters, type HistoryFilters as Filters } from "../router";
 import {
@@ -819,8 +820,9 @@ function RunGroup({
   // before, and usually the half that answers "what did it look at?".
   const readOnly = [...readPaths].filter((p) => !written.has(p)).sort();
   const times = run.entries.map((e) => new Date(e.time).getTime());
-  const span = fmtSpan(Math.min(...times), Math.max(...times));
-  const lasted = spanLabel(Math.max(...times) - Math.min(...times));
+  const bounds = minMax(times) ?? { min: 0, max: 0 };
+  const span = fmtSpan(bounds.min, bounds.max);
+  const lasted = spanLabel(bounds.max - bounds.min);
   // Distinct paths, not ops: repeat edits to one file must not inflate the
   // one number that sizes a run (BEA-39). Every op is still a row below.
   const n = runFileCount(run);

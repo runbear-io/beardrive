@@ -70,30 +70,33 @@ type ShareDB struct {
 // ponytail: one full Load per share resolution; see OrgDB.refresh for the
 // upgrade path if it ever shows up in a profile.
 func (db *ShareDB) refresh() {
-	token, stale := db.ver.stale(db.repo, &db.mu)
-	if !stale {
-		return
-	}
-	list, err := db.repo.Load()
+	err := db.ver.syncLoad(db.repo, &db.mu, func() (func() bool, error) {
+		list, loadErr := db.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		next := make(map[string]Share, len(list))
+		for _, s := range list {
+			next[s.Token] = s
+		}
+		return func() bool {
+			db.warned = false
+			db.byToken = next
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !db.warned {
 			db.warned = true
 			log.Printf("beardrive: share registry re-read failed, serving the last known links: %v", err)
 		}
-		return
 	}
-	db.warned = false
-	db.ver.fresh(token)
-	next := make(map[string]Share, len(list))
-	for _, s := range list {
-		next[s.Token] = s
-	}
-	db.byToken = next
 }
 
 // NewShareDB builds the registry over a repo, loading its contents.
 func NewShareDB(repo ShareRepo) (*ShareDB, error) {
 	db := &ShareDB{repo: repo, byToken: make(map[string]Share)}
+	initTok := versionBefore(repo)
 	list, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -101,6 +104,7 @@ func NewShareDB(repo ShareRepo) (*ShareDB, error) {
 	for _, s := range list {
 		db.byToken[s.Token] = s
 	}
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -128,8 +132,10 @@ func (db *ShareDB) Create(project, p, creator string, ttl time.Duration) (Share,
 		s.Expires = time.Now().UTC().Add(ttl)
 	}
 	db.byToken[s.Token] = s
+	db.ver.noteMutation()
 	if err := db.repo.Put(s); err != nil {
 		delete(db.byToken, s.Token)
+		db.ver.noteMutation()
 		return Share{}, err
 	}
 	return s, nil
@@ -174,12 +180,14 @@ func (db *ShareDB) Revoke(token string) bool {
 		return false
 	}
 	delete(db.byToken, token)
+	db.ver.noteMutation()
 	if err := db.repo.Delete(token); err != nil {
 		// Revocation is the emergency stop for a leaked public URL: a delete
 		// the store refused comes back at the next restart, so put the row
 		// back and report the failure rather than reporting a revocation that
 		// isn't one. Same shape as OrgDB.RevokeInvite.
 		db.byToken[token] = sh
+		db.ver.noteMutation()
 		return false
 	}
 	return true
@@ -215,6 +223,7 @@ func (db *ShareDB) SetExpiry(token string, ttl time.Duration) (Share, bool, erro
 		return Share{}, false, err
 	}
 	db.byToken[token] = s
+	db.ver.noteMutation()
 	return s, true, nil
 }
 
@@ -733,9 +742,24 @@ func (s *Server) handleShared(w http.ResponseWriter, r *http.Request) {
 
 	switch strings.ToLower(path.Ext(sp)) {
 	case ".md", ".markdown":
-		src, err := io.ReadAll(rc)
+		base := path.Base(sp)
+		if fi.Size > maxRenderBytes {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			og := ogMeta(base, "Shared file", "", "article", requestBaseURL(r)+r.URL.EscapedPath())
+			body := fmt.Sprintf(`<p>This Markdown file is too large to render in the browser (%d bytes). <a href="?download=1">Download raw file</a>.</p>`, fi.Size)
+			fmt.Fprintf(cw, sharedMarkdownShell, html.EscapeString(base), og, "", updatedStamp(fi.Time), body)
+			return
+		}
+		src, err := io.ReadAll(io.LimitReader(rc, maxRenderBytes+1))
 		if err != nil {
 			http.Error(w, "content temporarily unavailable", http.StatusBadGateway)
+			return
+		}
+		if len(src) > maxRenderBytes {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			og := ogMeta(base, "Shared file", "", "article", requestBaseURL(r)+r.URL.EscapedPath())
+			body := `<p>This Markdown file is too large to render in the browser. <a href="?download=1">Download raw file</a>.</p>`
+			fmt.Fprintf(cw, sharedMarkdownShell, html.EscapeString(base), og, "", updatedStamp(fi.Time), body)
 			return
 		}
 		body, err := RenderMarkdown(src)
@@ -747,7 +771,6 @@ func (s *Server) handleShared(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// A share page IS the public copy, so this is the one surface whose
 		// card may describe the content itself, not just name it.
-		base := path.Base(sp)
 		fmPairs, _ := frontmatterPairs(src)
 		og := ogMeta(base, shareDescription(fmPairs, body), shareImage(body),
 			"article", requestBaseURL(r)+r.URL.EscapedPath())

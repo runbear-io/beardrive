@@ -83,6 +83,22 @@ type httpBackend struct {
 	lastFrame atomic.Int64
 	// onAnnounce is called for each announcement read; see OnAnnounce.
 	onAnnounce atomic.Pointer[func()]
+
+	scopeMu    sync.Mutex
+	scopeGen   atomic.Uint64
+	scopeValid bool
+	scopeVal   Scope
+	streamOpen atomic.Bool
+}
+
+const scopeStreamAliveFor = 30 * time.Second
+
+func (b *httpBackend) invalidateScope() {
+	b.scopeGen.Add(1)
+	b.scopeMu.Lock()
+	b.scopeValid = false
+	b.scopeVal = Scope{}
+	b.scopeMu.Unlock()
 }
 
 const maxVerifiedBlobs = 16384
@@ -309,7 +325,11 @@ func (b *httpBackend) doWith(hc *http.Client, req *http.Request) (*http.Response
 		req.Header.Set("X-Bdrive-Device-Name", b.device.Name)
 		req.Header.Set("X-Bdrive-Os", runtime.GOOS+"/"+runtime.GOARCH)
 	}
-	return hc.Do(req)
+	resp, err := hc.Do(req)
+	if err == nil && resp.StatusCode == http.StatusForbidden {
+		b.invalidateScope()
+	}
+	return resp, err
 }
 
 var journalKeyRe = regexp.MustCompile(`^journal/([A-Za-z0-9._-]+)\.jsonl$`)
@@ -418,6 +438,14 @@ func (b *httpBackend) PullOps(ctx context.Context, afterSeq int64, limit int) (P
 	}
 	// Limit pull page to 64 MiB (10k ops JSON is typically ~2-4 MiB).
 	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&page)
+	if err == nil {
+		b.scopeMu.Lock()
+		staleTag := b.scopeValid && page.ScopeTag != b.scopeVal.Tag
+		b.scopeMu.Unlock()
+		if staleTag {
+			b.invalidateScope()
+		}
+	}
 	return page, err
 }
 
@@ -904,6 +932,8 @@ func (b *httpBackend) Watch(ctx context.Context) (<-chan struct{}, error) {
 		defer resp.Body.Close()
 		return nil, httpError(resp)
 	}
+	b.streamOpen.Store(true)
+	b.invalidateScope()
 	ch := make(chan struct{}, 1)
 	go func() {
 		defer close(ch)
@@ -911,6 +941,8 @@ func (b *httpBackend) Watch(ctx context.Context) (<-chan struct{}, error) {
 		// The stream's end counts as an announcement: whatever it would
 		// have carried next is unknown, so nothing it vouched for stands.
 		defer func() {
+			b.streamOpen.Store(false)
+			b.invalidateScope()
 			if f := b.onAnnounce.Load(); f != nil {
 				(*f)()
 			}
@@ -922,8 +954,15 @@ func (b *httpBackend) Watch(ctx context.Context) (<-chan struct{}, error) {
 			b.lastFrame.Store(time.Now().UnixNano())
 			// Only data frames are news. Blank separators and ": keepalive"
 			// comments are how the stream stays open, not something happening.
-			if !bytes.HasPrefix(sc.Bytes(), []byte("data: ")) {
+			payload, ok := bytes.CutPrefix(sc.Bytes(), []byte("data: "))
+			if !ok {
 				continue
+			}
+			var ev struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &ev) != nil || (ev.Type != "change" && ev.Type != "presence" && ev.Type != "comments") {
+				b.invalidateScope()
 			}
 			if f := b.onAnnounce.Load(); f != nil {
 				(*f)()
@@ -960,6 +999,23 @@ func (b *httpBackend) StreamFrame() time.Time {
 // the caller can tell "this hub has no opinion" from "the hub is unreachable"
 // — the first means sync everything, the second means keep the last answer.
 func (b *httpBackend) Scope(ctx context.Context) (Scope, error) {
+	streamAlive := func() bool {
+		if !b.streamOpen.Load() {
+			return false
+		}
+		sf := b.StreamFrame()
+		return !sf.IsZero() && time.Since(sf) < scopeStreamAliveFor
+	}
+	if streamAlive() {
+		b.scopeMu.Lock()
+		valid := b.scopeValid
+		cached := b.scopeVal
+		b.scopeMu.Unlock()
+		if valid {
+			return cached, nil
+		}
+	}
+	gen := b.scopeGen.Load()
 	var sc Scope
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		b.base+"/api/p/"+b.project+"/scope", nil)
@@ -979,6 +1035,14 @@ func (b *httpBackend) Scope(ctx context.Context) (Scope, error) {
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&sc); err != nil {
 		return sc, err
+	}
+	if streamAlive() && b.scopeGen.Load() == gen {
+		b.scopeMu.Lock()
+		if b.scopeGen.Load() == gen && streamAlive() {
+			b.scopeVal = sc
+			b.scopeValid = true
+		}
+		b.scopeMu.Unlock()
 	}
 	return sc, nil
 }

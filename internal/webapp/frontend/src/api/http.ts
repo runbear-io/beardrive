@@ -120,8 +120,19 @@ function errorFor(status: number, body: string): string {
         : "That is managed outside this hub.";
     case 404:
       return "That is gone — it may have been removed already.";
-    case 413:
+    case 413: {
+      const lower = raw.toLowerCase();
+      if (lower.includes("too large")) {
+        try {
+          const parsed = JSON.parse(raw) as { error?: string };
+          if (parsed?.error) return parsed.error[0].toUpperCase() + parsed.error.slice(1) + ".";
+        } catch {
+          // Non-JSON plain-text body.
+        }
+        return raw[0].toUpperCase() + raw.slice(1);
+      }
       return "This project is over its plan limit.";
+    }
     case 429:
       return "Too many requests. Give it a moment.";
     default:

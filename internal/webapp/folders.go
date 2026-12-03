@@ -270,6 +270,8 @@ func visibleFolders(p Project, email, base string) []FolderRule {
 // gated at registration the way a project level is.
 type ctxProjectValKey struct{}
 
+type ctxBasePermValKey struct{}
+
 func withProject(r *http.Request, p Project) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), ctxProjectValKey{}, p))
 }
@@ -277,6 +279,15 @@ func withProject(r *http.Request, p Project) *http.Request {
 func projectFromCtx(r *http.Request) (Project, bool) {
 	p, ok := r.Context().Value(ctxProjectValKey{}).(Project)
 	return p, ok
+}
+
+func withBasePerm(r *http.Request, level string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), ctxBasePermValKey{}, level))
+}
+
+func basePermFromCtx(r *http.Request) (string, bool) {
+	l, ok := r.Context().Value(ctxBasePermValKey{}).(string)
+	return l, ok
 }
 
 // writablePath is the folder gate for a write handler. It answers the request
@@ -418,6 +429,12 @@ func (s *Server) visibility(r *http.Request) pathFilter {
 	p, ok := projectFromCtx(r)
 	if !ok {
 		return pathFilter{}
+	}
+	if len(p.Folders) == 0 && len(p.AppFolders) == 0 {
+		return pathFilter{}
+	}
+	if base, ok := basePermFromCtx(r); ok {
+		return s.visibilityAt(r, p, base)
 	}
 	return s.visibilityFor(r, p)
 }

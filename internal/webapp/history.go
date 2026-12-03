@@ -394,25 +394,29 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		dev        historyDevice
 		registered bool
 	}
-	devs := map[string]resolved{}
+	var uniqueIDs []string
+	seenIDs := map[string]struct{}{}
+	for _, rawIdx := range matched {
+		_, from := idx.opAt(int(rawIdx))
+		if _, ok := seenIDs[from]; !ok {
+			seenIDs[from] = struct{}{}
+			uniqueIDs = append(uniqueIDs, from)
+		}
+	}
+	lookedUp := s.Devices.LookupAllIn(uniqueIDs, visible)
+	devs := make(map[string]resolved, len(uniqueIDs))
+	for _, from := range uniqueIDs {
+		res := resolved{dev: historyDevice{ID: from}}
+		if info, ok := lookedUp[canonDeviceID(from)]; ok && info.ID != "" {
+			res = resolved{historyDevice{ID: info.ID, Name: info.Name, OS: info.OS}, true}
+		}
+		devs[from] = res
+	}
 	entries := make([]HistoryEntry, len(matched))
 	for k, rawIdx := range matched {
 		i := int(rawIdx)
 		op, from := idx.opAt(i)
-		res, ok := devs[from]
-		if !ok {
-			// Attribution comes from the journal the op was READ from, never
-			// from its own Device field: that field is arbitrary JSON any
-			// member with write access can put in their own journal, so
-			// trusting it printed another org's machine name into this feed
-			// and answered "does this device id exist on the hub?" for anyone
-			// who asked. The registry join is scoped the same way heat's is.
-			res = resolved{dev: historyDevice{ID: from}}
-			if info, ok := s.Devices.LookupIn(from, visible); ok && info.ID != "" {
-				res = resolved{historyDevice{ID: info.ID, Name: info.Name, OS: info.OS}, true}
-			}
-			devs[from] = res
-		}
+		res := devs[from]
 		dev := res.dev
 		if !res.registered && op.Device == from {
 			dev.Name = op.DeviceName // the journal's owner describing itself

@@ -193,8 +193,8 @@ func TestSessionReadRetentionPrunes(t *testing.T) {
 		}
 	}
 	l.lastSessPrun = time.Time{}
-	l.flushSessionsLocked()
 	l.mu.Unlock()
+	l.flushSessions()
 
 	if got, _ := repo.ListBySession("p-1", "old", "dev1"); len(got) != 0 {
 		t.Fatalf("expired session rows survived: %+v", got)

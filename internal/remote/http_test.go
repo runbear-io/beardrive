@@ -420,3 +420,146 @@ func TestSetClientVersionHeaders(t *testing.T) {
 		t.Fatalf("got %s=%q User-Agent=%q, want 0.20.0 and beardrive/0.20.0", ClientVersionHeader, gotVer, gotUA)
 	}
 }
+
+func TestHTTPBackendScopeCacheAndInvalidations(t *testing.T) {
+	var scopeCalls atomic.Int32
+	var scopeTag atomic.Value
+	scopeTag.Store("tag-1")
+	frameCh := make(chan string, 8)
+	var denyNextPull atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/p/p-scope/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame, ok := <-frameCh:
+					if !ok {
+						return
+					}
+					_, _ = w.Write([]byte("data: " + frame + "\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
+			}
+		case "/api/p/p-scope/scope":
+			scopeCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"readonly": []string{},
+				"deny":     []string{},
+				"scope":    scopeTag.Load().(string),
+			})
+		case "/api/p/p-scope/sync/pull":
+			if denyNextPull.Swap(false) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ops":       []any{},
+				"scope_tag": "tag-2",
+			})
+		}
+	}))
+	defer ts.Close()
+
+	b, err := newHTTPBackend(ts.URL + "/p/p-scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Without an active stream, Scope always hits the hub.
+	ctx := context.Background()
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 2 {
+		t.Fatalf("scopeCalls without stream = %d, want 2", scopeCalls.Load())
+	}
+
+	// Open Watch stream -> first Scope populates cache, second hits cache.
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	ch, err := b.Watch(watchCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send a change frame so StreamFrame is definitely populated.
+	frameCh <- `{"type":"change","paths":["a.md"]}`
+	<-ch
+
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 3 {
+		t.Fatalf("scopeCalls under live stream = %d, want 3", scopeCalls.Load())
+	}
+
+	// Another "change" or "presence" frame keeps the cache valid.
+	frameCh <- `{"type":"presence","people":[]}`
+	<-ch
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 3 {
+		t.Fatalf("scopeCalls after presence = %d, want 3", scopeCalls.Load())
+	}
+
+	// "scope" frame invalidates cache.
+	frameCh <- `{"type":"scope"}`
+	<-ch
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 4 {
+		t.Fatalf("scopeCalls after scope frame = %d, want 4", scopeCalls.Load())
+	}
+
+	// PullOps with mismatched scope_tag invalidates cache.
+	if _, err := b.PullOps(ctx, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 5 {
+		t.Fatalf("scopeCalls after PullOps drift = %d, want 5", scopeCalls.Load())
+	}
+
+	// 403 response invalidates cache.
+	denyNextPull.Store(true)
+	_, _ = b.PullOps(ctx, 0, 10)
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 6 {
+		t.Fatalf("scopeCalls after 403 = %d, want 6", scopeCalls.Load())
+	}
+
+	// Stream close invalidates cache.
+	close(frameCh)
+	<-ch
+	if _, err := b.Scope(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scopeCalls.Load() != 7 {
+		t.Fatalf("scopeCalls after stream close = %d, want 7", scopeCalls.Load())
+	}
+}

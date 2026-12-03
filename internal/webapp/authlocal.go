@@ -224,6 +224,7 @@ func (a *BuiltinAuth) SetPolicy(requireVerification, requireApproval bool) error
 	a.RequireVerification = requireVerification
 	a.RequireApproval = requireApproval
 	a.policySeen = &authPolicy{RequireVerification: requireVerification, RequireApproval: requireApproval}
+	a.ver.noteMutation()
 	return nil
 }
 
@@ -247,38 +248,46 @@ func (a *BuiltinAuth) SetPolicy(requireVerification, requireApproval bool) error
 // Gated on the store's change token (Versioned) like ProjectDB.refresh: still
 // a re-read on every authenticated request, but only when something moved.
 func (a *BuiltinAuth) refresh() {
-	token, stale := a.ver.stale(a.store, &a.mu)
-	if !stale {
-		return
-	}
-	users, tokens, policy, err := a.store.Load()
+	var (
+		users  []*authUser
+		tokens []authToken
+		policy *authPolicy
+	)
+	err := a.ver.syncLoad(a.store, &a.mu, func() (func() bool, error) {
+		var loadErr error
+		users, tokens, policy, loadErr = a.store.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		nextUsers := make(map[string]*authUser, len(users))
+		for _, u := range users {
+			nextUsers[u.ID] = u
+		}
+		nextTokens := make(map[string]authToken, len(tokens))
+		for _, t := range tokens {
+			nextTokens[t.Hash] = t
+		}
+		return func() bool {
+			a.warnedLoad = false
+			a.users, a.tokens = nextUsers, nextTokens
+			if policy != nil && (a.policySeen == nil || *policy != *a.policySeen) {
+				if a.pinnedVerification == nil {
+					a.RequireVerification = policy.RequireVerification
+				}
+				if a.pinnedApproval == nil {
+					a.RequireApproval = policy.RequireApproval
+				}
+				p := *policy
+				a.policySeen = &p
+			}
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !a.warnedLoad {
 			a.warnedLoad = true
 			log.Printf("beardrive: account store re-read failed, serving the last known accounts: %v", err)
 		}
-		return
-	}
-	a.warnedLoad = false
-	a.ver.fresh(token)
-	nextUsers := make(map[string]*authUser, len(users))
-	for _, u := range users {
-		nextUsers[u.ID] = u
-	}
-	nextTokens := make(map[string]authToken, len(tokens))
-	for _, t := range tokens {
-		nextTokens[t.Hash] = t
-	}
-	a.users, a.tokens = nextUsers, nextTokens
-	if policy != nil && (a.policySeen == nil || *policy != *a.policySeen) {
-		if a.pinnedVerification == nil {
-			a.RequireVerification = policy.RequireVerification
-		}
-		if a.pinnedApproval == nil {
-			a.RequireApproval = policy.RequireApproval
-		}
-		p := *policy
-		a.policySeen = &p
 	}
 }
 
@@ -374,8 +383,10 @@ func (a *BuiltinAuth) createAccount(email, name, password string, viaInvite bool
 		Pass: string(hash), Status: status, Created: time.Now().UTC(),
 	}
 	a.users[u.ID] = u
+	a.ver.noteMutation()
 	if err := a.store.PutAccount(u); err != nil {
 		delete(a.users, u.ID)
+		a.ver.noteMutation()
 		return nil, err
 	}
 	return u, nil
@@ -502,8 +513,10 @@ func (a *BuiltinAuth) issueToken(userID, device string) (string, error) {
 	defer a.mu.Unlock()
 	t := authToken{Hash: hashToken(tok), User: userID, Device: device, Created: time.Now().UTC()}
 	a.tokens[t.Hash] = t
+	a.ver.noteMutation()
 	if err := a.store.PutToken(t); err != nil {
 		delete(a.tokens, t.Hash)
+		a.ver.noteMutation()
 		return "", err
 	}
 	return tok, nil
@@ -518,6 +531,7 @@ func (a *BuiltinAuth) revokeToken(tok string) error {
 		return nil // already gone: the postcondition holds
 	}
 	delete(a.tokens, hashToken(tok))
+	a.ver.noteMutation()
 	return a.killToken(t)
 }
 
@@ -558,6 +572,7 @@ func (a *BuiltinAuth) revokeTokensForLocked(userID string) {
 	for hash, t := range a.tokens {
 		if t.User == userID {
 			delete(a.tokens, hash)
+			a.ver.noteMutation()
 			a.killToken(t)
 		}
 	}
@@ -701,6 +716,7 @@ func (a *BuiltinAuth) Approve(id string) error {
 		return err
 	}
 	u.Status = statusActive
+	a.ver.noteMutation()
 	return nil
 }
 
@@ -728,6 +744,7 @@ func (a *BuiltinAuth) Deny(id string) error {
 	a.revokeTokensForLocked(id)
 	email := u.Email
 	delete(a.users, id)
+	a.ver.noteMutation()
 	a.mu.Unlock()
 	// Outside the lock, and outside this provider: org roles, project grants
 	// and share liveness all key on the address, not on the account id.
@@ -1268,6 +1285,7 @@ func (a *BuiltinAuth) pageVerify(w http.ResponseWriter, r *http.Request) {
 		row.Status = next
 		if perr = a.store.PutAccount(&row); perr == nil {
 			u.Status = next
+			a.ver.noteMutation()
 		}
 	}
 	a.mu.Unlock()
@@ -1357,6 +1375,7 @@ func (a *BuiltinAuth) pageResetConfirm(w http.ResponseWriter, r *http.Request) {
 			next.Pass = string(hash)
 			if perr = a.store.PutAccount(&next); perr == nil {
 				u.Pass = string(hash)
+				a.ver.noteMutation()
 			}
 		}
 		a.mu.Unlock()

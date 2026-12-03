@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { getJSON } from "../api/http";
+import { getJSON, HttpError } from "../api/http";
 import { diffBase } from "../lib/activity";
 import { diffText, type DiffLine } from "../lib/diff";
 import { blobURL, fetchBlobText, useBlobText, type BlobText } from "../hooks/useBlob";
@@ -312,7 +312,15 @@ function Rendered({
   );
   if (img) return <img className="dtabs-img" alt={basename(path)} src={blobURL(apiBase, sha, basename(path))} />;
   if (!md) return <div className="dv dv-msg">No rendered view for this file type — see Full file.</div>;
-  if (error) return <div className="dv dv-msg">Could not render this version.</div>;
+  if (error) {
+    return (
+      <div className="dv dv-msg">
+        {error instanceof HttpError && error.status === 413
+          ? "Too large to render — download to view."
+          : "Could not render this version."}
+      </div>
+    );
+  }
   if (!data) return <div className="dv dv-msg">Rendering…</div>;
   return (
     <div

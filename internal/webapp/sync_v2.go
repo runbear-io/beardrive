@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
@@ -98,7 +99,7 @@ func (s *Server) handleSyncPush(v *volume, w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, req.Ops, false, false)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, req.Ops, false)
 	if !ok {
 		return
 	}
@@ -134,16 +135,19 @@ func validateIncomingOp(dev string, op journal.Op) (string, int) {
 	return "", 0
 }
 
-func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, dev string, ops []journal.Op, requireKeepExisting, includeReserved bool) (CommitOpsResult, bool) {
+func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, dev string, ops []journal.Op, requireKeepExisting bool) (CommitOpsResult, bool) {
 	opsStore := rs.ops
 	project := projectID(r)
-	org := s.orgOf(project)
+	pObj, hasProj := projectFromCtx(r)
+	org := ""
+	if hasProj {
+		org = pObj.Org
+	} else {
+		org = s.orgOf(project)
+	}
 	s.reconcileGrants(r.Context(), project, rs.Backend)
 
-	reserved := int64(0)
-	if includeReserved {
-		reserved = s.reservedBytes(org)
-	}
+	reserved := s.reservedBytes(org)
 	var billed int64
 	if len(ops) == 0 && !requireKeepExisting {
 		if err := s.quota().CheckWrite(org, reserved); err != nil {
@@ -152,10 +156,13 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 		}
 	}
 
-	pObj, hasProj := projectFromCtx(r)
 	baseLevel := PermAdmin
 	if hasProj {
-		baseLevel = s.projectPermOf(r, pObj)
+		if b, ok := basePermFromCtx(r); ok {
+			baseLevel = b
+		} else {
+			baseLevel = s.projectPermOf(r, pObj)
+		}
 	}
 	email := normEmail(s.requestUser(r).Email)
 	if hasProj && isAppPrincipal(email) {
@@ -163,6 +170,34 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 	}
 	scopeHeader := r.Header.Get(remote.PermsCapability)
 	hasFolderRules := hasProj && len(pObj.Folders) > 0 && baseLevel != PermAdmin
+
+	// Reserve worst-case bytes under resMu before CommitOps so concurrent pushes
+	// in the same org cannot oversubscribe quota while Postgres project_seq
+	// FOR UPDATE and writer connections stay outside billing/network I/O.
+	// If the worst-case reservation is refused (e.g. replayed duplicates),
+	// ScopeCheck reserves the exact deduplicated committed bytes instead.
+	preCheckedQuotaOK := false
+	var reservedGrantKey string
+	defer func() {
+		if reservedGrantKey != "" {
+			s.claimGrant(project, reservedGrantKey)
+		}
+	}()
+	if len(ops) > 0 {
+		if encodedAll, merr := json.Marshal(ops); merr == nil {
+			worstCase := int64(len(encodedAll))
+			key := "sync-push/" + randHex(8)
+			err := s.reserveIfFits(project, org, key, worstCase, 2*time.Minute)
+			if err != nil && s.reservedBytes(org) > 0 {
+				s.reconcileGrants(r.Context(), project, rs.Backend)
+				err = s.reserveIfFits(project, org, key, worstCase, 2*time.Minute)
+			}
+			if err == nil {
+				preCheckedQuotaOK = true
+				reservedGrantKey = key
+			}
+		}
+	}
 
 	res, err := opsStore.CommitOps(r.Context(), CommitOpsRequest{
 		Project:             project,
@@ -188,8 +223,12 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 				return merr
 			}
 			billed = int64(len(encoded))
-			if err := s.quota().CheckWrite(org, billed+reserved); err != nil {
-				return &scopeForbiddenError{msg: err.Error()}
+			if !preCheckedQuotaOK {
+				key := "sync-push/" + randHex(8)
+				if err := s.reserveIfFits(project, org, key, billed, 2*time.Minute); err != nil {
+					return &scopeForbiddenError{msg: err.Error()}
+				}
+				reservedGrantKey = key
 			}
 			return nil
 		},
@@ -216,6 +255,11 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 
 	if len(res.Committed) > 0 {
 		s.quota().RecordUsage(org, billed)
+		s.noteQuotaChange()
+		if reservedGrantKey != "" {
+			s.claimGrant(project, reservedGrantKey)
+			reservedGrantKey = ""
+		}
 		puts, deletes := 0, 0
 		seenPath := make(map[string]struct{}, len(res.Committed))
 		paths := make([]string, 0, len(res.Committed))
@@ -232,6 +276,8 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 		}
 		if ev, ok := changeEventFor(r, "sync", paths, puts, deletes); ok {
 			ev.Receipt = res.Receipt
+			ev.Seq = res.Seq
+			ev.Rev = res.Rev
 			if !ev.More && len(paths) <= eventPathLimit {
 				files := buildChangeDeltasFromTouched(paths, res.Touched)
 				probe := ev

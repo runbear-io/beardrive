@@ -85,11 +85,13 @@ type AppDB struct {
 
 func NewAppDB(repo AppRepo) (*AppDB, error) {
 	db := &AppDB{repo: repo}
+	initTok := versionBefore(repo)
 	apps, keys, err := repo.Load()
 	if err != nil {
 		return nil, err
 	}
 	db.install(apps, keys)
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -109,21 +111,33 @@ func (db *AppDB) install(apps []App, keys []AppKey) {
 
 // refresh re-reads the registry when the store has moved. Callers hold mu.
 func (db *AppDB) refresh() {
-	token, stale := db.ver.stale(db.repo, &db.mu)
-	if !stale {
-		return
-	}
-	apps, keys, err := db.repo.Load()
+	err := db.ver.syncLoad(db.repo, &db.mu, func() (func() bool, error) {
+		apps, keys, loadErr := db.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		nextApps := make(map[string]App, len(apps))
+		for _, a := range apps {
+			nextApps[a.ID] = a
+		}
+		nextKeys := make(map[string]AppKey, len(keys))
+		nextDigest := make(map[string]string, len(keys))
+		for _, k := range keys {
+			nextKeys[k.ID] = k
+			nextDigest[k.Digest] = k.ID
+		}
+		return func() bool {
+			db.warned = false
+			db.apps, db.keys, db.digest = nextApps, nextKeys, nextDigest
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !db.warned {
 			db.warned = true
 			log.Printf("beardrive: app registry re-read failed, serving the last known keys: %v", err)
 		}
-		return
 	}
-	db.warned = false
-	db.ver.fresh(token)
-	db.install(apps, keys)
 }
 
 // Get returns an app.
@@ -167,6 +181,7 @@ func (db *AppDB) Create(org, name, creator string) (App, error) {
 		return App{}, err
 	}
 	db.apps[a.ID] = a
+	db.ver.noteMutation()
 	return a, nil
 }
 
@@ -184,6 +199,7 @@ func (db *AppDB) Delete(id string) error {
 			delete(db.digest, k.Digest)
 		}
 	}
+	db.ver.noteMutation()
 	return nil
 }
 
@@ -201,6 +217,7 @@ func (db *AppDB) Mint(app, by string) (string, AppKey, error) {
 	}
 	db.keys[k.ID] = k
 	db.digest[k.Digest] = k.ID
+	db.ver.noteMutation()
 	return token, k, nil
 }
 
@@ -222,6 +239,7 @@ func (db *AppDB) Revoke(app, id string) error {
 	}
 	delete(db.keys, id)
 	delete(db.digest, k.Digest)
+	db.ver.noteMutation()
 	return nil
 }
 
@@ -244,6 +262,7 @@ func (db *AppDB) Authenticate(token string) (App, AppKey, bool) {
 		k.LastUsed = now
 		if err := db.repo.TouchKey(id, now); err == nil {
 			db.keys[id] = k
+			db.ver.noteMutation()
 		}
 	}
 	return a, k, true

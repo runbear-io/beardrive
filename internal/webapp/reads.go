@@ -156,21 +156,26 @@ type ReadLedger struct {
 	// catch the regression.
 	scans atomic.Int64
 
-	mu sync.Mutex
-	// byProject holds every bucket, grouped by project so a query about one
-	// project reads only that project's rows rather than the whole hub's.
-	byProject     map[string]map[ReadStatKey]ReadStat
-	dirty         map[ReadStatKey]bool
-	pendingDeltas map[ReadStatKey]ReadStat // increments, never loaded totals
-	ver           versionGate
-	lastRefresh   time.Time
-	pendingDel    []ReadStatKey             // retention deletions awaiting a successful flush
-	seen          map[ReadStatKey]time.Time // debounce; Day field unused ("")
-	pendingSess   map[sessionReadKey]SessionRead
-	lastFlush     time.Time
-	lastSessPrun  time.Time
-	warned        bool
-	sessWarned    bool
+	mu             sync.Mutex
+	flushMu        sync.Mutex     // serializes store flushes outside mu
+	flushWG        sync.WaitGroup // tracks background flush goroutines for Close()
+	closed         bool
+	byProject      map[string]map[ReadStatKey]ReadStat
+	dirty          map[ReadStatKey]bool
+	pendingDeltas  map[ReadStatKey]ReadStat // increments, never loaded totals
+	inflightDeltas map[ReadStatKey]ReadStat // deltas currently in AddBatch I/O
+	flushGen       uint64
+	flushing       bool
+	lastCompactDay string
+	ver            versionGate
+	lastRefresh    time.Time
+	pendingDel     []ReadStatKey             // retention deletions awaiting a successful flush
+	seen           map[ReadStatKey]time.Time // debounce; Day field unused ("")
+	pendingSess    map[sessionReadKey]SessionRead
+	lastFlush      time.Time
+	lastSessPrun   time.Time
+	warned         bool
+	sessWarned     bool
 }
 
 // NewReadLedger loads the ledger and immediately folds buckets older than the
@@ -189,6 +194,10 @@ func NewReadLedger(repo ReadRepo, retentionDays int) (*ReadLedger, error) {
 		seen:          map[ReadStatKey]time.Time{},
 		lastFlush:     time.Now(),
 	}
+	var initTok string
+	if v, ok := repo.(Versioned); ok {
+		initTok, _ = v.Version()
+	}
 	stats, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -196,14 +205,14 @@ func NewReadLedger(repo ReadRepo, retentionDays int) (*ReadLedger, error) {
 	for _, st := range stats {
 		l.setStat(st.key(), st)
 	}
+	if initTok != "" {
+		l.ver.fresh(initTok)
+	}
 	// Fold anything past the retention horizon right away. A failed persist
 	// is not a boot failure — the fold stays dirty and later flushes retry.
-	l.mu.Lock()
-	l.compactLocked()
-	if err := l.persistLocked(); err != nil {
+	if err := l.flushSync(); err != nil {
 		log.Printf("beardrive: read telemetry compact failed (will retry): %v", err)
 	}
-	l.mu.Unlock()
 	return l, nil
 }
 
@@ -266,7 +275,7 @@ func (l *ReadLedger) Record(project, path, kind, actor string) {
 		l.dirty[key] = true
 	}
 	if now.Sub(l.lastFlush) >= readFlushEvery {
-		l.flushLocked()
+		l.triggerFlushLocked(now)
 	}
 }
 
@@ -291,8 +300,21 @@ func (l *ReadLedger) RecordSession(project, session, device, path string) {
 	// debounce return, so a report whose buckets are all debounced would
 	// otherwise leave these rows buffered indefinitely.
 	if now.Sub(l.lastFlush) >= readFlushEvery {
-		l.flushLocked()
+		l.triggerFlushLocked(now)
 	}
+}
+
+func (l *ReadLedger) triggerFlushLocked(now time.Time) {
+	l.lastFlush = now
+	if l.flushing || l.closed {
+		return
+	}
+	l.flushing = true
+	l.flushWG.Add(1)
+	go func() {
+		defer l.flushWG.Done()
+		_ = l.flushSync()
+	}()
 }
 
 // SessionPaths returns the paths one session read from one device, for the
@@ -306,15 +328,13 @@ func (l *ReadLedger) SessionPaths(project, session, device string) []string {
 	}
 	l.mu.Lock()
 	repo := l.sessions
-	// Flush first, so a card opened seconds after a sync sees that sync's
-	// reads instead of an empty list.
-	if repo != nil {
-		l.flushSessionsLocked()
-	}
 	l.mu.Unlock()
 	if repo == nil {
 		return nil
 	}
+	// Flush first outside l.mu, so a card opened seconds after a sync sees that
+	// sync's reads instead of stalling concurrent readers.
+	l.flushSessions()
 	rows, err := repo.ListBySession(project, session, device)
 	if err != nil {
 		log.Printf("beardrive: session reads lookup failed: %v", err)
@@ -327,37 +347,62 @@ func (l *ReadLedger) SessionPaths(project, session, device string) []string {
 	return out
 }
 
-// flushSessionsLocked persists buffered session rows and, at most hourly,
-// deletes the ones past the session retention. Failures keep the buffer for
-// the next attempt and log once — a read_sessions failure must never affect
-// read_stats, so this is deliberately separate from persistLocked. Callers
-// hold mu.
-func (l *ReadLedger) flushSessionsLocked() {
-	if l.sessions == nil {
+func (l *ReadLedger) flushSessions() {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	l.flushSessionsOutsideMu()
+}
+
+// flushSessionsOutsideMu persists buffered session rows and, at most hourly,
+// deletes the ones past the session retention without holding l.mu across I/O.
+// Callers hold flushMu.
+func (l *ReadLedger) flushSessionsOutsideMu() {
+	now := time.Now()
+	l.mu.Lock()
+	repo := l.sessions
+	if repo == nil {
+		l.mu.Unlock()
 		return
 	}
+	var sessSnap map[sessionReadKey]SessionRead
 	if len(l.pendingSess) > 0 {
-		batch := make([]SessionRead, 0, len(l.pendingSess))
-		for _, sr := range l.pendingSess {
+		sessSnap = l.pendingSess
+		l.pendingSess = map[sessionReadKey]SessionRead{}
+	}
+	doPrune := now.Sub(l.lastSessPrun) >= sessionPruneEvery
+	if doPrune {
+		l.lastSessPrun = now
+	}
+	ret := l.sessionRetention
+	l.mu.Unlock()
+
+	if len(sessSnap) > 0 {
+		batch := make([]SessionRead, 0, len(sessSnap))
+		for _, sr := range sessSnap {
 			batch = append(batch, sr)
 		}
-		if err := l.sessions.PutBatch(batch); err != nil {
+		if err := repo.PutBatch(batch); err != nil {
+			l.mu.Lock()
+			for k, sr := range sessSnap {
+				if cur, exists := l.pendingSess[k]; !exists || sr.Last.After(cur.Last) {
+					l.pendingSess[k] = sr
+				}
+			}
 			if !l.sessWarned {
 				l.sessWarned = true
 				log.Printf("beardrive: session read flush failed (will retry): %v", err)
 			}
+			l.mu.Unlock()
 		} else {
+			l.mu.Lock()
 			l.sessWarned = false
-			l.pendingSess = map[sessionReadKey]SessionRead{}
+			l.mu.Unlock()
 		}
 	}
-	now := time.Now()
-	if now.Sub(l.lastSessPrun) < sessionPruneEvery {
-		return
-	}
-	l.lastSessPrun = now
-	if err := l.sessions.PruneBefore(now.UTC().Add(-l.sessionRetention)); err != nil {
-		log.Printf("beardrive: session read prune failed (will retry): %v", err)
+	if doPrune {
+		if err := repo.PruneBefore(now.UTC().Add(-ret)); err != nil {
+			log.Printf("beardrive: session read prune failed (will retry): %v", err)
+		}
 	}
 }
 
@@ -511,35 +556,205 @@ func (l *ReadLedger) Close() error {
 		return nil
 	}
 	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.flushWG.Wait()
+	_ = l.flushSync()
+	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.flushLocked()
 	if n := len(l.dirty) + len(l.pendingDeltas); n > 0 {
 		return fmt.Errorf("read ledger: flush failed, %d buckets pending", n)
 	}
 	return nil
 }
 
-// flushLocked persists dirty buckets (and, once a day, retention folds),
-// pruning the debounce map along the way. Failures keep the buckets dirty for
-// the next attempt and log once — telemetry never breaks a request.
-func (l *ReadLedger) flushLocked() {
+// flushSync snapshots pending deltas, deletions, dirty buckets, and sessions
+// under l.mu, runs all store I/O outside l.mu under flushMu, and restores any
+// transient failures back into the pending queues.
+func (l *ReadLedger) flushSync() error {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+
 	now := time.Now()
+	today := now.UTC().Format("2006-01-02")
+
+	l.mu.Lock()
 	l.lastFlush = now
 	for k, t := range l.seen {
 		if now.Sub(t) >= readDebounce {
 			delete(l.seen, k)
 		}
 	}
-	l.compactLocked()
-	if err := l.persistLocked(); err != nil {
+	if l.lastCompactDay != today {
+		l.compactLocked()
+		l.lastCompactDay = today
+	}
+	adder, isAdder := l.repo.(readAdder)
+	var deltaSnap map[ReadStatKey]ReadStat
+	if isAdder && len(l.pendingDeltas) > 0 {
+		deltaSnap = l.pendingDeltas
+		l.pendingDeltas = map[ReadStatKey]ReadStat{}
+		l.inflightDeltas = deltaSnap
+	}
+	var delSnap []ReadStatKey
+	if len(l.pendingDel) > 0 {
+		delSnap = l.pendingDel
+		l.pendingDel = nil
+	}
+	var dirtyKeys []ReadStatKey
+	var dirtyBatch []ReadStat
+	if len(l.dirty) > 0 {
+		dirtyKeys = make([]ReadStatKey, 0, len(l.dirty))
+		dirtyBatch = make([]ReadStat, 0, len(l.dirty))
+		for key := range l.dirty {
+			dirtyKeys = append(dirtyKeys, key)
+			dirtyBatch = append(dirtyBatch, l.byProject[key.Project][key])
+		}
+		l.dirty = map[ReadStatKey]bool{}
+	}
+	prevValid := l.ver.valid
+	prevToken := l.ver.token
+	l.mu.Unlock()
+
+	defer func() {
+		l.mu.Lock()
+		l.flushing = false
+		l.mu.Unlock()
+	}()
+
+	var persistErr error
+	var restoreDeltas map[ReadStatKey]ReadStat
+	var restoreDel []ReadStatKey
+	var restoreDirty []ReadStatKey
+
+	if len(deltaSnap) > 0 {
+		batch := make([]ReadStat, 0, len(deltaSnap))
+		for _, d := range deltaSnap {
+			batch = append(batch, d)
+		}
+		if err := adder.AddBatch(batch); err != nil {
+			persistErr = err
+			restoreDeltas = deltaSnap
+			restoreDel = delSnap
+			restoreDirty = dirtyKeys
+		} else {
+			keepFresh := false
+			newToken := ""
+			if prevValid && prevToken != "" {
+				if prevNum, perr := strconv.ParseInt(prevToken, 10, 64); perr == nil {
+					if v, ok := l.repo.(Versioned); ok {
+						if curTok, verr := v.Version(); verr == nil {
+							if curNum, cerr := strconv.ParseInt(curTok, 10, 64); cerr == nil && curNum == prevNum+1 {
+								keepFresh = true
+								newToken = curTok
+							}
+						}
+					}
+				}
+			}
+			l.mu.Lock()
+			l.inflightDeltas = nil
+			l.flushGen++
+			if keepFresh {
+				l.ver.fresh(newToken)
+				l.lastRefresh = time.Now()
+			} else {
+				l.ver.invalidate()
+				l.lastRefresh = time.Time{}
+			}
+			l.mu.Unlock()
+		}
+	}
+
+	if persistErr == nil && len(delSnap) > 0 {
+		if err := l.repo.DeleteBatch(delSnap); err != nil {
+			if len(delSnap) == 1 {
+				persistErr = err
+				restoreDel = delSnap
+				restoreDirty = dirtyKeys
+			} else {
+				var stuck []ReadStatKey
+				landed := 0
+				for _, key := range delSnap {
+					if l.repo.DeleteBatch([]ReadStatKey{key}) == nil {
+						landed++
+					} else {
+						stuck = append(stuck, key)
+					}
+				}
+				if landed == 0 {
+					persistErr = err
+					restoreDel = delSnap
+					restoreDirty = dirtyKeys
+				} else {
+					for _, key := range stuck {
+						log.Printf("beardrive: read telemetry dropped an undeletable bucket (project %s, path %q): %v",
+							key.Project, key.Path, err)
+					}
+				}
+			}
+		}
+	}
+
+	if persistErr == nil && len(dirtyBatch) > 0 {
+		if err := l.repo.PutBatch(dirtyBatch); err != nil {
+			if len(dirtyBatch) == 1 {
+				persistErr = err
+				restoreDirty = dirtyKeys
+			} else {
+				landed := 0
+				var unstored []ReadStatKey
+				for i, key := range dirtyKeys {
+					if l.repo.PutBatch([]ReadStat{dirtyBatch[i]}) == nil {
+						landed++
+					} else {
+						unstored = append(unstored, key)
+					}
+				}
+				if landed == 0 {
+					persistErr = err
+					restoreDirty = dirtyKeys
+				} else {
+					for _, key := range unstored {
+						log.Printf("beardrive: read telemetry dropped an unstorable bucket (project %s, path %q): %v",
+							key.Project, key.Path, err)
+					}
+				}
+			}
+		}
+	}
+
+	l.mu.Lock()
+	if l.inflightDeltas != nil {
+		l.inflightDeltas = nil
+		l.flushGen++
+	}
+	for k, d := range restoreDeltas {
+		cur := l.pendingDeltas[k]
+		d.Count += cur.Count
+		if cur.Last.After(d.Last) {
+			d.Last = cur.Last
+		}
+		l.pendingDeltas[k] = d
+	}
+	if len(restoreDel) > 0 {
+		l.pendingDel = append(restoreDel, l.pendingDel...)
+	}
+	for _, k := range restoreDirty {
+		l.dirty[k] = true
+	}
+	if persistErr != nil {
 		if !l.warned {
 			l.warned = true
-			log.Printf("beardrive: read telemetry flush failed (will retry): %v", err)
+			log.Printf("beardrive: read telemetry flush failed (will retry): %v", persistErr)
 		}
 	} else {
 		l.warned = false
 	}
-	l.flushSessionsLocked()
+	l.mu.Unlock()
+
+	l.flushSessionsOutsideMu()
+	return persistErr
 }
 
 // setStat stores one bucket under its project. Callers hold mu (or own l).
@@ -553,9 +768,8 @@ func (l *ReadLedger) setStat(k ReadStatKey, st ReadStat) {
 }
 
 // refreshLocked reloads sibling totals at most once per two seconds, overlaying
-// only our unflushed increments. Loaded totals are never flushed as deltas.
-// Retention folds still queued locally must land before reloading their source
-// rows, or the same old daily rows would be counted twice.
+// unflushed and in-flight increments. Runs Load() outside l.mu so viewers and
+// shares queries never stall behind a full table read.
 func (l *ReadLedger) refreshLocked() {
 	if _, ok := l.repo.(readAdder); !ok || len(l.dirty) > 0 || len(l.pendingDel) > 0 {
 		return
@@ -565,27 +779,51 @@ func (l *ReadLedger) refreshLocked() {
 		return
 	}
 	l.lastRefresh = now
-	token, stale := l.ver.stale(l.repo, &l.mu)
-	if !stale {
-		return
-	}
-	stats, err := l.repo.Load()
-	if err != nil {
-		return // telemetry never breaks the query
-	}
-	l.byProject = map[string]map[ReadStatKey]ReadStat{}
-	for _, st := range stats {
-		l.setStat(st.key(), st)
-	}
-	for k, d := range l.pendingDeltas {
-		cur := l.byProject[k.Project][k]
-		d.Count += cur.Count
-		if cur.Last.After(d.Last) {
-			d.Last = cur.Last
+	_ = l.ver.syncLoad(l.repo, &l.mu, func() (func() bool, error) {
+		l.mu.Lock()
+		fg := l.flushGen
+		dirtyOrDel := len(l.dirty) > 0 || len(l.pendingDel) > 0
+		l.mu.Unlock()
+		if dirtyOrDel {
+			return func() bool { return false }, nil
 		}
-		l.setStat(k, d)
-	}
-	l.ver.fresh(token)
+		stats, err := l.repo.Load()
+		if err != nil {
+			return nil, err
+		}
+		next := make(map[string]map[ReadStatKey]ReadStat)
+		for _, st := range stats {
+			rows := next[st.Project]
+			if rows == nil {
+				rows = map[ReadStatKey]ReadStat{}
+				next[st.Project] = rows
+			}
+			rows[st.key()] = st
+		}
+		return func() bool {
+			if len(l.dirty) > 0 || len(l.pendingDel) > 0 || l.flushGen != fg {
+				return false
+			}
+			l.byProject = next
+			for k, d := range l.inflightDeltas {
+				cur := l.byProject[k.Project][k]
+				d.Count += cur.Count
+				if cur.Last.After(d.Last) {
+					d.Last = cur.Last
+				}
+				l.setStat(k, d)
+			}
+			for k, d := range l.pendingDeltas {
+				cur := l.byProject[k.Project][k]
+				d.Count += cur.Count
+				if cur.Last.After(d.Last) {
+					d.Last = cur.Last
+				}
+				l.setStat(k, d)
+			}
+			return true
+		}, nil
+	})
 }
 
 // compactLocked folds daily buckets older than the retention horizon into
@@ -613,98 +851,6 @@ func (l *ReadLedger) compactLocked() {
 			l.pendingDel = append(l.pendingDel, key)
 		}
 	}
-}
-
-// persistLocked writes queued deletions and dirty buckets through the repo.
-// Callers hold mu. Both queues survive a failure so the next flush retries —
-// dropping a deletion would resurrect folded rows on the next load and
-// double-count them.
-func (l *ReadLedger) persistLocked() error {
-	if adder, ok := l.repo.(readAdder); ok && len(l.pendingDeltas) > 0 {
-		batch := make([]ReadStat, 0, len(l.pendingDeltas))
-		for _, d := range l.pendingDeltas {
-			batch = append(batch, d)
-		}
-		if err := adder.AddBatch(batch); err != nil {
-			return err // retain exactly these deltas for the next attempt
-		}
-		l.pendingDeltas = map[ReadStatKey]ReadStat{}
-		l.ver.invalidate()
-		l.lastRefresh = time.Time{}
-	}
-	if len(l.pendingDel) > 0 {
-		if err := l.repo.DeleteBatch(l.pendingDel); err != nil {
-			// Same one-transaction problem as the put path below, worse for
-			// being first: a key the store will never accept parks here
-			// forever and PutBatch is then never reached at all, so the whole
-			// hub's telemetry stops persisting. Retry one at a time; if some
-			// land, the ones that did not are keys this store will never
-			// accept, so drop them. If none land the store is down —
-			// transient — and the queue stands for the next flush.
-			if len(l.pendingDel) == 1 {
-				return err
-			}
-			var stuck []ReadStatKey
-			landed := 0
-			for _, key := range l.pendingDel {
-				if l.repo.DeleteBatch([]ReadStatKey{key}) == nil {
-					landed++
-				} else {
-					stuck = append(stuck, key)
-				}
-			}
-			if landed == 0 {
-				return err
-			}
-			for _, key := range stuck {
-				log.Printf("beardrive: read telemetry dropped an undeletable bucket (project %s, path %q): %v",
-					key.Project, key.Path, err)
-			}
-		}
-		l.pendingDel = nil
-	}
-	if len(l.dirty) == 0 {
-		return nil
-	}
-	batch := make([]ReadStat, 0, len(l.dirty))
-	for key := range l.dirty {
-		batch = append(batch, l.byProject[key.Project][key])
-	}
-	err := l.repo.PutBatch(batch)
-	if err == nil {
-		l.dirty = map[ReadStatKey]bool{}
-		return nil
-	}
-	if len(batch) == 1 {
-		return err
-	}
-	// One transaction, so one bucket the store refuses takes every other
-	// bucket down with it — and, because they stay dirty, every bucket the hub
-	// counts from then on. That is a hub-wide telemetry kill from the lowest
-	// privilege there is (Postgres rejects a NUL byte in a path; sqlite and
-	// the file backend store it happily). Retry one at a time: if some land,
-	// the ones that did not are content this store will never accept, so drop
-	// them rather than wedge the queue. If none land the store itself is
-	// down — transient — and everything stays dirty for the next flush.
-	var stuck []ReadStatKey
-	landed := 0
-	for key := range l.dirty {
-		if l.repo.PutBatch([]ReadStat{l.byProject[key.Project][key]}) == nil {
-			delete(l.dirty, key)
-			landed++
-		} else {
-			stuck = append(stuck, key)
-		}
-	}
-	if landed == 0 {
-		return err
-	}
-	for _, key := range stuck {
-		log.Printf("beardrive: read telemetry dropped an unstorable bucket (project %s, path %q): %v",
-			key.Project, key.Path, err)
-		delete(l.dirty, key)
-	}
-	return nil
 }
 
 // hasControlChars reports whether s carries a C0/C7F control character —
@@ -852,7 +998,14 @@ func (s *Server) heatByDevice(w http.ResponseWriter, r *http.Request, project st
 	byDevice := s.Reads.AgentHeat(project, since)
 	visible := s.deviceVisibleIn(project)
 	vis := s.visibility(r)
-	devices := make([]deviceHeat, 0, len(byDevice))
+	devIDs := make([]string, 0, len(byDevice))
+	for id := range byDevice {
+		if validDeviceID(id) {
+			devIDs = append(devIDs, id)
+		}
+	}
+	lookedUp := s.Devices.LookupAllIn(devIDs, visible)
+	devices := make([]deviceHeat, 0, len(devIDs))
 	for id, folders := range byDevice {
 		// Agent actors are not all devices. An MCP grant reads as an agent
 		// too, and its id has never appeared in History — reporting it here
@@ -881,7 +1034,7 @@ func (s *Server) heatByDevice(w http.ResponseWriter, r *http.Request, project st
 		// Scoped join: a device owned by an account outside this project's org
 		// contributes no name or OS, so heat cannot become a window onto
 		// another org's machines.
-		if info, ok := s.Devices.LookupIn(id, visible); ok {
+		if info, ok := lookedUp[canonDeviceID(id)]; ok {
 			d.Name, d.OS = info.Name, info.OS
 		}
 		for _, n := range folders {

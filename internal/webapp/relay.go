@@ -198,6 +198,11 @@ func (s *Server) UseRelay(r eventRelay) {
 		return
 	}
 	h := s.events()
+	if hook, ok := r.(interface{ setOnReconnect(func()) }); ok {
+		hook.setOnReconnect(func() {
+			h.fanoutAll(resyncFrame())
+		})
+	}
 	h.mu.Lock()
 	h.relay = r
 	h.mu.Unlock()

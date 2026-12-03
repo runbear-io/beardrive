@@ -2,9 +2,18 @@ package webapp
 
 import (
 	"compress/gzip"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 )
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		return w
+	},
+}
 
 // Response compression for everything the viewer serves.
 //
@@ -191,7 +200,9 @@ func (g *gzipWriter) decide(code int) {
 		h.Set("X-Uncompressed-Length", cl)
 	}
 	h.Del("Content-Length")
-	g.gz = gzip.NewWriter(g.ResponseWriter)
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.gz = gz
 }
 
 func (g *gzipWriter) Write(b []byte) (int, error) {
@@ -224,6 +235,9 @@ func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 func (g *gzipWriter) close() {
 	if g.gz != nil {
 		_ = g.gz.Close() // writes the trailer; without it the body is invalid
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
 	}
 }
 

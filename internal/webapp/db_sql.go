@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	// Pure-Go drivers only, so static (CGO-free) builds keep working.
@@ -40,6 +41,9 @@ type sqlMetaStore struct {
 	sessions *sqlSessionReadRepo
 	pending  *sqlPendingRepo
 	apps     *sqlAppRepo
+
+	verBatch coalescedVersionMap
+	writeMu  sync.Mutex // serializes SQLite writers so concurrent bursts do not hit SQLITE_BUSY
 }
 
 // pgMaxOpenConns bounds this store's share of a Postgres server's connection
@@ -179,6 +183,10 @@ func (s *sqlMetaStore) q(query string) string {
 }
 
 func (s *sqlMetaStore) exec(query string, args ...any) error {
+	if s.d == dialectSQLite {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+	}
 	_, err := s.db.Exec(s.q(query), args...)
 	return err
 }
@@ -202,6 +210,10 @@ const (
 // landed, or refresh() would skip a reload it needed. The upsert-increment is
 // portable — both engines take excluded.* in DO UPDATE.
 func (s *sqlMetaStore) inTx(reg string, fn func(*sql.Tx) error) error {
+	if s.d == dialectSQLite {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -237,19 +249,76 @@ func (w regWriter) exec(query string, args ...any) error {
 	})
 }
 
+type coalescedVersionMap struct {
+	mu   sync.Mutex
+	busy bool
+	next *verMapCall
+}
+
+type verMapCall struct {
+	done chan struct{}
+	vers map[string]int64
+	err  error
+}
+
+func (c *coalescedVersionMap) do(read func() (map[string]int64, error)) (map[string]int64, error) {
+	c.mu.Lock()
+	if !c.busy {
+		c.busy = true
+		c.mu.Unlock()
+		call := &verMapCall{done: make(chan struct{})}
+		c.run(call, read)
+		return call.vers, call.err
+	}
+	if c.next == nil {
+		c.next = &verMapCall{done: make(chan struct{})}
+	}
+	call := c.next
+	c.mu.Unlock()
+	<-call.done
+	return call.vers, call.err
+}
+
+func (c *coalescedVersionMap) run(call *verMapCall, read func() (map[string]int64, error)) {
+	call.vers, call.err = read()
+	close(call.done)
+	c.mu.Lock()
+	next := c.next
+	c.next = nil
+	c.busy = next != nil
+	c.mu.Unlock()
+	if next != nil {
+		go c.run(next, read)
+	}
+}
+
+func (s *sqlMetaStore) loadVersionMap() (map[string]int64, error) {
+	rows, err := s.db.Query(`SELECT name, version FROM meta_version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64, 8)
+	for rows.Next() {
+		var name string
+		var v int64
+		if err := rows.Scan(&name, &v); err != nil {
+			return nil, err
+		}
+		out[name] = v
+	}
+	return out, rows.Err()
+}
+
 // version reads a registry's change token. A store that predates the table has
 // no row for it, which is version zero — correct, since no write has happened
 // through a binary that counts.
 func (s *sqlMetaStore) version(reg string) (string, error) {
-	var v int64
-	switch err := s.db.QueryRow(s.q(`SELECT version FROM meta_version WHERE name = ?`), reg).Scan(&v); {
-	case err == sql.ErrNoRows:
-		return "0", nil
-	case err != nil:
+	m, err := s.verBatch.do(s.loadVersionMap)
+	if err != nil {
 		return "", err
-	default:
-		return strconv.FormatInt(v, 10), nil
 	}
+	return strconv.FormatInt(m[reg], 10), nil
 }
 
 // tenc / tdec store times as RFC3339 text (empty string for the zero time),
@@ -1591,6 +1660,11 @@ func (r *sqlDeviceRepo) Load() ([]DeviceInfo, error) {
 
 func (r *sqlDeviceRepo) Put(d DeviceInfo) error {
 	return r.putDevice(d, false)
+}
+
+func (r *sqlDeviceRepo) TouchLastSeen(user, id string, at time.Time) error {
+	return r.s.exec(`UPDATE device_rows SET last_seen = ? WHERE LOWER(user_email) = ? AND LOWER(id) = ?`,
+		tenc(at), normEmail(user), canonDeviceID(id))
 }
 
 func (r *sqlDeviceRepo) putDevice(d DeviceInfo, claim bool) error {

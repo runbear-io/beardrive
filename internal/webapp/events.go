@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,10 +103,13 @@ type changeEvent struct {
 	// header — display-grade, exactly like the one History already shows
 	// every project member — never an authorization input.
 	Device   string `json:"device,omitempty"`
-	User     string `json:"user,omitempty"`
-	UserName string `json:"user_name,omitempty"`
-	Kind     string `json:"kind,omitempty"`    // "put" | "delete" for single-kind frames
-	Receipt  string `json:"receipt,omitempty"` // "<device>:<seq>" so SSE refetches fence sibling hubs
+	User       string `json:"user,omitempty"`
+	UserName   string `json:"user_name,omitempty"`
+	Kind       string `json:"kind,omitempty"`    // "put" | "delete" for single-kind frames
+	Receipt    string `json:"receipt,omitempty"` // "<device>:<seq>" so SSE refetches fence sibling hubs
+	Seq        int64  `json:"seq,omitempty"`
+	Rev        int64  `json:"rev,omitempty"`
+	CommentRev int64  `json:"comment_rev,omitempty"`
 }
 
 type subscriber struct {
@@ -340,6 +346,24 @@ func (h *eventHub) fanout(project string, frame []byte) {
 	}
 }
 
+func (h *eventHub) fanoutAll(frame []byte) {
+	h.mu.Lock()
+	var subs []*subscriber
+	for _, m := range h.subs {
+		for sub := range m {
+			subs = append(subs, sub)
+		}
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		select {
+		case sub.ch <- frame:
+		default:
+			sub.lost.Store(true)
+		}
+	}
+}
+
 // publishChange announces a write to a project's listeners.
 //
 // Deliberately NOT folded into captureChange, which is the analytics path:
@@ -361,11 +385,13 @@ func changeEventFor(r *http.Request, source string, paths []string, puts, delete
 	if puts+deletes == 0 {
 		return changeEvent{}, false
 	}
+	seq, rev := contextEventCursor(r.Context())
 	ev := changeEvent{
 		Type: "change", Puts: puts, Deletes: deletes,
 		Source: source, Agent: source == "sync",
 		Device: deviceID(r), DeviceName: r.Header.Get("X-Bdrive-Device-Name"),
 		Receipt: contextReceipt(r.Context()),
+		Seq:     seq, Rev: rev,
 	}
 	if deletes > 0 && puts == 0 {
 		ev.Kind = "delete"
@@ -407,8 +433,8 @@ func (s *Server) publishScope(project string) {
 // frame names the file, so a reader who cannot see it is not told that
 // something happened there (frameFor); a viewer that is told refetches its own
 // comment list, which is filtered.
-func (s *Server) publishComments(project, path string) {
-	ev := changeEvent{Type: "comments"}
+func (s *Server) publishComments(project, path string, commentRev int64) {
+	ev := changeEvent{Type: "comments", CommentRev: commentRev}
 	if path != "" {
 		ev.Paths = []string{path}
 	}
@@ -530,18 +556,75 @@ func frameFor(frame []byte, vis pathFilter) ([]byte, bool) {
 // folder. Re-reading is the registry's change-token check, not a load. False
 // when the project is gone or its reader may no longer read it.
 func (s *Server) streamVisibility(r *http.Request, project string) (pathFilter, bool) {
+	vis, _, ok := s.streamVisibilityWithTag(r, project)
+	return vis, ok
+}
+
+func (s *Server) streamVisibilityWithTag(r *http.Request, project string) (pathFilter, string, bool) {
 	if s.Projects == nil {
-		return pathFilter{}, true
+		return pathFilter{}, "", true
 	}
 	p, ok := s.Projects.Get(project)
 	if !ok {
-		return pathFilter{}, false
+		return pathFilter{}, "", false
 	}
 	base := s.projectPermOf(r, p)
 	if !atLeast(base, PermRead) {
-		return pathFilter{}, false
+		return pathFilter{}, "", false
 	}
-	return s.visibilityAt(r, p, base), true
+	email := normEmail(s.requestUser(r).Email)
+	if isAppPrincipal(email) {
+		p = s.honoredGrants(p, email)
+	}
+	tag := base + "." + scopeTag(p, email, base)
+	return s.visibilityAt(r, p, base), tag, true
+}
+
+func formatEventCursor(seq, rev, commentRev int64, scopeKey string) string {
+	return fmt.Sprintf("v1:%d:%d:%d:%s", seq, rev, commentRev, scopeKey)
+}
+
+func parseEventCursor(raw string) (seq, rev, commentRev int64, scopeKey string, ok bool) {
+	parts := strings.SplitN(strings.TrimSpace(raw), ":", 5)
+	if len(parts) != 5 || parts[0] != "v1" {
+		return 0, 0, 0, "", false
+	}
+	var err error
+	if seq, err = strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	if rev, err = strconv.ParseInt(parts[2], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	if commentRev, err = strconv.ParseInt(parts[3], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	return seq, rev, commentRev, parts[4], true
+}
+
+func jitteredStreamMaxAge(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	spread := base / 6
+	if spread <= 0 {
+		return base
+	}
+	offset := time.Duration(rand.Int64N(int64(2*spread)+1)) - spread
+	return base + offset
+}
+
+type eventFrameMeta struct {
+	Type       string `json:"type"`
+	Seq        int64  `json:"seq"`
+	Rev        int64  `json:"rev"`
+	CommentRev int64  `json:"comment_rev"`
+}
+
+func parseEventFrameMeta(frame []byte) eventFrameMeta {
+	var meta eventFrameMeta
+	_ = json.Unmarshal(frame, &meta)
+	return meta
 }
 
 // newOpPaths is countOps' sibling: the paths of the ops this push actually
@@ -600,6 +683,18 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	// this connection rather than of a timer (presence.go). Same fallback the
 	// presence handler uses: an account email, else the device, else nobody.
 	actor := presenceActor(s, r)
+	ops := s.opStore()
+	var preSeq, preRev, preCommentRev int64
+	if ops != nil {
+		preSeq, preRev, preCommentRev, _, _ = ops.EventCursor(r.Context(), project)
+	}
+	preVis, preScopeKey, visOK := s.streamVisibilityWithTag(r, project)
+	if !visOK {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	// Subscribe AFTER sampling the pre-subscribe cursor so postSeq/postScopeKey
+	// below detects any commit that raced between sampling and subscription.
 	sub, ok := s.events().subscribe(project, actor)
 	if !ok {
 		http.Error(w, "too many event streams open; try again shortly", http.StatusServiceUnavailable)
@@ -622,10 +717,64 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		return // the client hung up between the header and the first flush
 	}
 
+	curSeq, curRev, curCommentRev := preSeq, preRev, preCommentRev
+	curVis, curScopeKey := preVis, preScopeKey
+	postCommentDirty := false
+	if ops != nil {
+		if nSeq, nRev, nCRev, dirty, err := ops.EventCursor(r.Context(), project); err == nil {
+			curSeq, curRev, curCommentRev, postCommentDirty = nSeq, nRev, nCRev, dirty
+		} else {
+			postCommentDirty = true
+		}
+	}
+	if nVis, nScopeKey, ok := s.streamVisibilityWithTag(r, project); !ok {
+		return
+	} else {
+		curVis, curScopeKey = nVis, nScopeKey
+	}
+
+	// Reconnect catch-up when Last-Event-ID (or query ?last_event_id=) is provided.
+	if lastID := r.Header.Get("Last-Event-ID"); lastID != "" || r.URL.Query().Get("last_event_id") != "" {
+		if lastID == "" {
+			lastID = r.URL.Query().Get("last_event_id")
+		}
+		pSeq, pRev, pCommentRev, pScopeKey, parsed := parseEventCursor(lastID)
+		if !parsed || ops == nil {
+			sentSeq, sentRev, sentCRev, sentScopeKey := curSeq, curRev, curCommentRev, curScopeKey
+			if !s.writeCatchupSteps(w, rc, project, curVis, &sentSeq, &sentRev, &sentCRev, &sentScopeKey,
+				curSeq, curRev, curCommentRev, curScopeKey, true, postCommentDirty || curCommentRev > 0) {
+				return
+			}
+		} else {
+			sentSeq, sentRev, sentCRev, sentScopeKey := pSeq, pRev, pCommentRev, pScopeKey
+			if !s.writeCatchupSteps(w, rc, project, curVis, &sentSeq, &sentRev, &sentCRev, &sentScopeKey,
+				curSeq, curRev, curCommentRev, curScopeKey, false, postCommentDirty) {
+				return
+			}
+		}
+	} else if curSeq != preSeq || curRev != preRev || curCommentRev != preCommentRev || curScopeKey != preScopeKey || postCommentDirty {
+		// Something changed between pre-subscribe sampling and finishing subscribe;
+		// emit step-by-step catch-up frames before advertising curID.
+		sentSeq, sentRev, sentCRev, sentScopeKey := preSeq, preRev, preCommentRev, preScopeKey
+		if !s.writeCatchupSteps(w, rc, project, curVis, &sentSeq, &sentRev, &sentCRev, &sentScopeKey,
+			curSeq, curRev, curCommentRev, curScopeKey, false, postCommentDirty) {
+			return
+		}
+	}
+	curID := formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+
+	if r.URL.Query().Get("cursor") == "1" {
+		if !writeCursorEvent(w, rc, curID) {
+			return
+		}
+	}
+
 	tick := time.NewTicker(keepalive)
 	defer tick.Stop()
-	old := time.NewTimer(streamMaxAge)
+	old := time.NewTimer(jitteredStreamMaxAge(streamMaxAge))
 	defer old.Stop()
+	keepaliveCount := 0
+	pendingCommentRevs := map[int64]struct{}{}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -633,68 +782,172 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		case <-old.C:
 			return
 		case frame := <-sub.ch:
+			meta := parseEventFrameMeta(frame)
+			vis, scopeKey, ok := s.streamVisibilityWithTag(r, project)
+			if !ok {
+				return // the project is gone, or this reader may no longer read it
+			}
 			if sub.lost.Swap(false) {
-				// Frames were dropped between this one and the last: what the
-				// client missed is unknowable, so say so instead of guessing.
-				if !writeFrame(w, rc, []byte(`{"type":"resync"}`)) {
+				// Frames were dropped between this one and the last: emit step-by-step
+				// invalidations (scope -> resync -> comments) so each frame ID reflects only
+				// what that frame invalidated.
+				nSeq, nRev, nCRev, forceC := curSeq, curRev, curCommentRev, false
+				if ops != nil {
+					if qSeq, qRev, qCRev, dirty, qerr := ops.EventCursor(r.Context(), project); qerr == nil {
+						nSeq, nRev, nCRev, forceC = qSeq, qRev, qCRev, dirty
+					} else {
+						forceC = true
+					}
+					clear(pendingCommentRevs)
+				}
+				if !s.writeCatchupSteps(w, rc, project, vis, &curSeq, &curRev, &curCommentRev, &curScopeKey,
+					nSeq, nRev, nCRev, scopeKey, true, forceC) {
 					return
 				}
 			}
 			// Frames are published once for every listener, so what this one
 			// may see is decided here, on the way out, from the project as it
-			// stands NOW. Not cached for the stream: a rule set before this
-			// stream subscribed announces itself to nobody here, and a frame
-			// queued before a rule's scope frame would still cross the change
-			// under the old filter. Resolving per frame is the fence: the rules
-			// are read after the frame was dequeued, so after the change it
-			// describes, and a path reaches this reader only if it could read
-			// that path at that instant — what a listing fetched then would
-			// show. And the scope frame every rule or access change publishes
-			// is the fence on the wire: this goroutine reads the rules and
-			// writes a frame before it dequeues the next, so every frame
-			// written after the scope frame was filtered by rules at least as
-			// new as the change it announces, whatever order the fan-out
-			// queued them in.
-			vis, ok := s.streamVisibility(r, project)
-			if !ok {
-				return // the project is gone, or this reader may no longer read it
-			}
+			// stands NOW.
 			out, ok := frameFor(frame, vis)
 			if !ok {
 				continue
 			}
-			if !writeFrame(w, rc, out) {
+			// Advance each cursor component only when its own invalidation/commit
+			// frame is delivered (never jump curScopeKey on non-scope change frames,
+			// and never advance curCommentRev on resync without also emitting comments).
+			emitTrailingComments := false
+			targetCRev := curCommentRev
+			switch meta.Type {
+			case "presence":
+			case "scope":
+				curScopeKey = scopeKey
+			case "resync":
+				// Step 1: if scope moved, advance curScopeKey FIRST with old file/comment cursors.
+				if scopeKey != curScopeKey {
+					if !s.writeCatchupSteps(w, rc, project, vis, &curSeq, &curRev, &curCommentRev, &curScopeKey,
+						curSeq, curRev, curCommentRev, scopeKey, false, false) {
+						return
+					}
+				}
+				if ops != nil {
+					nSeq, nRev, nCRev, dirty, qerr := ops.EventCursor(r.Context(), project)
+					if qerr == nil {
+						curSeq, curRev = nSeq, nRev
+						if nCRev != curCommentRev || dirty {
+							emitTrailingComments = true
+							targetCRev = nCRev
+						}
+					} else {
+						emitTrailingComments = true
+					}
+					clear(pendingCommentRevs)
+				}
+			case "comments":
+				if meta.CommentRev > 0 {
+					// Advance curCommentRev strictly along contiguous revs without mutating
+					// out, so withheld comments on hidden files or out-of-order deliveries
+					// neither strip visible Paths nor mark an unconfirmed gap as delivered.
+					if ops != nil && meta.CommentRev > curCommentRev {
+						pendingCommentRevs[meta.CommentRev] = struct{}{}
+						for {
+							if _, ok := pendingCommentRevs[curCommentRev+1]; !ok {
+								break
+							}
+							curCommentRev++
+							delete(pendingCommentRevs, curCommentRev)
+						}
+					} else if meta.CommentRev > curCommentRev {
+						curCommentRev = meta.CommentRev
+					}
+				} else if ops != nil {
+					if _, _, nCRev, nCDirty, cerr := ops.EventCursor(r.Context(), project); cerr == nil && (nCRev != curCommentRev || nCDirty) {
+						curCommentRev = nCRev
+						clear(pendingCommentRevs)
+						out = []byte(`{"type":"comments"}`)
+					}
+				}
+			default:
+				if meta.Seq > 0 || meta.Rev > 0 {
+					// If commits arrived out of order (meta.Rev skipped curRev+1),
+					// emit resync first (preserving curCommentRev and curScopeKey).
+					if ops != nil && meta.Rev > 0 && meta.Rev > curRev+1 {
+						nSeq := curSeq
+						if meta.Seq > nSeq {
+							nSeq = meta.Seq
+						}
+						if !s.writeCatchupSteps(w, rc, project, vis, &curSeq, &curRev, &curCommentRev, &curScopeKey,
+							nSeq, meta.Rev, curCommentRev, curScopeKey, true, false) {
+							return
+						}
+					} else {
+						if meta.Seq > curSeq {
+							curSeq = meta.Seq
+						}
+						if meta.Rev > curRev {
+							curRev = meta.Rev
+						}
+					}
+				} else if ops != nil {
+					if nSeq, nRev, nCRev, nCDirty, cerr := ops.EventCursor(r.Context(), project); cerr == nil && (nSeq != curSeq || nRev != curRev || nCDirty) {
+						clear(pendingCommentRevs)
+						if !s.writeCatchupSteps(w, rc, project, vis, &curSeq, &curRev, &curCommentRev, &curScopeKey,
+							nSeq, nRev, curCommentRev, scopeKey, true, false) {
+							return
+						}
+						if nCRev != curCommentRev || nCDirty {
+							emitTrailingComments = true
+							targetCRev = nCRev
+						}
+					}
+				}
+			}
+			curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+			if !writeFrameWithID(w, rc, curID, out) {
 				return
+			}
+			if emitTrailingComments {
+				curCommentRev = targetCRev
+				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"comments"}`)) {
+					return
+				}
 			}
 			// A browser keeps the last roster it was sent, so after a scope
 			// change a teammate on a file that just became hidden would stay
-			// on screen until somebody moved. The roster is this process's,
-			// sent by every process to its own streams: the publisher's would
-			// leave out everyone whose stream lives elsewhere.
+			// on screen until somebody moved.
 			if bytes.Equal(frame, scopeFrame) {
 				people, _ := visiblePeople(s.presence().roster(project), vis)
 				roster, err := json.Marshal(changeEvent{Type: "presence", People: people})
-				if err != nil || !writeFrame(w, rc, roster) {
+				if err != nil || !writeFrameWithID(w, rc, curID, roster) {
 					return
 				}
 			}
 		case <-tick.C:
-			// The resync also rides the keepalive, not just the next frame:
-			// a client that overflowed and then saw the project go quiet
-			// would otherwise stay stale until its stream aged out, since
-			// the thing that tells it to refetch is the very traffic that
-			// has stopped.
-			// Access is re-checked here too, so a revocation that published
-			// no scope frame this process heard (a provider deleting an
-			// account on its own side) ends a quiet stream within one
-			// keepalive rather than at streamMaxAge.
-			if _, ok := s.streamVisibility(r, project); !ok {
-				return
-			}
-			if sub.lost.Swap(false) {
-				if !writeFrame(w, rc, []byte(`{"type":"resync"}`)) {
+			keepaliveCount++
+			if keepaliveCount%3 == 0 {
+				if _, _, ok := s.streamVisibilityWithTag(r, project); !ok {
 					return
 				}
+			}
+			if sub.lost.Swap(false) {
+				vis, scopeKey, ok := s.streamVisibilityWithTag(r, project)
+				if !ok {
+					return
+				}
+				nSeq, nRev, nCRev, forceC := curSeq, curRev, curCommentRev, false
+				if ops != nil {
+					if qSeq, qRev, qCRev, dirty, qerr := ops.EventCursor(r.Context(), project); qerr == nil {
+						nSeq, nRev, nCRev, forceC = qSeq, qRev, qCRev, dirty
+					} else {
+						forceC = true
+					}
+					clear(pendingCommentRevs)
+				}
+				if !s.writeCatchupSteps(w, rc, project, vis, &curSeq, &curRev, &curCommentRev, &curScopeKey,
+					nSeq, nRev, nCRev, scopeKey, true, forceC) {
+					return
+				}
+				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				continue
 			}
 			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
@@ -707,7 +960,56 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func (s *Server) writeCatchupSteps(
+	w http.ResponseWriter,
+	rc *http.ResponseController,
+	project string,
+	vis pathFilter,
+	sentSeq, sentRev, sentCRev *int64,
+	sentScopeKey *string,
+	tgtSeq, tgtRev, tgtCRev int64,
+	tgtScopeKey string,
+	forceResync, forceComments bool,
+) bool {
+	if *sentScopeKey != tgtScopeKey {
+		*sentScopeKey = tgtScopeKey
+		scopeID := formatEventCursor(*sentSeq, *sentRev, *sentCRev, *sentScopeKey)
+		if !writeFrameWithID(w, rc, scopeID, scopeFrame) {
+			return false
+		}
+		people, _ := visiblePeople(s.presence().roster(project), vis)
+		roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people})
+		if rerr != nil || !writeFrameWithID(w, rc, scopeID, roster) {
+			return false
+		}
+	}
+	if forceResync || *sentSeq != tgtSeq || *sentRev != tgtRev {
+		*sentSeq, *sentRev = tgtSeq, tgtRev
+		resyncID := formatEventCursor(*sentSeq, *sentRev, *sentCRev, *sentScopeKey)
+		if !writeFrameWithID(w, rc, resyncID, []byte(`{"type":"resync"}`)) {
+			return false
+		}
+	}
+	if forceComments || *sentCRev != tgtCRev {
+		*sentCRev = tgtCRev
+		commentID := formatEventCursor(*sentSeq, *sentRev, *sentCRev, *sentScopeKey)
+		if !writeFrameWithID(w, rc, commentID, []byte(`{"type":"comments"}`)) {
+			return false
+		}
+	}
+	return true
+}
+
 func writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte) bool {
+	return writeFrameWithID(w, rc, "", frame)
+}
+
+func writeFrameWithID(w http.ResponseWriter, rc *http.ResponseController, id string, frame []byte) bool {
+	if id != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
+			return false
+		}
+	}
 	if _, err := w.Write([]byte("data: ")); err != nil {
 		return false
 	}
@@ -715,6 +1017,16 @@ func writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte
 		return false
 	}
 	if _, err := w.Write([]byte("\n\n")); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
+}
+
+func writeCursorEvent(w http.ResponseWriter, rc *http.ResponseController, id string) bool {
+	if id == "" {
+		return true
+	}
+	if _, err := fmt.Fprintf(w, "event: cursor\nid: %s\ndata: 1\n\n", id); err != nil {
 		return false
 	}
 	return rc.Flush() == nil

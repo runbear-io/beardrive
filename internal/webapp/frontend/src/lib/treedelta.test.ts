@@ -24,3 +24,38 @@ test("applyTreeDeltas inserts nested puts and prunes empty parent directories on
   assert.equal(next.children?.[0]?.children?.[0]?.name, "guide.md");
   assert.equal(next.children?.[0]?.children?.[0]?.size, 42);
 });
+
+test("applyTreeDeltas shares untouched subtrees and skips empty/missing deletes", () => {
+  const untouched: Node = {
+    name: "alpha",
+    path: "alpha",
+    dir: true,
+    children: [{ name: "a.md", path: "alpha/a.md", size: 10 }],
+  };
+  const docs: Node = {
+    name: "docs",
+    path: "docs",
+    dir: true,
+    children: [{ name: "b.md", path: "docs/b.md", size: 20 }],
+  };
+  const root: Node = { name: "", dir: true, children: [untouched, docs] };
+
+  assert.equal(applyTreeDeltas(root, []), root);
+  assert.equal(applyTreeDeltas(root, [{ path: "missing/file.md", op: "delete" }]), root);
+  assert.equal(applyTreeDeltas(root, [{ path: "docs", op: "delete" }]), root);
+
+  const updated = applyTreeDeltas(root, [{ path: "docs/a.md", op: "put", size: 99 }]);
+  assert.notEqual(updated, root);
+  assert.equal(updated.children?.find((c) => c.name === "alpha"), untouched);
+  const nextDocs = updated.children?.find((c) => c.name === "docs");
+  assert.notEqual(nextDocs, docs);
+  assert.deepEqual(
+    nextDocs?.children?.map((c) => c.name),
+    ["a.md", "b.md"],
+  );
+  // Original tree untouched
+  assert.deepEqual(
+    docs.children?.map((c) => c.name),
+    ["b.md"],
+  );
+});

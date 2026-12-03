@@ -736,7 +736,17 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	if err := s.quota().CheckWrite(org, int64(len(data))+s.reservedBytes(org)); err != nil {
 		return "", errCommentLimit{err.Error()}
 	}
+	ops := s.opStore()
+	writeID := ev.key
+	if ops != nil {
+		if err := ops.BeginCommentWrite(ctx, project, writeID); err != nil {
+			return "", fmt.Errorf("begin comment write: %w", err)
+		}
+	}
 	if err := be.Put(ctx, ev.key, bytes.NewReader(data), int64(len(data))); err != nil {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project, writeID)
+		}
 		return "", err
 	}
 	s.quota().RecordUsage(org, int64(len(data)))
@@ -750,10 +760,83 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	// key rides as a receipt, so a listing that trails the write cannot pass
 	// for a lost slot.
 	if after, err := s.loadCommentEvents(addCommentReceipts(ctx, ev.key), project); err == nil && !slices.ContainsFunc(after, func(e commentEvent) bool { return e.key == ev.key }) {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project, writeID)
+		}
 		return "", errCommentLimit{"this project has reached its limit of comments"}
 	}
-	s.publishComments(project, commentPath(ev, evs))
+	commentRev, _, err := s.completeCommentWrite(ctx, project, writeID)
+	if err != nil {
+		// writeID in comment_intents and the object in be are both already durable.
+		// Recover comment_rev asynchronously and push an un-versioned comments event
+		// (whose DB lookup observes commentDirty) rather than returning 502 and causing
+		// clients to retry with a new random thread/event key.
+		log.Printf("beardrive: complete comment_rev failed for %s (%s): %v", project, ev.key, err)
+		s.scheduleCommentRevRecovery(project, writeID)
+		s.publishComments(project, commentPath(ev, evs), 0)
+		return ev.key, nil
+	}
+	s.publishComments(project, commentPath(ev, evs), commentRev)
 	return ev.key, nil
+}
+
+// completeCommentWrite idempotently clears writeID's intent and advances
+// project_seq.comment_rev with brief retries before deferring to recovery.
+func (s *Server) completeCommentWrite(ctx context.Context, project, writeID string) (int64, bool, error) {
+	ops := s.opStore()
+	if ops == nil {
+		return 0, false, nil
+	}
+	var (
+		commentRev int64
+		advanced   bool
+		err        error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
+				break
+			}
+			time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+		}
+		commentRev, advanced, err = ops.CompleteCommentWrite(ctx, project, writeID)
+		if err == nil {
+			return commentRev, advanced, nil
+		}
+	}
+	return 0, false, err
+}
+
+func (s *Server) scheduleCommentRevRecovery(project, writeID string) {
+	ops := s.opStore()
+	if ops == nil {
+		return
+	}
+	bgCtx := s.collabContext()
+	if bgCtx.Err() != nil {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		delay := 100 * time.Millisecond
+		for attempt := 0; attempt < 5; attempt++ {
+			t := time.NewTimer(delay)
+			select {
+			case <-bgCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			if rev, advanced, err := ops.CompleteCommentWrite(bgCtx, project, writeID); err == nil {
+				if advanced {
+					s.publishComments(project, "", rev)
+				}
+				return
+			}
+			delay *= 2
+		}
+	}()
 }
 
 // commentPath is the file a comment event is about: its own path when it
@@ -1163,8 +1246,18 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	if err := s.quota().CheckWrite(org, int64(len(data))+s.reservedBytes(org)); err != nil {
 		return "", errCommentLimit{err.Error()}
 	}
+	ops := s.opStore()
 	key := commentsPrefix + thread + "/deleted.json"
+	writeID := key + ":" + randHex(8)
+	if ops != nil {
+		if err := ops.BeginCommentWrite(ctx, project, writeID); err != nil {
+			return "", fmt.Errorf("begin comment delete: %w", err)
+		}
+	}
 	if err := be.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project, writeID)
+		}
 		return "", err
 	}
 	s.quota().RecordUsage(org, int64(len(data)))
@@ -1184,7 +1277,14 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	}
 	pc.listedAt = time.Time{}
 	c.mu.Unlock()
-	s.publishComments(project, path)
+	commentRev, _, err := s.completeCommentWrite(ctx, project, writeID)
+	if err != nil {
+		log.Printf("beardrive: complete comment_rev on delete failed for %s (%s): %v", project, key, err)
+		s.scheduleCommentRevRecovery(project, writeID)
+		s.publishComments(project, path, 0)
+		return key, nil
+	}
+	s.publishComments(project, path, commentRev)
 	return key, nil
 }
 

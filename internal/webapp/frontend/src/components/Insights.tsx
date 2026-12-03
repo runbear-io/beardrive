@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Archive, BellOff, Users } from "lucide-react";
 import { getJSON } from "../api/http";
@@ -10,7 +10,10 @@ import {
   STALE_DAYS,
   ageRange,
   ageSpanLabel,
+  daysSince,
+  emptiedFilesKey,
   isFlatRange,
+  minMax,
   orphanPaths,
   placeLabels,
 } from "../lib/heat";
@@ -135,20 +138,14 @@ function StatusMark({ p }: { p: { danger: boolean; empty: boolean } }) {
    an empty robots.txt) looks the same; the hub answers which files are
    emptied in one pass over the whole history (GET history/emptied). */
 function useEmptied(apiBase: string | undefined, files: Node[]): Set<string> {
-  // Keyed on the tree's own 0-byte files: whatever refreshes the tree — a
-  // change frame, a restore or remove here, the tree's fallback poll — also
-  // refreshes this whenever a file becomes, or stops being, empty.
-  const zero = files
-    .filter((f) => !f.size)
-    .map((f) => f.path + "@" + (f.time || ""))
-    .join("\n");
+  const emptyKey = useMemo(() => emptiedFilesKey(files), [files]);
   const { data } = useQuery({
-    queryKey: ["emptied", apiBase, zero],
+    queryKey: ["emptied", apiBase, emptyKey],
     queryFn: () => getJSON<{ paths: string[] }>(apiBase + "history/emptied"),
-    enabled: !!apiBase && zero !== "",
+    enabled: !!apiBase && emptyKey !== "",
     staleTime: 60_000,
   });
-  return new Set(data?.paths ?? []);
+  return useMemo(() => new Set(data?.paths ?? []), [data?.paths]);
 }
 
 export function Insights(props: {
@@ -176,8 +173,78 @@ export function Insights(props: {
   }, [th]);
   const { flatFiles, heatMap, devices, scope } = props;
 
-  const inScope = (p: string) => !scope || p === scope || p.startsWith(scope + "/");
-  const scoped = scope ? flatFiles.filter((f) => inScope(f.path)) : flatFiles;
+  const scoped = useMemo(
+    () =>
+      scope
+        ? flatFiles.filter((f) => f.path === scope || f.path.startsWith(scope + "/"))
+        : flatFiles,
+    [flatFiles, scope],
+  );
+
+  const scopedDevices = useMemo(() => {
+    if (!devices || !scope) return devices;
+    const inS = (p: string) => p === scope || p.startsWith(scope + "/");
+    return devices
+      .map((d) => {
+        const folders: Record<string, number> = Object.create(null);
+        for (const [f, n] of Object.entries(d.folders || {})) if (inS(f)) folders[f] = n;
+        return { ...d, folders };
+      })
+      .filter((d) => Object.keys(d.folders).length > 0);
+  }, [devices, scope]);
+
+  const pts: Pt[] = useMemo(() => {
+    const now = Date.now();
+    const lensReads = (e: { agent?: number; human?: number; share?: number }) =>
+      lens === "all" ? heatTotal(e) : e[lens] || 0;
+    return scoped.map((f) => {
+      const e =
+        heatMap && Object.prototype.hasOwnProperty.call(heatMap, f.path)
+          ? heatMap[f.path]
+          : {};
+      const days = daysSince(f.time, now) ?? 0;
+      const reads = lensReads(e);
+      const empty = emptied.has(f.path) && reads > 0;
+      return {
+        path: f.path,
+        reads,
+        agent: e.agent || 0,
+        human: e.human || 0,
+        share: e.share || 0,
+        total: heatTotal(e),
+        days,
+        editor: f.user_name || f.user || f.author || "",
+        empty,
+        danger: !empty && reads >= th.hot && days >= th.stale,
+      };
+    });
+  }, [scoped, heatMap, lens, emptied, th.hot, th.stale]);
+
+  /* Reads whose file left the project. Neither plot can position them (no
+     mtime), so the hot path ranks them and the plots carry a count. */
+  const orphans: Pt[] = useMemo(() => {
+    const lensReads = (e: { agent?: number; human?: number; share?: number }) =>
+      lens === "all" ? heatTotal(e) : e[lens] || 0;
+    return orphanPaths(heatMap, new Set(flatFiles.map((f) => f.path)))
+      .filter((p) => !scope || p === scope || p.startsWith(scope + "/"))
+      .map((path) => {
+        const e = heatMap![path];
+        return {
+          path,
+          reads: lensReads(e),
+          agent: e.agent || 0,
+          human: e.human || 0,
+          share: e.share || 0,
+          total: heatTotal(e),
+          days: 0,
+          editor: "",
+          danger: false,
+          empty: false,
+          orphan: true,
+        };
+      })
+      .filter((p) => p.reads > 0);
+  }, [heatMap, flatFiles, scope, lens]);
 
   /* Gate on "no files", never on "no reads": files nobody has read still get
      a map and a self-explaining hot path. */
@@ -203,63 +270,6 @@ export function Insights(props: {
       </div>
     );
 
-  const scopedDevices =
-    devices && scope
-      ? devices
-          .map((d) => {
-            // Null-prototype bag: the keys are folder names off a peer's
-            // journal, and "__proto__" on a plain object hits the prototype
-            // setter and stores nothing.
-            const folders: Record<string, number> = Object.create(null);
-            for (const [f, n] of Object.entries(d.folders || {})) if (inScope(f)) folders[f] = n;
-            return { ...d, folders };
-          })
-          .filter((d) => Object.keys(d.folders).length > 0)
-      : devices;
-
-  const now = Date.now();
-  const lensReads = (e: { agent?: number; human?: number; share?: number }) =>
-    lens === "all" ? heatTotal(e) : e[lens] || 0;
-  const pts: Pt[] = scoped.map((f) => {
-    const e = (heatMap && heatMap[f.path]) || {};
-    const days = f.time ? Math.max(0, (now - new Date(f.time).getTime()) / 86400000) : 0;
-    const reads = lensReads(e);
-    const empty = emptied.has(f.path) && reads > 0;
-    return {
-      path: f.path,
-      reads,
-      agent: e.agent || 0,
-      human: e.human || 0,
-      share: e.share || 0,
-      total: heatTotal(e),
-      days,
-      editor: f.user_name || f.user || f.author || "",
-      empty,
-      danger: !empty && reads >= th.hot && days >= th.stale,
-    };
-  });
-
-  /* Reads whose file left the project. Neither plot can position them (no
-     mtime), so the hot path ranks them and the plots carry a count. */
-  const orphans: Pt[] = orphanPaths(heatMap, new Set(flatFiles.map((f) => f.path)))
-    .filter(inScope)
-    .map((path) => {
-      const e = heatMap![path];
-      return {
-        path,
-        reads: lensReads(e),
-        agent: e.agent || 0,
-        human: e.human || 0,
-        share: e.share || 0,
-        total: heatTotal(e),
-        days: 0,
-        editor: "",
-        danger: false,
-        empty: false,
-        orphan: true,
-      };
-    })
-    .filter((p) => p.reads > 0);
   const orphanNote =
     orphans.length > 0 ? (
       <p className="in-legend in-orphan-note">
@@ -589,6 +599,8 @@ function FixFirst(props: {
 interface TmItem {
   value: number;
 }
+const TM_MAX_CELLS = 250;
+
 function squarify<T extends TmItem>(
   items: T[],
   x: number,
@@ -596,34 +608,59 @@ function squarify<T extends TmItem>(
   w: number,
   h: number,
 ): Array<{ item: T; x: number; y: number; w: number; h: number }> {
-  const total = items.reduce((s, it) => s + it.value, 0);
+  let total = 0;
+  for (let i = 0; i < items.length; i++) total += items[i].value;
   if (!total || w <= 0 || h <= 0) return [];
-  const rest = items
+  const scale = (w * h) / total;
+  const sorted = items
     .slice()
     .sort((a, b) => b.value - a.value)
-    .map((it) => ({ it, a: (it.value / total) * w * h }));
-  const worst = (row: Array<{ a: number }>, side: number) => {
-    const sum = row.reduce((t, r) => t + r.a, 0);
-    const d = sum / side;
-    let m = 0;
-    for (const r of row) {
-      const l = r.a / d;
-      m = Math.max(m, l / d, d / l);
-    }
-    return m;
+    .map((it) => ({ it, a: it.value * scale }));
+
+  const worstWith = (minA: number, maxA: number, sumA: number, side: number) => {
+    const s2 = sumA * sumA;
+    const w2 = side * side;
+    const r1 = (w2 * maxA) / s2;
+    const r2 = s2 / (w2 * minA);
+    return r1 > r2 ? r1 : r2;
   };
+
   const out: Array<{ item: T; x: number; y: number; w: number; h: number }> = [];
-  while (rest.length) {
+  let idx = 0;
+  while (idx < sorted.length) {
     const horiz = w >= h;
     const side = horiz ? h : w;
-    const row = [rest.shift()!];
-    while (rest.length && worst(row.concat(rest[0]), side) <= worst(row, side)) {
-      row.push(rest.shift()!);
+    if (side <= 0) break;
+    const first = sorted[idx++];
+    const row = [first];
+    let rowSum = first.a;
+    let rowMin = first.a;
+    let rowMax = first.a;
+    let curWorst = worstWith(rowMin, rowMax, rowSum, side);
+
+    while (idx < sorted.length) {
+      const cand = sorted[idx];
+      const nextSum = rowSum + cand.a;
+      const nextMin = cand.a < rowMin ? cand.a : rowMin;
+      const nextMax = cand.a > rowMax ? cand.a : rowMax;
+      const nextWorst = worstWith(nextMin, nextMax, nextSum, side);
+      if (nextWorst <= curWorst) {
+        row.push(cand);
+        rowSum = nextSum;
+        rowMin = nextMin;
+        rowMax = nextMax;
+        curWorst = nextWorst;
+        idx++;
+      } else {
+        break;
+      }
     }
-    const d = row.reduce((t, r) => t + r.a, 0) / side;
+
+    const d = rowSum / side;
     let off = 0;
-    for (const r of row) {
-      const l = r.a / d;
+    for (let i = 0; i < row.length; i++) {
+      const r = row[i];
+      const l = d > 0 ? r.a / d : 0;
       if (horiz) out.push({ item: r.it, x, y: y + off, w: d, h: l });
       else out.push({ item: r.it, x: x + off, y, w: l, h: d });
       off += l;
@@ -778,14 +815,45 @@ function Treemap({
   const flat = !!range && isFlatRange(range.min, range.max);
   const edges = freshEdges(range ? range.max : 0);
 
-  const inDrill = drill === null ? pts : pts.filter((p) => groupKey(p.path, scopeDir) === drill);
-  const cells =
-    drill === null ? folderCells(pts, scopeDir) : fileCells(inDrill, drill || scopeDir);
-  const placed = squarify(cells, 0, 0, TM_W, TM_H);
+  const inDrill = useMemo(
+    () => (drill === null ? pts : pts.filter((p) => groupKey(p.path, scopeDir) === drill)),
+    [pts, drill, scopeDir],
+  );
+  const allCells = useMemo(
+    () => (drill === null ? folderCells(pts, scopeDir) : fileCells(inDrill, drill || scopeDir)),
+    [pts, inDrill, drill, scopeDir],
+  );
+  const cells = useMemo(() => {
+    if (allCells.length <= TM_MAX_CELLS) return allCells;
+    const sorted = allCells.slice().sort((a, b) => b.value - a.value);
+    const head = sorted.slice(0, TM_MAX_CELLS - 1);
+    const tail = sorted.slice(TM_MAX_CELLS - 1);
+    let reads = 0,
+      value = 0;
+    const files: Pt[] = [];
+    for (const c of tail) {
+      reads += c.reads;
+      value += c.value;
+      for (const f of c.files) files.push(f);
+    }
+    head.push({
+      key: "__other__",
+      label: `${tail.length} more`,
+      file: false,
+      value,
+      reads,
+      days: median(files.map((p) => p.days)),
+      files,
+      danger: false,
+      empty: false,
+    });
+    return head;
+  }, [allCells]);
+  const placed = useMemo(() => squarify(cells, 0, 0, TM_W, TM_H), [cells]);
   // Only the worst few hot+stale cells get the outline; when every cell is
   // outlined none of them stands out.
   const outlined = new Set(
-    cells
+    allCells
       .filter((c) => c.danger && !c.empty)
       .sort((a, b) => b.reads * b.days - a.reads * a.days)
       .slice(0, TM_OUTLINES)
@@ -871,7 +939,7 @@ function Treemap({
           const fit = Math.floor((w - 10) / 6.2);
           const name = glyph + c.label;
           const label = name.length > fit ? name.slice(0, Math.max(1, fit - 1)) + "…" : name;
-          const attr = c.file ? { "data-path": c.key } : { "data-dir": c.key };
+          const attr = c.key === "__other__" ? {} : c.file ? { "data-path": c.key } : { "data-dir": c.key };
           return (
             <g key={c.key}>
               <rect
@@ -1074,20 +1142,37 @@ function HotList(props: {
   );
 }
 
+const SCATTER_MAX_DOTS = 1500;
+const TABLE_MAX_ROWS = 500;
+
 /* ---- 5. Scatter, emphasis form ---- */
 function Scatter({ pts, th, onOpenFile }: { pts: Pt[]; th: Thresholds; onOpenFile: (p: string) => void }) {
   const W = 960,
     H = 340,
     M = { l: 44, r: 16, t: 20, b: 34 };
-  const read = pts.filter((p) => p.reads > 0);
-  const maxDays = Math.max(th.stale * 1.5, ...read.map((p) => p.days), 1);
-  const maxReads = Math.max(th.hot * 3, ...read.map((p) => p.reads));
+  const read = useMemo(() => pts.filter((p) => p.reads > 0), [pts]);
+  const dayBounds = minMax(read.map((p) => p.days));
+  const readBounds = minMax(read.map((p) => p.reads));
+  const maxDays = Math.max(th.stale * 1.5, dayBounds ? dayBounds.max : 0, 1);
+  const maxReads = Math.max(th.hot * 3, readBounds ? readBounds.max : 0);
   const rMax = 5;
   // x linear and fitted to the observed range; y log, since reads are long-tailed.
   const X = (d: number) => M.l + rMax + (d / maxDays) * (W - M.l - M.r - 2 * rMax);
   const Y = (r: number) =>
     H - M.b - rMax - (Math.log10(r + 1) / Math.log10(maxReads + 1)) * (H - M.t - M.b - 2 * rMax);
-  const flagged = read.filter((p) => p.danger || p.empty);
+  const flagged = useMemo(() => read.filter((p) => p.danger || p.empty), [read]);
+  const visibleDots = useMemo(() => {
+    if (read.length <= SCATTER_MAX_DOTS) return read;
+    const unflagged = read.filter((p) => !p.danger && !p.empty);
+    const budget = Math.max(0, SCATTER_MAX_DOTS - flagged.length);
+    if (unflagged.length <= budget) return read;
+    const step = unflagged.length / budget;
+    const sampled: Pt[] = [...flagged];
+    for (let i = 0; i < budget; i++) {
+      sampled.push(unflagged[Math.floor(i * step)]);
+    }
+    return sampled;
+  }, [read, flagged]);
   const dangerN = read.filter((p) => p.danger).length;
   const labels = placeLabels(
     flagged.map((p) => ({ path: p.path, reads: p.reads, cx: X(p.days), cy: Y(p.reads), r: 4.5 })),
@@ -1095,30 +1180,39 @@ function Scatter({ pts, th, onOpenFile }: { pts: Pt[]; th: Thresholds; onOpenFil
   );
   const xTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(f * maxDays));
   const yTicks = [1, 3, 10, 30, 100, 300, 1000, 3000].filter((t) => t <= maxReads);
-  const table = () => (
-    <table className="in-data-table">
-      <thead>
-        <tr>
-          <th>File</th>
-          <th>Reads</th>
-          <th>Days since change</th>
-          <th>Verdict</th>
-        </tr>
-      </thead>
-      <tbody>
-        {[...read]
-          .sort((a, b) => Number(b.empty) - Number(a.empty) || Number(b.danger) - Number(a.danger) || b.reads - a.reads)
-          .map((p) => (
-            <tr key={p.path}>
-              <td>{p.path}</td>
-              <td>{p.reads}</td>
-              <td>{Math.round(p.days)}</td>
-              <td>{p.empty ? "⛔ emptied" : p.danger ? "⚠ hot + stale" : ""}</td>
+  const table = () => {
+    const sorted = [...read].sort(
+      (a, b) => Number(b.empty) - Number(a.empty) || Number(b.danger) - Number(a.danger) || b.reads - a.reads,
+    );
+    const shown = sorted.slice(0, TABLE_MAX_ROWS);
+    return (
+      <>
+        <table className="in-data-table">
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Reads</th>
+              <th>Days since change</th>
+              <th>Verdict</th>
             </tr>
-          ))}
-      </tbody>
-    </table>
-  );
+          </thead>
+          <tbody>
+            {shown.map((p) => (
+              <tr key={p.path}>
+                <td>{p.path}</td>
+                <td>{p.reads}</td>
+                <td>{Math.round(p.days)}</td>
+                <td>{p.empty ? "⛔ emptied" : p.danger ? "⚠ hot + stale" : ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {sorted.length > shown.length && (
+          <p className="in-legend">Showing top {shown.length} of {sorted.length} files.</p>
+        )}
+      </>
+    );
+  };
   return (
     <Frame
       id="scatter"
@@ -1170,7 +1264,7 @@ function Scatter({ pts, th, onOpenFile }: { pts: Pt[]; th: Thresholds; onOpenFil
         <text x={M.l + 6} y={H - M.b - 8} className="in-quad">
           cold + fresh
         </text>
-        {read.map((p) => (
+        {visibleDots.map((p) => (
           <circle
             key={p.path}
             cx={Number(X(p.days).toFixed(1))}

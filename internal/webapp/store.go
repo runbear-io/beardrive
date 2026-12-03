@@ -669,13 +669,25 @@ func (s *Server) handleStoreSign(v *volume, w http.ResponseWriter, r *http.Reque
 	// needs to be.
 	s.refreshDevice(r)
 	project := r.PathValue("project")
-	s.reconcileGrants(r.Context(), project, rs.Backend)
-	org := s.orgOf(project)
+	org := ""
+	if pObj, ok := projectFromCtx(r); ok {
+		org = pObj.Org
+	} else {
+		org = s.orgOf(project)
+	}
 	checkQuota := func() bool {
 		// The cap is checked against this write PLUS everything already
 		// granted and not yet accounted for, so concurrent grants cannot
 		// oversubscribe an allowance that no single one of them exceeds.
 		if err := s.quota().CheckWrite(org, req.Size+s.reservedBytes(org)); err != nil {
+			if s.reservedBytes(org) > 0 {
+				s.reconcileGrants(r.Context(), project, rs.Backend)
+				if err2 := s.quota().CheckWrite(org, req.Size+s.reservedBytes(org)); err2 == nil {
+					return true
+				} else {
+					err = err2
+				}
+			}
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return false
 		}
@@ -712,9 +724,18 @@ func (s *Server) handleStoreSign(v *volume, w http.ResponseWriter, r *http.Reque
 			// are one critical section, so concurrent callers cannot all read
 			// the same zero and oversubscribe.
 			if err := s.reserveIfFits(project, org, req.Key, req.Size, s.Upload.ttl()); err != nil {
+				if s.reservedBytes(org) > 0 {
+					s.reconcileGrants(r.Context(), project, rs.Backend)
+					if err2 := s.reserveIfFits(project, org, req.Key, req.Size, s.Upload.ttl()); err2 == nil {
+						goto signedPut
+					} else {
+						err = err2
+					}
+				}
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
+		signedPut:
 			if signed, err := signer.SignPut(r.Context(), req.Key, req.Size, s.Upload.ttl()); err == nil {
 				writeJSON(w, map[string]any{
 					"mode": "direct", "url": signed.URL, "method": signed.Method,
@@ -1113,7 +1134,7 @@ func (s *Server) handleStorePutJournal(v *volume, rs *RemoteSource, w http.Respo
 		writeJSON(w, map[string]any{"ok": true})
 		return
 	}
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, ops, true, true)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, ops, true)
 	if !ok {
 		return
 	}
@@ -1198,7 +1219,7 @@ func (s *Server) handleStoreAppend(v *volume, w http.ResponseWriter, r *http.Req
 		http.Error(w, "journal prefix mismatch", http.StatusConflict)
 		return
 	}
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, tailOps, false, true)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, tailOps, false)
 	if !ok {
 		return
 	}

@@ -4,7 +4,7 @@
 // can never disagree about arithmetic. Unit-tested in heat.test.ts
 // (`npm test`); re-exported from hooks/useBrowse.ts for existing importers.
 
-import type { HeatEntry, HeatMap } from "../api/types";
+import type { HeatEntry, HeatMap, Node } from "../api/types";
 
 /* Heat for one listing entry: a file's own bucket, or the subtree sum for a
    folder. Null when there is nothing to show. */
@@ -104,6 +104,20 @@ export function ageRange(days: number[]): { min: number; max: number } | null {
   for (const d of days) {
     if (d < min) min = d;
     if (d > max) max = d;
+  }
+  return { min, max };
+}
+
+/* Loop-based min/max for arbitrarily large numeric arrays without exceeding JS
+   argument-stack limits on Math.min(...arr) / Math.max(...arr). */
+export function minMax(nums: number[]): { min: number; max: number } | null {
+  if (!nums.length) return null;
+  let min = nums[0],
+    max = nums[0];
+  for (let i = 1; i < nums.length; i++) {
+    const v = nums[i];
+    if (v < min) min = v;
+    if (v > max) max = v;
   }
   return { min, max };
 }
@@ -217,4 +231,19 @@ export function staleNote(e: HeatEntry | null, time: string | undefined, now = D
   const days = daysSince(time, now);
   if (!e || days === null || !isDanger(heatTotal(e), days)) return "";
   return `stale · last changed ${agoLabel(days)}`;
+}
+
+/* Keyed on all 0-byte files' path and mtime so history/emptied stays in sync
+   with the tree even when projects contain more than 200 empty files. */
+export function emptiedFilesKey(
+  files: Pick<Node, "path" | "size" | "time">[],
+): string {
+  const parts: [string, string][] = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (!f.size) {
+      parts.push([f.path, f.time || ""]);
+    }
+  }
+  return parts.length === 0 ? "" : JSON.stringify(parts);
 }

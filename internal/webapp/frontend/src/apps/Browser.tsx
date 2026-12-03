@@ -27,7 +27,7 @@ import { clearFilter, useSidebarSearch } from "../lib/sidebarSearch";
 import { treeStats } from "../lib/treeview";
 import { Breadcrumbs } from "../components/Breadcrumbs";
 import { FolderListing } from "../components/FolderListing";
-import { FileSkeleton, FileView, prefetchEditText, prefetchFile, preloadEditorForPath, renderQuery } from "../components/FileView";
+import { FileSkeleton, FileView, prefetchEditText, prefetchFile, preloadEditorForPath, preloadTextEditor, preloadVisualEditor, renderQuery } from "../components/FileView";
 import { ShareDialog } from "../components/ShareDialog";
 import { ShareBanner } from "../components/ShareBanner";
 import { CommentPanel, CommentSurface } from "../components/Comments";
@@ -1419,14 +1419,36 @@ export default function Browser(props: {
             <Button
               id="edit-source-btn"
               variant="toolbar"
+              onPointerEnter={() => {
+                if (editSource) preloadVisualEditor();
+                else preloadTextEditor();
+              }}
+              onFocus={() => {
+                if (editSource) preloadVisualEditor();
+                else preloadTextEditor();
+              }}
               title={
                 editSource
                   ? "Back to editing the page"
                   : "Edit this file's HTML markup"
               }
-              onClick={() => {
-                if (editFlushRef.current && leavingFlushRef.current === editFlushRef.current) return;
-                setEditSource((e) => !e);
+              onClick={async () => {
+                const flush = editFlushRef.current;
+                if (flush && leavingFlushRef.current === flush) return;
+                leavingFlushRef.current = flush;
+                try {
+                  const herePath = window.location.pathname;
+                  let okToSwitch = true;
+                  try {
+                    okToSwitch = await (flush?.() ?? Promise.resolve(true));
+                  } catch {
+                    okToSwitch = false;
+                  }
+                  if (!okToSwitch || window.location.pathname !== herePath) return;
+                  setEditSource((e) => !e);
+                } finally {
+                  if (leavingFlushRef.current === flush) leavingFlushRef.current = null;
+                }
               }}
             >
               {editSource ? "Edit page" : "Edit source"}
