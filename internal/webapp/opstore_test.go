@@ -1256,13 +1256,40 @@ func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 	if dsn == "" {
 		t.Skip("BDRIVE_TEST_POSTGRES is unset")
 	}
-	const workers = 8
-	errs := make(chan error, workers)
+	seedOps, err := OpenOpStore("pgx", dsn)
+	if err != nil {
+		t.Fatalf("seed OpenOpStore: %v", err)
+	}
+	ctx := context.Background()
+	proj := fmt.Sprintf("proj-pg-mig-%d", time.Now().UnixNano())
+	t0 := time.Now().UTC()
+	var batch []journal.Op
+	for i := 1; i <= 200; i++ {
+		batch = append(batch, journal.Op{
+			Seq: int64(i), Lamport: int64(i), Time: t0.Add(time.Duration(i) * time.Millisecond),
+			Device: "d1", Kind: journal.KindPut, Path: fmt.Sprintf("folder/file-%03d.md", i),
+			Blob: testSHA(fmt.Sprintf("body-%d", i)), Size: 10,
+		})
+	}
+	if _, err := seedOps.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: batch}); err != nil {
+		_ = seedOps.Close()
+		t.Fatalf("seed CommitOps: %v", err)
+	}
+	if _, err := seedOps.w.ExecContext(ctx, `DROP INDEX IF EXISTS idx_pfiles_live_fold`); err != nil {
+		_ = seedOps.Close()
+		t.Fatalf("drop fold index: %v", err)
+	}
+
+	const openers = 12
+	const writers = 4
+	start := make(chan struct{})
+	errs := make(chan error, openers+writers)
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
+	for i := 0; i < openers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			ops, err := OpenOpStore("pgx", dsn)
 			if err == nil {
 				_ = ops.Close()
@@ -1270,12 +1297,57 @@ func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 			errs <- err
 		}()
 	}
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			dev := fmt.Sprintf("writer-%d", id)
+			for j := 1; j <= 5; j++ {
+				if _, cerr := seedOps.CommitOps(ctx, CommitOpsRequest{
+					Project:    proj,
+					JournalDev: dev,
+					Ops: []journal.Op{{
+						Seq: int64(j), Lamport: int64(200 + id*10 + j), Time: time.Now().UTC(),
+						Device: dev, Kind: journal.KindPut, Path: fmt.Sprintf("concurrent/w%d-%d.md", id, j),
+						Blob: testSHA(fmt.Sprintf("w%d-%d", id, j)), Size: 12,
+					}},
+				}); cerr != nil {
+					errs <- cerr
+					return
+				}
+			}
+			errs <- nil
+		}(w)
+	}
+	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent Postgres OpenOpStore failed: %v", err)
+			_ = seedOps.Close()
+			t.Fatalf("concurrent Postgres OpenOpStore / CommitOps failed: %v", err)
 		}
+	}
+	// Ensure one final OpenOpStore leaves idx_pfiles_live_fold present and valid even
+	// when concurrent non-blocking OpenOpStore callers returned while build was in flight.
+	finalOps, err := OpenOpStore("pgx", dsn)
+	if err != nil {
+		_ = seedOps.Close()
+		t.Fatalf("final OpenOpStore: %v", err)
+	}
+	defer finalOps.Close()
+	defer seedOps.Close()
+	var valid bool
+	if err := finalOps.r.QueryRowContext(ctx, `SELECT i.indisvalid
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'idx_pfiles_live_fold'`).Scan(&valid); err != nil {
+		t.Fatalf("query idx_pfiles_live_fold indisvalid: %v", err)
+	}
+	if !valid {
+		t.Fatal("expected idx_pfiles_live_fold indisvalid=true after concurrent migrations")
 	}
 }
 
