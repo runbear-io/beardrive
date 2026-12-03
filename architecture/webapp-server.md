@@ -35,6 +35,8 @@ classDiagram
         -apiMux the bare API mux, re-entered by MCP tools
         -vols per-project volume cache
         -grants reservation ledger
+        -resGen uint64
+        -grantSweepOnce sync.Once
         -routes what Handler registered
         -frameKey frame-token HMAC key, loaded from Root
         +Handler() http.Handler
