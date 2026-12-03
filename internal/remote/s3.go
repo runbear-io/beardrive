@@ -49,13 +49,24 @@ func (b *s3Backend) key(key string) string {
 }
 
 func (b *s3Backend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	_, err := b.client.PutObject(ctx, &s3.PutObjectInput{
+	_, err := b.PutVersioned(ctx, key, r, size)
+	return err
+}
+
+func (b *s3Backend) PutVersioned(ctx context.Context, key string, r io.Reader, size int64) (Version, error) {
+	out, err := b.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(b.bucket),
 		Key:           aws.String(b.key(key)),
 		Body:          r,
 		ContentLength: aws.Int64(size),
 	})
-	return err
+	if err != nil {
+		return VersionAbsent, err
+	}
+	if out == nil || out.ETag == nil {
+		return VersionAbsent, nil
+	}
+	return Version(aws.ToString(out.ETag)), nil
 }
 
 // PutIfAbsent is a create-only PutObject. 412 means the object exists. A

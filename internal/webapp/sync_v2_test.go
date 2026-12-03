@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1697,5 +1699,169 @@ func TestS2TreeEarly304AndRebuildLoopUpdatesSnapSeq(t *testing.T) {
 	v.mu.Unlock()
 	if gotSeq != seq || gotRev != rev {
 		t.Fatalf("after rebuildLoop: (snapSeq, snapRev)=(%d,%d), want (%d,%d)", gotSeq, gotRev, seq, rev)
+	}
+}
+
+type archiveBurstBackend struct {
+	remote.Backend
+	mu        sync.Mutex
+	putCount  atomic.Int64
+	putBlock  chan struct{}
+	inPut     chan struct{}
+}
+
+func (b *archiveBurstBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
+	if strings.HasPrefix(key, "archive/ops/") {
+		b.putCount.Add(1)
+		if b.inPut != nil {
+			select {
+			case b.inPut <- struct{}{}:
+			default:
+			}
+		}
+		if b.putBlock != nil {
+			select {
+			case <-b.putBlock:
+			case <-ctx.Done():
+				return remote.VersionAbsent, ctx.Err()
+			}
+		}
+	}
+	if cp, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return cp.PutIf(ctx, key, r, size, expect)
+	}
+	return "1", b.Backend.Put(ctx, key, r, size)
+}
+
+func (b *archiveBurstBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, remote.Version, error) {
+	if vb, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return vb.GetVersioned(ctx, key)
+	}
+	rc, err := b.Backend.Get(ctx, key)
+	return rc, "1", err
+}
+
+func TestScheduleArchiveDebounceAndClose(t *testing.T) {
+	prevDeb, prevMax := archiveDebounce, archiveMaxWait
+	archiveDebounce = 60 * time.Millisecond
+	archiveMaxWait = 300 * time.Millisecond
+	t.Cleanup(func() {
+		archiveDebounce = prevDeb
+		archiveMaxWait = prevMax
+	})
+
+	_, srv, p, _ := readsHub(t)
+	rs := srv.projectRemote(p.ID)
+	if rs == nil {
+		t.Fatal("missing RemoteSource")
+	}
+	wrap := &archiveBurstBackend{
+		Backend:  rs.Backend,
+		putBlock: make(chan struct{}),
+		inPut:    make(chan struct{}, 4),
+	}
+	ops := srv.opStore()
+	ctx := context.Background()
+	t0 := time.Now().UTC().Truncate(time.Millisecond)
+
+	// Burst 3 commits + 3 scheduleArchive calls: must coalesce into 1 ArchiveBatch after debounce.
+	for i := 1; i <= 3; i++ {
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    p.ID,
+			JournalDev: "devA",
+			Ops: []journal.Op{{
+				Seq: int64(i), Lamport: int64(i), Time: t0.Add(time.Duration(i) * time.Millisecond),
+				Device: "devA", Kind: journal.KindPut, Path: "burst.md", Blob: shaOf("v"), Size: 1,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv.scheduleArchive(p.ID, wrap)
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// ArchiveBatch starts putting first batch and pauses on putBlock.
+	select {
+	case <-wrap.inPut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("debounced archive did not trigger")
+	}
+
+	// A 4th commit arrives while running: dirty flag must schedule a trailing pass once the running batch finishes.
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    p.ID,
+		JournalDev: "devA",
+		Ops: []journal.Op{{
+			Seq: 4, Lamport: 4, Time: t0.Add(10 * time.Millisecond),
+			Device: "devA", Kind: journal.KindPut, Path: "tail.md", Blob: shaOf("v"), Size: 1,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.scheduleArchive(p.ID, wrap)
+	close(wrap.putBlock)
+
+	// Both batches finish cleanly (2 archive PUTs, not 4).
+	deadline := time.Now().Add(2 * time.Second)
+	for wrap.putCount.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := wrap.putCount.Load(); got != 2 {
+		t.Fatalf("archive puts = %d, want 2 (1 coalesced burst + 1 trailing batch)", got)
+	}
+
+	// Scheduling again then immediately closing must stop pending timers promptly without hanging bgWG.
+	srv.scheduleArchive(p.ID, wrap)
+	startClose := time.Now()
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Close(closeCtx); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
+	if elapsed := time.Since(startClose); elapsed > 500*time.Millisecond {
+		t.Fatalf("Server.Close took %v waiting on pending archive timer", elapsed)
+	}
+}
+
+type countBlobGetsBackend struct {
+	remote.Backend
+	blobGets atomic.Int64
+}
+
+func (b *countBlobGetsBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "blobs/") {
+		b.blobGets.Add(1)
+	}
+	return b.Backend.Get(ctx, key)
+}
+
+func TestUploadReusesTmpInDataIndex(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	d := newDataHub(t, x)
+	d.enable()
+
+	// Wrap project backend to count blob GETs after upload.
+	rs := d.srv.projectRemote(d.p.ID)
+	if rs == nil {
+		t.Fatal("missing RemoteSource")
+	}
+	counter := &countBlobGetsBackend{Backend: rs.Backend}
+	rs.Backend = counter
+
+	body := `{"reuse":true}`
+	if rec := d.send("PUT", "/api/p/"+d.p.ID+"/upload/content?path=reused.json", body, "alice", nil, 0); rec.Code != http.StatusOK {
+		t.Fatalf("put reused.json: %d %s", rec.Code, rec.Body)
+	}
+	if gets := counter.blobGets.Load(); gets != 0 {
+		t.Fatalf("upload+dataWrotePathWithBody issued %d blob GETs, want 0 (reused spooled tmp)", gets)
+	}
+	ans := d.query("alice", map[string]any{"pattern": "reused.json"})
+	if len(ans.Rows) != 1 || !ans.Complete {
+		t.Fatalf("expected indexed row without storage re-read, got rows=%d complete=%v", len(ans.Rows), ans.Complete)
 	}
 }

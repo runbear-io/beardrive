@@ -336,6 +336,14 @@ type pMeta struct {
 	meta VersionedMetaBackend
 }
 
+func (m *pMeta) PutVersioned(ctx context.Context, key string, r io.Reader, size int64) (Version, error) {
+	k, err := m.p.key(key)
+	if err != nil {
+		return VersionAbsent, err
+	}
+	return m.meta.PutVersioned(ctx, k, r, size)
+}
+
 func (m *pMeta) GetVersionedWithMeta(ctx context.Context, key string) (io.ReadCloser, ObjectMeta, error) {
 	k, err := m.p.key(key)
 	if err != nil {

@@ -169,8 +169,15 @@ func (r *RemoteSource) uploadIf(ctx context.Context, p string, src io.Reader, wh
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
+	return r.uploadSpooledIf(ctx, p, tmp, size, blob, who, note, base)
+}
+
+func (r *RemoteSource) uploadSpooledIf(ctx context.Context, p string, tmp *os.File, size int64, blob string, who User, note, base string) error {
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	// Blob before journal, always.
-	if err := r.Backend.Put(ctx, "blobs/"+blob, tmp, size); err != nil {
+	if err := r.putBlob(ctx, blob, tmp, size); err != nil {
 		return fmt.Errorf("push blob: %w", err)
 	}
 	return r.commitIf(ctx, p, blob, size, who, note, base)
@@ -1050,7 +1057,7 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	case createOnly:
 		err = s.createAbsent(r.Context(), v, up, p, tmp, size, blob, s.requestUser(r))
 	case ok:
-		err = rs.uploadIf(r.Context(), p, tmp, s.requestUser(r), "", base)
+		err = rs.uploadSpooledIf(r.Context(), p, tmp, size, blob, s.requestUser(r), "", base)
 	default:
 		err = up.Upload(r.Context(), p, tmp, size, s.requestUser(r), "")
 	}
@@ -1087,7 +1094,7 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 		s.quota().RecordUsage(org, billed)
 	}
 	v.invalidate()
-	s.dataWrotePaths(r.Context(), projectID(r), p)
+	s.dataWrotePathWithBody(r.Context(), projectID(r), p, blob, tmp)
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.scheduleArchive(projectID(r), rs.Backend)
 	}
@@ -1258,7 +1265,7 @@ func (s *Server) storeConflictCopy(w http.ResponseWriter, r *http.Request, v *vo
 		s.quota().RecordUsage(org, billed)
 	}
 	v.invalidate()
-	s.dataWrotePaths(ctx, project, parked)
+	s.dataWrotePathWithBody(ctx, project, parked, blob, tmp)
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.scheduleArchive(project, rs.Backend)
 	}
@@ -1308,7 +1315,7 @@ func (s *Server) createAbsent(ctx context.Context, v *volume, up Uploader, p str
 	}
 	if rs, ok := up.(*RemoteSource); ok {
 		// Blob before journal, always.
-		if err := rs.Backend.Put(ctx, "blobs/"+blob, tmp, size); err != nil {
+		if err := rs.putBlob(ctx, blob, tmp, size); err != nil {
 			return fmt.Errorf("push blob: %w", err)
 		}
 		return rs.commitIfBase(ctx, p, blob, size, who, "", &commitBase{path: p, mustBeAbsent: true, blob: blob})
@@ -1439,7 +1446,7 @@ func (s *Server) mergeStaleUpload(w http.ResponseWriter, r *http.Request, v *vol
 			return true, head
 		}
 		// Blob before journal, always.
-		if err := rs.Backend.Put(ctx, "blobs/"+blob, bytes.NewReader(merged), n); err != nil {
+		if err := rs.putBlob(ctx, blob, bytes.NewReader(merged), n); err != nil {
 			http.Error(w, fmt.Sprintf("store: push blob: %v", err), http.StatusBadGateway)
 			return true, head
 		}
@@ -1460,7 +1467,7 @@ func (s *Server) mergeStaleUpload(w http.ResponseWriter, r *http.Request, v *vol
 			s.quota().RecordUsage(org, billed)
 		}
 		v.invalidate()
-		s.dataWrotePaths(ctx, project, p)
+		s.dataWrotePathWithBody(ctx, project, p, blob, bytes.NewReader(merged))
 		s.scheduleArchive(project, rs.Backend)
 		s.captureChange(r, "browser", 1, 0)
 		s.publishChange(r, "browser", []string{p}, 1, 0)

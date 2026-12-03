@@ -170,6 +170,22 @@ func (s *Server) dataWrote(ctx context.Context, id string) {
 // draining unrelated data_dirty backlog. Remaining dirty backlog (if any) is
 // drained asynchronously via dataApplyAsync.
 func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string) {
+	s.dataWrotePathsWithContent(ctx, id, nil, paths...)
+}
+
+// dataWrotePathWithBody indexes path using an already-spooled reader when the
+// live row in project_files still resolves to sha, avoiding a redundant blob
+// read from object storage on the synchronous path. The caller retains ownership
+// of body; it is never passed to dataApplyAsync.
+func (s *Server) dataWrotePathWithBody(ctx context.Context, id, path, sha string, body io.ReadSeeker) {
+	var local map[string]io.ReadSeeker
+	if sha != "" && body != nil {
+		local = map[string]io.ReadSeeker{sha: body}
+	}
+	s.dataWrotePathsWithContent(ctx, id, local, path)
+}
+
+func (s *Server) dataWrotePathsWithContent(ctx context.Context, id string, localBlobs map[string]io.ReadSeeker, paths ...string) {
 	if s.Data == nil || id == "" || !s.dataOn(id) {
 		return
 	}
@@ -248,7 +264,7 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 		if !s.dataOn(id) {
 			return
 		}
-		row, hasRow, ok := s.buildOpStoreDataRow(ctx, id, rs, ops, p)
+		row, hasRow, ok := s.buildOpStoreDataRowWithLocal(ctx, id, rs, ops, p, localBlobs)
 		if !ok {
 			allBuilt = false
 			continue
@@ -292,6 +308,10 @@ func (s *Server) dataWrotePaths(ctx context.Context, id string, paths ...string)
 }
 
 func (s *Server) buildOpStoreDataRow(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, p string) (row dataRow, hasRow, ok bool) {
+	return s.buildOpStoreDataRowWithLocal(ctx, id, rs, ops, p, nil)
+}
+
+func (s *Server) buildOpStoreDataRowWithLocal(ctx context.Context, id string, rs *RemoteSource, ops *OpStore, p string, localBlobs map[string]io.ReadSeeker) (row dataRow, hasRow, ok bool) {
 	fi, deleted, exists, win, err := ops.FileRecord(ctx, id, p)
 	if err != nil {
 		return dataRow{}, false, false
@@ -313,14 +333,25 @@ func (s *Server) buildOpStoreDataRow(ctx context.Context, id string, rs *RemoteS
 		row.err = fmt.Sprintf("larger than the %d MiB a file may index", dataMaxFile>>20)
 		return row, true, true
 	}
-	rc, oerr := rs.OpenBlob(ctx, fi.Blob)
-	if oerr != nil {
-		return dataRow{}, false, false
+	var b []byte
+	if src := localBlobs[fi.Blob]; src != nil {
+		if _, serr := src.Seek(0, io.SeekStart); serr == nil {
+			if lb, rerr := io.ReadAll(io.LimitReader(src, dataMaxFile+1)); rerr == nil {
+				b = lb
+			}
+		}
 	}
-	b, rerr := io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
-	rc.Close()
-	if rerr != nil {
-		return dataRow{}, false, false
+	if b == nil {
+		rc, oerr := rs.OpenBlob(ctx, fi.Blob)
+		if oerr != nil {
+			return dataRow{}, false, false
+		}
+		var rerr error
+		b, rerr = io.ReadAll(io.LimitReader(rc, dataMaxFile+1))
+		rc.Close()
+		if rerr != nil {
+			return dataRow{}, false, false
+		}
 	}
 	row.doc, row.err = decodeData(p, b)
 	return row, true, true

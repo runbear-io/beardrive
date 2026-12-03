@@ -3304,6 +3304,7 @@ func (s *Server) Close(ctx context.Context) error {
 	if s.collabRedis != nil {
 		_ = s.collabRedis.Close()
 	}
+	s.stopArchiveTimers()
 	s.bgWG.Wait()
 	if err == nil {
 		err = ctx.Err()

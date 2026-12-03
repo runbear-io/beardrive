@@ -378,6 +378,30 @@ func TestGCSBackendRangeVersionedAndMetadata(t *testing.T) {
 		t.Fatalf("aborted upload committed partial object: exists=%v err=%v", exists, err)
 	}
 
+	// PutVersioned returns the generation without an extra Attrs RPC, and GetVersioned reads in 1 GET (0 Attrs calls).
+	stub.mu.Lock()
+	stub.attrsCalls = 0
+	stub.mu.Unlock()
+	putVer, err := be.PutVersioned(ctx, "blobs/testver", strings.NewReader("hello-ver"), 9)
+	if err != nil || putVer == "" || putVer == VersionAbsent {
+		t.Fatalf("PutVersioned = (%q, %v), want non-empty generation", putVer, err)
+	}
+	vrc, gotVer, err := be.GetVersioned(ctx, "blobs/testver")
+	if err != nil {
+		t.Fatalf("GetVersioned: %v", err)
+	}
+	vbody, _ := io.ReadAll(vrc)
+	_ = vrc.Close()
+	if string(vbody) != "hello-ver" || gotVer != putVer {
+		t.Fatalf("GetVersioned = (%q, %q), want (%q, %q)", vbody, gotVer, "hello-ver", putVer)
+	}
+	stub.mu.Lock()
+	verAttrs := stub.attrsCalls
+	stub.mu.Unlock()
+	if verAttrs != 0 {
+		t.Fatalf("GetVersioned issued %d Attrs RPCs, want 0 (1-GET)", verAttrs)
+	}
+
 	// Missing object maps to IsNotExist.
 	if _, _, err := be.GetVersionedRangeWithMeta(ctx, "journal/missing.jsonl", 0, -1); !IsNotExist(err) {
 		t.Fatalf("missing GetVersionedRangeWithMeta = %v, want IsNotExist", err)
