@@ -2063,3 +2063,101 @@ func TestSyncPushReserveGenStopsABARace(t *testing.T) {
 		t.Fatalf("ABA race exceeded quota cap: used=%d > cap=%d", used, q.cap)
 	}
 }
+
+type syncPushRaceQuota struct {
+	UnlimitedQuota
+	mu         sync.Mutex
+	used       int64
+	cap        int64
+	bEntered   chan struct{}
+	enterOnce  sync.Once
+	bRelease   chan struct{}
+}
+
+func (q *syncPushRaceQuota) CheckWrite(_ string, addedBytes int64) error {
+	// Read current usage BEFORE blocking (simulating reading stale billing state
+	// just before a concurrent commit+RecordUsage finishes).
+	q.mu.Lock()
+	used, capBytes := q.used, q.cap
+	q.mu.Unlock()
+
+	paused := false
+	q.enterOnce.Do(func() {
+		paused = true
+		close(q.bEntered)
+	})
+	if paused {
+		<-q.bRelease
+	}
+	if used+addedBytes > capBytes {
+		return fmt.Errorf("storage limit reached (%d + %d > %d)", used, addedBytes, capBytes)
+	}
+	return nil
+}
+
+func (q *syncPushRaceQuota) RecordUsage(_ string, addedBytes int64) {
+	q.mu.Lock()
+	q.used += addedBytes
+	q.mu.Unlock()
+}
+
+func TestSyncPushConcurrentAndABAQuotaEnforcement(t *testing.T) {
+	h, srv, c, p := permHub(t)
+	aliceDev := "alice-race-dev"
+	bobDev := "bob-race-dev"
+	secRegisterDevice(t, h, p.ID, c["alice"], aliceDev, "Alice Box", "darwin")
+	secRegisterDevice(t, h, p.ID, c["bob"], bobDev, "Bob Box", "linux")
+
+	opA := journal.Op{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: aliceDev,
+		User: "alice@x.io", Kind: journal.KindPut, Path: "race-a.md", Blob: secfx4Sha("11"), Size: 2,
+	}
+	opB := journal.Op{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: bobDev,
+		User: "bob@x.io", Kind: journal.KindPut, Path: "race-b.md", Blob: secfx4Sha("22"), Size: 2,
+	}
+	rawA, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{opA}})
+	rawB, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{opB}})
+	encA, _ := json.Marshal([]journal.Op{opA})
+
+	q := &syncPushRaceQuota{
+		cap:      int64(len(encA)) + 16,
+		bEntered: make(chan struct{}),
+		bRelease: make(chan struct{}),
+	}
+	srv.Quota = q
+
+	// B checks quota while used == 0 (stale check succeeds after unblocking),
+	// while A reserves, commits, records usage, and releases in the meantime.
+	codeB := make(chan int, 1)
+	go func() {
+		rec := pushSyncRaw(t, h, p.ID, bobDev, rawB, c["bob"])
+		codeB <- rec.Code
+	}()
+
+	select {
+	case <-q.bEntered:
+	case code := <-codeB:
+		t.Fatalf("B finished early with %d", code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for B CheckWrite")
+	}
+
+	recA := pushSyncRaw(t, h, p.ID, aliceDev, rawA, c["alice"])
+	if recA.Code != http.StatusOK {
+		t.Fatalf("A push failed: %d %s", recA.Code, recA.Body)
+	}
+	close(q.bRelease)
+
+	// Because /sync/push uses reserveIfFits + resGen, B re-evaluates after A's
+	// commit+claim rather than honoring its stale nil pre-check, returning 403.
+	if got := <-codeB; got != http.StatusForbidden {
+		t.Fatalf("concurrent/ABA /sync/push B status = %d, want 403", got)
+	}
+	q.mu.Lock()
+	used := q.used
+	q.mu.Unlock()
+	if used > q.cap {
+		t.Fatalf("/sync/push exceeded quota cap: used=%d > cap=%d", used, q.cap)
+	}
+}

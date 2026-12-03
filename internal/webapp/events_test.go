@@ -839,7 +839,7 @@ func TestEventStreamCommentDirtyForcesReconnectResync(t *testing.T) {
 	ops := srv.opStore()
 	ctx := context.Background()
 	staleID := formatEventCursor(0, 0, 0, "")
-	if err := ops.BeginCommentWrite(ctx, p.ID); err != nil {
+	if err := ops.BeginCommentWrite(ctx, p.ID, "w1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -884,11 +884,11 @@ func TestEventStreamCommentDirtyForcesReconnectResync(t *testing.T) {
 	if !hasComments {
 		t.Fatalf("expected comments resync when CommentDirty is set, got %v", recFrames)
 	}
-	if _, err := ops.BumpCommentRev(ctx, p.ID); err != nil {
+	if _, _, err := ops.CompleteCommentWrite(ctx, p.ID, "w1"); err != nil {
 		t.Fatal(err)
 	}
 	if ops.CommentDirty(ctx, p.ID) {
-		t.Fatal("expected BumpCommentRev to clear CommentDirty")
+		t.Fatal("expected CompleteCommentWrite to clear CommentDirty")
 	}
 }
 

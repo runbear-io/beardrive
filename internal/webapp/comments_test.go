@@ -489,9 +489,8 @@ func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
 	th := postComment(t, h, p.ID, map[string]any{"path": "wiki/report.md", "body": "initial"}, c["bob"])
 
 	// (a) If BeginCommentWrite fails before object persistence, POST and DELETE fail
-	// closed with 500 without leaving un-indexed comment objects in storage.
-	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_intent BEFORE UPDATE OF comment_intent ON project_seq
-		WHEN NEW.comment_intent > OLD.comment_intent
+	// closed with 502 without leaving un-indexed comment objects in storage.
+	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_intent BEFORE INSERT ON comment_intents
 		BEGIN SELECT RAISE(ABORT, 'injected comment_intent failure'); END;`); err != nil {
 		t.Fatalf("create intent trigger: %v", err)
 	}
@@ -511,10 +510,10 @@ func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
 		t.Fatalf("drop intent trigger: %v", err)
 	}
 
-	// (b) If BumpCommentRev fails after BeginCommentWrite + be.Put, the handler
+	// (b) If CompleteCommentWrite fails after BeginCommentWrite + be.Put, the handler
 	// recovers by returning 200 OK (so clients never retry and duplicate the
-	// comment with a new random key) while comment_intent > comment_rev stays
-	// durable across pods and restarts.
+	// comment with a new random key) while comment_intents stays durable across
+	// pods and restarts.
 	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_rev BEFORE UPDATE OF comment_rev ON project_seq
 		WHEN NEW.comment_rev > OLD.comment_rev
 		BEGIN SELECT RAISE(ABORT, 'injected comment_rev failure'); END;`); err != nil {
@@ -526,8 +525,14 @@ func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create with blocked comment_rev status = %d %s, want 200", rec.Code, rec.Body)
 	}
+	var out struct {
+		Comment CommentThread `json:"comment"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
 	if !ops.CommentDirty(ctx, p.ID) {
-		t.Fatal("expected CommentDirty=true while comment_intent > comment_rev")
+		t.Fatal("expected CommentDirty=true while comment_intents row remains")
 	}
 
 	// Simulate another pod or restarted process opening the same shared DB.
@@ -549,15 +554,18 @@ func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
 		t.Fatal("expected second OpStore instance to observe commentDirty=true")
 	}
 
-	// (c) Removing the fault lets BumpCommentRev converge comment_rev == comment_intent.
+	// (c) Removing the fault lets recovery CompleteCommentWrite converge cleanly
+	// without double-bumping comment_rev even if background recovery races pod2.
 	if _, err := ops.w.Exec(`DROP TRIGGER block_comment_rev;`); err != nil {
 		t.Fatalf("drop rev trigger: %v", err)
 	}
-	if _, err := pod2Ops.BumpCommentRev(ctx, p.ID); err != nil {
-		t.Fatalf("recovery BumpCommentRev: %v", err)
+	writeID := commentsPrefix + out.Comment.ID + "/" + out.Comment.Messages[0].ID + ".json"
+	revAfter, _, err := pod2Ops.CompleteCommentWrite(ctx, p.ID, writeID)
+	if err != nil || revAfter != 2 {
+		t.Fatalf("recovery CompleteCommentWrite(%s): rev=%d err=%v, want rev=2", writeID, revAfter, err)
 	}
 	if ops.CommentDirty(ctx, p.ID) || pod2Ops.CommentDirty(ctx, p.ID) {
-		t.Fatal("expected CommentDirty=false after recovery BumpCommentRev")
+		t.Fatal("expected CommentDirty=false after recovery CompleteCommentWrite")
 	}
 }
 
@@ -565,31 +573,52 @@ func TestOpStoreCommentWriteIntentCrossDialect(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
 		ctx := context.Background()
 		pid := "proj-comment-intent-" + driver
-		if err := ops.BeginCommentWrite(ctx, pid); err != nil {
-			t.Fatalf("BeginCommentWrite: %v", err)
+		if err := ops.BeginCommentWrite(ctx, pid, "w-abort"); err != nil {
+			t.Fatalf("BeginCommentWrite abort: %v", err)
 		}
 		if !ops.CommentDirty(ctx, pid) {
 			t.Fatal("expected CommentDirty=true after BeginCommentWrite")
 		}
-		if err := ops.CancelCommentWrite(ctx, pid); err != nil {
+		// Verify EventCursor sees commentDirty even before project_seq row exists.
+		if _, _, _, dirty, err := ops.EventCursor(ctx, pid); err != nil || !dirty {
+			t.Fatalf("EventCursor before project_seq row: dirty=%v err=%v", dirty, err)
+		}
+		if err := ops.CancelCommentWrite(ctx, pid, "w-abort"); err != nil {
 			t.Fatalf("CancelCommentWrite: %v", err)
 		}
 		if ops.CommentDirty(ctx, pid) {
 			t.Fatal("expected CommentDirty=false after CancelCommentWrite")
 		}
-		if err := ops.BeginCommentWrite(ctx, pid); err != nil {
-			t.Fatalf("BeginCommentWrite 2: %v", err)
+
+		// Simulate concurrent writes A and B: retrying A's CompleteCommentWrite
+		// must advance comment_rev once and keep B's pending intent intact.
+		if err := ops.BeginCommentWrite(ctx, pid, "w-a"); err != nil {
+			t.Fatalf("BeginCommentWrite w-a: %v", err)
 		}
-		rev, err := ops.BumpCommentRev(ctx, pid)
-		if err != nil {
-			t.Fatalf("BumpCommentRev: %v", err)
+		if err := ops.BeginCommentWrite(ctx, pid, "w-b"); err != nil {
+			t.Fatalf("BeginCommentWrite w-b: %v", err)
+		}
+		revA1, advA1, err := ops.CompleteCommentWrite(ctx, pid, "w-a")
+		if err != nil || !advA1 || revA1 != 1 {
+			t.Fatalf("CompleteCommentWrite w-a #1 = (rev=%d, adv=%v, err=%v), want (1, true, nil)", revA1, advA1, err)
+		}
+		revA2, advA2, err := ops.CompleteCommentWrite(ctx, pid, "w-a")
+		if err != nil || advA2 || revA2 != 1 {
+			t.Fatalf("CompleteCommentWrite w-a retry = (rev=%d, adv=%v, err=%v), want (1, false, nil)", revA2, advA2, err)
+		}
+		if !ops.CommentDirty(ctx, pid) {
+			t.Fatal("expected w-b intent to remain dirty after w-a retried CompleteCommentWrite")
+		}
+		revB, advB, err := ops.CompleteCommentWrite(ctx, pid, "w-b")
+		if err != nil || !advB || revB != 2 {
+			t.Fatalf("CompleteCommentWrite w-b = (rev=%d, adv=%v, err=%v), want (2, true, nil)", revB, advB, err)
 		}
 		_, _, gotRev, dirty, err := ops.EventCursor(ctx, pid)
 		if err != nil {
 			t.Fatalf("EventCursor: %v", err)
 		}
-		if gotRev != rev || dirty {
-			t.Fatalf("EventCursor = (rev=%d, dirty=%v), want (%d, false)", gotRev, dirty, rev)
+		if gotRev != 2 || dirty {
+			t.Fatalf("EventCursor = (rev=%d, dirty=%v), want (2, false)", gotRev, dirty)
 		}
 	})
 }

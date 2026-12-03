@@ -1134,7 +1134,7 @@ func (s *Server) handleStorePutJournal(v *volume, rs *RemoteSource, w http.Respo
 		writeJSON(w, map[string]any{"ok": true})
 		return
 	}
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, ops, true, true)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, ops, true)
 	if !ok {
 		return
 	}
@@ -1219,7 +1219,7 @@ func (s *Server) handleStoreAppend(v *volume, w http.ResponseWriter, r *http.Req
 		http.Error(w, "journal prefix mismatch", http.StatusConflict)
 		return
 	}
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, tailOps, false, true)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, tailOps, false)
 	if !ok {
 		return
 	}

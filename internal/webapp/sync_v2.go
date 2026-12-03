@@ -99,7 +99,7 @@ func (s *Server) handleSyncPush(v *volume, w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, req.Ops, false, false)
+	res, ok := s.commitAndPublishSyncOps(v, rs, w, r, dev, req.Ops, false)
 	if !ok {
 		return
 	}
@@ -135,7 +135,7 @@ func validateIncomingOp(dev string, op journal.Op) (string, int) {
 	return "", 0
 }
 
-func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, dev string, ops []journal.Op, requireKeepExisting, includeReserved bool) (CommitOpsResult, bool) {
+func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, dev string, ops []journal.Op, requireKeepExisting bool) (CommitOpsResult, bool) {
 	opsStore := rs.ops
 	project := projectID(r)
 	pObj, hasProj := projectFromCtx(r)
@@ -147,10 +147,7 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 	}
 	s.reconcileGrants(r.Context(), project, rs.Backend)
 
-	reserved := int64(0)
-	if includeReserved {
-		reserved = s.reservedBytes(org)
-	}
+	reserved := s.reservedBytes(org)
 	var billed int64
 	if len(ops) == 0 && !requireKeepExisting {
 		if err := s.quota().CheckWrite(org, reserved); err != nil {
@@ -189,14 +186,15 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 	if len(ops) > 0 {
 		if encodedAll, merr := json.Marshal(ops); merr == nil {
 			worstCase := int64(len(encodedAll))
-			if includeReserved {
-				key := "sync-push/" + randHex(8)
-				if err := s.reserveIfFits(project, org, key, worstCase, 2*time.Minute); err == nil {
-					preCheckedQuotaOK = true
-					reservedGrantKey = key
-				}
-			} else if err := s.quota().CheckWrite(org, worstCase); err == nil {
+			key := "sync-push/" + randHex(8)
+			err := s.reserveIfFits(project, org, key, worstCase, 2*time.Minute)
+			if err != nil && s.reservedBytes(org) > 0 {
+				s.reconcileGrants(r.Context(), project, rs.Backend)
+				err = s.reserveIfFits(project, org, key, worstCase, 2*time.Minute)
+			}
+			if err == nil {
 				preCheckedQuotaOK = true
+				reservedGrantKey = key
 			}
 		}
 	}
@@ -226,15 +224,11 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 			}
 			billed = int64(len(encoded))
 			if !preCheckedQuotaOK {
-				if includeReserved {
-					key := "sync-push/" + randHex(8)
-					if err := s.reserveIfFits(project, org, key, billed, 2*time.Minute); err != nil {
-						return &scopeForbiddenError{msg: err.Error()}
-					}
-					reservedGrantKey = key
-				} else if err := s.quota().CheckWrite(org, billed); err != nil {
+				key := "sync-push/" + randHex(8)
+				if err := s.reserveIfFits(project, org, key, billed, 2*time.Minute); err != nil {
 					return &scopeForbiddenError{msg: err.Error()}
 				}
+				reservedGrantKey = key
 			}
 			return nil
 		},
