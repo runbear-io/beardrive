@@ -173,14 +173,28 @@ func (r *RemoteSource) uploadIf(ctx context.Context, p string, src io.Reader, wh
 }
 
 func (r *RemoteSource) uploadSpooledIf(ctx context.Context, p string, tmp *os.File, size int64, blob string, who User, note, base string) error {
+	_, err := r.uploadSpooledIfReportExisted(ctx, p, tmp, size, blob, who, note, base, false)
+	return err
+}
+
+func (r *RemoteSource) uploadSpooledIfReportExisted(ctx context.Context, p string, tmp *os.File, size int64, blob string, who User, note, base string, detectExisted bool) (existed bool, err error) {
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
+		return false, err
 	}
 	// Blob before journal, always.
-	if err := r.putBlob(ctx, blob, tmp, size); err != nil {
-		return fmt.Errorf("push blob: %w", err)
+	if detectExisted {
+		existed, err = r.putBlobCreateFirst(ctx, blob, tmp, size)
+	} else {
+		err = r.putBlob(ctx, blob, tmp, size)
 	}
-	return r.commitIf(ctx, p, blob, size, who, note, base)
+	if err != nil {
+		return false, fmt.Errorf("push blob: %w", err)
+	}
+	var cb *commitBase
+	if base != "" {
+		cb = &commitBase{path: p, sha: base, blob: blob}
+	}
+	return existed, r.commitIfBaseVerified(ctx, p, blob, size, who, note, cb, false)
 }
 
 // Commit appends a put op for path→blob to this server's own journal. It
@@ -201,15 +215,21 @@ func (r *RemoteSource) commitIf(ctx context.Context, p, blob string, size int64,
 }
 
 func (r *RemoteSource) commitIfBase(ctx context.Context, p, blob string, size int64, who User, note string, cb *commitBase) error {
+	return r.commitIfBaseVerified(ctx, p, blob, size, who, note, cb, true)
+}
+
+func (r *RemoteSource) commitIfBaseVerified(ctx context.Context, p, blob string, size int64, who User, note string, cb *commitBase, verifyBlob bool) error {
 	if r.Device.ID == "" {
 		return fmt.Errorf("no device identity configured for uploads")
 	}
-	_, ok, err := r.BlobSize(ctx, blob)
-	if err != nil {
-		return fmt.Errorf("check blob: %w", err)
-	}
-	if !ok {
-		return errBlobMissing
+	if verifyBlob {
+		_, ok, err := r.BlobSize(ctx, blob)
+		if err != nil {
+			return fmt.Errorf("check blob: %w", err)
+		}
+		if !ok {
+			return errBlobMissing
+		}
 	}
 	op := journal.Op{
 		Kind: journal.KindPut, Path: p, Blob: blob, Size: size, Mode: 0o644,
@@ -909,41 +929,42 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	if rs, ok := v.source.(*RemoteSource); ok {
 		s.reconcileGrants(r.Context(), project, rs.Backend)
 	}
+	headFI, hasHead := s.headFile(r.Context(), v, p)
 	base := strings.Trim(r.Header.Get("If-Match"), `"`)
 	// If-None-Match: * creates p or refuses: a conflict copy named for a
 	// second that another one already took must never replace it.
 	createOnly := base == "" && r.Header.Get("If-None-Match") == "*"
 	if createOnly {
-		if head, ok := s.headBlob(r.Context(), v, p); ok && head != blob {
+		if hasHead && headFI.Blob != blob {
 			// A retry of a create whose answer was lost finds its own bytes:
 			// nothing to refuse. A directory never names a version by its
 			// content, so the bytes are what is compared.
 			if s.holdsBytes(r.Context(), v, p, blob, size) {
-				s.writeWriteOK(r.Context(), w, v, map[string]any{"ok": true, "path": p, "sha": head, "unchanged": true})
+				s.writeWriteOK(r.Context(), w, v, map[string]any{"ok": true, "path": p, "sha": headFI.Blob, "unchanged": true})
 				return
 			}
 			if s.stepConflictCopy(w, r, v, up, p, tmp, size, blob, -1) {
 				return
 			}
 			writeJSONStatus(w, http.StatusConflict, map[string]any{
-				"error": "this file already exists", "sha": head, "path": p,
+				"error": "this file already exists", "sha": headFI.Blob, "path": p,
 			})
 			return
 		}
 	}
 	if base != "" {
-		if head, ok := s.headBlob(r.Context(), v, p); ok && head != base && head != blob {
-			if handled, now := s.mergeStaleUpload(w, r, v, p, base, head, tmp, size); handled {
+		if hasHead && headFI.Blob != base && headFI.Blob != blob {
+			if handled, now := s.mergeStaleUpload(w, r, v, p, base, headFI.Blob, tmp, size); handled {
 				return
 			} else if now != "" {
-				head = now
+				headFI.Blob = now
 			}
-			if s.parkStaleUpload(w, r, v, up, p, head, tmp, size, blob, -1) {
+			if s.parkStaleUpload(w, r, v, up, p, headFI.Blob, tmp, size, blob, -1) {
 				return
 			}
 			writeJSONStatus(w, http.StatusConflict, map[string]any{
 				"error": "this file changed since you last read it",
-				"sha":   head,
+				"sha":   headFI.Blob,
 				"path":  p,
 			})
 			return
@@ -953,16 +974,46 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	// billed is what this write actually adds: zero when the store already
 	// holds this exact blob, which is every co-editor after the first saving
 	// the same converged text. See billableBytes.
+	isNoop := hasHead && headFI.Blob == blob
 	billed := size
-	if rs, ok := v.source.(*RemoteSource); ok {
-		var billErr error
-		billed, billErr = billableBytes(r.Context(), rs.Backend, "blobs/"+blob, size)
-		if billErr != nil {
-			storageErr(w, http.StatusBadGateway, "could not check the stored object", billErr)
-			return
+	detectExisted := false
+	_, unlimitedQuota := s.quota().(UnlimitedQuota)
+	if isNoop {
+		billed = 0
+	} else if !unlimitedQuota {
+		if rs, ok := v.source.(*RemoteSource); ok {
+			if rs.ops != nil {
+				hasBlob, berr := rs.ops.HasBlob(r.Context(), project, blob)
+				if berr == nil && hasBlob {
+					billed = 0
+				} else {
+					detectExisted = true
+				}
+			} else {
+				var billErr error
+				billed, billErr = billableBytes(r.Context(), rs.Backend, "blobs/"+blob, size)
+				if billErr != nil {
+					storageErr(w, http.StatusBadGateway, "could not check the stored object", billErr)
+					return
+				}
+			}
+		}
+	} else {
+		billed = 0
+	}
+	qErr := s.quota().CheckWrite(org, billed+s.reservedBytes(org))
+	if qErr != nil && detectExisted && billed > 0 {
+		// If we skipped Exists optimistically via HasBlob miss, confirm with storage
+		// before refusing at a quota ceiling in case the blob already exists via /store/object.
+		if rs, ok := v.source.(*RemoteSource); ok {
+			if realBilled, billErr := billableBytes(r.Context(), rs.Backend, "blobs/"+blob, size); billErr == nil && realBilled == 0 {
+				billed = 0
+				detectExisted = false
+				qErr = s.quota().CheckWrite(org, s.reservedBytes(org))
+			}
 		}
 	}
-	if err := s.quota().CheckWrite(org, billed+s.reservedBytes(org)); err != nil {
+	if qErr != nil {
 		if base != "" && billed > 0 {
 			v.invalidate()
 			if head, ok := s.headBlob(r.Context(), v, p); ok && head != base && head != blob {
@@ -979,7 +1030,7 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 				return
 			}
 		}
-		http.Error(w, err.Error(), http.StatusForbidden)
+		http.Error(w, qErr.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -1007,9 +1058,9 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	   (TestQuotaCoEditingChargesOneBlobOnce pins exactly that). Skipping the
 	   gate would quietly remove a door a managed provider is entitled to
 	   answer; skipping the JOURNAL is the whole point and costs it nothing. */
-	if head, ok := s.headBlob(r.Context(), v, p); ok && head == blob {
+	if isNoop {
 		s.writeWriteOK(r.Context(), w, v, map[string]any{
-			"ok": true, "path": p, "sha": head, "unchanged": true,
+			"ok": true, "path": p, "sha": headFI.Blob, "unchanged": true,
 		})
 		return
 	}
@@ -1032,13 +1083,13 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	// behaviour, so older clients, the MCP tools and every other writer here
 	// are untouched.
 	if base != "" {
-		if fi, ok := s.headFile(r.Context(), v, p); ok && sharpShrink(fi.Size, size) &&
+		if hasHead && sharpShrink(headFI.Size, size) &&
 			r.Header.Get(confirmShrinkHeader) == "" {
 			writeJSONStatus(w, http.StatusUnprocessableEntity, map[string]any{
 				"error":  "this save would empty or sharply shrink the file",
 				"shrink": true,
-				"sha":    fi.Blob,
-				"size":   fi.Size,
+				"sha":    headFI.Blob,
+				"size":   headFI.Size,
 				"path":   p,
 			})
 			return
@@ -1053,13 +1104,36 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	// source the base also rides into the append, which checks it against the
 	// journals the op lands on — the only place a write from another hub
 	// process is guaranteed to be seen.
+	snapState, _ := r.Context().Value(snapshotPutStateKey{}).(*snapshotPutState)
+	var histErr error
+	var histDone chan struct{}
+	if snapState != nil && len(snapState.state) > 0 && len(snapState.state) <= maxHistoryBytes {
+		if rs, isRS := v.source.(*RemoteSource); isRS {
+			histDone = make(chan struct{})
+			stateCopy := snapState.state
+			go func() {
+				defer close(histDone)
+				histErr = rs.Backend.Put(r.Context(), historyKey(blob), bytes.NewReader(stateCopy), int64(len(stateCopy)))
+			}()
+		}
+	}
 	switch rs, ok := up.(*RemoteSource); {
 	case createOnly:
 		err = s.createAbsent(r.Context(), v, up, p, tmp, size, blob, s.requestUser(r))
 	case ok:
-		err = rs.uploadSpooledIf(r.Context(), p, tmp, size, blob, s.requestUser(r), "", base)
+		var existed bool
+		existed, err = rs.uploadSpooledIfReportExisted(r.Context(), p, tmp, size, blob, s.requestUser(r), "", base, detectExisted)
+		if existed {
+			billed = 0
+		}
 	default:
 		err = up.Upload(r.Context(), p, tmp, size, s.requestUser(r), "")
+	}
+	if histDone != nil {
+		<-histDone
+		if err == nil && histErr == nil {
+			snapState.historyStored.Store(true)
+		}
 	}
 	var stale *staleWriteError
 	if errors.As(err, &stale) {
@@ -1114,7 +1188,9 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	if !ok {
 		head = blob
 	}
-	s.adoptRoomWrite(r.Context(), projectID(r), p, head, tmp)
+	if snapState == nil {
+		s.adoptRoomWrite(r.Context(), projectID(r), p, head, tmp)
+	}
 	s.writeWriteOK(r.Context(), w, v, map[string]any{"ok": true, "path": p, "sha": head})
 }
 
@@ -1318,7 +1394,7 @@ func (s *Server) createAbsent(ctx context.Context, v *volume, up Uploader, p str
 		if err := rs.putBlob(ctx, blob, tmp, size); err != nil {
 			return fmt.Errorf("push blob: %w", err)
 		}
-		return rs.commitIfBase(ctx, p, blob, size, who, "", &commitBase{path: p, mustBeAbsent: true, blob: blob})
+		return rs.commitIfBaseVerified(ctx, p, blob, size, who, "", &commitBase{path: p, mustBeAbsent: true, blob: blob}, false)
 	}
 	// A directory names a version by mtime and size, never content: a file
 	// already there is taken unless it holds these very bytes (a retry).
@@ -1450,7 +1526,7 @@ func (s *Server) mergeStaleUpload(w http.ResponseWriter, r *http.Request, v *vol
 			http.Error(w, fmt.Sprintf("store: push blob: %v", err), http.StatusBadGateway)
 			return true, head
 		}
-		err = rs.commitIfBase(ctx, p, blob, n, who, "merged concurrent edits", &commitBase{path: p, sha: head, blob: blob})
+		err = rs.commitIfBaseVerified(ctx, p, blob, n, who, "merged concurrent edits", &commitBase{path: p, sha: head, blob: blob}, false)
 		var stale *staleWriteError
 		if errors.As(err, &stale) {
 			if stale.head == "" {

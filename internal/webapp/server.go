@@ -1519,6 +1519,37 @@ func (r *RemoteSource) putBlob(ctx context.Context, sha string, body io.Reader, 
 	return r.Backend.Put(ctx, "blobs/"+sha, body, size)
 }
 
+// putBlobCreateFirst writes hub-verified bytes under blobs/<sha>, attempting a
+// conditional create (PutIf VersionAbsent) first when supported so callers know
+// whether the object already existed in storage without a separate Exists probe.
+// On ErrVersionMismatch, it unconditionally overwrites the object with the
+// hub-verified bytes so an unverified presigned-PUT payload can never survive.
+func (r *RemoteSource) putBlobCreateFirst(ctx context.Context, sha string, body io.ReadSeeker, size int64) (existed bool, err error) {
+	if cp, ok := r.Backend.(remote.ConditionalPutter); ok {
+		if _, err := body.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		ver, err := cp.PutIf(ctx, "blobs/"+sha, body, size, remote.VersionAbsent)
+		if err == nil {
+			if ver != remote.VersionAbsent {
+				r.verifiedGen.Store(sha, ver)
+			}
+			return false, nil
+		}
+		if !errors.Is(err, remote.ErrVersionMismatch) {
+			return false, err
+		}
+		if _, serr := body.Seek(0, io.SeekStart); serr != nil {
+			return true, serr
+		}
+		return true, r.putBlob(ctx, sha, body, size)
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	return false, r.putBlob(ctx, sha, body, size)
+}
+
 // sealAfter is how old a stored blob must be before its verification may be
 // cached: the presign TTL plus an allowance for clock skew between the hub and
 // the object store. The allowance is the whole point — the correctness

@@ -295,6 +295,14 @@ func (s *OpStore) migrate() error {
 			owner TEXT NOT NULL,
 			expires_at BIGINT NOT NULL
 		)`},
+		{"table", "ydoc_heads", `CREATE TABLE IF NOT EXISTS ydoc_heads (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			sha TEXT NOT NULL DEFAULT '',
+			win ` + pathCol + ` DEFAULT '',
+			updated_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project, path)
+		)`},
 	}
 
 	var ddlExec func(string) error
@@ -4162,6 +4170,84 @@ func (s *OpStore) FilteredJournalSize(ctx context.Context, project, jdev string,
 func opWinHash(win []byte) string {
 	sum := sha256.Sum256(win)
 	return hex.EncodeToString(sum[:16])
+}
+
+// HasBlob reports whether project already has a committed op referencing blob.
+func (s *OpStore) HasBlob(ctx context.Context, project, blob string) (bool, error) {
+	if blob == "" {
+		return false, nil
+	}
+	var one int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM journal_ops WHERE project = ? AND blob = ? LIMIT 1`), project, blob).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// GetYDocHead reads the latest durable Yjs room head recorded in SQL for (project, path).
+func (s *OpStore) GetYDocHead(ctx context.Context, project, path string) (sha, win string, found bool, err error) {
+	err = s.r.QueryRowContext(ctx,
+		s.q(`SELECT sha, win FROM ydoc_heads WHERE project = ? AND path = ?`),
+		project, sqlPathKey(path),
+	).Scan(&sha, &win)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return sha, win, true, nil
+}
+
+// UpsertYDocHeadMonotonic inserts or advances ydoc_heads for (project, path)
+// when win strictly advances replay order or fills in the win fence for the
+// same sha. Returns updated=true when the row was inserted or updated.
+func (s *OpStore) UpsertYDocHeadMonotonic(ctx context.Context, project, path, sha, win string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`INSERT INTO ydoc_heads (project, path, sha, win, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (project, path) DO UPDATE
+		SET sha = excluded.sha, win = excluded.win, updated_at = excluded.updated_at
+		WHERE (ydoc_heads.sha = excluded.sha AND ydoc_heads.win != excluded.win)
+		   OR (ydoc_heads.win != '' AND excluded.win > ydoc_heads.win)`),
+		project, sqlPathKey(path), sha, win, nowStr,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// InsertYDocHeadIfAbsent seeds ydoc_heads only if no row currently exists.
+func (s *OpStore) InsertYDocHeadIfAbsent(ctx context.Context, project, path, sha, win string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`INSERT INTO ydoc_heads (project, path, sha, win, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (project, path) DO NOTHING`),
+		project, sqlPathKey(path), sha, win, nowStr,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// CompareAndSwapYDocHead updates ydoc_heads only when (sha, win) matches the expected values.
+func (s *OpStore) CompareAndSwapYDocHead(ctx context.Context, project, path, oldSha, oldWin, newSha, newWin string) (bool, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.w.ExecContext(ctx, s.q(`UPDATE ydoc_heads
+		SET sha = ?, win = ?, updated_at = ?
+		WHERE project = ? AND path = ? AND sha = ? AND win = ?`),
+		newSha, newWin, nowStr, project, sqlPathKey(path), oldSha, oldWin,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // Keep unused imports clean; opWinHash uses sha256+hex and winKey uses binary.

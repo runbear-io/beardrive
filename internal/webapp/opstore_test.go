@@ -1339,3 +1339,79 @@ func TestOpStoreFollowFilesBatchSnapshotIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestOpStoreYDocHeadsAndHasBlob(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("ydoc-heads")
+		path := "notes/sub.md"
+
+		if _, _, found, err := ops.GetYDocHead(ctx, proj, path); err != nil || found {
+			t.Fatalf("initial GetYDocHead = (found=%v, err=%v), want false/nil", found, err)
+		}
+
+		// Monotonic insert & advance.
+		ok, err := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0001")
+		if err != nil || !ok {
+			t.Fatalf("UpsertYDocHeadMonotonic initial = (%v, %v)", ok, err)
+		}
+		// Stale win must be rejected.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha0", "0000")
+		if err != nil || ok {
+			t.Fatalf("stale UpsertYDocHeadMonotonic = (%v, %v), want false/nil", ok, err)
+		}
+		// Equal win + different sha must be rejected.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha-other", "0001")
+		if err != nil || ok {
+			t.Fatalf("equal-win UpsertYDocHeadMonotonic = (%v, %v), want false/nil", ok, err)
+		}
+		// Higher win advances.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha2", "0002")
+		if err != nil || !ok {
+			t.Fatalf("advance UpsertYDocHeadMonotonic = (%v, %v)", ok, err)
+		}
+		sha, win, found, err := ops.GetYDocHead(ctx, proj, path)
+		if err != nil || !found || sha != "sha2" || win != "0002" {
+			t.Fatalf("GetYDocHead = (%q, %q, %v, %v)", sha, win, found, err)
+		}
+
+		// Empty-win CAS path.
+		ins, err := ops.InsertYDocHeadIfAbsent(ctx, proj, "cas.md", "c1", "")
+		if err != nil || !ins {
+			t.Fatalf("InsertYDocHeadIfAbsent = (%v, %v)", ins, err)
+		}
+		swappedBad, err := ops.CompareAndSwapYDocHead(ctx, proj, "cas.md", "wrong", "", "c2", "")
+		if err != nil || swappedBad {
+			t.Fatalf("wrong expected CAS = (%v, %v), want false/nil", swappedBad, err)
+		}
+		swappedOK, err := ops.CompareAndSwapYDocHead(ctx, proj, "cas.md", "c1", "", "c2", "")
+		if err != nil || !swappedOK {
+			t.Fatalf("valid CAS = (%v, %v), want true/nil", swappedOK, err)
+		}
+
+		// Fill empty win for same sha via UpsertYDocHeadMonotonic.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, "cas.md", "c2", "0005")
+		if err != nil || !ok {
+			t.Fatalf("fill empty win for same sha = (%v, %v)", ok, err)
+		}
+
+		// HasBlob checks journal_ops via idx_jops_blob.
+		blobH := testSHA("blob-present")
+		if has, err := ops.HasBlob(ctx, proj, blobH); err != nil || has {
+			t.Fatalf("HasBlob before commit = (%v, %v)", has, err)
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    proj,
+			JournalDev: "d1",
+			Ops: []journal.Op{{
+				Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "d1",
+				Kind: journal.KindPut, Path: path, Blob: blobH, Size: 5,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if has, err := ops.HasBlob(ctx, proj, blobH); err != nil || !has {
+			t.Fatalf("HasBlob after commit = (%v, %v), want true/nil", has, err)
+		}
+	})
+}

@@ -8,16 +8,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/reearth/ygo/crdt"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 func connectTestRedisPair(t *testing.T) (*miniredis.Miniredis, *Server, *Server, Project) {
@@ -510,12 +513,19 @@ func (publishErrHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) gore
 }
 
 func TestYCollabColdBRPCPublishErrorFencesAgainstRemoteExecution(t *testing.T) {
-	_, a, b, p := connectTestRedisPair(t)
+	mr, a, b, p := connectTestRedisPair(t)
 	bh := b.Handler()
 
-	// Inject a hook on B's Redis client so PUBLISH actually runs on Redis (reaching A),
-	// then returns an error to B as if the PUBLISH response were lost on the wire.
-	b.collabRedis.AddHook(publishErrHook{})
+	// Use a dedicated Redis client for b.collabRedis with the hook installed before
+	// first use so AddHook never races with Relay.runSubscriber's PubSub init.
+	oldRedis := b.collabRedis
+	hookClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	hookClient.AddHook(publishErrHook{})
+	b.collabRedis = hookClient
+	t.Cleanup(func() {
+		b.collabRedis = oldRedis
+		_ = hookClient.Close()
+	})
 
 	const mdPath = "notes/pub-err-fence.md"
 	room, origSHA := openHolderRoomWithLease(t, a, p, mdPath, "seed\n")
@@ -754,4 +764,147 @@ func TestYCollabEmptyDocumentDurableTextMatchesSHAOnConcurrentRoomEdit(t *testin
 
 	assertEmptyMatchesSHA("local-holder", ah, pathLocal, shaLocal, "non-empty content before clear\n")
 	assertEmptyMatchesSHA("cold-b-rpc", bh, pathRPC, shaRPC, "non-empty content before rpc clear\n")
+}
+
+type ycollabCountBackend struct {
+	remote.Backend
+	blobPuts     atomic.Int64
+	ydocBodyPuts atomic.Int64
+	ydocHeadPuts atomic.Int64
+	ydocHeadGets atomic.Int64
+}
+
+func (b *ycollabCountBackend) countPut(key string) {
+	switch {
+	case strings.Contains(key, "/blobs/"):
+		b.blobPuts.Add(1)
+	case strings.Contains(key, "/ydoc/head/"):
+		b.ydocHeadPuts.Add(1)
+	case strings.Contains(key, "/ydoc/"):
+		b.ydocBodyPuts.Add(1)
+	}
+}
+
+func (b *ycollabCountBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	b.countPut(key)
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func (b *ycollabCountBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.Contains(key, "/ydoc/head/") {
+		b.ydocHeadGets.Add(1)
+	}
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *ycollabCountBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, remote.Version, error) {
+	if strings.Contains(key, "/ydoc/head/") {
+		b.ydocHeadGets.Add(1)
+	}
+	if cp, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return cp.GetVersioned(ctx, key)
+	}
+	rc, err := b.Backend.Get(ctx, key)
+	return rc, "1", err
+}
+
+func (b *ycollabCountBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
+	b.countPut(key)
+	if cp, ok := b.Backend.(remote.ConditionalPutter); ok {
+		return cp.PutIf(ctx, key, r, size, expect)
+	}
+	return "1", b.Backend.Put(ctx, key, r, size)
+}
+
+func TestYCollabSnapshotWritesHistoryOnceInParallelAndUsesSQLHead(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	cb := &ycollabCountBackend{Backend: a.Root}
+	a.Root = cb
+	// Reset project volumes so projectVolume picks up the counting wrapper.
+	a.volsMu.Lock()
+	delete(a.vols, p.ID)
+	a.volsMu.Unlock()
+
+	const mdPath = "notes/single-history.md"
+	room, sha0 := openHolderRoomWithLease(t, a, p, mdPath, "seed\n")
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	cb.blobPuts.Store(0)
+	cb.ydocBodyPuts.Store(0)
+	cb.ydocHeadPuts.Store(0)
+	cb.ydocHeadGets.Store(0)
+
+	bh := b.Handler()
+	payload, _ := json.Marshal(map[string]any{
+		"base":      sha0,
+		"base_text": "seed\n",
+		"text":      "seed\nsingle write\n",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath+"&render=1", bytes.NewReader(payload))
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	bh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync status = %d %s", rec.Code, rec.Body)
+	}
+	if got := cb.ydocBodyPuts.Load(); got != 1 {
+		t.Fatalf("ydoc/<sha> PUT count = %d, want 1 (no duplicate storeRoomHistory)", got)
+	}
+	if got := cb.ydocHeadPuts.Load(); got != 0 {
+		t.Fatalf("ydoc/head/ PUT count = %d, want 0 (stored in SQL ydoc_heads)", got)
+	}
+	if got := cb.ydocHeadGets.Load(); got != 0 {
+		t.Fatalf("ydoc/head/ GET count = %d, want 0 (curSha == base skipped + SQL ydoc_heads)", got)
+	}
+}
+
+func TestYCollabKeepLeaseEagerAcquireEnablesImmediateColdBRPC(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	prevTTL := leaseTTL
+	leaseTTL = 30 * time.Second // ticker interval = 10s; only eager acquire can succeed within 1s
+	t.Cleanup(func() { leaseTTL = prevTTL })
+
+	const mdPath = "notes/eager-lease.md"
+	rec := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "initial\n", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed putContent: %d %s", rec.Code, rec.Body)
+	}
+	var seedOut struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &seedOut)
+
+	room := p.ID + "/" + mdPath
+	a.rooms().writer(room, coEditor)
+	if err := openVia(a, room); err != nil {
+		t.Fatalf("openVia: %v", err)
+	}
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.holdsLease(room) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !a.holdsLease(room) {
+		t.Fatal("keepLease did not eagerly acquire room lease before first 10s ticker")
+	}
+
+	// Cold-B must now succeed immediately via Redis RPC against A.
+	payload, _ := json.Marshal(map[string]any{
+		"base":      seedOut.Sha,
+		"base_text": "initial\n",
+		"text":      "initial\neager\n",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath, bytes.NewReader(payload))
+	req = withUser(req, coEditor)
+	rec2 := httptest.NewRecorder()
+	b.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("Cold-B sync after eager lease = %d %s", rec2.Code, rec2.Body)
+	}
+	if _, _, heldB := b.rooms().get(room); heldB {
+		t.Fatal("Cold-B opened local room instead of forwarding via Redis RPC")
+	}
 }

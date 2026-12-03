@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/reearth/ygo/cluster"
@@ -1453,7 +1454,36 @@ func (s *Server) roomHead(ctx context.Context, project, path string) string {
 	return s.roomHeadRecord(ctx, project, path).SHA
 }
 
+func (s *Server) projectOpStore(project string) *OpStore {
+	_, v, err := s.projectVolume(project)
+	if err != nil || v == nil {
+		return nil
+	}
+	rs, ok := v.source.(*RemoteSource)
+	if !ok {
+		return nil
+	}
+	return rs.ops
+}
+
 func (s *Server) roomHeadRecord(ctx context.Context, project, path string) roomHeadRec {
+	if ops := s.projectOpStore(project); ops != nil {
+		if sha, win, found, err := ops.GetYDocHead(ctx, project, path); err == nil {
+			if found {
+				return roomHeadRec{SHA: sha, Win: win}
+			}
+			// Lazy fallback to legacy GCS ydoc/head/<path> for pre-existing projects.
+			rec := s.gcsRoomHeadRecord(ctx, project, path)
+			if rec.SHA != "" {
+				_, _ = ops.InsertYDocHeadIfAbsent(ctx, project, path, rec.SHA, rec.Win)
+			}
+			return rec
+		}
+	}
+	return s.gcsRoomHeadRecord(ctx, project, path)
+}
+
+func (s *Server) gcsRoomHeadRecord(ctx context.Context, project, path string) roomHeadRec {
 	be, ok := s.projectBackend(project)
 	if !ok {
 		return roomHeadRec{}
@@ -1490,7 +1520,6 @@ func (s *Server) storeRoomHead(ctx context.Context, project, path, sha string, s
 	if _, fi, found, err := s.roomFileInfo(ctx, project+"/"+path); err == nil && found && fi.Blob == sha {
 		win = fileWin(fi, path)
 	}
-	rec, _ := json.Marshal(roomHeadRec{SHA: sha, Win: win})
 	// newer reports whether rec may replace prev, or that nothing is to do.
 	newer := func(prev roomHeadRec) (write bool) {
 		if prev.SHA == sha {
@@ -1517,6 +1546,84 @@ func (s *Server) storeRoomHead(ctx context.Context, project, path, sha string, s
 		}
 		return true
 	}
+	if ops := s.projectOpStore(project); ops != nil {
+		if win != "" {
+			const maxWinAttempts = 4
+			sqlFailed := false
+			for range maxWinAttempts {
+				updated, err := ops.UpsertYDocHeadMonotonic(ctx, project, path, sha, win)
+				if err != nil {
+					sqlFailed = true
+					break
+				}
+				if updated {
+					return
+				}
+				// !updated: either win <= existing.win (done) or existing row has win == ''.
+				prevSha, prevWin, found, gerr := ops.GetYDocHead(ctx, project, path)
+				if gerr != nil {
+					sqlFailed = true
+					break
+				}
+				if !found {
+					continue
+				}
+				if prevWin != "" {
+					return
+				}
+				if !newer(roomHeadRec{SHA: prevSha, Win: prevWin}) {
+					return
+				}
+				swapped, cerr := ops.CompareAndSwapYDocHead(ctx, project, path, prevSha, prevWin, sha, win)
+				if cerr != nil {
+					sqlFailed = true
+					break
+				}
+				if swapped {
+					return
+				}
+			}
+			if !sqlFailed {
+				return
+			}
+		} else {
+			const maxHeadAttempts = 8
+			for range maxHeadAttempts {
+				prevSha, prevWin, found, err := ops.GetYDocHead(ctx, project, path)
+				if err != nil {
+					break
+				}
+				if !found {
+					if gcsPrev := s.gcsRoomHeadRecord(ctx, project, path); gcsPrev.SHA != "" {
+						_, _ = ops.InsertYDocHeadIfAbsent(ctx, project, path, gcsPrev.SHA, gcsPrev.Win)
+						continue
+					}
+					ok, ierr := ops.InsertYDocHeadIfAbsent(ctx, project, path, sha, win)
+					if ierr != nil {
+						break
+					}
+					if ok {
+						return
+					}
+					continue
+				}
+				if !newer(roomHeadRec{SHA: prevSha, Win: prevWin}) {
+					return
+				}
+				swapped, cerr := ops.CompareAndSwapYDocHead(ctx, project, path, prevSha, prevWin, sha, win)
+				if cerr != nil {
+					break
+				}
+				if swapped {
+					return
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}
+	rec, _ := json.Marshal(roomHeadRec{SHA: sha, Win: win})
 	if cp, ok := be.(remote.ConditionalPutter); ok {
 		const maxHeadAttempts = 8
 		for range maxHeadAttempts {
@@ -1540,7 +1647,7 @@ func (s *Server) storeRoomHead(ctx context.Context, project, path, sha string, s
 		log.Printf("bdrive: storing room head %s/%s: concurrent head contention", project, path)
 		return
 	}
-	if prev := s.roomHeadRecord(ctx, project, path); !newer(prev) {
+	if prev := s.gcsRoomHeadRecord(ctx, project, path); !newer(prev) {
 		return
 	}
 	if err := be.Put(ctx, headKey(path), bytes.NewReader(rec), int64(len(rec))); err != nil {
@@ -1841,20 +1948,22 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 	if s.apiMux == nil {
 		return
 	}
-	head := s.roomHeadRecord(ctx, project, path)
-	// A restore can point at a blob this room authored before. Its stored
-	// Yjs state is then a subset of doc too, but that is not proof that this
-	// journal winner is our snapshot: a newer op for a different blob than
-	// the recorded head proves an outside write AFTER that snapshot. Keep
-	// the old base, so the conditional put refuses and reconcile splices the
-	// outside version into the live room instead of overwriting the restore.
-	outside := head.Win != "" && curWin != "" && curWin > head.Win && curSha != head.SHA
-	if have && curSha != base && !outside && s.contains(ctx, doc, project, curSha) {
-		// The head was written by this room on another process — the
-		// previous lease holder — and the relay has already delivered every
-		// item it wrote, so build on it instead of parking beside it.
-		base = curSha
-		s.rooms().rebase(room, curSha)
+	if have && curSha != base {
+		head := s.roomHeadRecord(ctx, project, path)
+		// A restore can point at a blob this room authored before. Its stored
+		// Yjs state is then a subset of doc too, but that is not proof that this
+		// journal winner is our snapshot: a newer op for a different blob than
+		// the recorded head proves an outside write AFTER that snapshot. Keep
+		// the old base, so the conditional put refuses and reconcile splices the
+		// outside version into the live room instead of overwriting the restore.
+		outside := head.Win != "" && curWin != "" && curWin > head.Win && curSha != head.SHA
+		if !outside && s.contains(ctx, doc, project, curSha) {
+			// The head was written by this room on another process — the
+			// previous lease holder — and the relay has already delivered every
+			// item it wrote, so build on it instead of parking beside it.
+			base = curSha
+			s.rooms().rebase(room, curSha)
+		}
 	}
 	if have && base == "" {
 		// The file appeared after the room opened. It is somebody else's
@@ -1862,11 +1971,16 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		s.reconcile(ctx, room, who, text, "", true, string(cur), curSha, final)
 		return
 	}
-	w := s.putAs(ctx, who, project, path, text, base)
+	snapState := &snapshotPutState{state: state}
+	w := s.putAsWithState(ctx, who, project, path, text, base, snapState)
 	switch w.code {
 	case http.StatusOK:
 		if sha := reportedSha(w); sha != "" {
-			s.storeRoomHistory(ctx, project, path, sha, state)
+			if snapState.historyStored.Load() {
+				s.storeRoomHead(ctx, project, path, sha, state)
+			} else {
+				s.storeRoomHistory(ctx, project, path, sha, state)
+			}
 			s.rooms().rebase(room, sha)
 			wroteSha = sha
 			durableText = text
@@ -2541,9 +2655,23 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 	}()
 }
 
+type snapshotPutState struct {
+	state         []byte
+	historyStored atomic.Bool
+}
+
+type snapshotPutStateKey struct{}
+
 // putAs writes one path through the ordinary upload door as a human, with
 // the base the write is conditional on ("" for unconditional).
 func (s *Server) putAs(ctx context.Context, who User, project, path, text, base string) *memWriter {
+	return s.putVia(ctx, who, project, path, text, base, false)
+}
+
+func (s *Server) putAsWithState(ctx context.Context, who User, project, path, text, base string, snapState *snapshotPutState) *memWriter {
+	if snapState != nil {
+		ctx = context.WithValue(ctx, snapshotPutStateKey{}, snapState)
+	}
 	return s.putVia(ctx, who, project, path, text, base, false)
 }
 
