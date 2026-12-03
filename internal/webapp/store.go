@@ -468,6 +468,14 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 
 const largeLegacyJournalBytes = 8 << 20
 
+// maxLegacyJournalStreamBytes caps one legacy journal object response below
+// the client syncer's pull ceiling (100 MiB) on a complete JSONL line boundary
+// so truncated mid-line reads do not cause infinite offset=100MiB re-downloads.
+var (
+	maxLegacyJournalStreamBytes int64 = 100 << 20
+	errLegacyJournalCap               = errors.New("legacy journal chunk cap")
+)
+
 func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
 	project := projectID(r)
 	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -532,7 +540,12 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
+	var emitted int64
 	err := rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
+		if maxLegacyJournalStreamBytes > 0 && emitted > 0 && emitted+int64(len(line)) > maxLegacyJournalStreamBytes {
+			return errLegacyJournalCap
+		}
+		emitted += int64(len(line))
 		if !started {
 			started = true
 			writeHeaders(useGzip)
@@ -547,6 +560,9 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		_, werr := cw.Write(line)
 		return werr
 	})
+	if errors.Is(err, errLegacyJournalCap) {
+		err = nil
+	}
 	if err != nil {
 		if gz != nil {
 			_ = gz.Close()

@@ -1351,3 +1351,156 @@ func TestQueueDirtyPathsAtomicity(t *testing.T) {
 		t.Fatalf("atomic 600 queue: count=%d complete=%v, want %d/true", ans.Count, ans.Complete, total)
 	}
 }
+
+func TestLegacyJournalStreamCapsAtCompleteLineBoundary(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ops := srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore")
+	}
+	ctx := context.Background()
+	const dev = "dev-cap"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	commitOps := make([]journal.Op, 5)
+	for i := range commitOps {
+		body := fmt.Sprintf("body-%d-%s", i, strings.Repeat("x", 40))
+		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		commitOps[i] = journal.Op{
+			Seq: int64(i + 1), Lamport: int64(i + 1), Time: now.Add(time.Duration(i) * time.Second),
+			Device: dev, User: "alice@x.io", Kind: journal.KindPut,
+			Path: fmt.Sprintf("cap/%d.md", i), Blob: sum, Size: int64(len(body)),
+		}
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: p.ID, JournalDev: dev, Ops: commitOps,
+	}); err != nil {
+		t.Fatalf("CommitOps: %v", err)
+	}
+
+	// Capture exact canonical bytes by streaming uncapped first.
+	var fullBuf bytes.Buffer
+	if err := ops.StreamJournalOps(ctx, p.ID, dev, 0, pathFilter{}, func(line []byte) error {
+		fullBuf.Write(line)
+		return nil
+	}); err != nil {
+		t.Fatalf("uncapped StreamJournalOps: %v", err)
+	}
+	fullBytes := fullBuf.Bytes()
+	// Pick a cap that falls mid-line inside the 3rd op.
+	firstNL := bytes.IndexByte(fullBytes, '\n')
+	secondNL := firstNL + 1 + bytes.IndexByte(fullBytes[firstNL+1:], '\n')
+	thirdNL := secondNL + 1 + bytes.IndexByte(fullBytes[secondNL+1:], '\n')
+	midThirdLine := (secondNL + 1 + thirdNL) / 2
+
+	prevCap := maxLegacyJournalStreamBytes
+	maxLegacyJournalStreamBytes = int64(midThirdLine)
+	t.Cleanup(func() { maxLegacyJournalStreamBytes = prevCap })
+
+	h := srv.Handler()
+	req := func(url string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, url, nil)
+		r.Header.Set(remote.PermsCapability, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Simulate legacy client presenting the truncated mid-line length+hash -> misses FindJournalTail,
+	// gets back complete \n-terminated lines <= cap without X-Bdrive-Tail-Offset.
+	truncHash := fmt.Sprintf("%x", sha256.Sum256(fullBytes[:midThirdLine]))
+	chunk1 := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, dev, midThirdLine, truncHash))
+	if chunk1.Code != http.StatusOK {
+		t.Fatalf("chunk1 code=%d body=%s", chunk1.Code, chunk1.Body.String())
+	}
+	if chunk1.Header().Get("X-Bdrive-Tail-Offset") != "" {
+		t.Fatalf("expected empty tail header on mid-line miss, got %q", chunk1.Header().Get("X-Bdrive-Tail-Offset"))
+	}
+	b1 := chunk1.Body.Bytes()
+	if int64(len(b1)) > maxLegacyJournalStreamBytes || len(b1) == 0 || b1[len(b1)-1] != '\n' {
+		t.Fatalf("chunk1 must end on complete newline <= %d bytes, got len=%d", maxLegacyJournalStreamBytes, len(b1))
+	}
+
+	// Subsequent requests with exact complete prefix length+hash match FindJournalTail and stream tails cleanly.
+	assembled := append([]byte(nil), b1...)
+	for len(assembled) < len(fullBytes) {
+		pfxHash := fmt.Sprintf("%x", sha256.Sum256(assembled))
+		next := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl&offset=%d&prefix_sha256=%s", p.ID, dev, len(assembled), pfxHash))
+		if next.Code != http.StatusOK {
+			t.Fatalf("tail chunk code=%d body=%s", next.Code, next.Body.String())
+		}
+		if got := next.Header().Get("X-Bdrive-Tail-Offset"); got != fmt.Sprint(len(assembled)) {
+			t.Fatalf("tail header = %q, want %d", got, len(assembled))
+		}
+		if next.Body.Len() == 0 {
+			t.Fatal("tail stopped making progress")
+		}
+		assembled = append(assembled, next.Body.Bytes()...)
+	}
+	if !bytes.Equal(assembled, fullBytes) {
+		t.Fatalf("assembled journal mismatch: got %d bytes, want %d", len(assembled), len(fullBytes))
+	}
+
+	// Even when cap < single line size, at least one line is emitted so cold pulls never stall.
+	maxLegacyJournalStreamBytes = 10
+	single := req(fmt.Sprintf("/api/p/%s/store/object?key=journal/%s.jsonl", p.ID, dev))
+	if single.Code != http.StatusOK || !bytes.Equal(single.Body.Bytes(), fullBytes[:firstNL+1]) {
+		t.Fatalf("tiny cap must emit 1 full line: code=%d len=%d want=%d", single.Code, single.Body.Len(), firstNL+1)
+	}
+}
+
+func TestS2VolumeInvalidateNonBlockingAndReceiptSnapSeq(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	_, v, err := srv.projectVolume(p.ID)
+	if err != nil || v == nil {
+		t.Fatalf("expected volume: v=%v err=%v", v, err)
+	}
+	ops := srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore")
+	}
+
+	// Holding v.mu across a slow load must not block v.invalidate() on S2.
+	v.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		v.invalidate()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		v.mu.Unlock()
+		t.Fatal("v.invalidate() blocked on v.mu under S2")
+	}
+	v.mu.Unlock()
+
+	// Commit an op and verify snapshotForReceipts updates v.snapSeq/v.snapRev so
+	// subsequent snapshotCoveringFresh hits the cache without reloading.
+	ctx := context.Background()
+	res, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: p.ID,
+		JournalDev: "dev-rc",
+		Ops: []journal.Op{{
+			Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-rc",
+			User: "alice@x.io", Kind: journal.KindPut, Path: "rc.md",
+			Blob: fmt.Sprintf("%x", sha256.Sum256([]byte("rc"))), Size: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CommitOps: %v", err)
+	}
+	snap1, err := v.snapshotForReceipts(ctx, []journalReceipt{{dev: "dev-rc", seq: 1}})
+	if err != nil || snap1 == nil {
+		t.Fatalf("snapshotForReceipts: snap=%v err=%v", snap1, err)
+	}
+	v.mu.Lock()
+	gotSeq, gotRev := v.snapSeq, v.snapRev
+	v.mu.Unlock()
+	if gotSeq != res.Seq || gotRev != res.Rev {
+		t.Fatalf("after snapshotForReceipts: (snapSeq, snapRev) = (%d, %d), want (%d, %d)", gotSeq, gotRev, res.Seq, res.Rev)
+	}
+	snap2, stale, err := v.snapshotCoveringFresh(ctx, 0)
+	if err != nil || stale || snap2 != snap1 {
+		t.Fatalf("expected cache hit reusing snap1: snap2==snap1:%v stale=%v err=%v", snap2 == snap1, stale, err)
+	}
+}

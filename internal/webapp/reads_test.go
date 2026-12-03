@@ -483,3 +483,77 @@ func TestReadCountsOnePageOpenOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestReadReportS2ExistingLivePaths(t *testing.T) {
+	h, srv, p, c := readsHub(t)
+	if srv.opStore() == nil {
+		t.Fatal("expected OpStore on readsHub")
+	}
+	base := "/api/p/" + p.ID + "/"
+
+	// Add a deleted file, a hidden folder file (member cannot read), and register bob's device.
+	if rec := doAs(t, h, "PUT", base+"upload/content?path=deleted.md", "gone soon", c["alice"]); rec.Code != 200 {
+		t.Fatalf("put deleted.md: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, "POST", base+"remove", map[string]string{"path": "deleted.md"}, c["alice"]); rec.Code != 200 {
+		t.Fatalf("remove deleted.md: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, "PUT", base+"upload/content?path=secret/doc.md", "top secret", c["alice"]); rec.Code != 200 {
+		t.Fatalf("put secret/doc.md: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, "PUT", base+"folders", map[string]string{"prefix": "secret", "default": "none"}, c["alice"]); rec.Code != 200 {
+		t.Fatalf("put folders: %d %s", rec.Code, rec.Body)
+	}
+	// Register bob's device so ownsDevice(bob, "bob-dev") succeeds while alice does not own it.
+	if srv.Devices == nil {
+		var err error
+		srv.Devices, err = OpenDeviceRegistry(filepath.Join(t.TempDir(), "devices.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := srv.Devices.Bind("bob@x.io", DeviceInfo{ID: "bob-dev", Name: "bob-cli", OS: "linux/amd64"}, nil); err != nil {
+		t.Fatalf("bind bob device: %v", err)
+	}
+
+	// Bob reports: 1 live visible ("guide.md"), 1 deleted ("deleted.md"),
+	// 1 missing ("nope.md"), 1 hidden ("secret/doc.md"), 1 unsafe path.
+	rec := doHdr(t, h, "POST", base+"reads", map[string]any{
+		"reads": []map[string]string{
+			{"path": "guide.md"},
+			{"path": "deleted.md"},
+			{"path": "nope.md"},
+			{"path": "secret/doc.md"},
+			{"path": "../escape.md"},
+		},
+	}, map[string]string{
+		"Cookie":          c["bob"].String(),
+		"X-Bdrive-Device": "bob-dev",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("POST /reads: %d %s", rec.Code, rec.Body)
+	}
+	var res struct {
+		Accepted int `json:"accepted"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted != 1 {
+		t.Fatalf("accepted = %d, want 1 (only live visible guide.md)", res.Accepted)
+	}
+
+	// Reporting under another member's device id returns 0 without querying or recording.
+	rec = doHdr(t, h, "POST", base+"reads", map[string]any{
+		"reads": []map[string]string{{"path": "guide.md"}},
+	}, map[string]string{
+		"Cookie":          c["alice"].String(),
+		"X-Bdrive-Device": "bob-dev",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("POST /reads wrong device: %d %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || res.Accepted != 0 {
+		t.Fatalf("accepted on unowned device = %+v (%v), want 0", res, err)
+	}
+}

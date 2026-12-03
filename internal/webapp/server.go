@@ -565,7 +565,7 @@ func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snaps
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, err := v.load(ctx)
+	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
 	if err != nil {
 		if v.snap != nil {
 			return v.snap, true, nil // readers may serve stale; indexes must stay behind
@@ -573,7 +573,9 @@ func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snaps
 		return nil, false, err
 	}
 	v.install(files, moves, cov, gen, acc)
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+	if loadedOK {
+		v.snapSeq, v.snapRev = loadedSeq, loadedRev
+	} else if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
 		v.snapSeq, v.snapRev = opsSeq, opsRev
 	}
 	return v.snap, false, nil
@@ -586,15 +588,20 @@ func (v *volume) acceptedNow() uint64 {
 }
 
 func (v *volume) load(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
+	files, moves, cov, _, _, _, err := v.loadState(ctx)
+	return files, moves, cov, err
+}
+
+func (v *volume) loadState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if rs, ok := v.source.(*RemoteSource); ok {
-		return rs.filesMovesCoverage(ctx)
+		return rs.filesMovesCoverageState(ctx)
 	}
 	if ms, ok := v.source.(MoveSource); ok {
 		files, moves, err := ms.FilesWithMoves(ctx)
-		return files, moves, nil, err
+		return files, moves, nil, 0, 0, false, err
 	}
 	files, err := v.source.Files(ctx)
-	return files, nil, nil, err
+	return files, nil, nil, 0, 0, false, err
 }
 
 // install makes a rebuild the current snapshot unless a newer one already is.
@@ -751,6 +758,10 @@ func sameMap(a, b map[string]FileInfo) bool {
 // invalidate forces the next snapshot to refetch, so an upload shows up in
 // the tree immediately instead of after refresh.
 func (v *volume) invalidate() {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		// S2 invalidation keys off OpStore (snapSeq, snapRev), never v.at/v.staleThrough.
+		return
+	}
 	v.mu.Lock()
 	v.at = time.Time{}
 	v.staleThrough = v.gen
@@ -1666,17 +1677,22 @@ func (r *RemoteSource) FilesWithMoves(ctx context.Context) (map[string]FileInfo,
 // fold (see snapshotWithReceipts), so a snapshot always carries the coverage of the very
 // listing it was built from.
 func (r *RemoteSource) filesMovesCoverage(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
+	files, moves, cov, _, _, _, err := r.filesMovesCoverageState(ctx)
+	return files, moves, cov, err
+}
+
+func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if r.ops != nil {
 		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, 0, 0, false, err
 		}
 		seq, rev, err := r.ops.ProjectState(ctx, r.project)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, 0, 0, false, err
 		}
 		fp := fmt.Sprintf("ops:%d:%d", seq, rev)
 		if files, moves, cov, ok := r.cachedFold(fp); ok {
-			return files, moves, cov, nil
+			return files, moves, cov, seq, rev, true, nil
 		}
 		type opFold struct {
 			files map[string]FileInfo
@@ -1706,16 +1722,17 @@ func (r *RemoteSource) filesMovesCoverage(ctx context.Context) (map[string]FileI
 			return opFold{files, moves, cov}, nil
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, 0, 0, false, err
 		}
 		f := res.(opFold)
-		return f.files, f.moves, f.cov, nil
+		return f.files, f.moves, f.cov, seq, rev, true, nil
 	}
 	keep, err := r.listJournals(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, 0, false, err
 	}
-	return r.filesMovesCoverageFor(ctx, keep)
+	files, moves, cov, err := r.filesMovesCoverageFor(ctx, keep)
+	return files, moves, cov, 0, 0, false, err
 }
 
 func (r *RemoteSource) filesMovesCoverageFor(ctx context.Context, keep []remote.Object) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
@@ -3557,12 +3574,15 @@ func (v *volume) snapshotForShareMiss(ctx context.Context, token string, seen *s
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, err := v.load(ctx)
+	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
 	if err != nil {
 		log.Printf("beardrive: refold for a share link: %v", err)
 		return nil, false
 	}
 	v.install(files, moves, cov, gen, acc)
+	if loadedOK {
+		v.snapSeq, v.snapRev = loadedSeq, loadedRev
+	}
 	if !found(v.snap) {
 		v.unseenMu.Lock()
 		v.shareMiss = insertUnseen(v.shareMiss, token, time.Now(), receiptMissCooldown)
@@ -3610,12 +3630,15 @@ func (v *volume) snapshotForReceipts(ctx context.Context, rcs []journalReceipt) 
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, err := v.load(ctx)
+	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
 	if err != nil {
 		log.Printf("beardrive: refold for a receipt: %v", err)
 		return nil, errReceiptUnavailable
 	}
 	v.install(files, moves, cov, gen, acc)
+	if loadedOK {
+		v.snapSeq, v.snapRev = loadedSeq, loadedRev
+	}
 	now := time.Now()
 	for _, rc := range need {
 		if !v.snap.coversReceipt(rc) {

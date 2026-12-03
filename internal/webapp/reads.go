@@ -971,22 +971,52 @@ func (s *Server) handleReadReport(v *volume, w http.ResponseWriter, r *http.Requ
 	// so an unvalidated one would let any member plant any string. A human
 	// read is keyed by the account, which needs no such check.
 	mine := human || s.ownsDevice(r, device)
-	// A reported path is a claim about a file, and the heat map is what the
-	// Dashboard's reads-x-staleness quadrant is built from — the view an
-	// operator reads to decide what is stale. Any member with PermRead could
-	// report any string, so the quadrant was member-writable fiction: a
-	// "compliance/soc2-evidence-2026.md" nobody ever wrote showed up as read.
-	// The project's own replayed state is the only thing that can say a path is
-	// real, and it is right here. A snapshot the store cannot produce records
-	// nothing this cycle: the client's spool is drained best-effort and retried,
-	// and telemetry must never fail a request (nor invent one).
-	files, err := v.source.Files(r.Context())
-	if err != nil {
+	if !mine {
 		writeJSON(w, map[string]any{"accepted": 0})
 		return
 	}
 	project := projectID(r)
 	vis := s.visibility(r)
+	var liveSet map[string]bool
+	var files map[string]FileInfo
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		want := make([]string, 0, len(req.Reads))
+		for _, e := range req.Reads {
+			if journal.SafePath(e.Path) && vis.canRead(e.Path) {
+				want = append(want, e.Path)
+			}
+		}
+		if len(want) == 0 {
+			writeJSON(w, map[string]any{"accepted": 0})
+			return
+		}
+		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+			writeJSON(w, map[string]any{"accepted": 0})
+			return
+		}
+		var err error
+		liveSet, err = rs.ops.ExistingLivePaths(r.Context(), project, want)
+		if err != nil {
+			writeJSON(w, map[string]any{"accepted": 0})
+			return
+		}
+	} else {
+		// A reported path is a claim about a file, and the heat map is what the
+		// Dashboard's reads-x-staleness quadrant is built from — the view an
+		// operator reads to decide what is stale. Any member with PermRead could
+		// report any string, so the quadrant was member-writable fiction: a
+		// "compliance/soc2-evidence-2026.md" nobody ever wrote showed up as read.
+		// The project's own replayed state is the only thing that can say a path is
+		// real, and it is right here. A snapshot the store cannot produce records
+		// nothing this cycle: the client's spool is drained best-effort and retried,
+		// and telemetry must never fail a request (nor invent one).
+		var err error
+		files, err = v.source.Files(r.Context())
+		if err != nil {
+			writeJSON(w, map[string]any{"accepted": 0})
+			return
+		}
+	}
 	n := 0
 	for _, e := range req.Reads {
 		// A path is a bucket key that reaches the metadata store: a control
@@ -999,10 +1029,11 @@ func (s *Server) handleReadReport(v *volume, w http.ResponseWriter, r *http.Requ
 		if !journal.SafePath(e.Path) {
 			continue
 		}
-		if !mine {
-			continue // not this account's device: counted for nobody
-		}
-		if _, real := files[e.Path]; !real {
+		if liveSet != nil {
+			if !liveSet[e.Path] {
+				continue
+			}
+		} else if _, real := files[e.Path]; !real {
 			continue // no such file in this project: a read of nothing is not a read
 		}
 		if !vis.canRead(e.Path) {
