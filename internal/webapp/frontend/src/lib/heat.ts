@@ -4,7 +4,7 @@
 // can never disagree about arithmetic. Unit-tested in heat.test.ts
 // (`npm test`); re-exported from hooks/useBrowse.ts for existing importers.
 
-import type { HeatEntry, HeatMap } from "../api/types";
+import type { HeatEntry, HeatMap, Node } from "../api/types";
 
 /* Heat for one listing entry: a file's own bucket, or the subtree sum for a
    folder. Null when there is nothing to show. */
@@ -231,4 +231,19 @@ export function staleNote(e: HeatEntry | null, time: string | undefined, now = D
   const days = daysSince(time, now);
   if (!e || days === null || !isDanger(heatTotal(e), days)) return "";
   return `stale · last changed ${agoLabel(days)}`;
+}
+
+/* Keyed on all 0-byte files' path and mtime so history/emptied stays in sync
+   with the tree even when projects contain more than 200 empty files. */
+export function emptiedFilesKey(
+  files: Pick<Node, "path" | "size" | "time">[],
+): string {
+  const parts: [string, string][] = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (!f.size) {
+      parts.push([f.path, f.time || ""]);
+    }
+  }
+  return parts.length === 0 ? "" : JSON.stringify(parts);
 }

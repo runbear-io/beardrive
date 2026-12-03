@@ -7,7 +7,7 @@ import { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "./heat.ts
 import { ageRange, ageSpanLabel, isFlatRange, minMax, FLAT_AGE_SPREAD, orphanPaths } from "./heat.ts";
 import { placeLabels, LABEL_MAX } from "./heat.ts";
 import { HEAT_DISCLOSURE } from "./heat.ts";
-import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote } from "./heat.ts";
+import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote, emptiedFilesKey } from "./heat.ts";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { HeatMap } from "../api/types.ts";
@@ -273,4 +273,25 @@ test("minMax handles 200k entries without call stack overflow", () => {
   for (let i = 0; i < big.length; i++) big[i] = i - 500;
   assert.deepEqual(minMax(big), { min: -500, max: 199_499 });
   assert.equal(minMax([]), null);
+});
+
+test("emptiedFilesKey detects changes past the 200th empty file when total count matches", () => {
+  assert.equal(
+    emptiedFilesKey([{ path: "a.md", size: 10, time: "2026-01-01T00:00:00Z" }]),
+    "",
+  );
+  const base = Array.from({ length: 205 }, (_, i) => ({
+    path: `dir/empty-${i}.md`,
+    size: 0,
+    time: "2026-01-01T00:00:00Z",
+  }));
+  const replacedPath = base.map((f, i) =>
+    i === 200 ? { ...f, path: "dir/replaced-200.md" } : f,
+  );
+  const updatedTime = base.map((f, i) =>
+    i === 204 ? { ...f, time: "2026-01-02T00:00:00Z" } : f,
+  );
+  const kBase = emptiedFilesKey(base);
+  assert.notEqual(emptiedFilesKey(replacedPath), kBase);
+  assert.notEqual(emptiedFilesKey(updatedTime), kBase);
 });

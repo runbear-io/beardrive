@@ -11,6 +11,7 @@ import {
   ageRange,
   ageSpanLabel,
   daysSince,
+  emptiedFilesKey,
   isFlatRange,
   minMax,
   orphanPaths,
@@ -137,18 +138,7 @@ function StatusMark({ p }: { p: { danger: boolean; empty: boolean } }) {
    an empty robots.txt) looks the same; the hub answers which files are
    emptied in one pass over the whole history (GET history/emptied). */
 function useEmptied(apiBase: string | undefined, files: Node[]): Set<string> {
-  const emptyKey = useMemo(() => {
-    let count = 0;
-    let sig = "";
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      if (!f.size) {
-        count++;
-        if (count <= 200) sig += f.path + "@" + (f.time || "") + "\n";
-      }
-    }
-    return count === 0 ? "" : `${count}:${sig}`;
-  }, [files]);
+  const emptyKey = useMemo(() => emptiedFilesKey(files), [files]);
   const { data } = useQuery({
     queryKey: ["emptied", apiBase, emptyKey],
     queryFn: () => getJSON<{ paths: string[] }>(apiBase + "history/emptied"),
