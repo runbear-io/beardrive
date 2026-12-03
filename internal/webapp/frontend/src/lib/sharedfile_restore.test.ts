@@ -3127,3 +3127,120 @@ test("confirmSha matches earlier seenRoomTexts without clearing newer local edit
     connect.mock.restore();
   }
 });
+
+test("confirmSha ignores out-of-order stale completion via confirmGen and saveWatermark", async () => {
+  const connect = mock.method(CollabDoc.prototype, "connect", () => {});
+  const states: string[] = [];
+  const saved: string[] = [];
+  let buffer = "base\n";
+  const file = openSharedFile({
+    apiBase: "/api/p/proj-confirm-order/",
+    path: "notes.md",
+    seed: "base\n",
+    baseSha: "sha-base",
+    me: { name: "t", colour: "oklch(0.7 0.1 200)" },
+    onReady: () => {},
+    onSolo: () => {},
+    onState: (s) => states.push(s),
+    onSaved: (t) => saved.push(t),
+    soloText: () => buffer,
+    soloApply: (e) => {
+      buffer = buffer.slice(0, e.from) + e.insert + buffer.slice(e.to);
+    },
+  });
+  const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+  let digestMock: ReturnType<typeof mock.method> | undefined;
+  try {
+    const c = file.collab as unknown as { ws: unknown; onStatus: (s: string) => void; onReady: () => void };
+    const sock = { destroy() {} };
+    c.ws = sock;
+    file.collab.doc.transact(() => file.collab.text.insert(0, "base\n"), sock);
+    c.onStatus("live");
+    c.onReady();
+
+    file.collab.text.insert(5, "one\n");
+    const t1 = file.current();
+    const sha1 = (await sha256Hex(t1))!;
+    file.collab.text.insert(t1.length, "two\n");
+    const t2 = file.current();
+    const sha2 = (await sha256Hex(t2))!;
+
+    let releaseT1: (() => void) | null = null;
+    const t1Started = new Promise<void>((res) => {
+      let seenT1 = false;
+      digestMock = mock.method(
+        globalThis.crypto.subtle,
+        "digest",
+        async (alg: AlgorithmIdentifier, data: BufferSource) => {
+          const decoded = new TextDecoder().decode(data);
+          if (decoded === t1 && !seenT1) {
+            seenT1 = true;
+            res();
+            await new Promise<void>((r) => {
+              releaseT1 = r;
+            });
+          }
+          return origDigest(alg, data);
+        },
+      );
+    });
+
+    // Start older confirmSha(sha1); wait until it suspends hashing t1.
+    const p1 = file.confirmSha(sha1);
+    await t1Started;
+
+    // Newer confirmSha(sha2) finishes first and adopts (t2, sha2) as clean.
+    const r2 = await file.confirmSha(sha2);
+    assert.deepEqual(r2, { matched: true, text: t2 });
+    assert.equal(states.at(-1), "clean");
+    same(file.settled(), { text: t2, sha: sha2, clean: true });
+
+    // Now release t1's delayed digest: stale completion must be discarded cleanly.
+    releaseT1!();
+    const r1 = await p1;
+    assert.deepEqual(r1, { matched: false, text: "", stale: true });
+    same(file.settled(), { text: t2, sha: sha2, clean: true });
+    assert.equal(states.at(-1), "clean");
+    same(saved, [t2]);
+
+    // Also verify saveWatermark rejects an in-flight confirmSha superseded by saveNow().
+    digestMock.mock.restore();
+    file.collab.text.insert(t2.length, "three\n");
+    const t3 = file.current();
+    const sha3 = (await sha256Hex(t3))!;
+    let releaseT3: (() => void) | null = null;
+    const t3Started = new Promise<void>((res) => {
+      let seenT3 = false;
+      digestMock = mock.method(
+        globalThis.crypto.subtle,
+        "digest",
+        async (alg: AlgorithmIdentifier, data: BufferSource) => {
+          const decoded = new TextDecoder().decode(data);
+          if (decoded === t3 && !seenT3) {
+            seenT3 = true;
+            res();
+            await new Promise<void>((r) => {
+              releaseT3 = r;
+            });
+          }
+          return origDigest(alg, data);
+        },
+      );
+    });
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ sha: "sha-t3-saved", text: t3 }), { status: 200 })) as typeof fetch;
+
+    const p3 = file.confirmSha(sha3);
+    await t3Started;
+    assert.equal(await file.saveNow(), true);
+    same(file.settled(), { text: t3, sha: "sha-t3-saved", clean: true });
+    releaseT3!();
+    const r3 = await p3;
+    assert.deepEqual(r3, { matched: false, text: "", stale: true });
+    same(file.settled(), { text: t3, sha: "sha-t3-saved", clean: true });
+  } finally {
+    digestMock?.mock.restore();
+    file.destroy();
+    connect.mock.restore();
+  }
+});

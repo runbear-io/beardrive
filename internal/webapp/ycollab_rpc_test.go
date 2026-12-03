@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,8 +320,6 @@ func TestYCollabWatchRoomSuppressesNoOpEchoes(t *testing.T) {
 	}
 
 	// Genuine delete (which does not advance StateVector, only body text) must also arm timer.
-	var delCalled atomic.Bool
-	_ = delCalled
 	txt := doc.GetText("body")
 	doc.Transact(func(tx *crdt.Transaction) {
 		txt.Delete(tx, 0, 1)

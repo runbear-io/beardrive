@@ -365,6 +365,7 @@ export function useProjectEvents(
               }
               return;
             }
+            if (res.stale) return;
             if (canPatchTree) invalidateHistory();
             void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
             void qc.invalidateQueries({ queryKey: ["text", url] });

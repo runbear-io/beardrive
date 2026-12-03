@@ -125,7 +125,7 @@ export type SharedFile = {
   rebase(sha?: string): void;
   /** Verify whether a committed hub delta.sha matches the live room buffer and
       confirm "clean" in place without refetching /file. */
-  confirmSha(sha: string): Promise<{ matched: boolean; text: string }>;
+  confirmSha(sha: string): Promise<{ matched: boolean; text: string; stale?: boolean }>;
   destroy(): void;
 };
 
@@ -144,14 +144,16 @@ export async function confirmActiveSharedFile(
   apiBase: string,
   path: string,
   sha: string,
-): Promise<{ matched: boolean; text: string }> {
+): Promise<{ matched: boolean; text: string; stale?: boolean }> {
   const set = activeFiles.get(activeFileKey(apiBase, path));
   if (!set || set.size === 0) return { matched: false, text: "" };
+  let sawStale = false;
   for (const handle of [...set]) {
     const res = await handle.confirmSha(sha);
     if (res.matched) return res;
+    if (res.stale) sawStale = true;
   }
-  return { matched: false, text: "" };
+  return sawStale ? { matched: false, text: "", stale: true } : { matched: false, text: "" };
 }
 
 export type SharedFileOptions = {
@@ -256,6 +258,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      wrote can come back legitimately — a History restore from B back to A —
      and must then be merged like any other outside write. */
   const adopt = (text: string, sha?: string) => {
+    saveWatermark += 1;
     saved = text;
     savedSha = sha;
     if (sha !== lastRenderSha) {
@@ -383,6 +386,8 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   let localDirtyInRoom = false;
   let lastLocalRoomText: string | null = null;
   let localRoomSeq = 0;
+  let saveWatermark = 0;
+  let confirmGen = 0;
   const roomCaughtUp = () => {
     localDirtyInRoom = false;
     lastLocalRoomText = null;
@@ -1288,6 +1293,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      A co-editor's save moves the head; whoever learns the new sha tells us,
      so our next save is not refused for a conflict that does not exist. */
   const rebase = (sha?: string) => {
+    if (sha && sha !== base) saveWatermark += 1;
     if (sha) base = sha;
     opts.onBaseChange?.(saved, base);
   };
@@ -1666,8 +1672,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     window.addEventListener("pageshow", onPageShow);
   }
 
-  const confirmSha = async (sha: string): Promise<{ matched: boolean; text: string }> => {
+  const confirmSha = async (sha: string): Promise<{ matched: boolean; text: string; stale?: boolean }> => {
     if (gone || !sha || !hubHoldsIt) return { matched: false, text: "" };
+    const myGen = ++confirmGen;
+    const startWatermark = saveWatermark;
     const candidates: Array<{ text: string; localSeq: number }> = [];
     const seen = new Set<string>();
     const addCandidate = (text: string, seq: number) => {
@@ -1683,6 +1691,9 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     for (const c of candidates) {
       const hex = await sha256Hex(c.text);
       if (gone || !hubHoldsIt) return { matched: false, text: "" };
+      if (myGen !== confirmGen || startWatermark !== saveWatermark) {
+        return { matched: false, text: "", stale: true };
+      }
       if (hex && hex === sha) {
         matched = c;
         break;
