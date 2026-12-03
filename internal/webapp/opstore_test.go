@@ -849,6 +849,68 @@ func TestOpStoreProjectSeqMaxLamportBackfillAndMonotonicity(t *testing.T) {
 	}
 }
 
+func TestOpStoreMaxLamportTriggerMixedRevisionWrites(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("mixlam")
+		now := time.Now().UTC().Truncate(time.Millisecond)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:     []journal.Op{{Kind: journal.KindPut, Path: "a.md", Blob: testSHA("a"), Size: 1}},
+		}); err != nil {
+			t.Fatalf("initial hub commit: %v", err)
+		}
+
+		// Simulate an older revision instance during rolling deployment: inserts into journal_ops
+		// and updates project_seq without updating max_lamport.
+		tx, err := ops.w.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		const oldRevisionLamport = int64(9000)
+		if _, err := tx.ExecContext(ctx, ops.q(`INSERT INTO journal_ops (
+			project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+			kind, path, blob, size, mode, win
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+			proj, 2, "old-dev", "old-dev", 1, oldRevisionLamport, now.Format(time.RFC3339Nano),
+			now.Unix(), int32(now.Nanosecond()), journal.KindPut, "a.md", testSHA("old-rev"), 3, 0o644,
+			[]byte{0, 0, 0, 1},
+		); err != nil {
+			t.Fatalf("old-revision insert journal_ops: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, ops.q(`UPDATE project_seq SET seq = 2, rev = 2 WHERE project = ?`), proj); err != nil {
+			t.Fatalf("old-revision update project_seq: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("old-revision commit: %v", err)
+		}
+
+		var gotMax int64
+		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT max_lamport FROM project_seq WHERE project = ?`), proj).Scan(&gotMax); err != nil {
+			t.Fatal(err)
+		}
+		if gotMax != oldRevisionLamport {
+			t.Fatalf("after old-revision insert, max_lamport = %d, want %d", gotMax, oldRevisionLamport)
+		}
+
+		// Next hub-stamped write on the new revision must stamp 9001, beating oldRevisionLamport.
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: "b.md", Blob: testSHA("b"), Size: 1}},
+		}); err != nil {
+			t.Fatalf("subsequent hub commit: %v", err)
+		}
+		pulled, err := ops.PullOps(ctx, proj, 2, 10, pathFilter{})
+		if err != nil || len(pulled.Ops) != 1 || pulled.Ops[0].Lamport != oldRevisionLamport+1 {
+			t.Fatalf("hub op after old-revision write = %+v (err=%v), want Lamport %d", pulled.Ops, err, oldRevisionLamport+1)
+		}
+	})
+}
+
 func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {

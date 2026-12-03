@@ -435,16 +435,97 @@ func (s *OpStore) ensureDataDirtyEpochColumnWith(ex, qr sqlOpTarget) error {
 	})
 }
 
+func (s *OpStore) ensureMaxLamportTriggerWith(ex, qr sqlOpTarget) error {
+	if s.d == dialectPostgres {
+		rows, err := qr.Query(`SELECT 1 FROM pg_trigger t
+			JOIN pg_class c ON c.oid = t.tgrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = 'journal_ops' AND t.tgname = 'trg_jops_max_lamport' AND NOT t.tgisinternal`)
+		if err != nil {
+			return err
+		}
+		hasTrig := rows.Next()
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if hasTrig {
+			return nil
+		}
+		if _, err := ex.Exec(`CREATE OR REPLACE FUNCTION bdrive_jops_max_lamport_fn() RETURNS TRIGGER AS $$
+BEGIN
+	UPDATE project_seq ps
+	SET max_lamport = GREATEST(ps.max_lamport, nr.max_l)
+	FROM (
+		SELECT project, MAX(lamport) AS max_l
+		FROM new_rows
+		GROUP BY project
+	) nr
+	WHERE ps.project = nr.project AND ps.max_lamport < nr.max_l;
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql`); err != nil {
+			return err
+		}
+		_, err = ex.Exec(`CREATE TRIGGER trg_jops_max_lamport
+			AFTER INSERT ON journal_ops
+			REFERENCING NEW TABLE AS new_rows
+			FOR EACH STATEMENT
+			EXECUTE FUNCTION bdrive_jops_max_lamport_fn()`)
+		return err
+	}
+	_, err := ex.Exec(`CREATE TRIGGER IF NOT EXISTS trg_jops_max_lamport
+		AFTER INSERT ON journal_ops
+		WHEN NEW.lamport > 0
+		BEGIN
+			UPDATE project_seq
+			SET max_lamport = NEW.lamport
+			WHERE project = NEW.project AND max_lamport < NEW.lamport;
+		END`)
+	return err
+}
+
 func (s *OpStore) ensureProjectSeqMaxLamportColumnWith(ex, qr sqlOpTarget) error {
 	if err := s.ensureTableColumnsWith(ex, qr, "project_seq", []colDef{
 		{"max_lamport", "BIGINT NOT NULL DEFAULT -1"},
 	}); err != nil {
 		return err
 	}
-	_, err := ex.Exec(`UPDATE project_seq
+	// Install the trigger before backfilling so no concurrent old-revision write
+	// can commit a higher lamport between the backfill scan and trigger activation.
+	if err := s.ensureMaxLamportTriggerWith(ex, qr); err != nil {
+		return err
+	}
+	if _, err := ex.Exec(`UPDATE project_seq
 		SET max_lamport = COALESCE((SELECT MAX(lamport) FROM journal_ops WHERE journal_ops.project = project_seq.project), 0)
-		WHERE max_lamport < 0`)
-	return err
+		WHERE max_lamport < 0`); err != nil {
+		return err
+	}
+	if s.d == dialectPostgres {
+		rows, err := qr.Query(`SELECT COALESCE(column_default, '') FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'project_seq' AND column_name = 'max_lamport'`)
+		if err != nil {
+			return err
+		}
+		var defExpr string
+		if rows.Next() {
+			if serr := rows.Scan(&defExpr); serr != nil {
+				rows.Close()
+				return serr
+			}
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if strings.Contains(defExpr, "-1") {
+			if _, err := ex.Exec(`ALTER TABLE project_seq ALTER COLUMN max_lamport SET DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
