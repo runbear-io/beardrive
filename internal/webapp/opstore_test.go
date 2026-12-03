@@ -911,6 +911,141 @@ func TestOpStoreMaxLamportTriggerMixedRevisionWrites(t *testing.T) {
 	})
 }
 
+func TestOpStoreMigrateWithConcurrentLowLamportOldRevisionWrite(t *testing.T) {
+	run := func(t *testing.T, driver, dsn string) {
+		t.Helper()
+		ops, err := OpenOpStore(driver, dsn)
+		if err != nil {
+			t.Fatalf("initial OpenOpStore(%s): %v", driver, err)
+		}
+		ctx := context.Background()
+		proj := uniqueProject("migmix")
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		const historicalLamport = int64(500)
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "hist-dev",
+			Ops: []journal.Op{{
+				Seq: 1, Lamport: historicalLamport, Time: now, Device: "hist-dev",
+				Kind: journal.KindPut, Path: "hist.md", Blob: testSHA("hist"), Size: 4,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Reset project row and trigger/column to simulate a pre-migration DB with existing max_lamport=500.
+		if driver == "pgx" {
+			if _, err := ops.w.Exec(`DROP TRIGGER IF EXISTS trg_jops_max_lamport ON journal_ops`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ops.w.Exec(`UPDATE project_seq SET max_lamport = -1 WHERE project = $1`, proj); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := ops.w.Exec(`DROP TRIGGER IF EXISTS trg_jops_max_lamport`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ops.w.Exec(`UPDATE project_seq SET max_lamport = -1 WHERE project = ?`, proj); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Hammer the project with low-lamport old-revision style writes while another instance runs OpenOpStore/migrate().
+		var wg sync.WaitGroup
+		errs := make(chan error, 12)
+		startGate := make(chan struct{})
+		for i := 0; i < 6; i++ {
+			devSeq := int64(i + 1)
+			srvSeq := int64(i + 2)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				tx, err := ops.w.BeginTx(ctx, nil)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer tx.Rollback()
+				if driver == "pgx" {
+					var curSeq int64
+					if err := tx.QueryRowContext(ctx, `SELECT seq FROM project_seq WHERE project = $1 FOR UPDATE`, proj).Scan(&curSeq); err != nil {
+						errs <- err
+						return
+					}
+				}
+				if _, err := tx.ExecContext(ctx, ops.q(`INSERT INTO journal_ops (
+					project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+					kind, path, blob, size, mode, win
+				) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+					proj, srvSeq, "legacy-low", "legacy-low", devSeq, devSeq+1, now.Format(time.RFC3339Nano),
+					now.Unix(), int32(now.Nanosecond()), journal.KindPut, fmt.Sprintf("low-%d.md", devSeq),
+					testSHA(fmt.Sprintf("low-%d", devSeq)), 3, 0o644, []byte{0, 0, 0, byte(devSeq)},
+				); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := tx.ExecContext(ctx, ops.q(`UPDATE project_seq SET seq = CASE WHEN seq < ? THEN ? ELSE seq END, rev = rev + 1 WHERE project = ?`), srvSeq, srvSeq, proj); err != nil {
+					errs <- err
+					return
+				}
+				errs <- tx.Commit()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			ops2, err := OpenOpStore(driver, dsn)
+			if err == nil {
+				_ = ops2.Close()
+			}
+			errs <- err
+		}()
+		close(startGate)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent migrate/old-write error: %v", err)
+			}
+		}
+		_ = ops.Close()
+
+		ops3, err := OpenOpStore(driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ops3.Close()
+		var maxLam int64
+		if err := ops3.r.QueryRowContext(ctx, ops3.q(`SELECT max_lamport FROM project_seq WHERE project = ?`), proj).Scan(&maxLam); err != nil {
+			t.Fatal(err)
+		}
+		if maxLam != historicalLamport {
+			t.Fatalf("max_lamport after concurrent low-lamport migration = %d, want %d", maxLam, historicalLamport)
+		}
+		res, err := ops3.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: "post-mig.md", Blob: testSHA("post"), Size: 4}},
+		})
+		if err != nil {
+			t.Fatalf("hub commit after migration: %v", err)
+		}
+		pulled, err := ops3.PullOps(ctx, proj, res.Seq-1, 5, pathFilter{})
+		if err != nil || len(pulled.Ops) != 1 || pulled.Ops[0].Lamport != historicalLamport+1 {
+			t.Fatalf("hub op after migration = %+v (err=%v), want Lamport %d", pulled.Ops, err, historicalLamport+1)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		run(t, "sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	})
+	if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+		t.Run("postgres", func(t *testing.T) {
+			run(t, "pgx", dsn)
+		})
+	}
+}
+
 func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {
