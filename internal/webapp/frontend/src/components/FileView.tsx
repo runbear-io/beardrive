@@ -675,7 +675,7 @@ function EditView(props: Parameters<typeof FileView>[0]) {
         if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
         try {
           let applied = false;
-          await reconcileRestoreHead(out, {
+          const reconciledHead = await reconcileRestoreHead(out, {
             cancelQueries: () => qc.cancelQueries({ queryKey: textKey }),
             querySnapshot: () => {
               const st = qc.getQueryState(textKey);
@@ -699,6 +699,14 @@ function EditView(props: Parameters<typeof FileView>[0]) {
               applied = true;
             },
           });
+          if (!reconciledHead) {
+            if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
+              setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
+              void qc.invalidateQueries({ queryKey: textKey });
+            }
+            reconciled = false;
+            break;
+          }
           if (!applied) break;
           break;
         } catch (err) {

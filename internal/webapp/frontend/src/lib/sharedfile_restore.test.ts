@@ -3308,7 +3308,7 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
     const seqEvents: string[] = [];
     let finalHead: unknown;
     let finalHeld = true;
-    await reconcileRestoreHead(
+    const okContended = await reconcileRestoreHead(
       { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
       {
         cancelQueries: async () => {
@@ -3335,9 +3335,35 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
         },
       },
     );
+    assert.equal(okContended, true);
     assert.deepEqual(seqEvents, ["cancel", "fetch-304", "cancel", "fetch-fresh", "apply"]);
     assert.equal(finalHeld, false);
     assert.deepEqual(finalHead, { kind: "text", text: "newer after 304", sha: "sha-after-304" });
+
+    // 2b. Persistent contention across all 5 attempts (even the final fetch sees a
+    // newer read arrive mid-flight): must NOT apply unconditionally; return false for pending recovery.
+    let cSnap = { updatedAt: 100, sha: "sha-0", fetching: false };
+    let appliedCount = 0;
+    let tries = 0;
+    const okExhausted = await reconcileRestoreHead(
+      { folded: true, blob: "sha-restored", head_blob: "sha-restored", text: "restored body" },
+      {
+        cancelQueries: async () => {},
+        querySnapshot: () => ({ ...cSnap }),
+        fetchHead: async (inline) => {
+          tries++;
+          if (tries > 1) assert.equal(inline, undefined);
+          cSnap = { updatedAt: 100 + tries * 10, sha: `sha-${tries}`, fetching: false };
+          return { kind: "text", text: `stale-${tries}`, sha: "sha-0" };
+        },
+        applyHead: () => {
+          appliedCount++;
+        },
+      },
+    );
+    assert.equal(okExhausted, false);
+    assert.equal(tries, 5);
+    assert.equal(appliedCount, 0);
 
     // 3. Concurrent write before conditional GET returns 200 OK with newer ETag:
     // inline restored text is ignored and held must be false so newer edit is preserved.
