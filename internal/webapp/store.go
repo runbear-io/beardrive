@@ -468,6 +468,14 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 
 const largeLegacyJournalBytes = 8 << 20
 
+// maxLegacyJournalStreamBytes caps one legacy journal object response below
+// the client syncer's pull ceiling (100 MiB) on a complete JSONL line boundary
+// so truncated mid-line reads do not cause infinite offset=100MiB re-downloads.
+var (
+	maxLegacyJournalStreamBytes int64 = 100 << 20
+	errLegacyJournalCap               = errors.New("legacy journal chunk cap")
+)
+
 func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, r *http.Request, key string) {
 	project := projectID(r)
 	if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -483,36 +491,28 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 
 	var afterSeq, headBytes int64
 	tailHdr := ""
-	if f.hides() {
-		var exists bool
-		var err error
-		_, headBytes, _, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
-		if err != nil {
-			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
-			return
-		}
-		if !exists || headBytes == 0 {
-			http.Error(w, "no such object", http.StatusNotFound)
-			return
+	var exists, tailHit bool
+	var err error
+	if hasOff {
+		if f.hides() {
+			afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindFilteredJournalTail(r.Context(), project, dev, offset, prefixSHA, f)
+		} else {
+			afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
 		}
 	} else {
-		var exists, tailHit bool
-		var err error
-		if !hasOff {
-			offset, prefixSHA = 0, ""
-		}
-		afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
-		if err != nil {
-			storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
-			return
-		}
-		if !exists {
-			http.Error(w, "no such object", http.StatusNotFound)
-			return
-		}
-		if tailHit {
-			tailHdr = strconv.FormatInt(offset, 10)
-		}
+		_, headBytes, _, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
+		exists = exists && headBytes > 0
+	}
+	if err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+		return
+	}
+	if !exists {
+		http.Error(w, "no such object", http.StatusNotFound)
+		return
+	}
+	if tailHit {
+		tailHdr = strconv.FormatInt(offset, 10)
 	}
 
 	limitSQL := afterSeq == 0 && headBytes >= largeLegacyJournalBytes
@@ -532,7 +532,13 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
-	err := rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
+	applyCap := hasOff && maxLegacyJournalStreamBytes > 0
+	var emitted int64
+	err = rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
+		if applyCap && emitted > 0 && emitted+int64(len(line)) > maxLegacyJournalStreamBytes {
+			return errLegacyJournalCap
+		}
+		emitted += int64(len(line))
 		if !started {
 			started = true
 			writeHeaders(useGzip)
@@ -547,6 +553,9 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		_, werr := cw.Write(line)
 		return werr
 	})
+	if errors.Is(err, errLegacyJournalCap) {
+		err = nil
+	}
 	if err != nil {
 		if gz != nil {
 			_ = gz.Close()

@@ -1,10 +1,12 @@
 package webapp
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -545,5 +547,71 @@ func writeBlob(t *testing.T, dir, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "blobs", shaOf(content)), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUndoRunDataWrotePathsDoesNotDrainUnrelatedDirtyQueue(t *testing.T) {
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+
+	srv, p, root := newHub(t, true, nil)
+	srv.Data = x
+	h, base, _ := runHub(t, srv, p, root)
+	ctx := context.Background()
+	if err := srv.Projects.SetData(p.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.start(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, _, err := x.passFence(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := srv.opStore()
+	if ops == nil {
+		t.Fatal("expected OpStore")
+	}
+	rs := srv.projectRemote(p.ID)
+	if rs == nil {
+		t.Fatal("expected RemoteSource")
+	}
+
+	// Commit an unrelated markdown file directly in OpStore and leave it queued in data_dirty.
+	const unrelated = "unrelated/queued.md"
+	const unrelatedBody = "---\nkind: note\n---\nhi\n"
+	unrelatedSHA := shaOf(unrelatedBody)
+	if err := rs.Backend.Put(ctx, "blobs/"+unrelatedSHA, strings.NewReader(unrelatedBody), int64(len(unrelatedBody))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: p.ID, JournalDev: "other-dev",
+		Ops: []journal.Op{{
+			Seq: 1, Lamport: 99, Time: time.Now().UTC(), Device: "other-dev",
+			User: "alice@x.io", Kind: journal.KindPut, Path: unrelated, Blob: unrelatedSHA, Size: int64(len(unrelatedBody)),
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.queueDirtyPathsChunked(ctx, p.ID, []string{unrelated}, epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Undo the agent run synchronously via POST /undo-run: it should index only the undone paths,
+	// leaving the unrelated dirty path untouched rather than draining the entire project's queue.
+	rec := do(t, h, "POST", base+"undo-run", map[string]any{"session": "8f21e4", "device": "seed"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("undo-run: %d %s", rec.Code, rec.Body)
+	}
+
+	var cnt int
+	if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT COUNT(*) FROM data_dirty WHERE project = ? AND path = ?`), p.ID, sqlPathKey(unrelated)).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("POST /undo-run drained unrelated data_dirty path %q (count=%d, want 1)", unrelated, cnt)
 	}
 }

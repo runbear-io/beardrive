@@ -377,13 +377,13 @@ func (s *Server) handleUndoRun(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	s.quota().RecordUsage(org, 0)
 	v.invalidate()
-	s.dataWrote(r.Context(), projectID(r))
+	puts, deletes, paths := undoTotals(plan.Ops)
+	s.dataWrotePaths(r.Context(), projectID(r), paths...)
 	s.scheduleArchive(projectID(r), rs.Backend)
 	// captureChange's contract is that EVERY write path calls it, so that
 	// "how many files changed" stays one number instead of a per-route set
 	// that "silently misses whichever route someone forgets" — this was that
 	// route. An undo run writes put and delete ops like any other edit.
-	puts, deletes, paths := undoTotals(plan.Ops)
 	s.captureChange(r, "browser", puts, deletes)
 	s.publishChange(r, "browser", paths, puts, deletes)
 	resp := undoResponse(plan)

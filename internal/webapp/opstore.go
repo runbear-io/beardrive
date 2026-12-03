@@ -190,7 +190,8 @@ func (s *OpStore) migrate() error {
 			project TEXT PRIMARY KEY,
 			seq BIGINT NOT NULL DEFAULT 0,
 			rev BIGINT NOT NULL DEFAULT 0,
-			backfilled INTEGER NOT NULL DEFAULT 0
+			backfilled INTEGER NOT NULL DEFAULT 0,
+			max_lamport BIGINT NOT NULL DEFAULT 0
 		)`},
 		{"table", "journal_ops", `CREATE TABLE IF NOT EXISTS journal_ops (
 			project TEXT NOT NULL,
@@ -294,12 +295,39 @@ func (s *OpStore) migrate() error {
 		)`},
 	}
 
+	var ddlExec func(string) error
 	var existingTables, existingIndexes map[string]bool
+	var colExec sqlOpTarget = s.w
+	var colQuery sqlOpTarget = s.r
+	var pgConn *sql.Conn
 	if s.d == dialectPostgres {
-		var err error
-		existingTables, existingIndexes, err = s.pgCatalogObjects()
+		conn, err := s.w.Conn(context.Background())
+		if err != nil {
+			return fmt.Errorf("migrate opstore conn: %w", err)
+		}
+		defer conn.Close()
+		pgConn = conn
+		const migrateLockID int64 = 0x6264726976653031 // "bdrive01"
+		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, migrateLockID); err != nil {
+			return fmt.Errorf("migrate opstore lock: %w", err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockID)
+		}()
+		colExec = &connQuerier{conn: conn}
+		colQuery = colExec
+		ddlExec = func(q string) error {
+			_, err := conn.ExecContext(context.Background(), q)
+			return err
+		}
+		existingTables, existingIndexes, err = s.pgCatalogObjectsWith(colQuery)
 		if err != nil {
 			return fmt.Errorf("migrate opstore catalog: %w", err)
+		}
+	} else {
+		ddlExec = func(q string) error {
+			_, err := s.w.Exec(q)
+			return err
 		}
 	}
 	for _, stmt := range stmts {
@@ -311,28 +339,70 @@ func (s *OpStore) migrate() error {
 				continue
 			}
 		}
-		if _, err := s.w.Exec(stmt.sql); err != nil {
+		if err := ddlExec(stmt.sql); err != nil {
 			return fmt.Errorf("migrate opstore: %w", err)
 		}
 	}
-	if err := s.ensureJournalOffsetColumns(); err != nil {
+	if err := s.ensureJournalOffsetColumnsWith(colExec, colQuery); err != nil {
 		return fmt.Errorf("migrate opstore columns: %w", err)
 	}
-	if err := s.ensureDataDirtyEpochColumn(); err != nil {
+	if err := s.ensureDataDirtyEpochColumnWith(colExec, colQuery); err != nil {
 		return fmt.Errorf("migrate opstore data_dirty columns: %w", err)
 	}
+	if s.d == dialectPostgres {
+		if err := s.ensureProjectSeqMaxLamportPG(pgConn); err != nil {
+			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
+		}
+	} else {
+		if err := s.ensureProjectSeqMaxLamportSQLite(); err != nil {
+			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
+		}
+	}
 	if s.d != dialectPostgres || !existingIndexes["idx_jops_dev_offset"] {
-		if _, err := s.w.Exec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_jops_dev_offset ON journal_ops (project, journal_dev, end_offset, prefix_sha)`); err != nil {
 			return fmt.Errorf("migrate opstore index: %w", err)
 		}
 	}
 	return nil
 }
 
+type sqlOpTarget interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+type connQuerier struct {
+	conn *sql.Conn
+}
+
+func (c *connQuerier) Exec(query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(context.Background(), query, args...)
+}
+
+func (c *connQuerier) Query(query string, args ...any) (*sql.Rows, error) {
+	return c.conn.QueryContext(context.Background(), query, args...)
+}
+
+type txQuerier struct {
+	tx *sql.Tx
+}
+
+func (t *txQuerier) Exec(query string, args ...any) (sql.Result, error) {
+	return t.tx.ExecContext(context.Background(), query, args...)
+}
+
+func (t *txQuerier) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.tx.QueryContext(context.Background(), query, args...)
+}
+
 func (s *OpStore) pgCatalogObjects() (tables, indexes map[string]bool, err error) {
+	return s.pgCatalogObjectsWith(s.r)
+}
+
+func (s *OpStore) pgCatalogObjectsWith(qr sqlOpTarget) (tables, indexes map[string]bool, err error) {
 	tables = map[string]bool{}
 	indexes = map[string]bool{}
-	trows, err := s.r.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
+	trows, err := qr.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -350,7 +420,7 @@ func (s *OpStore) pgCatalogObjects() (tables, indexes map[string]bool, err error
 	}
 	trows.Close()
 
-	irows, err := s.r.Query(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
+	irows, err := qr.Query(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -372,23 +442,209 @@ func (s *OpStore) pgCatalogObjects() (tables, indexes map[string]bool, err error
 
 type colDef struct{ name, decl string }
 
-func (s *OpStore) ensureJournalOffsetColumns() error {
-	return s.ensureTableColumns("journal_ops", []colDef{
+func (s *OpStore) ensureJournalOffsetColumnsWith(ex, qr sqlOpTarget) error {
+	return s.ensureTableColumnsWith(ex, qr, "journal_ops", []colDef{
 		{"end_offset", "BIGINT NOT NULL DEFAULT 0"},
 		{"prefix_sha", "TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
-func (s *OpStore) ensureDataDirtyEpochColumn() error {
-	return s.ensureTableColumns("data_dirty", []colDef{
+func (s *OpStore) ensureDataDirtyEpochColumnWith(ex, qr sqlOpTarget) error {
+	return s.ensureTableColumnsWith(ex, qr, "data_dirty", []colDef{
 		{"epoch", "BIGINT NOT NULL DEFAULT 0"},
 	})
 }
 
+func (s *OpStore) ensureMaxLamportTriggerWith(ex, qr sqlOpTarget, pgNeedFnUpdate, pgHasTrig bool) error {
+	if s.d == dialectPostgres {
+		if !pgHasTrig || pgNeedFnUpdate {
+			if _, err := ex.Exec(`CREATE OR REPLACE FUNCTION bdrive_jops_max_lamport_fn() RETURNS TRIGGER AS $$
+BEGIN
+	UPDATE project_seq ps
+	SET max_lamport = GREATEST(ps.max_lamport, nr.max_l)
+	FROM (
+		SELECT project, MAX(lamport) AS max_l
+		FROM new_rows
+		GROUP BY project
+	) nr
+	WHERE ps.project = nr.project AND ps.max_lamport >= 0 AND ps.max_lamport < nr.max_l;
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql`); err != nil {
+				return err
+			}
+		}
+		if !pgHasTrig {
+			if _, err := ex.Exec(`CREATE TRIGGER trg_jops_max_lamport
+				AFTER INSERT ON journal_ops
+				REFERENCING NEW TABLE AS new_rows
+				FOR EACH STATEMENT
+				EXECUTE FUNCTION bdrive_jops_max_lamport_fn()`); err != nil {
+				return err
+			}
+		} else {
+			if _, err := ex.Exec(`LOCK TABLE journal_ops IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rows, err := qr.Query(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_jops_max_lamport'`)
+	if err != nil {
+		return err
+	}
+	var trigSQL string
+	if rows.Next() {
+		_ = rows.Scan(&trigSQL)
+	}
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return rerr
+	}
+	if trigSQL != "" && !strings.Contains(trigSQL, "max_lamport >= 0") {
+		if _, err := ex.Exec(`DROP TRIGGER IF EXISTS trg_jops_max_lamport`); err != nil {
+			return err
+		}
+	}
+	_, err = ex.Exec(`CREATE TRIGGER IF NOT EXISTS trg_jops_max_lamport
+		AFTER INSERT ON journal_ops
+		WHEN NEW.lamport > 0
+		BEGIN
+			UPDATE project_seq
+			SET max_lamport = NEW.lamport
+			WHERE project = NEW.project AND max_lamport >= 0 AND max_lamport < NEW.lamport;
+		END`)
+	return err
+}
+
+func (s *OpStore) ensureProjectSeqMaxLamportPG(conn *sql.Conn) error {
+	cq := &connQuerier{conn: conn}
+	crows, err := cq.Query(`SELECT COALESCE(column_default, '') FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'project_seq' AND column_name = 'max_lamport'`)
+	if err != nil {
+		return err
+	}
+	hasCol := crows.Next()
+	var defExpr string
+	if hasCol {
+		if serr := crows.Scan(&defExpr); serr != nil {
+			crows.Close()
+			return serr
+		}
+	}
+	crerr := crows.Err()
+	crows.Close()
+	if crerr != nil {
+		return crerr
+	}
+
+	trows, err := cq.Query(`SELECT COALESCE(p.prosrc, '') FROM pg_trigger t
+		JOIN pg_class c ON c.oid = t.tgrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_proc p ON p.oid = t.tgfoid
+		WHERE n.nspname = current_schema() AND c.relname = 'journal_ops' AND t.tgname = 'trg_jops_max_lamport' AND NOT t.tgisinternal`)
+	if err != nil {
+		return err
+	}
+	hasTrig := trows.Next()
+	var proSrc string
+	if hasTrig {
+		if serr := trows.Scan(&proSrc); serr != nil {
+			trows.Close()
+			return serr
+		}
+	}
+	trerr := trows.Err()
+	trows.Close()
+	if trerr != nil {
+		return trerr
+	}
+	needFnUpdate := !hasTrig || !strings.Contains(proSrc, "max_lamport >= 0")
+
+	hasNegRow := false
+	if hasCol {
+		nrows, err := cq.Query(`SELECT 1 FROM project_seq WHERE max_lamport < 0 LIMIT 1`)
+		if err != nil {
+			return err
+		}
+		hasNegRow = nrows.Next()
+		nrerr := nrows.Err()
+		nrows.Close()
+		if nrerr != nil {
+			return nrerr
+		}
+	} else {
+		hasNegRow = true
+	}
+
+	if hasCol && hasTrig && !needFnUpdate && !strings.Contains(defExpr, "-1") && !hasNegRow {
+		return nil
+	}
+
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	txq := &txQuerier{tx: tx}
+
+	// Lock project_seq BEFORE journal_ops so lock acquisition order matches CommitOps/BackfillFromBackend.
+	if !hasCol {
+		if _, err := txq.Exec(`ALTER TABLE project_seq ADD COLUMN IF NOT EXISTS max_lamport BIGINT NOT NULL DEFAULT -1`); err != nil {
+			return err
+		}
+	} else {
+		if _, err := txq.Exec(`LOCK TABLE project_seq IN ACCESS EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+	}
+	if err := s.ensureMaxLamportTriggerWith(txq, txq, needFnUpdate, hasTrig); err != nil {
+		return err
+	}
+	if _, err := txq.Exec(`UPDATE project_seq
+		SET max_lamport = COALESCE((SELECT MAX(lamport) FROM journal_ops WHERE journal_ops.project = project_seq.project), 0)
+		WHERE max_lamport < 0`); err != nil {
+		return err
+	}
+	if !hasCol || strings.Contains(defExpr, "-1") {
+		if _, err := txq.Exec(`ALTER TABLE project_seq ALTER COLUMN max_lamport SET DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *OpStore) ensureProjectSeqMaxLamportSQLite() error {
+	tx, err := s.w.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	txq := &txQuerier{tx: tx}
+	if err := s.ensureTableColumnsWith(txq, txq, "project_seq", []colDef{
+		{"max_lamport", "BIGINT NOT NULL DEFAULT -1"},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureMaxLamportTriggerWith(txq, txq, false, false); err != nil {
+		return err
+	}
+	if _, err := txq.Exec(`UPDATE project_seq
+		SET max_lamport = COALESCE((SELECT MAX(lamport) FROM journal_ops WHERE journal_ops.project = project_seq.project), 0)
+		WHERE max_lamport < 0`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
+	return s.ensureTableColumnsWith(s.w, s.r, table, cols)
+}
+
+func (s *OpStore) ensureTableColumnsWith(ex, qr sqlOpTarget, table string, cols []colDef) error {
 	if s.d == dialectPostgres {
 		haveCols := map[string]bool{}
-		rows, err := s.r.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, table)
+		rows, err := qr.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, table)
 		if err != nil {
 			return err
 		}
@@ -409,13 +665,13 @@ func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
 			if haveCols[c.name] {
 				continue
 			}
-			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
+			if _, err := ex.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	rows, err := s.w.Query(`PRAGMA table_info(` + table + `)`)
+	rows, err := ex.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -438,7 +694,7 @@ func (s *OpStore) ensureTableColumns(table string, cols []colDef) error {
 	}
 	for _, c := range cols {
 		if !have[c.name] {
-			if _, err := s.w.Exec("ALTER TABLE " + table + " ADD COLUMN " + c.name + " " + c.decl); err != nil {
+			if _, err := ex.Exec("ALTER TABLE " + table + " ADD COLUMN " + c.name + " " + c.decl); err != nil {
 				return err
 			}
 		}
@@ -622,7 +878,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, _, err := s.lockProjectSeqTx(ctx, tx, req.Project)
+	curSeq, curRev, curMaxLam, _, err := s.lockProjectSeqTx(ctx, tx, req.Project)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
@@ -650,7 +906,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	txMatched := 0
 
 	if req.StampDevice.ID != "" {
-		if err := s.stampOpsTx(ctx, tx, req.Project, req.StampDevice, ops); err != nil {
+		if err := s.stampOpsTx(ctx, tx, req.Project, req.StampDevice, curMaxLam, ops); err != nil {
 			return CommitOpsResult{}, err
 		}
 		committed = ops
@@ -811,12 +1067,18 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		}
 	}
 
+	nextMaxLam := curMaxLam
+	for _, op := range committed {
+		if op.Lamport > nextMaxLam {
+			nextMaxLam = op.Lamport
+		}
+	}
 	backfilVal := 0
 	if req.MarkBackfil {
 		backfilVal = 1
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END WHERE project = ?`),
-		nextSeq, nextRev, backfilVal, req.Project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END WHERE project = ?`),
+		nextSeq, nextRev, nextMaxLam, backfilVal, req.Project); err != nil {
 		return CommitOpsResult{}, fmt.Errorf("advance project_seq: %w", err)
 	}
 
@@ -936,19 +1198,24 @@ func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jde
 	return s.saveDevHeadTx(ctx, tx, project, jdev, maxSeq, off, stBytes, hexSum)
 }
 
-func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev int64, backfilled bool, err error) {
-	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled) VALUES (?, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
-		return 0, 0, false, err
+func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled bool, err error) {
+	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport) VALUES (?, 0, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
+		return 0, 0, 0, false, err
 	}
-	q := `SELECT seq, rev, backfilled FROM project_seq WHERE project = ?`
+	q := `SELECT seq, rev, max_lamport, backfilled FROM project_seq WHERE project = ?`
 	if s.d == dialectPostgres {
 		q += ` FOR UPDATE`
 	}
 	var bf int
-	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &bf); err != nil {
-		return 0, 0, false, err
+	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf); err != nil {
+		return 0, 0, 0, false, err
 	}
-	return seq, rev, bf != 0, nil
+	if maxLamport < 0 {
+		if err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport); err != nil {
+			return 0, 0, 0, false, err
+		}
+	}
+	return seq, rev, maxLamport, bf != 0, nil
 }
 
 type opQuerier interface {
@@ -1082,13 +1349,9 @@ func (s *OpStore) precheckCommitSlots(ctx context.Context, project, jdev string,
 	return matched, false, nil
 }
 
-func (s *OpStore) stampOpsTx(ctx context.Context, tx *sql.Tx, project string, id Identity, ops []journal.Op) error {
-	var maxLamport, mySeq int64
-	err := tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport)
-	if err != nil {
-		return err
-	}
-	err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(dev_seq), 0) FROM journal_ops WHERE project = ? AND journal_dev = ?`), project, id.ID).Scan(&mySeq)
+func (s *OpStore) stampOpsTx(ctx context.Context, tx *sql.Tx, project string, id Identity, curMaxLamport int64, ops []journal.Op) error {
+	var mySeq int64
+	err := tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(dev_seq), 0) FROM journal_ops WHERE project = ? AND journal_dev = ?`), project, id.ID).Scan(&mySeq)
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1359,7 @@ func (s *OpStore) stampOpsTx(ctx context.Context, tx *sql.Tx, project string, id
 		return fmt.Errorf("hub device seq exhausted (%d)", mySeq)
 	}
 	now := time.Now().UTC()
-	lam := maxLamport
+	lam := curMaxLamport
 	for i := range ops {
 		if lam >= journal.MaxValidLamport {
 			return fmt.Errorf("hub lamport clock exhausted (%d)", lam)
@@ -1539,7 +1802,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, already, err := s.lockProjectSeqTx(ctx, tx, project)
+	curSeq, curRev, curMaxLam, already, err := s.lockProjectSeqTx(ctx, tx, project)
 	if err != nil {
 		return stats, err
 	}
@@ -1656,9 +1919,13 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	opRows := make([][]any, 0, len(flat))
 
 	nextSeq := curSeq
+	nextMaxLam := curMaxLam
 	for i := range flat {
 		it := &flat[i]
 		op := it.op
+		if op.Lamport > nextMaxLam {
+			nextMaxLam = op.Lamport
+		}
 		st := acc[op.Path]
 		if st == nil {
 			st = &opPathAccum{}
@@ -1792,8 +2059,8 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 		return stats, fmt.Errorf("backfill insert halves: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, backfilled = 1 WHERE project = ?`),
-		nextSeq, curRev+1, project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = 1 WHERE project = ?`),
+		nextSeq, curRev+1, nextMaxLam, project); err != nil {
 		return stats, err
 	}
 	if nextSeq > 0 {
@@ -1876,6 +2143,63 @@ func (s *OpStore) LiveFile(ctx context.Context, project, path string) (FileInfo,
 	}
 	fi.Mode = uint32(mode)
 	return fi, true, nil
+}
+
+// ExistingLivePaths returns the subset of paths currently live (deleted = 0)
+// in project using chunked primary-key lookups instead of loading all files.
+func (s *OpStore) ExistingLivePaths(ctx context.Context, project string, paths []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(paths))
+	if len(paths) == 0 {
+		return out, nil
+	}
+	keyToPaths := make(map[string][]string, len(paths))
+	keys := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		k := sqlPathKey(p)
+		if _, seen := keyToPaths[k]; !seen {
+			keys = append(keys, k)
+		}
+		keyToPaths[k] = append(keyToPaths[k], p)
+	}
+	const chunk = 500
+	for i := 0; i < len(keys); i += chunk {
+		part := keys[i:min(i+chunk, len(keys))]
+		var b strings.Builder
+		args := make([]any, 0, 1+len(part))
+		args = append(args, project)
+		b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path IN (`)
+		for j, k := range part {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, k)
+		}
+		b.WriteByte(')')
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			for _, p := range keyToPaths[k] {
+				out[p] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // PullOpsResult holds one paginated slice of committed ops ordered by server_seq.
@@ -2184,6 +2508,18 @@ func (s *OpStore) scanHistoryPath(ctx context.Context, project, path string, cha
 	return s.execHistoryScan(ctx, b.String(), args, n, f, chain, path, "", vis)
 }
 
+// slashPrefixRange returns the half-open [lo, hi) UTF-8/C-collation byte bounds
+// equivalent to strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/"), allowing
+// B-tree index range scans instead of non-sargable SUBSTR filters.
+func slashPrefixRange(prefix string) (lo, hi string, ok bool) {
+	if prefix == "" || !utf8.ValidString(prefix) {
+		return "", "", false
+	}
+	lo = strings.TrimSuffix(prefix, "/") + "/"
+	hi = lo[:len(lo)-1] + "0" // '/' (0x2f) + 1 == '0' (0x30)
+	return lo, hi, true
+}
+
 func (s *OpStore) scanHistoryGeneral(ctx context.Context, project, path string, chain []segment, prefix string, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
 	var b strings.Builder
 	args := []any{project}
@@ -2201,10 +2537,9 @@ func (s *OpStore) scanHistoryGeneral(ctx context.Context, project, path string, 
 		}
 		b.WriteString(`)`)
 	} else if path == "" && prefix != "" {
-		cleanPfx := strings.TrimSuffix(prefix, "/") + "/"
-		if utf8.ValidString(cleanPfx) {
-			b.WriteString(` AND SUBSTR(path, 1, ?) = ?`)
-			args = append(args, utf8.RuneCountInString(cleanPfx), cleanPfx)
+		if lo, hi, ok := slashPrefixRange(prefix); ok {
+			b.WriteString(` AND path >= ? AND path < ?`)
+			args = append(args, lo, hi)
 		}
 	}
 	appendHistWhere(&b, &args, f, cur, haveCur)
@@ -2377,9 +2712,9 @@ func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f 
 	cleanPfx := ""
 	if prefix != "" {
 		cleanPfx = strings.TrimSuffix(prefix, "/") + "/"
-		if utf8.ValidString(cleanPfx) {
-			b.WriteString(` AND SUBSTR(path, 1, ?) = ?`)
-			args = append(args, utf8.RuneCountInString(cleanPfx), cleanPfx)
+		if lo, hi, ok := slashPrefixRange(prefix); ok {
+			b.WriteString(` AND path >= ? AND path < ?`)
+			args = append(args, lo, hi)
 		}
 	}
 	appendHistWhere(&b, &args, f, journal.Op{}, false)
@@ -3135,6 +3470,46 @@ func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, off
 	return 0, 0, "", false, false, err
 }
 
+// FindFilteredJournalTail resolves (offset, prefixSHA) against the visibility-filtered
+// canonical JSONL stream for (project, jdev).
+func (s *OpStore) FindFilteredJournalTail(ctx context.Context, project, jdev string, offset int64, prefixSHA string, filter pathFilter) (afterSeq, headBytes int64, headSHA string, exists, tailHit bool, err error) {
+	_, headBytes, headSHA, exists, err = s.JournalHead(ctx, project, jdev)
+	if err != nil || !exists || headBytes == 0 {
+		return 0, 0, "", exists && headBytes > 0, false, err
+	}
+	if offset <= 0 || prefixSHA == "" {
+		return 0, headBytes, headSHA, true, false, nil
+	}
+	var errTailMatch = errors.New("filtered tail matched")
+	var errTailMiss = errors.New("filtered tail missed")
+	h := sha256.New()
+	var total, lastMatchedSeq int64
+	streamErr := s.streamJournalOpsBoundedSeq(ctx, project, jdev, 0, filter, headBytes >= largeLegacyJournalBytes, func(seq int64, line []byte) error {
+		next := total + int64(len(line))
+		if next > offset {
+			return errTailMiss
+		}
+		_, _ = h.Write(line)
+		total = next
+		lastMatchedSeq = seq
+		if total == offset {
+			if strings.EqualFold(hex.EncodeToString(h.Sum(nil)), prefixSHA) {
+				return errTailMatch
+			}
+			return errTailMiss
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(streamErr, errTailMatch):
+		return lastMatchedSeq, headBytes, headSHA, true, true, nil
+	case streamErr == nil || errors.Is(streamErr, errTailMiss):
+		return 0, headBytes, headSHA, true, false, nil
+	default:
+		return 0, 0, "", false, false, streamErr
+	}
+}
+
 // StreamJournalOps streams canonical JSONL lines for (project, jdev) with
 // dev_seq > afterSeq in bounded 5,000-row keyset pages, applying filter when set.
 func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
@@ -3145,6 +3520,12 @@ func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, af
 // holds the per-store large-page slot strictly around each SQL page query (never
 // across fn(line) network writes).
 func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(line []byte) error) error {
+	return s.streamJournalOpsBoundedSeq(ctx, project, jdev, afterSeq, filter, limitLargeSQL, func(_ int64, line []byte) error {
+		return fn(line)
+	})
+}
+
+func (s *OpStore) streamJournalOpsBoundedSeq(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(seq int64, line []byte) error) error {
 	const pageSize = 5000
 	cursor := afterSeq
 	hiding := filter.hides()
@@ -3204,7 +3585,7 @@ func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev str
 			if merr != nil {
 				return merr
 			}
-			if werr := fn(line); werr != nil {
+			if werr := fn(op.Seq, line); werr != nil {
 				return werr
 			}
 		}

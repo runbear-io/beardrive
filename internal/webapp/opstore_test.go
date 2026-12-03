@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -456,7 +457,11 @@ func TestOpStoreUnicodePrefixTombstoneAndRawPath(t *testing.T) {
 		if len(hq.Entries) != 1 || hq.Entries[0].Path != "한글폴더/메모.md" {
 			t.Fatalf("QueryHistory multibyte prefix mismatch: %+v", hq.Entries)
 		}
-		sum, err := ops.HistorySummary(ctx, proj, "한글폴더", histFilter{}, true, time.Time{}, 7, 2026, 12, 2, loc, pathFilter{})
+		stampTime, perr := time.Parse("2006-01-02T15:04:05Z", hq.Entries[0].Time)
+		if perr != nil {
+			t.Fatalf("parse stamped time %q: %v", hq.Entries[0].Time, perr)
+		}
+		sum, err := ops.HistorySummary(ctx, proj, "한글폴더", histFilter{}, true, time.Time{}, 7, stampTime.Year(), stampTime.Month(), stampTime.Day(), loc, pathFilter{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -668,6 +673,403 @@ func TestOpStoreBatchedBackfillSingleflightSetMaxConnsAndFailClosedGuard(t *test
 		}()
 		if !panicked {
 			t.Fatalf("expected Handler() with Postgres DataIndex and nil Ops to fail closed")
+		}
+	}
+}
+
+func TestOpStorePrefixRangeFilteringAndExplain(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+	ctx := context.Background()
+	proj := uniqueProject("pfxrange")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	commit := []journal.Op{
+		{Seq: 1, Lamport: 1, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir/a.md", Blob: testSHA("1"), Size: 1},
+		{Seq: 2, Lamport: 2, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir/sub/b.md", Blob: testSHA("2"), Size: 1},
+		{Seq: 3, Lamport: 3, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir/한글.md", Blob: testSHA("3"), Size: 1},
+		{Seq: 4, Lamport: 4, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir-2/a.md", Blob: testSHA("4"), Size: 1},
+		{Seq: 5, Lamport: 5, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir0/a.md", Blob: testSHA("5"), Size: 1},
+		{Seq: 6, Lamport: 6, Time: now, Device: "d1", Kind: journal.KindPut, Path: "dir.md", Blob: testSHA("6"), Size: 1},
+		{Seq: 7, Lamport: 7, Time: now, Device: "d1", Kind: journal.KindPut, Path: "di/a.md", Blob: testSHA("7"), Size: 1},
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: commit}); err != nil {
+		t.Fatalf("CommitOps: %v", err)
+	}
+
+	hq, err := ops.QueryHistory(ctx, proj, "", "dir", 50, histFilter{}, journal.Op{}, false, pathFilter{}, nil, nil)
+	if err != nil {
+		t.Fatalf("QueryHistory: %v", err)
+	}
+	got := map[string]bool{}
+	for _, e := range hq.Entries {
+		got[e.Path] = true
+	}
+	for _, want := range []string{"dir/a.md", "dir/sub/b.md", "dir/한글.md"} {
+		if !got[want] {
+			t.Fatalf("missing expected prefix path %q in %+v", want, hq.Entries)
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("unexpected paths returned for prefix 'dir': %+v", hq.Entries)
+	}
+
+	sum, err := ops.HistorySummary(ctx, proj, "dir", histFilter{}, true, time.Time{}, 7, now.Year(), now.Month(), now.Day(), time.UTC, pathFilter{})
+	if err != nil {
+		t.Fatalf("HistorySummary: %v", err)
+	}
+	if sum.Total != 3 {
+		t.Fatalf("HistorySummary total = %d, want 3", sum.Total)
+	}
+
+	// Verify SQLite chooses idx_jops_path_win/idx_jops_path range scan over project+path.
+	lo, hi, ok := slashPrefixRange("dir")
+	if !ok {
+		t.Fatal("slashPrefixRange returned false")
+	}
+	rows, err := ops.r.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT path FROM journal_ops WHERE project = ? AND path >= ? AND path < ? ORDER BY op_unix DESC, op_nsec DESC, win DESC`, proj, lo, hi)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var plans []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plans = append(plans, detail)
+	}
+	joined := strings.Join(plans, "\n")
+	if !strings.Contains(joined, "idx_jops_path") {
+		t.Fatalf("expected idx_jops_path range scan in EXPLAIN QUERY PLAN, got:\n%s", joined)
+	}
+}
+
+func TestOpStoreProjectSeqMaxLamportBackfillAndMonotonicity(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-ops.db")
+	ops, err := OpenOpStore("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	proj := uniqueProject("maxlam")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "devA",
+		Ops: []journal.Op{
+			{Seq: 1, Lamport: 42, Time: now, Device: "devA", Kind: journal.KindPut, Path: "a.md", Blob: testSHA("a"), Size: 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-migration project_seq table lacking the max_lamport column.
+	if _, err := ops.w.Exec(`DROP TABLE project_seq`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.w.Exec(`CREATE TABLE project_seq (project TEXT PRIMARY KEY, seq BIGINT NOT NULL DEFAULT 0, rev BIGINT NOT NULL DEFAULT 0, backfilled INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.w.Exec(`INSERT INTO project_seq (project, seq, rev, backfilled) VALUES (?, 1, 1, 1)`, proj); err != nil {
+		t.Fatal(err)
+	}
+	_ = ops.Close()
+
+	// Reopening runs migrate(), adds max_lamport, and backfills existing MAX(lamport) == 42.
+	ops2, err := OpenOpStore("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen migrate: %v", err)
+	}
+	defer ops2.Close()
+
+	var maxLam int64
+	if err := ops2.r.QueryRow(`SELECT max_lamport FROM project_seq WHERE project = ?`, proj).Scan(&maxLam); err != nil {
+		t.Fatalf("select max_lamport: %v", err)
+	}
+	if maxLam != 42 {
+		t.Fatalf("backfilled max_lamport = %d, want 42", maxLam)
+	}
+
+	// Next hub-stamped op must stamp 43, not 1.
+	hubOp := []journal.Op{{Kind: journal.KindPut, Path: "b.md", Blob: testSHA("b"), Size: 1}}
+	if _, err := ops2.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"}, Ops: hubOp,
+	}); err != nil {
+		t.Fatalf("CommitOps hub: %v", err)
+	}
+	pull1, err := ops2.PullOps(ctx, proj, 1, 10, pathFilter{})
+	if err != nil || len(pull1.Ops) != 1 || pull1.Ops[0].Lamport != 43 {
+		t.Fatalf("hub op after migration backfill = %+v (err=%v), want Lamport 43", pull1.Ops, err)
+	}
+
+	// High-lamport device push advances max_lamport so subsequent hub write stamps 5001.
+	if _, err := ops2.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "devB",
+		Ops: []journal.Op{{Seq: 1, Lamport: 5000, Time: now, Device: "devB", Kind: journal.KindPut, Path: "c.md", Blob: testSHA("c"), Size: 1}},
+	}); err != nil {
+		t.Fatalf("CommitOps high device lamport: %v", err)
+	}
+	hubOp2 := []journal.Op{{Kind: journal.KindPut, Path: "d.md", Blob: testSHA("d"), Size: 1}}
+	if _, err := ops2.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"}, Ops: hubOp2,
+	}); err != nil {
+		t.Fatalf("CommitOps hub2: %v", err)
+	}
+	pull2, err := ops2.PullOps(ctx, proj, 3, 10, pathFilter{})
+	if err != nil || len(pull2.Ops) != 1 || pull2.Ops[0].Lamport != 5001 {
+		t.Fatalf("hub op after device push 5000 = %+v (err=%v), want Lamport 5001", pull2.Ops, err)
+	}
+
+	// BackfillFromBackend also updates project_seq.max_lamport.
+	beDir := t.TempDir()
+	be, err := remote.Open(ctx, "file://"+beDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jBuf bytes.Buffer
+	line, _ := marshalOpLine(journal.Op{Seq: 1, Lamport: 7777, Time: now, Device: "legacy1", Kind: journal.KindPut, Path: "e.md", Blob: testSHA("e"), Size: 1})
+	jBuf.Write(line)
+	if err := be.Put(ctx, "journal/legacy1.jsonl", bytes.NewReader(jBuf.Bytes()), int64(jBuf.Len())); err != nil {
+		t.Fatal(err)
+	}
+	bfProj := uniqueProject("bfmaxlam")
+	if _, err := ops2.BackfillFromBackend(ctx, bfProj, be); err != nil {
+		t.Fatalf("BackfillFromBackend: %v", err)
+	}
+	var bfMaxLam int64
+	if err := ops2.r.QueryRow(`SELECT max_lamport FROM project_seq WHERE project = ?`, bfProj).Scan(&bfMaxLam); err != nil {
+		t.Fatalf("select backfilled max_lamport: %v", err)
+	}
+	if bfMaxLam != 7777 {
+		t.Fatalf("backfilled project_seq.max_lamport = %d, want 7777", bfMaxLam)
+	}
+}
+
+func TestOpStoreMaxLamportTriggerMixedRevisionWrites(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		ctx := context.Background()
+		proj := uniqueProject("mixlam")
+		now := time.Now().UTC().Truncate(time.Millisecond)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:     []journal.Op{{Kind: journal.KindPut, Path: "a.md", Blob: testSHA("a"), Size: 1}},
+		}); err != nil {
+			t.Fatalf("initial hub commit: %v", err)
+		}
+
+		// Simulate an older revision instance during rolling deployment: inserts into journal_ops
+		// and updates project_seq without updating max_lamport.
+		tx, err := ops.w.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		const oldRevisionLamport = int64(9000)
+		if _, err := tx.ExecContext(ctx, ops.q(`INSERT INTO journal_ops (
+			project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+			kind, path, blob, size, mode, win
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+			proj, 2, "old-dev", "old-dev", 1, oldRevisionLamport, now.Format(time.RFC3339Nano),
+			now.Unix(), int32(now.Nanosecond()), journal.KindPut, "a.md", testSHA("old-rev"), 3, 0o644,
+			[]byte{0, 0, 0, 1},
+		); err != nil {
+			t.Fatalf("old-revision insert journal_ops: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, ops.q(`UPDATE project_seq SET seq = 2, rev = 2 WHERE project = ?`), proj); err != nil {
+			t.Fatalf("old-revision update project_seq: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("old-revision commit: %v", err)
+		}
+
+		var gotMax int64
+		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT max_lamport FROM project_seq WHERE project = ?`), proj).Scan(&gotMax); err != nil {
+			t.Fatal(err)
+		}
+		if gotMax != oldRevisionLamport {
+			t.Fatalf("after old-revision insert, max_lamport = %d, want %d", gotMax, oldRevisionLamport)
+		}
+
+		// Next hub-stamped write on the new revision must stamp 9001, beating oldRevisionLamport.
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: "b.md", Blob: testSHA("b"), Size: 1}},
+		}); err != nil {
+			t.Fatalf("subsequent hub commit: %v", err)
+		}
+		pulled, err := ops.PullOps(ctx, proj, 2, 10, pathFilter{})
+		if err != nil || len(pulled.Ops) != 1 || pulled.Ops[0].Lamport != oldRevisionLamport+1 {
+			t.Fatalf("hub op after old-revision write = %+v (err=%v), want Lamport %d", pulled.Ops, err, oldRevisionLamport+1)
+		}
+	})
+}
+
+func TestOpStoreMigrateWithConcurrentLowLamportOldRevisionWrite(t *testing.T) {
+	run := func(t *testing.T, driver, dsn string) {
+		t.Helper()
+		ops, err := OpenOpStore(driver, dsn)
+		if err != nil {
+			t.Fatalf("initial OpenOpStore(%s): %v", driver, err)
+		}
+		ctx := context.Background()
+		proj := uniqueProject("migmix")
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		const historicalLamport = int64(500)
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "hist-dev",
+			Ops: []journal.Op{{
+				Seq: 1, Lamport: historicalLamport, Time: now, Device: "hist-dev",
+				Kind: journal.KindPut, Path: "hist.md", Blob: testSHA("hist"), Size: 4,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Reset project row and trigger/column to simulate a pre-migration DB with existing max_lamport=500.
+		if driver == "pgx" {
+			if _, err := ops.w.Exec(`DROP TRIGGER IF EXISTS trg_jops_max_lamport ON journal_ops`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ops.w.Exec(`UPDATE project_seq SET max_lamport = -1 WHERE project = $1`, proj); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := ops.w.Exec(`DROP TRIGGER IF EXISTS trg_jops_max_lamport`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ops.w.Exec(`UPDATE project_seq SET max_lamport = -1 WHERE project = ?`, proj); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Hammer the project with low-lamport old-revision style writes while another instance runs OpenOpStore/migrate().
+		var wg sync.WaitGroup
+		errs := make(chan error, 12)
+		startGate := make(chan struct{})
+		for i := 0; i < 6; i++ {
+			devSeq := int64(i + 1)
+			srvSeq := int64(i + 2)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				tx, err := ops.w.BeginTx(ctx, nil)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer tx.Rollback()
+				if driver == "pgx" {
+					var curSeq int64
+					if err := tx.QueryRowContext(ctx, `SELECT seq FROM project_seq WHERE project = $1 FOR UPDATE`, proj).Scan(&curSeq); err != nil {
+						errs <- err
+						return
+					}
+				}
+				if _, err := tx.ExecContext(ctx, ops.q(`INSERT INTO journal_ops (
+					project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+					kind, path, blob, size, mode, win
+				) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+					proj, srvSeq, "legacy-low", "legacy-low", devSeq, devSeq+1, now.Format(time.RFC3339Nano),
+					now.Unix(), int32(now.Nanosecond()), journal.KindPut, fmt.Sprintf("low-%d.md", devSeq),
+					testSHA(fmt.Sprintf("low-%d", devSeq)), 3, 0o644, []byte{0, 0, 0, byte(devSeq)},
+				); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := tx.ExecContext(ctx, ops.q(`UPDATE project_seq SET seq = CASE WHEN seq < ? THEN ? ELSE seq END, rev = rev + 1 WHERE project = ?`), srvSeq, srvSeq, proj); err != nil {
+					errs <- err
+					return
+				}
+				errs <- tx.Commit()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			ops2, err := OpenOpStore(driver, dsn)
+			if err == nil {
+				_ = ops2.Close()
+			}
+			errs <- err
+		}()
+		close(startGate)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent migrate/old-write error: %v", err)
+			}
+		}
+		_ = ops.Close()
+
+		ops3, err := OpenOpStore(driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ops3.Close()
+		var maxLam int64
+		if err := ops3.r.QueryRowContext(ctx, ops3.q(`SELECT max_lamport FROM project_seq WHERE project = ?`), proj).Scan(&maxLam); err != nil {
+			t.Fatal(err)
+		}
+		if maxLam != historicalLamport {
+			t.Fatalf("max_lamport after concurrent low-lamport migration = %d, want %d", maxLam, historicalLamport)
+		}
+		res, err := ops3.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			StampDevice: Identity{ID: "hub01", Name: "Hub", Author: "alice@x.io"},
+			Ops:         []journal.Op{{Kind: journal.KindPut, Path: "post-mig.md", Blob: testSHA("post"), Size: 4}},
+		})
+		if err != nil {
+			t.Fatalf("hub commit after migration: %v", err)
+		}
+		pulled, err := ops3.PullOps(ctx, proj, res.Seq-1, 5, pathFilter{})
+		if err != nil || len(pulled.Ops) != 1 || pulled.Ops[0].Lamport != historicalLamport+1 {
+			t.Fatalf("hub op after migration = %+v (err=%v), want Lamport %d", pulled.Ops, err, historicalLamport+1)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		run(t, "sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	})
+	if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+		t.Run("postgres", func(t *testing.T) {
+			run(t, "pgx", dsn)
+		})
+	}
+}
+
+func TestOpStorePostgresMigrateConcurrency(t *testing.T) {
+	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("BDRIVE_TEST_POSTGRES is unset")
+	}
+	const workers = 8
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ops, err := OpenOpStore("pgx", dsn)
+			if err == nil {
+				_ = ops.Close()
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Postgres OpenOpStore failed: %v", err)
 		}
 	}
 }
