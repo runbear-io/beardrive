@@ -489,7 +489,7 @@ func (s *Server) tryRemoteYCollabRPC(ctx context.Context, room string, req colla
 		}
 		select {
 		case <-rpcCtx.Done():
-			return collabRPCResp{}, acked, acked
+			return collabRPCResp{}, false, acked
 		case <-ackC:
 			return collabRPCResp{}, false, false
 		case r := <-replyCh:

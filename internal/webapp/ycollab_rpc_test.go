@@ -335,3 +335,54 @@ func TestYCollabWatchRoomSuppressesNoOpEchoes(t *testing.T) {
 		t.Fatal("watchRoom did not arm snapshot timer on pure deletion")
 	}
 }
+
+func TestYCollabColdBRPCAckThenTimeoutReturns503WithoutPanic(t *testing.T) {
+	_, _, b, p := connectTestRedisPair(t)
+	bh := b.Handler()
+
+	const mdPath = "notes/rpc-timeout.md"
+	room := p.ID + "/" + mdPath
+
+	// Simulate a remote holder subscribed to the room flush channel that sends ACK
+	// immediately and then drops the result until the caller's deadline expires.
+	sub := b.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room)
+	defer sub.Close()
+	if _, err := sub.Receive(context.Background()); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	go func() {
+		for msg := range sub.Channel() {
+			var req collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &req) == nil && req.ReqID != "" {
+				b.publishCollabRPCResp(context.Background(), req.ReqID, collabRPCResp{Kind: "ack"})
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	payload, _ := json.Marshal(map[string]any{
+		"base":      "",
+		"base_text": "",
+		"text":      "timeout test\n",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath, bytes.NewReader(payload)).WithContext(ctx)
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	bh.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ACK-then-timeout HTTP status = %d %s, want 503", rec.Code, rec.Body)
+	}
+	var errOut struct {
+		Retry bool   `json:"retry"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errOut); err != nil {
+		t.Fatalf("decode 503 body %q: %v", rec.Body.String(), err)
+	}
+	if !errOut.Retry {
+		t.Fatalf("expected retry=true in 503 response, got %+v", errOut)
+	}
+}
