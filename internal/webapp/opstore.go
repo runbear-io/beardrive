@@ -315,6 +315,8 @@ func (s *OpStore) migrate() error {
 	var colExec sqlOpTarget = s.w
 	var colQuery sqlOpTarget = s.r
 	var pgConn *sql.Conn
+	migrateLockHeld := false
+	const migrateLockID int64 = 0x6264726976653031 // "bdrive01"
 	if s.d == dialectPostgres {
 		conn, err := s.w.Conn(context.Background())
 		if err != nil {
@@ -322,12 +324,14 @@ func (s *OpStore) migrate() error {
 		}
 		defer conn.Close()
 		pgConn = conn
-		const migrateLockID int64 = 0x6264726976653031 // "bdrive01"
 		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, migrateLockID); err != nil {
 			return fmt.Errorf("migrate opstore lock: %w", err)
 		}
+		migrateLockHeld = true
 		defer func() {
-			_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockID)
+			if migrateLockHeld {
+				_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockID)
+			}
 		}()
 		colExec = &connQuerier{conn: conn}
 		colQuery = colExec
@@ -367,41 +371,7 @@ func (s *OpStore) migrate() error {
 	if err := s.ensureProjectFilesFoldColumnWith(colExec, colQuery, pathFoldCol); err != nil {
 		return fmt.Errorf("migrate opstore project_files fold column: %w", err)
 	}
-	if s.d == dialectPostgres {
-		var idxValid bool
-		hasIdx := false
-		idxRows, err := colQuery.Query(`SELECT i.indisvalid
-			FROM pg_index i
-			JOIN pg_class c ON c.oid = i.indexrelid
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = current_schema() AND c.relname = 'idx_pfiles_live_fold'`)
-		if err != nil {
-			return fmt.Errorf("migrate opstore fold index check: %w", err)
-		}
-		if idxRows.Next() {
-			hasIdx = true
-			if err := idxRows.Scan(&idxValid); err != nil {
-				idxRows.Close()
-				return fmt.Errorf("migrate opstore fold index scan: %w", err)
-			}
-		}
-		if err := idxRows.Err(); err != nil {
-			idxRows.Close()
-			return fmt.Errorf("migrate opstore fold index rows: %w", err)
-		}
-		idxRows.Close()
-		if hasIdx && !idxValid {
-			if err := ddlExec(`DROP INDEX CONCURRENTLY IF EXISTS idx_pfiles_live_fold`); err != nil {
-				return fmt.Errorf("migrate opstore drop invalid fold index: %w", err)
-			}
-			hasIdx = false
-		}
-		if !hasIdx {
-			if err := ddlExec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
-				return fmt.Errorf("migrate opstore fold index: %w", err)
-			}
-		}
-	} else {
+	if s.d != dialectPostgres {
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
 			return fmt.Errorf("migrate opstore fold index: %w", err)
 		}
@@ -420,7 +390,96 @@ func (s *OpStore) migrate() error {
 			return fmt.Errorf("migrate opstore index: %w", err)
 		}
 	}
+	if s.d == dialectPostgres {
+		if migrateLockHeld {
+			if _, err := pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockID); err != nil {
+				return fmt.Errorf("migrate opstore unlock: %w", err)
+			}
+			migrateLockHeld = false
+		}
+		if err := s.ensureProjectFilesFoldIndexPG(pgConn); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *OpStore) ensureProjectFilesFoldIndexPG(pgConn *sql.Conn) error {
+	ctx := context.Background()
+	hasValidFoldIdx := func() (hasIdx, idxValid bool, err error) {
+		rows, err := pgConn.QueryContext(ctx, `SELECT i.indisvalid
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = 'idx_pfiles_live_fold'`)
+		if err != nil {
+			return false, false, fmt.Errorf("migrate opstore fold index check: %w", err)
+		}
+		defer rows.Close()
+		if rows.Next() {
+			hasIdx = true
+			if err := rows.Scan(&idxValid); err != nil {
+				return false, false, fmt.Errorf("migrate opstore fold index scan: %w", err)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, false, fmt.Errorf("migrate opstore fold index rows: %w", err)
+		}
+		return hasIdx, idxValid, nil
+	}
+
+	if hasIdx, idxValid, err := hasValidFoldIdx(); err != nil {
+		return err
+	} else if hasIdx && idxValid {
+		return nil
+	}
+
+	const foldIdxLockID int64 = 0x6264726976653032 // "bdrive02"
+	var acquired bool
+	if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, foldIdxLockID).Scan(&acquired); err != nil {
+		return fmt.Errorf("migrate opstore fold index lock: %w", err)
+	}
+	if !acquired {
+		// Another instance holds foldIdxLockID and is building idx_pfiles_live_fold;
+		// skip blocking on pg_advisory_lock so VirtualXIDs never form a cycle with
+		// CREATE INDEX CONCURRENTLY's WaitForLockers phase.
+		return nil
+	}
+	defer func() {
+		_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, foldIdxLockID)
+	}()
+
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := range maxAttempts {
+		hasIdx, idxValid, err := hasValidFoldIdx()
+		if err != nil {
+			return err
+		}
+		if hasIdx && idxValid {
+			return nil
+		}
+		if hasIdx && !idxValid {
+			if _, err := pgConn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS idx_pfiles_live_fold`); err != nil {
+				lastErr = fmt.Errorf("migrate opstore drop invalid fold index: %w", err)
+				if attempt+1 < maxAttempts {
+					time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+					continue
+				}
+				return lastErr
+			}
+		}
+		if _, err := pgConn.ExecContext(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
+			lastErr = fmt.Errorf("migrate opstore fold index: %w", err)
+			if attempt+1 < maxAttempts {
+				time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+				continue
+			}
+			return lastErr
+		}
+		return nil
+	}
+	return lastErr
 }
 
 type sqlOpTarget interface {
