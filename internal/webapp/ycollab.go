@@ -343,12 +343,14 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 	project := projectID(r)
 	room := project + "/" + path
 	baseText := ""
+	var baseTextPtr *string
 	if len(update) == 0 && req.Text != nil {
 		switch {
 		case req.BaseText != nil:
 			// Present, even empty: "" is a real ancestor (a file that
 			// was blank), never "absent, read the blob instead".
 			baseText = *req.BaseText
+			baseTextPtr = &baseText
 		case req.Base != "":
 			got, ok := s.blobText(ctx, project, req.Base)
 			if !ok || len(got) > maxSeedBytes {
@@ -358,6 +360,81 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				return
 			}
 			baseText = got
+			baseTextPtr = &baseText
+		}
+	}
+
+	wantRender := r.URL.Query().Get("render") == "1"
+	writer := s.requestUser(r)
+
+	// Cold-B fast path: if another hub instance holds the lease and no local
+	// room is open here, forward peek/sync to the holder over Redis Pub/Sub
+	// without opening or seeding a cold room on this process.
+	if s.collabRedis != nil {
+		if _, _, localHeld := s.rooms().get(room); !localHeld && !s.holdsLease(room) {
+			isPeek := req.Peek && len(update) == 0 && req.Text == nil && !req.ConfirmShrink
+			opName := "sync"
+			totalWait := ycollabSyncDurableWait
+			if dl, ok := ctx.Deadline(); ok {
+				totalWait = min(totalWait, time.Until(dl))
+			}
+			if isPeek {
+				opName = "peek"
+				totalWait = collabRPCPeekTimeout
+			}
+			rpcResp, handled, acked := s.tryRemoteYCollabRPC(ctx, room, collabRPCReq{
+				Op:             opName,
+				Path:           path,
+				Writer:         writer,
+				Update:         update,
+				Base:           req.Base,
+				BaseText:       baseTextPtr,
+				Text:           req.Text,
+				PriorSent:      req.PriorSent,
+				ConfirmShrink:  req.ConfirmShrink,
+				ParkOnConflict: req.ParkOnConflict,
+			}, totalWait)
+			if handled {
+				if rpcResp.Status != http.StatusOK {
+					if ct := rpcResp.ContentType; ct != "" {
+						w.Header().Set("Content-Type", ct)
+					} else {
+						w.Header().Set("Content-Type", "application/json")
+					}
+					w.WriteHeader(rpcResp.Status)
+					_, _ = w.Write(rpcResp.ErrBody)
+					return
+				}
+				resp := map[string]any{"ok": true, "path": path, "sha": rpcResp.SHA, "text": rpcResp.Text}
+				if !isPeek {
+					resp["merged"] = rpcResp.Merged
+				}
+				if rpcResp.Parked != "" {
+					resp["parked"] = rpcResp.Parked
+				}
+				if len(rpcResp.Update) > 0 {
+					resp["update"] = base64.StdEncoding.EncodeToString(rpcResp.Update)
+				}
+				stampReceipt(w, resp, rpcResp.Receipt)
+				if wantRender && !isPeek && rpcResp.Parked == "" && rpcResp.SHA != "" && rpcResp.File != nil && rpcResp.File.Blob == rpcResp.SHA {
+					sum := sha256.Sum256([]byte(rpcResp.Text))
+					if hex.EncodeToString(sum[:]) == rpcResp.SHA {
+						if doc, rerr := buildRenderDoc(path, *rpcResp.File, []byte(rpcResp.Text)); rerr == nil {
+							resp["render"] = doc
+							s.recordRead(r, path)
+						}
+					}
+				}
+				writeJSON(w, resp)
+				return
+			}
+			if acked && !isPeek {
+				fail := unwrittenSync("the edit is not written yet")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(fail.code)
+				_, _ = w.Write(fail.body)
+				return
+			}
 		}
 	}
 
@@ -412,20 +489,142 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	out := s.applyYCollabSyncToDoc(ctx, room, project, path, writer, update, req.Base, baseText, req.Text, req.PriorSent, req.ConfirmShrink, req.ParkOnConflict)
+	closeIfOpened := release
+	if out.elsewhere {
+		leave()
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": errRoomElsewhere.Error(), "retry": true})
+		return
+	}
+	if out.status != 0 {
+		closeIfOpened()
+		if out.parked != "" {
+			resp := map[string]any{"ok": true, "path": path, "sha": out.sha, "text": out.text, "parked": out.parked}
+			stampReceipt(w, resp, out.receipt)
+			writeJSON(w, resp)
+			return
+		}
+		if out.contentType != "" {
+			w.Header().Set("Content-Type", out.contentType)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(out.status)
+		_, _ = w.Write(out.errBody)
+		return
+	}
+	text, synced, merged := out.text, out.synced, out.merged
+	s.rooms().writer(room, writer)
+	if req.ConfirmShrink {
+		s.rooms().confirmShrink(room, text)
+	}
+	sha := ""
+	durableText := ""
+	if s.apiMux != nil {
+		// ok means durable, and durable is proven on storage, never inferred
+		// from the room: a snapshot that met an outside write merges it into
+		// the live document (reconcile) and leaves writing the merge to the
+		// next pause — or, with a keystroke landing mid-reconcile, moves
+		// nothing at all (moveDoc), and the request's edit lives only in
+		// memory. Until storage holds it the browser keeps its edits.
+		var fail *snapFailure
+		sha, durableText, fail = s.syncDurableWithMeta(ctx, room, text, synced, req.ConfirmShrink, writer)
+		if fail != nil {
+			/* The room holds the text and the file does not: quota (403), an
+			   unconfirmed sharp shrink (422) or storage (502). Saying ok here
+			   would have the browser drop its dirty state for a write that
+			   never happened, so it gets the door's own refusal and keeps
+			   it — retrying, or asking about the shrink. The room is not
+			   closed now: its final snapshot would park the unconfirmed
+			   shrink as a conflict copy before the editor could confirm it.
+			   It stays for the idle window (the failed write's own retries
+			   run meanwhile) and is closed then if nobody came back. */
+			leave()
+			time.AfterFunc(collabRoomIdleTimeout, func() { s.rooms().closeIfUnused(room, closeRoom) })
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(fail.code)
+			_, _ = w.Write(fail.body)
+			return
+		}
+	}
+	// The receipt of the op that made the file say sha, when syncDurable
+	// proved it on storage and this process's fold already names that op: a
+	// reader on another hub process echoing it then sees the synced text.
+	receipt := ""
+	var matchedFI FileInfo
+	haveMatchedFI := false
+	if sha != "" && v != nil {
+		if fi, ok := s.headFile(ctx, v, path); ok && fi.Blob == sha {
+			receipt = fileReceipt(fi)
+			matchedFI = fi
+			haveMatchedFI = true
+		}
+	}
+	if sha == "" {
+		sha = s.rooms().base(room)
+	}
+	if durableText != "" {
+		text = durableText
+	} else if doc, _, held := s.rooms().get(room); held {
+		text, _ = replayed(doc.EncodeStateAsUpdate())
+	}
+	if s.holdsLease(room) {
+		release()
+	} else {
+		leave()
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			s.rooms().closeIfUnused(room, closeRoom)
+		}()
+	}
+	resp := map[string]any{"ok": true, "path": path, "sha": sha, "text": text, "merged": merged}
+	if len(synced) > 0 {
+		/* The room's state with this request in it, as a Yjs update: a
+		   client staging a checkpoint over HTTP while it joins the socket
+		   applies it to learn the exact item IDs the room created for its
+		   text, so the socket's own copy of them merges as a no-op instead
+		   of the client re-inserting the same lines a second time. */
+		resp["update"] = base64.StdEncoding.EncodeToString(synced)
+	}
+	stampReceipt(w, resp, receipt)
+	if wantRender && sha != "" && haveMatchedFI {
+		sum := sha256.Sum256([]byte(text))
+		if hex.EncodeToString(sum[:]) == sha {
+			if doc, rerr := buildRenderDoc(path, matchedFI, []byte(text)); rerr == nil {
+				resp["render"] = doc
+				s.recordRead(r, path)
+			}
+		}
+	}
+	writeJSON(w, resp)
+}
+
+type ycollabApplyOutcome struct {
+	status      int
+	errBody     []byte
+	contentType string
+	elsewhere   bool
+	miss        bool
+	sha         string
+	text        string
+	synced      []byte
+	merged      bool
+	parked      string
+	receipt     string
+}
+
+func (s *Server) applyYCollabSyncToDoc(ctx context.Context, room, project, path string, writer User, update []byte, base, baseText string, reqText *string, priorSent []string, confirmShrink, parkOnConflict bool) ycollabApplyOutcome {
 	var (
 		conflict, merged, tooLarge, pendingBusy, shrinkRefused bool
 		cur                                                    string
 		applyErr                                               error
-		// wantUpdate and wantText are the room's document with this request
-		// in it, captured inside Apply: the version that must be on storage
-		// before the answer may say ok. Read after Apply returns, a keystroke
-		// landing in between would be folded into what this request promises.
-		wantUpdate []byte
-		wantText   string
-		captured   bool
-		textDelta  []byte
+		wantUpdate                                             []byte
+		wantText                                               string
+		captured                                               bool
+		textDelta                                              []byte
 	)
-	err = s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+	err := s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, _ func(func(*crdt.Transaction))) {
 		txt := doc.GetText("body")
 		cur = txt.ToString()
 		defer func() {
@@ -435,9 +634,6 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		}()
 		switch {
 		case len(update) > 0:
-			/* Measured on a scratch copy first: a live room that took an
-			   update past maxSeedBytes could neither be snapshotted whole nor
-			   seeded again, and an applied update cannot be taken back. */
 			if doc.PendingStats().Items > 0 {
 				pendingBusy = true
 				return
@@ -458,11 +654,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				return
 			}
 			applyErr = crdt.ApplyUpdateV1(doc, update, ycollabSyncOrigin)
-		case req.Text != nil:
-			// Like moveDocLive, never read doc's text and then splice by character
-			// offsets across separate doc locks: peers typing concurrently shift
-			// offsets mid-line. Merge and splice on a private CRDT snapshot and
-			// apply the resulting item-anchored delta back onto doc.
+		case reqText != nil:
 			snap := doc.EncodeStateAsUpdate()
 			scratch := crdt.New()
 			if applyErr = crdt.ApplyUpdateV1(scratch, snap, nil); applyErr != nil {
@@ -474,9 +666,9 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			}
 			stxt := scratch.GetText("body")
 			cur = stxt.ToString()
-			want := *req.Text
+			want := *reqText
 			anc := baseText
-			for _, sent := range req.PriorSent {
+			for _, sent := range priorSent {
 				if len(sent) < maxSeedBytes && sent != anc && textmerge.RetainsChanges([]byte(anc), []byte(sent), []byte(cur)) {
 					anc = sent
 					break
@@ -484,12 +676,12 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			}
 			if cur != anc && cur != want {
 				const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-				if anc == "" && req.Base != "" && req.Base != emptySHA256 && sharpShrink(int64(len(cur)), int64(len(want))) {
-					if !req.ConfirmShrink {
+				if anc == "" && base != "" && base != emptySHA256 && sharpShrink(int64(len(cur)), int64(len(want))) {
+					if !confirmShrink {
 						shrinkRefused = true
 						return
 					}
-					if req.Base != s.rooms().base(room) {
+					if base != s.rooms().base(room) {
 						conflict = true
 						return
 					}
@@ -521,72 +713,66 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 			}
 		}
 	})
-	closeIfOpened := release
 	if err != nil && !errors.Is(err, ygows.ErrNoChanges) {
 		if errors.Is(err, errRoomElsewhere) {
-			leave()
-			writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "retry": true})
-			return
+			return ycollabApplyOutcome{elsewhere: true}
 		}
-		closeIfOpened()
-		http.Error(w, fmt.Sprintf("co-editing: %v", err), http.StatusBadGateway)
-		return
+		return ycollabApplyOutcome{
+			status:      http.StatusBadGateway,
+			errBody:     []byte(fmt.Sprintf("co-editing: %v\n", err)),
+			contentType: "text/plain; charset=utf-8",
+		}
 	}
 	if applyErr != nil {
-		closeIfOpened()
-		http.Error(w, "update does not apply: "+applyErr.Error(), http.StatusBadRequest)
-		return
+		return ycollabApplyOutcome{
+			status:      http.StatusBadRequest,
+			errBody:     []byte("update does not apply: " + applyErr.Error() + "\n"),
+			contentType: "text/plain; charset=utf-8",
+		}
 	}
 	if pendingBusy {
-		closeIfOpened()
-		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": "room has unintegrated updates; retry", "retry": true})
-		return
+		body, _ := json.Marshal(map[string]any{"error": "room has unintegrated updates; retry", "retry": true})
+		return ycollabApplyOutcome{status: http.StatusServiceUnavailable, errBody: body, contentType: "application/json"}
 	}
 	broadcast := update
 	if len(broadcast) == 0 {
 		broadcast = textDelta
 	}
 	if len(broadcast) > 0 && !tooLarge {
-		// Applied outside Apply's capture, so the room's own peers on this
-		// process are told here; the relay already has it.
 		_ = s.ydocs().BroadcastUpdate(ctx, room, broadcast)
 	}
 	if shrinkRefused {
-		closeIfOpened()
-		writeJSONStatus(w, http.StatusUnprocessableEntity, map[string]any{
+		body, _ := json.Marshal(map[string]any{
 			"error":  "this save would empty or sharply shrink the file",
 			"shrink": true,
 			"sha":    s.rooms().base(room),
 			"size":   len(cur),
 		})
-		return
+		return ycollabApplyOutcome{status: http.StatusUnprocessableEntity, errBody: body, contentType: "application/json"}
 	}
-	if conflict && !tooLarge && req.ParkOnConflict && req.Text != nil &&
-		strings.TrimSpace(*req.Text) != "" && s.apiMux != nil {
-		// Through the upload door, as every park is: quota, folder rules,
-		// the journal, the data index and change frames all apply. Created
-		// only under a free name: another tab's copy is never replaced.
-		pw, parked := s.parkNewCopy(ctx, s.requestUser(r), project, path, *req.Text)
-		closeIfOpened()
+	if conflict && !tooLarge && parkOnConflict && reqText != nil &&
+		strings.TrimSpace(*reqText) != "" && s.apiMux != nil {
+		pw, parked := s.parkNewCopy(ctx, writer, project, path, *reqText)
 		if parked == "" {
 			code := pw.code
 			if code < 400 {
 				code = http.StatusBadGateway
 			}
-			if ct := pw.hdr.Get("Content-Type"); ct != "" {
-				w.Header().Set("Content-Type", ct)
+			ct := pw.hdr.Get("Content-Type")
+			if ct == "" {
+				ct = "application/json"
 			}
-			w.WriteHeader(code)
-			_, _ = w.Write(pw.body.Bytes())
-			return
+			return ycollabApplyOutcome{status: code, errBody: pw.body.Bytes(), contentType: ct}
 		}
-		resp := map[string]any{"ok": true, "path": path, "sha": s.rooms().base(room), "text": cur, "parked": parked}
-		stampReceipt(w, resp, pw.hdr.Get(receiptHeader)) // the copy's own write
-		writeJSON(w, resp)
-		return
+		return ycollabApplyOutcome{
+			status:  http.StatusOK,
+			sha:     s.rooms().base(room),
+			text:    cur,
+			parked:  parked,
+			receipt: pw.hdr.Get(receiptHeader),
+		}
 	}
 	if conflict || tooLarge {
-		closeIfOpened()
 		code, msg := http.StatusConflict, "the same lines changed in the live document"
 		if tooLarge {
 			code, msg = http.StatusRequestEntityTooLarge, "the merge is too large to co-edit"
@@ -594,76 +780,17 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				msg = "the update makes the file too large to co-edit"
 			}
 		}
-		writeJSONStatus(w, code, map[string]any{"error": msg, "sha": s.rooms().base(room), "text": cur, "path": path})
-		return
+		body, _ := json.Marshal(map[string]any{"error": msg, "sha": s.rooms().base(room), "text": cur, "path": path})
+		return ycollabApplyOutcome{status: code, errBody: body, contentType: "application/json"}
 	}
-	s.rooms().writer(room, s.requestUser(r))
-	text, synced := wantText, wantUpdate // the room's state with this request in it
+	text, synced := wantText, wantUpdate
 	if !captured {
-		// Apply had nothing to run (no changes): what the room holds now.
 		if doc, _, held := s.rooms().get(room); held {
 			synced = doc.EncodeStateAsUpdate()
 			text, _ = replayed(synced)
 		}
 	}
-	if req.ConfirmShrink {
-		s.rooms().confirmShrink(room, text)
-	}
-	sha := ""
-	if s.apiMux != nil {
-		// ok means durable, and durable is proven on storage, never inferred
-		// from the room: a snapshot that met an outside write merges it into
-		// the live document (reconcile) and leaves writing the merge to the
-		// next pause — or, with a keystroke landing mid-reconcile, moves
-		// nothing at all (moveDoc), and the request's edit lives only in
-		// memory. Until storage holds it the browser keeps its edits.
-		var fail *snapFailure
-		sha, fail = s.syncDurable(ctx, room, text, synced)
-		if fail != nil {
-			/* The room holds the text and the file does not: quota (403), an
-			   unconfirmed sharp shrink (422) or storage (502). Saying ok here
-			   would have the browser drop its dirty state for a write that
-			   never happened, so it gets the door's own refusal and keeps
-			   it — retrying, or asking about the shrink. The room is not
-			   closed now: its final snapshot would park the unconfirmed
-			   shrink as a conflict copy before the editor could confirm it.
-			   It stays for the idle window (the failed write's own retries
-			   run meanwhile) and is closed then if nobody came back. */
-			leave()
-			time.AfterFunc(collabRoomIdleTimeout, func() { s.rooms().closeIfUnused(room, closeRoom) })
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(fail.code)
-			_, _ = w.Write(fail.body)
-			return
-		}
-	}
-	// The receipt of the op that made the file say sha, when syncDurable
-	// proved it on storage and this process's fold already names that op: a
-	// reader on another hub process echoing it then sees the synced text.
-	receipt := ""
-	if sha != "" && v != nil {
-		if fi, ok := s.headFile(ctx, v, path); ok && fi.Blob == sha {
-			receipt = fileReceipt(fi)
-		}
-	}
-	if sha == "" {
-		sha = s.rooms().base(room)
-	}
-	if doc, _, held := s.rooms().get(room); held {
-		text, _ = replayed(doc.EncodeStateAsUpdate())
-	}
-	release()
-	resp := map[string]any{"ok": true, "path": path, "sha": sha, "text": text, "merged": merged}
-	if len(synced) > 0 {
-		/* The room's state with this request in it, as a Yjs update: a
-		   client staging a checkpoint over HTTP while it joins the socket
-		   applies it to learn the exact item IDs the room created for its
-		   text, so the socket's own copy of them merges as a no-op instead
-		   of the client re-inserting the same lines a second time. */
-		resp["update"] = base64.StdEncoding.EncodeToString(synced)
-	}
-	stampReceipt(w, resp, receipt)
-	writeJSON(w, resp)
+	return ycollabApplyOutcome{text: text, synced: synced, merged: merged}
 }
 
 // ycollabSyncDurableWait bounds how long /ycollab/sync on a process that does
@@ -696,8 +823,13 @@ for the browser to keep its edits by.
 	makes itself, or a refusal it gets, ends the wait.
 */
 func (s *Server) awaitDurable(ctx context.Context, room, text string, synced []byte, elsewhere bool) (string, *snapFailure) {
+	sha, _, fail := s.awaitDurableWithMeta(ctx, room, text, synced, elsewhere, false, User{})
+	return sha, fail
+}
+
+func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, synced []byte, elsewhere, confirmShrink bool, writer User) (string, string, *snapFailure) {
 	if elsewhere && s.collabRelay == nil {
-		return "", unwrittenSync("another process writes this file and cannot receive this edit")
+		return "", "", unwrittenSync("another process writes this file and cannot receive this edit")
 	}
 	wait := ycollabSyncDurableWait
 	if dl, ok := ctx.Deadline(); ok {
@@ -705,25 +837,68 @@ func (s *Server) awaitDurable(ctx context.Context, room, text string, synced []b
 	}
 	deadline := time.Now().Add(wait)
 	nextSnap := time.Now().Add(time.Second)
-	tick := time.NewTicker(100 * time.Millisecond)
+
+	var rpcCh <-chan collabRPCResp
+	stopRPC := func() {}
+	pollInterval := 100 * time.Millisecond
+	if elsewhere && s.collabRedis != nil {
+		reqID := newCollabReqID()
+		var subOK bool
+		rpcCh, stopRPC, subOK = s.subscribeCollabReply(ctx, reqID)
+		if subOK {
+			payload, merr := json.Marshal(collabRPCReq{
+				ReqID:         reqID,
+				Op:            "flush",
+				Room:          room,
+				State:         synced,
+				ConfirmShrink: confirmShrink,
+				ConfirmText:   text,
+				Writer:        writer,
+			})
+			if merr == nil && len(payload) <= collabRPCMaxBytes {
+				if n, perr := s.collabRedis.Publish(ctx, flushReqChannelPrefix+room, string(payload)).Result(); perr == nil && n > 0 {
+					pollInterval = time.Second
+				}
+			}
+		}
+	}
+	defer stopRPC()
+
+	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
+	project, _, _ := strings.Cut(room, "/")
 	for {
-		if sha, ok := s.syncIsDurableOnStorage(ctx, room, text, synced); ok {
-			return sha, nil
+		if sha, dText, ok := s.syncIsDurableOnStorageWithText(ctx, room, text, synced); ok {
+			return sha, dText, nil
 		}
 		now := time.Now()
 		if now.After(deadline) {
-			return "", unwrittenSync("the edit is not written yet")
+			return "", "", unwrittenSync("the edit is not written yet")
 		}
 		if now.After(nextSnap) {
 			nextSnap = now.Add(time.Second)
-			if fail := s.snapshot(ctx, room, false); fail != nil && !fail.elsewhere {
-				return "", fail
+			if _, _, _, fail := s.snapshotWithProof(ctx, room, false); fail != nil && !fail.elsewhere {
+				return "", "", fail
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return "", unwrittenSync("the edit is not written yet")
+			return "", "", unwrittenSync("the edit is not written yet")
+		case resp := <-rpcCh:
+			if resp.Kind != "result" {
+				continue
+			}
+			if resp.Status != http.StatusOK && resp.Status != 0 {
+				return "", "", &snapFailure{code: resp.Status, body: resp.ErrBody}
+			}
+			if resp.SHA != "" {
+				if resp.Text == text || len(synced) == 0 {
+					return resp.SHA, resp.Text, nil
+				}
+				if h := s.roomHistory(ctx, project, resp.SHA); h != nil && knows(h, synced) {
+					return resp.SHA, resp.Text, nil
+				}
+			}
 		case <-tick.C:
 		}
 	}
@@ -736,54 +911,55 @@ func unwrittenSync(msg string) *snapFailure {
 	return &snapFailure{code: http.StatusServiceUnavailable, body: body}
 }
 
-// syncDurable writes a /ycollab/sync's edit and answers the sha storage holds
-// it under, or the failure the browser keeps its edits by. A few snapshots
-// back to back settle what one leaves for the next pause (a reconciled merge,
-// a move a keystroke refused); past those it waits, snapshotting each second,
-// up to ycollabSyncDurableWait. Another process holding the lease waits for
-// that process's write the same way.
-func (s *Server) syncDurable(ctx context.Context, room, text string, synced []byte) (string, *snapFailure) {
+func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, synced []byte, confirmShrink bool, writer User) (string, string, *snapFailure) {
+	project, _, _ := strings.Cut(room, "/")
 	for range 3 {
-		fail := s.snapshot(ctx, room, false)
+		wroteSha, dText, confirmed, fail := s.snapshotWithProof(ctx, room, false)
 		if fail != nil {
 			if fail.elsewhere {
-				return s.awaitDurable(ctx, room, text, synced, true)
+				return s.awaitDurableWithMeta(ctx, room, text, synced, true, confirmShrink, writer)
 			}
-			return "", fail
+			return "", "", fail
 		}
-		if sha, ok := s.syncIsDurableOnStorage(ctx, room, text, synced); ok {
-			return sha, nil
+		if confirmed && wroteSha != "" {
+			if dText == text || len(synced) == 0 {
+				return wroteSha, dText, nil
+			}
+			if h := s.roomHistory(ctx, project, wroteSha); h != nil && knows(h, synced) {
+				return wroteSha, dText, nil
+			}
+		}
+		if sha, dText, ok := s.syncIsDurableOnStorageWithText(ctx, room, text, synced); ok {
+			return sha, dText, nil
 		}
 	}
-	return s.awaitDurable(ctx, room, text, synced, false)
+	return s.awaitDurableWithMeta(ctx, room, text, synced, false, confirmShrink, writer)
 }
 
-// syncIsDurableOnStorage is the positive proof a sync's ok rests on: storage,
-// not the room, holds the edit — the current file says text, the document
-// state stored with the current file knows every item and deletion of
-// synced, or text sits in a conflict copy this room wrote beside the file.
-// Anything else, including an edit only the live document holds, is not
-// durable.
-func (s *Server) syncIsDurableOnStorage(ctx context.Context, room, text string, synced []byte) (string, bool) {
+func (s *Server) syncDurableLockedHolder(ctx context.Context, room, text string, synced []byte) (string, string, *snapFailure) {
+	return s.syncDurableWithMeta(ctx, room, text, synced, false, User{})
+}
+
+func (s *Server) syncIsDurableOnStorageWithText(ctx context.Context, room, text string, synced []byte) (string, string, bool) {
 	project, path, _ := strings.Cut(room, "/")
 	body, sha, _, found, err := s.freshRoomFile(ctx, room, s.roomHead(ctx, project, path))
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	if found {
 		if string(body) == text {
-			return sha, true
+			return sha, text, true
 		}
 		if synced != nil {
 			if h := s.roomHistory(ctx, project, sha); h != nil && knows(h, synced) {
-				return sha, true
+				return sha, string(body), true
 			}
 		}
 	}
 	if s.rooms().parkedDurably(room, text) {
-		return s.rooms().base(room), true
+		return s.rooms().base(room), text, true
 	}
-	return "", false
+	return "", "", false
 }
 
 // seedDoc is what makes the seed CLAIM unnecessary.
@@ -1503,9 +1679,14 @@ var snapshotSeam func(room string)
 // name an older version as the room's head and base after a newer one, and the
 // next room would be built from it.
 func (s *Server) snapshot(ctx context.Context, room string, final bool) *snapFailure {
+	_, _, _, fail := s.snapshotWithProof(ctx, room, final)
+	return fail
+}
+
+func (s *Server) snapshotWithProof(ctx context.Context, room string, final bool) (string, string, bool, *snapFailure) {
 	unlock := s.rooms().lockSnapshots(room)
 	defer unlock()
-	return s.snapshotLocked(ctx, room, final)
+	return s.snapshotLockedWithProof(ctx, room, final)
 }
 
 // snapFailure is a snapshot that left the room's text unwritten because the
@@ -1528,6 +1709,11 @@ type snapFailure struct {
 // snapshotLocked is snapshot for a caller already holding the room's
 // snapshot lock.
 func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (failed *snapFailure) {
+	_, _, _, failed = s.snapshotLockedWithProof(ctx, room, final)
+	return failed
+}
+
+func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final bool) (wroteSha string, durableText string, confirmed bool, failed *snapFailure) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -1570,7 +1756,7 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 		if final && strings.TrimSpace(text) != "" {
 			s.finishLater(ctx, room, who, text, base, state)
 		}
-		return storageFailure(err)
+		return "", "", false, storageFailure(err)
 	}
 	if have && curSha == s.rooms().yieldedTo(room) {
 		// Already parked beside this version, which the room cannot hold.
@@ -1624,7 +1810,8 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 			})
 		}
 		s.rooms().settled(room)
-		return // the file already says this
+		s.rooms().clearFlushWanted(room)
+		return curSha, text, true, nil // the file already says this
 	}
 	if !have && strings.TrimSpace(text) == "" {
 		s.rooms().settled(room)
@@ -1643,7 +1830,7 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 			}
 			s.rooms().awaitWriter(room, func() { s.snapshotRoom(bg, room) })
 		}
-		return &snapFailure{elsewhere: true}
+		return "", "", false, &snapFailure{elsewhere: true}
 	}
 	if s.apiMux == nil {
 		return
@@ -1675,7 +1862,11 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 		if sha := reportedSha(w); sha != "" {
 			s.storeRoomHistory(ctx, project, path, sha, state)
 			s.rooms().rebase(room, sha)
+			wroteSha = sha
+			durableText = text
+			confirmed = true
 		}
+		s.rooms().clearFlushWanted(room)
 		s.rooms().settled(room)
 	case http.StatusConflict:
 		// Somebody OUTSIDE the room wrote the file — an agent, the CLI, a
@@ -1689,7 +1880,7 @@ func (s *Server) snapshotLocked(ctx context.Context, room string, final bool) (f
 				s.finishLater(ctx, room, who, text, base, state)
 			}
 			if err != nil {
-				return storageFailure(err)
+				return "", "", false, storageFailure(err)
 			}
 			return
 		}
@@ -2504,6 +2695,9 @@ type roomRegistry struct {
 	// shrinkOK is the sha256 of a text an editor confirmed may sharply shrink
 	// the file (confirm_shrink on /ycollab/sync).
 	shrinkOK map[string]string
+	// flushWanted disables snapshotIdle debounce briefly while a remote
+	// flush/sync RPC is waiting for a durable write on this holder.
+	flushWanted map[string]time.Time
 	// snapLocks serializes each room's snapshots (lockSnapshots).
 	snapLocks map[string]*roomSnapLock
 }
@@ -2671,10 +2865,27 @@ var (
 
 func (s *Server) watchRoom(room string, doc *crdt.Doc) {
 	bg := s.collabContext()
+	var mu sync.Mutex
+	lastSV := doc.StateVector()
+	lastText := doc.GetText("body").ToString()
+	lastPending := doc.PendingStats().Items
 	unsub := doc.OnUpdate(func(_ []byte, _ any) {
-		if bg.Err() == nil {
-			s.rooms().touched(room, func() { s.snapshotRoom(bg, room) })
+		if bg.Err() != nil {
+			return
 		}
+		curSV := doc.StateVector()
+		curText := doc.GetText("body").ToString()
+		curPending := doc.PendingStats().Items
+		mu.Lock()
+		unchanged := sameVector(lastSV, curSV) && curText == lastText && curPending == lastPending
+		if !unchanged {
+			lastSV, lastText, lastPending = curSV, curText, curPending
+		}
+		mu.Unlock()
+		if unchanged {
+			return
+		}
+		s.rooms().touched(room, func() { s.snapshotRoom(bg, room) })
 	})
 	r := s.rooms()
 	r.mu.Lock()
@@ -2683,6 +2894,30 @@ func (s *Server) watchRoom(room string, doc *crdt.Doc) {
 	}
 	r.unsubs[room] = unsub
 	r.mu.Unlock()
+}
+
+func (r *roomRegistry) setFlushWanted(room string, d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.flushWanted == nil {
+		r.flushWanted = map[string]time.Time{}
+	}
+	r.flushWanted[room] = time.Now().Add(d)
+}
+
+func (r *roomRegistry) clearFlushWanted(room string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.flushWanted, room)
+}
+
+func (r *roomRegistry) cancelPending(room string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.pending[room]; p != nil {
+		p.timer.Stop()
+		delete(r.pending, room)
+	}
 }
 
 // touched (re)arms a room's snapshot: idle from now, but never later than
@@ -2700,6 +2935,13 @@ func (r *roomRegistry) touched(room string, flush func()) {
 		p.timer.Stop()
 	}
 	wait := snapshotIdle
+	if w, ok := r.flushWanted[room]; ok {
+		if now.Before(w) {
+			wait = 0
+		} else {
+			delete(r.flushWanted, room)
+		}
+	}
 	if left := p.deadline.Sub(now); left < wait {
 		wait = max(left, 0)
 	}
@@ -2957,6 +3199,7 @@ func (r *roomRegistry) dropLocked(room string) {
 	delete(r.waits, room)
 	delete(r.retries, room)
 	delete(r.shrinkOK, room)
+	delete(r.flushWanted, room)
 	delete(r.docs, room)
 	delete(r.users, room)
 	delete(r.parked, room)
@@ -3046,8 +3289,14 @@ func (s *Server) Close(ctx context.Context) error {
 		r.drop(room)
 		s.releaseLease(ctx, room)
 	}
+	if s.collabFlushStop != nil {
+		s.collabFlushStop()
+	}
 	if s.collabRelay != nil {
 		s.collabRelay.Close()
+	}
+	if s.collabRedis != nil {
+		_ = s.collabRedis.Close()
 	}
 	s.bgWG.Wait()
 	if err == nil {

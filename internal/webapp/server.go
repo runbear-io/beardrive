@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/reearth/ygo/cluster"
 	ygows "github.com/reearth/ygo/provider/websocket"
 	"io"
@@ -120,6 +121,13 @@ type Server struct {
 	// collabRelay carries document updates between processes; nil means
 	// one process holds each document (lease.go).
 	collabRelay cluster.Relay
+	// collabRedis, collabFlushSub, and collabFlushRooms power the direct B->A
+	// Redis flush/sync RPC when Co-editing runs across multiple hub instances.
+	collabRedis      *goredis.Client
+	collabFlushStop  func()
+	collabFlushMu    sync.Mutex
+	collabFlushSub   *goredis.PubSub
+	collabFlushRooms map[string]bool
 	// collabMu protects the process-lifetime collab context and the caller
 	// context exposed only while Close is tearing rooms down.
 	collabMu      sync.Mutex
@@ -2961,6 +2969,40 @@ func renderETag(path string, fi FileInfo) string {
 	return fmt.Sprintf(`"r-%x"`, sum[:12])
 }
 
+// buildRenderDoc builds the rendered Markdown JSON payload shared by
+// handleRender and inline POST /ycollab/sync?render=1 responses.
+func buildRenderDoc(p string, fi FileInfo, src []byte) (map[string]any, error) {
+	pairs, html, err := RenderMarkdownPairs(src)
+	if err != nil {
+		return nil, err
+	}
+	doc := map[string]any{
+		"path": p, "html": html,
+		"size": fi.Size, "time": fi.Time, "author": fi.Author, "device": fi.Device,
+	}
+	if fi.Blob != "" {
+		doc["sha"] = fi.Blob
+	}
+	// Frontmatter travels as data, not as a table baked into html — the
+	// viewer lays it out in a side panel. Omitted when the document has
+	// none, so the client shows no panel rather than an empty one.
+	if len(pairs) > 0 {
+		doc["frontmatter"] = pairs
+	}
+	// Omitted rather than sent empty, so a journal from before accounts
+	// existed still renders its Author instead of a blank attribution.
+	if fi.User != "" {
+		doc["user"] = fi.User
+	}
+	if fi.UserName != "" {
+		doc["user_name"] = fi.UserName
+	}
+	if f := renderFindings(src); len(f) > 0 {
+		doc["findings"] = f
+	}
+	return doc, nil
+}
+
 func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request) {
 	if sha := r.URL.Query().Get("sha"); sha != "" {
 		s.renderVersion(v, w, r, sha)
@@ -2992,31 +3034,10 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	pairs, html, err := RenderMarkdownPairs(src)
+	doc, err := buildRenderDoc(p, fi, src)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("render: %v", err), http.StatusInternalServerError)
 		return
-	}
-	doc := map[string]any{
-		"path": p, "html": html,
-		"size": fi.Size, "time": fi.Time, "author": fi.Author, "device": fi.Device,
-	}
-	// Frontmatter travels as data, not as a table baked into html — the
-	// viewer lays it out in a side panel. Omitted when the document has
-	// none, so the client shows no panel rather than an empty one.
-	if len(pairs) > 0 {
-		doc["frontmatter"] = pairs
-	}
-	// Omitted rather than sent empty, so a journal from before accounts
-	// existed still renders its Author instead of a blank attribution.
-	if fi.User != "" {
-		doc["user"] = fi.User
-	}
-	if fi.UserName != "" {
-		doc["user_name"] = fi.UserName
-	}
-	if f := renderFindings(src); len(f) > 0 {
-		doc["findings"] = f
 	}
 	writeJSON(w, doc)
 }
@@ -3079,7 +3100,7 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 		return
 	}
 	doc := map[string]any{
-		"path": r.URL.Query().Get("path"), "html": html, "size": len(src),
+		"path": r.URL.Query().Get("path"), "html": html, "size": len(src), "sha": sha,
 	}
 	if len(pairs) > 0 {
 		doc["frontmatter"] = pairs

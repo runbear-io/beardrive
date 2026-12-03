@@ -1,0 +1,340 @@
+package webapp
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/reearth/ygo/crdt"
+)
+
+func connectTestRedisPair(t *testing.T) (*miniredis.Miniredis, *Server, *Server, Project) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	a, b, p := newHubPair(t)
+	for _, s := range []*Server{a, b} {
+		s.Collab.Redis = mr.Addr()
+		if err := s.ConnectCollab(context.Background()); err != nil {
+			t.Fatalf("ConnectCollab: %v", err)
+		}
+	}
+	return mr, a, b, p
+}
+
+func openHolderRoomWithLease(t *testing.T, a *Server, p Project, path, body string) (string, string) {
+	t.Helper()
+	if body != "" {
+		rec := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+path, body, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("putContent: %d %s", rec.Code, rec.Body)
+		}
+	}
+	room := p.ID + "/" + path
+	if err := openVia(a, room); err != nil {
+		t.Fatalf("openVia: %v", err)
+	}
+	a.rooms().writer(room, coEditor)
+	if !a.holdLease(context.Background(), room) {
+		t.Fatal("expected A to acquire room lease")
+	}
+	var out struct {
+		SHA string `json:"sha"`
+	}
+	rec := syncAs(t, a.Handler(), p.ID, path, map[string]any{"peek": true})
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+		t.Fatalf("initial peek: %d %s", rec.Code, rec.Body)
+	}
+	return room, out.SHA
+}
+
+func TestYCollabColdBRPCRoutesSyncPeekConfirmShrinkAndRenderWithoutOpeningRoom(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	var err error
+	b.Reads, err = OpenReadLedger(filepath.Join(t.TempDir(), "reads.json"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Reads.Close() })
+	bh := b.Handler()
+
+	const mdPath = "notes/rpc.md"
+	bigBody := "---\ntitle: Spec\n---\n" + strings.Repeat("alpha beta gamma delta line\n", 40)
+	room, origSHA := openHolderRoomWithLease(t, a, p, mdPath, bigBody)
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	// 1. Cold-B peek must answer from A without opening/seeding a local room on B.
+	peekReq := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath+"&render=1", bytes.NewReader([]byte(`{"peek":true}`)))
+	peekReq = withUser(peekReq, coEditor)
+	peekRec := httptest.NewRecorder()
+	bh.ServeHTTP(peekRec, peekReq)
+	if peekRec.Code != http.StatusOK {
+		t.Fatalf("cold-B peek: %d %s", peekRec.Code, peekRec.Body)
+	}
+	var peekResp struct {
+		OK     bool           `json:"ok"`
+		SHA    string         `json:"sha"`
+		Text   string         `json:"text"`
+		Update string         `json:"update"`
+		Render map[string]any `json:"render"`
+	}
+	if err := json.Unmarshal(peekRec.Body.Bytes(), &peekResp); err != nil {
+		t.Fatal(err)
+	}
+	if !peekResp.OK || peekResp.Text != bigBody || peekResp.SHA != origSHA || peekResp.Update == "" {
+		t.Fatalf("unexpected peekResp: %+v", peekResp)
+	}
+	if peekResp.Render != nil {
+		t.Fatalf("peek must not emit inline render or record reads, got %+v", peekResp.Render)
+	}
+	if _, _, heldB := b.rooms().get(room); heldB {
+		t.Fatal("cold-B peek unexpectedly opened local room on B")
+	}
+	if heat := b.Reads.Heat(p.ID, "", time.Time{}); heat[mdPath].Human != 0 {
+		t.Fatalf("peek must not record human read, got %+v", heat[mdPath])
+	}
+
+	// 2. Cross-instance sharp shrink without confirm_shrink returns 422; B still never opens room.
+	const finalMD = "---\ntitle: Done\n---\n# Tiny\nhi\n"
+	shrinkPayload, _ := json.Marshal(map[string]any{
+		"base":      origSHA,
+		"base_text": bigBody,
+		"text":      finalMD,
+	})
+	rec422 := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath+"&render=1", bytes.NewReader(shrinkPayload))
+		r = withUser(r, coEditor)
+		w := httptest.NewRecorder()
+		bh.ServeHTTP(w, r)
+		return w
+	}()
+	if rec422.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("cold-B unconfirmed shrink = %d %s, want 422", rec422.Code, rec422.Body)
+	}
+	if _, _, heldB := b.rooms().get(room); heldB {
+		t.Fatal("cold-B 422 unexpectedly opened local room on B")
+	}
+
+	// 3. Cold-B Done with confirm_shrink: true + ?render=1 writes durably via A,
+	//    returns inline render matching GET /render (with sha), and records read once on B.
+	donePayload, _ := json.Marshal(map[string]any{
+		"base":           origSHA,
+		"base_text":      bigBody,
+		"text":           finalMD,
+		"confirm_shrink": true,
+	})
+	doneReq := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+mdPath+"&render=1", bytes.NewReader(donePayload))
+	doneReq = withUser(doneReq, coEditor)
+	doneRec := httptest.NewRecorder()
+	bh.ServeHTTP(doneRec, doneReq)
+	if doneRec.Code != http.StatusOK {
+		t.Fatalf("cold-B Done+render: %d %s", doneRec.Code, doneRec.Body)
+	}
+	var doneResp struct {
+		OK      bool           `json:"ok"`
+		SHA     string         `json:"sha"`
+		Text    string         `json:"text"`
+		Receipt string         `json:"receipt"`
+		Render  map[string]any `json:"render"`
+	}
+	if err := json.Unmarshal(doneRec.Body.Bytes(), &doneResp); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256([]byte(finalMD))
+	wantSHA := hex.EncodeToString(wantSum[:])
+	if !doneResp.OK || doneResp.Text != finalMD || doneResp.SHA != wantSHA || doneResp.Receipt == "" {
+		t.Fatalf("unexpected cold-B Done response: %+v (wantSHA=%s)", doneResp, wantSHA)
+	}
+	if _, _, heldB := b.rooms().get(room); heldB {
+		t.Fatal("cold-B Done unexpectedly opened local room on B")
+	}
+	if doneResp.Render == nil || doneResp.Render["sha"] != wantSHA || doneResp.Render["path"] != mdPath {
+		t.Fatalf("missing or mismatched inline render: %+v", doneResp.Render)
+	}
+	if heat := b.Reads.Heat(p.ID, "", time.Time{}); heat[mdPath].Human != 1 {
+		t.Fatalf("inline ?render=1 should record 1 human read, got %+v", heat[mdPath])
+	}
+
+	// Verify GET /render returns the exact same sha & html structure.
+	getRenderReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/render?path="+mdPath, nil)
+	getRenderReq = withUser(getRenderReq, coEditor)
+	getRenderRec := httptest.NewRecorder()
+	bh.ServeHTTP(getRenderRec, getRenderReq)
+	if getRenderRec.Code != http.StatusOK {
+		t.Fatalf("GET /render: %d %s", getRenderRec.Code, getRenderRec.Body)
+	}
+	var gotRender map[string]any
+	if err := json.Unmarshal(getRenderRec.Body.Bytes(), &gotRender); err != nil {
+		t.Fatal(err)
+	}
+	if gotRender["sha"] != wantSHA || gotRender["html"] != doneResp.Render["html"] {
+		t.Fatalf("GET /render mismatch vs inline render: got=%v inline=%v", gotRender, doneResp.Render)
+	}
+}
+
+func TestYCollabColdRoomZeroSubscribersFallsBackImmediately(t *testing.T) {
+	prevWait := ycollabSyncDurableWait
+	ycollabSyncDurableWait = 5 * time.Second
+	t.Cleanup(func() { ycollabSyncDurableWait = prevWait })
+
+	_, _, b, p := connectTestRedisPair(t)
+	start := time.Now()
+	const path = "cold/new.md"
+	rec := syncAs(t, b.Handler(), p.ID, path, map[string]any{
+		"base": "", "base_text": "", "text": "hello cold fallback\n",
+	})
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cold fallback sync: %d %s", rec.Code, rec.Body)
+	}
+	// Publish n==0 must fall back immediately in well under 500ms, never waiting for ack/durable timeouts.
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("cold room Publish n==0 fallback took %v, expected immediate local fallback", elapsed)
+	}
+}
+
+func TestYCollabWarmBFlushRPC(t *testing.T) {
+	prevIdle, prevMax := snapshotIdle, snapshotMax
+	snapshotIdle, snapshotMax = 5*time.Second, 20*time.Second
+	t.Cleanup(func() { snapshotIdle, snapshotMax = prevIdle, prevMax })
+
+	_, a, b, p := connectTestRedisPair(t)
+	const path = "notes/warm.md"
+	room, origSHA := openHolderRoomWithLease(t, a, p, path, "v0\n")
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	// Warm B: open the room on B as well (simulating WS peer on B).
+	if err := openVia(b, room); err != nil {
+		t.Fatalf("warm openVia B: %v", err)
+	}
+	b.rooms().writer(room, coEditor)
+
+	// Warm-B sync should flush via Redis Flush RPC quickly without waiting 5s snapshotIdle.
+	start := time.Now()
+	rec := syncAs(t, b.Handler(), p.ID, path, map[string]any{
+		"base": origSHA, "base_text": "v0\n", "text": "T1\n",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("warm-B sync: %d %s", rec.Code, rec.Body)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("warm-B flush RPC took %v, expected fast completion despite 5s snapshotIdle", elapsed)
+	}
+}
+
+func TestYCollabT1SHAConcurrencyIsolation(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	const path = "notes/t1sha.md"
+	if rec := putContent(t, srv.Handler(), "/api/p/"+p.ID+"/upload/content?path="+path, "v0\n", ""); rec.Code != http.StatusOK {
+		t.Fatalf("putContent: %d %s", rec.Code, rec.Body)
+	}
+	room := p.ID + "/" + path
+	if err := openVia(srv, room); err != nil {
+		t.Fatalf("openVia: %v", err)
+	}
+	srv.rooms().writer(room, coEditor)
+	leave := srv.rooms().enter(room)
+	defer leave()
+
+	// T1/SHA invariant: inject T2 on doc while snapshotSeam fires for T1 on single-hub srv.
+	snapshotSeam = func(r string) {
+		if r == room {
+			if doc, _, ok := srv.rooms().get(room); ok {
+				typeInto(doc, " + T2")
+			}
+			snapshotSeam = nil
+		}
+	}
+	t.Cleanup(func() { snapshotSeam = nil })
+
+	tmp := crdt.New()
+	if curDoc, _, ok := srv.rooms().get(room); ok {
+		_ = tmp.ApplyUpdate(curDoc.EncodeStateAsUpdate())
+	}
+	typeInto(tmp, " [synced-T1]")
+	u1 := crdt.EncodeStateAsUpdateV1(tmp, nil)
+	recT1 := syncAs(t, srv.Handler(), p.ID, path, map[string]any{
+		"update": base64.StdEncoding.EncodeToString(u1),
+	})
+	if recT1.Code != http.StatusOK {
+		t.Fatalf("T1/SHA test sync: %d %s", recT1.Code, recT1.Body)
+	}
+	var outT1 struct {
+		SHA  string `json:"sha"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(recT1.Body.Bytes(), &outT1); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256([]byte(outT1.Text))
+	gotHash := hex.EncodeToString(h[:])
+	if gotHash != outT1.SHA {
+		t.Fatalf("T1/SHA mismatch! sha256(resp.text)=%s != resp.sha=%s (text=%q)", gotHash, outT1.SHA, outT1.Text)
+	}
+}
+
+func TestYCollabWatchRoomSuppressesNoOpEchoes(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	room := p.ID + "/echo.md"
+	doc := crdt.New()
+	srv.rooms().load(room, doc)
+	typeInto(doc, "initial")
+	state := doc.EncodeStateAsUpdate()
+	srv.watchRoom(room, doc)
+
+	// Re-applying already-known full state fires doc.OnUpdate in ygo but must NOT arm pending snapshot timer.
+	if err := crdt.ApplyUpdateV1(doc, state, nil); err != nil {
+		t.Fatal(err)
+	}
+	r := srv.rooms()
+	r.mu.Lock()
+	_, armedNoOp := r.pending[room]
+	r.mu.Unlock()
+	if armedNoOp {
+		t.Fatal("watchRoom armed snapshot timer on no-op CRDT echo")
+	}
+
+	// Genuine insert must arm pending snapshot timer.
+	typeInto(doc, "!")
+	r.mu.Lock()
+	_, armedInsert := r.pending[room]
+	if p := r.pending[room]; p != nil {
+		p.timer.Stop()
+		delete(r.pending, room)
+	}
+	r.mu.Unlock()
+	if !armedInsert {
+		t.Fatal("watchRoom did not arm snapshot timer on genuine insert")
+	}
+
+	// Genuine delete (which does not advance StateVector, only body text) must also arm timer.
+	var delCalled atomic.Bool
+	_ = delCalled
+	txt := doc.GetText("body")
+	doc.Transact(func(tx *crdt.Transaction) {
+		txt.Delete(tx, 0, 1)
+	}, nil)
+	r.mu.Lock()
+	_, armedDelete := r.pending[room]
+	if p := r.pending[room]; p != nil {
+		p.timer.Stop()
+		delete(r.pending, room)
+	}
+	r.mu.Unlock()
+	if !armedDelete {
+		t.Fatal("watchRoom did not arm snapshot timer on pure deletion")
+	}
+}
