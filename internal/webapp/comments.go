@@ -766,11 +766,14 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	}
 	commentRev, err := s.bumpCommentRev(ctx, project)
 	if err != nil {
-		// comment_intent > comment_rev is already durable in shared project_seq,
-		// so reconnects across pods or restarts still force a comments catch-up frame.
+		// comment_intent > comment_rev and the object in be are both already durable.
+		// Recover comment_rev asynchronously and push an un-versioned comments event
+		// (whose DB lookup observes commentDirty) rather than returning 502 and causing
+		// clients to retry with a new random thread/event key.
 		log.Printf("beardrive: bump comment_rev failed for %s (%s): %v", project, ev.key, err)
 		s.scheduleCommentRevRecovery(project)
-		return "", fmt.Errorf("record comment cursor: %w", err)
+		s.publishComments(project, commentPath(ev, evs), 0)
+		return ev.key, nil
 	}
 	s.publishComments(project, commentPath(ev, evs), commentRev)
 	return ev.key, nil
@@ -1273,7 +1276,8 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	if err != nil {
 		log.Printf("beardrive: bump comment_rev on delete failed for %s (%s): %v", project, key, err)
 		s.scheduleCommentRevRecovery(project)
-		return "", fmt.Errorf("record comment delete cursor: %w", err)
+		s.publishComments(project, path, 0)
+		return key, nil
 	}
 	s.publishComments(project, path, commentRev)
 	return key, nil

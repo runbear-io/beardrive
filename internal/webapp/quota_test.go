@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func mustJSON(t *testing.T, rec *httptest.ResponseRecorder, v any) {
@@ -317,5 +319,108 @@ func TestQuotaSyncPullSpendsNoShareEgress(t *testing.T) {
 	}
 	if want := int64(3 * len(big)); q.syncEgress != want {
 		t.Fatalf("RecordSyncEgress total = %d, want the %d bytes three devices pulled", q.syncEgress, want)
+	}
+}
+
+type blockingUsageQuota struct {
+	UnlimitedQuota
+	mu        sync.Mutex
+	cap       int64
+	used      int64
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+}
+
+func (q *blockingUsageQuota) CheckWrite(_ string, b int64) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.used+b > q.cap {
+		return fmt.Errorf("storage quota exceeded")
+	}
+	return nil
+}
+
+func (q *blockingUsageQuota) RecordUsage(_ string, b int64) {
+	q.enterOnce.Do(func() { close(q.entered) })
+	<-q.release
+	q.mu.Lock()
+	q.used += b
+	q.mu.Unlock()
+}
+
+func TestReconcileGrantsKeepsReservationUntilRecordUsageCompletes(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	defer srv.Close(context.Background())
+
+	_, v, err := srv.projectVolume(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, ok := v.source.(*RemoteSource)
+	if !ok {
+		t.Fatalf("source = %T, want *RemoteSource", v.source)
+	}
+	key := "blobs/" + strings.Repeat("c", 64)
+	if err := rs.Backend.Put(context.Background(), key, strings.NewReader("payload"), 7); err != nil {
+		t.Fatal(err)
+	}
+
+	q := &blockingUsageQuota{cap: 100, entered: make(chan struct{}), release: make(chan struct{})}
+	srv.Quota = q
+	org := srv.orgOf(p.ID)
+	if err := srv.reserveIfFits(p.ID, org, key, 80, time.Minute); err != nil {
+		t.Fatalf("initial reserveIfFits: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.reconcileGrants(context.Background(), p.ID, rs.Backend)
+	}()
+
+	select {
+	case <-q.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reconcileGrants to enter RecordUsage")
+	}
+
+	if got := srv.reservedBytes(org); got != 80 {
+		close(q.release)
+		<-done
+		t.Fatalf("reservedBytes while settling = %d, want 80", got)
+	}
+	if err := srv.reserveIfFits(p.ID, org, "sync-push/concurrent", 30, time.Minute); err == nil {
+		close(q.release)
+		<-done
+		t.Fatal("concurrent reserveIfFits(30) succeeded while 80 bytes were settling under 100-byte cap")
+	}
+	if srv.claimGrant(p.ID, key) {
+		close(q.release)
+		<-done
+		t.Fatal("claimGrant succeeded on a grant already settling in reconcileGrants")
+	}
+
+	srv.resMu.Lock()
+	genWhileSettling := srv.resGen
+	srv.resMu.Unlock()
+
+	close(q.release)
+	<-done
+
+	srv.resMu.Lock()
+	genAfter := srv.resGen
+	srv.resMu.Unlock()
+	if genAfter <= genWhileSettling {
+		t.Fatalf("resGen did not advance on grant retirement: before=%d after=%d", genWhileSettling, genAfter)
+	}
+	if got := srv.reservedBytes(org); got != 0 {
+		t.Fatalf("reservedBytes after RecordUsage = %d, want 0", got)
+	}
+	if err := srv.reserveIfFits(p.ID, org, "sync-push/over", 30, time.Minute); err == nil {
+		t.Fatal("reserveIfFits(30) succeeded after 80 bytes billed against 100-byte cap")
+	}
+	if err := srv.reserveIfFits(p.ID, org, "sync-push/fits", 20, time.Minute); err != nil {
+		t.Fatalf("reserveIfFits(20) failed under remaining headroom: %v", err)
 	}
 }

@@ -512,17 +512,19 @@ func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
 	}
 
 	// (b) If BumpCommentRev fails after BeginCommentWrite + be.Put, the handler
-	// propagates 502 (never swallowing the failure) and comment_intent > comment_rev
-	// remains durable across pods and restarts.
+	// recovers by returning 200 OK (so clients never retry and duplicate the
+	// comment with a new random key) while comment_intent > comment_rev stays
+	// durable across pods and restarts.
 	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_rev BEFORE UPDATE OF comment_rev ON project_seq
 		WHEN NEW.comment_rev > OLD.comment_rev
 		BEGIN SELECT RAISE(ABORT, 'injected comment_rev failure'); END;`); err != nil {
 		t.Fatalf("create rev trigger: %v", err)
 	}
-	if rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments", map[string]string{
+	rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments", map[string]string{
 		"path": "wiki/report.md", "body": "persisted with pending cursor",
-	}, c["bob"]); rec.Code != http.StatusBadGateway {
-		t.Fatalf("create with blocked comment_rev status = %d %s, want 502", rec.Code, rec.Body)
+	}, c["bob"])
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create with blocked comment_rev status = %d %s, want 200", rec.Code, rec.Body)
 	}
 	if !ops.CommentDirty(ctx, p.ID) {
 		t.Fatal("expected CommentDirty=true while comment_intent > comment_rev")

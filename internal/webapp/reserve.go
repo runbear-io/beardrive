@@ -30,11 +30,12 @@ import (
 // memory of the grant. Persisting them buys only the cap check during the
 // minutes after a restart.
 type grant struct {
-	project string
-	org     string
-	key     string
-	size    int64
-	expires time.Time
+	project  string
+	org      string
+	key      string
+	size     int64
+	expires  time.Time
+	settling bool
 }
 
 // reserve records a presigned grant unconditionally. Every request path goes
@@ -46,7 +47,7 @@ func (s *Server) reserve(project, org, key string, size int64, ttl time.Duration
 	defer s.resMu.Unlock()
 	s.dropStaleLocked()
 	s.resGen++
-	s.grants = append(s.grants, grant{project, org, key, size, time.Now().Add(ttl)})
+	s.grants = append(s.grants, grant{project: project, org: org, key: key, size: size, expires: time.Now().Add(ttl)})
 }
 
 func (s *Server) noteQuotaChange() {
@@ -77,7 +78,7 @@ func (s *Server) reserveIfFits(project, org, key string, size int64, ttl time.Du
 			continue
 		}
 		s.resGen++
-		s.grants = append(s.grants, grant{project, org, key, size, time.Now().Add(ttl)})
+		s.grants = append(s.grants, grant{project: project, org: org, key: key, size: size, expires: time.Now().Add(ttl)})
 		s.resMu.Unlock()
 		return nil
 	}
@@ -97,7 +98,7 @@ func (s *Server) outstandingLocked(org string) int64 {
 	now := time.Now()
 	var n int64
 	for _, g := range s.grants {
-		if g.org == org && !now.After(g.expires) {
+		if g.org == org && (!now.After(g.expires) || g.settling) {
 			n += g.size
 		}
 	}
@@ -113,7 +114,7 @@ func (s *Server) claimGrant(project, key string) bool {
 	s.resMu.Lock()
 	defer s.resMu.Unlock()
 	before := len(s.grants)
-	s.dropLocked(func(g grant) bool { return g.project == project && g.key == key })
+	s.dropLocked(func(g grant) bool { return !g.settling && g.project == project && g.key == key })
 	if len(s.grants) != before {
 		s.resGen++
 		return true
@@ -131,7 +132,7 @@ func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.
 	now := time.Now()
 	var mine []grant
 	for _, g := range s.grants {
-		if g.project == project && (!strings.HasPrefix(g.key, "sync-push/") || now.After(g.expires)) {
+		if !g.settling && g.project == project && (!strings.HasPrefix(g.key, "sync-push/") || now.After(g.expires)) {
 			mine = append(mine, g)
 		}
 	}
@@ -144,24 +145,38 @@ func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.
 		if !exists && !time.Now().After(g.expires) {
 			continue // still in flight
 		}
-		// Either the bytes are there (charge them) or the URL is dead and
-		// nothing arrived (release for free). Both retire the grant, and the
-		// decision is read under the same lock that made it: comparing the
-		// length after unlocking was a data race on the billing ledger, and a
-		// concurrent reserve that restored the length silently dropped the
-		// charge.
+		if !exists {
+			s.resMu.Lock()
+			before := len(s.grants)
+			s.dropLocked(func(o grant) bool { return !o.settling && o.project == g.project && o.key == g.key })
+			if len(s.grants) != before {
+				s.resGen++
+			}
+			s.resMu.Unlock()
+			continue
+		}
+		// Keep the grant in s.grants (marked settling=true) while RecordUsage
+		// executes outside resMu, so concurrent reserveIfFits calls continue
+		// seeing these bytes in outstandingLocked(org) until usage lands.
+		claimed := false
 		s.resMu.Lock()
-		before := len(s.grants)
-		s.dropLocked(func(o grant) bool { return o.project == g.project && o.key == g.key })
-		retired := before != len(s.grants)
-		if retired {
-			s.resGen++
+		for i := range s.grants {
+			o := &s.grants[i]
+			if !o.settling && o.project == g.project && o.key == g.key {
+				o.settling = true
+				claimed = true
+			}
 		}
 		s.resMu.Unlock()
-		if retired && exists {
-			// Charged once, by whichever request got here first.
+		if claimed {
 			s.quota().RecordUsage(g.org, g.size)
-			s.noteQuotaChange()
+			s.resMu.Lock()
+			before := len(s.grants)
+			s.dropLocked(func(o grant) bool { return o.settling && o.project == g.project && o.key == g.key })
+			if len(s.grants) != before {
+				s.resGen++
+			}
+			s.resMu.Unlock()
 		}
 	}
 }
@@ -176,7 +191,7 @@ const grantReconcileGrace = 24 * time.Hour
 
 func (s *Server) dropStaleLocked() {
 	cutoff := time.Now().Add(-grantReconcileGrace)
-	s.dropLocked(func(g grant) bool { return g.expires.Before(cutoff) })
+	s.dropLocked(func(g grant) bool { return !g.settling && g.expires.Before(cutoff) })
 }
 
 func (s *Server) dropLocked(match func(grant) bool) {
@@ -225,7 +240,7 @@ func (s *Server) sweepGrants(ctx context.Context) {
 	seen := make(map[string]struct{}, len(s.grants))
 	var projects []string
 	for _, g := range s.grants {
-		if strings.HasPrefix(g.key, "sync-push/") && !now.After(g.expires) {
+		if g.settling || (strings.HasPrefix(g.key, "sync-push/") && !now.After(g.expires)) {
 			continue
 		}
 		if _, ok := seen[g.project]; !ok {
