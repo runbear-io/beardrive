@@ -386,3 +386,105 @@ func TestYCollabColdBRPCAckThenTimeoutReturns503WithoutPanic(t *testing.T) {
 		t.Fatalf("expected retry=true in 503 response, got %+v", errOut)
 	}
 }
+
+func TestYCollabColdBRPCAckTimeoutFencesDelayedHolder(t *testing.T) {
+	origAck := collabRPCAckTimeout
+	collabRPCAckTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { collabRPCAckTimeout = origAck })
+
+	_, a, b, p := connectTestRedisPair(t)
+	bh := b.Handler()
+
+	// Part 1: ACK delayed past timeout -> Cold-B wins "local" claim and runs local fallback,
+	// then delayed holder runs handleCollabRPC and is fenced cleanly (no duplicate edit).
+	const path1 = "notes/ack-fence-1.md"
+	room1, sha1 := openHolderRoomWithLease(t, a, p, path1, "seed\n")
+	leaveA := a.rooms().enter(room1)
+	defer leaveA()
+
+	// Replace A's flush subscription with a delayed spy forwarding into a.handleCollabRPC
+	// so the RPC message arrives >20ms after Cold-B timed out waiting for ACK.
+	a.setFlushSub(room1, false)
+	sub1 := a.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room1)
+	defer sub1.Close()
+	if _, err := sub1.Receive(context.Background()); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	capturedCh := make(chan collabRPCReq, 1)
+	go func() {
+		for msg := range sub1.Channel() {
+			var req collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &req) == nil && req.ReqID != "" {
+				capturedCh <- req
+				return
+			}
+		}
+	}()
+
+	const targetText = "seed\nonce\n"
+	p1Body, _ := json.Marshal(map[string]any{
+		"base":      sha1,
+		"base_text": "seed\n",
+		"text":      targetText,
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+path1, bytes.NewReader(p1Body))
+	req1 = withUser(req1, coEditor)
+	rec1 := httptest.NewRecorder()
+	bh.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("Cold-B local fallback after ACK timeout failed: %d %s", rec1.Code, rec1.Body)
+	}
+
+	// Now replay the delayed delivery on A: claim "local" already exists, so A must NOT apply.
+	delayedReq := <-capturedCh
+	a.handleCollabRPC(context.Background(), room1, delayedReq)
+
+	// Drain any pending snapshot on A just in case, then inspect stored content on A and doc text.
+	if err := a.ydocs().CloseRoom(room1, false); err != nil {
+		t.Fatalf("close room: %v", err)
+	}
+	stored, _, found, err := a.roomBytes(context.Background(), room1)
+	if err != nil || !found {
+		t.Fatalf("roomBytes: found=%v err=%v", found, err)
+	}
+	if string(stored) != targetText {
+		t.Fatalf("duplicate or corrupted edit after ACK timeout + delayed remote: got %q, want %q", string(stored), targetText)
+	}
+
+	// Part 2: Holder already claimed "remote" just before ACK timeout (ACK lost/delayed >20ms) ->
+	// Cold-B fails "local" claim and must return retryable 503 instead of executing locally.
+	const path2 = "notes/ack-fence-2.md"
+	room2 := p.ID + "/" + path2
+	recPut := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+path2, "seed2\n", "")
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("putContent2: %d %s", recPut.Code, recPut.Body)
+	}
+	sub2 := a.collabRedis.Subscribe(context.Background(), flushReqChannelPrefix+room2)
+	defer sub2.Close()
+	if _, err := sub2.Receive(context.Background()); err != nil {
+		t.Fatalf("subscribe2: %v", err)
+	}
+	go func() {
+		for msg := range sub2.Channel() {
+			var req collabRPCReq
+			if json.Unmarshal([]byte(msg.Payload), &req) == nil && req.ReqID != "" {
+				// Simulate holder claiming execution right before ACK timeout without delivering ACK in time.
+				_, _ = a.claimCollabRPC(context.Background(), req.ReqID, "remote")
+				return
+			}
+		}
+	}()
+
+	p2Body, _ := json.Marshal(map[string]any{
+		"base":      "",
+		"base_text": "seed2\n",
+		"text":      "seed2\ntwice?\n",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync?path="+path2, bytes.NewReader(p2Body))
+	req2 = withUser(req2, coEditor)
+	rec2 := httptest.NewRecorder()
+	bh.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("claimed-by-remote ACK timeout status = %d %s, want 503", rec2.Code, rec2.Body)
+	}
+}

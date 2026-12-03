@@ -101,8 +101,16 @@ func (s *Server) useCollabRelay(r cluster.Relay) error {
 const (
 	flushReqChannelPrefix  = "bdrive:collab:flush:"
 	flushDoneChannelPrefix = "bdrive:collab:flushed:"
+	flushClaimKeyPrefix    = "bdrive:collab:rpc:claim:"
 	collabRPCMaxBytes      = 4 << 20
+	collabRPCClaimTTL      = 30 * time.Second
 )
+
+func (s *Server) claimCollabRPC(ctx context.Context, reqID, owner string) (bool, error) {
+	claimCtx, cancel := context.WithTimeout(ctx, collabRPCAckTimeout)
+	defer cancel()
+	return s.collabRedis.SetNX(claimCtx, flushClaimKeyPrefix+reqID, owner, collabRPCClaimTTL).Result()
+}
 
 var (
 	collabRPCAckTimeout  = 300 * time.Millisecond
@@ -255,6 +263,14 @@ func (s *Server) handleCollabRPC(bg context.Context, room string, req collabRPCR
 		return
 	}
 	defer leave()
+
+	if req.Op == "sync" && s.collabRedis != nil {
+		won, cerr := s.claimCollabRPC(bg, req.ReqID, "remote")
+		if cerr != nil || !won {
+			s.publishCollabRPCResp(bg, req.ReqID, collabRPCResp{Kind: "miss"})
+			return
+		}
+	}
 
 	s.publishCollabRPCResp(bg, req.ReqID, collabRPCResp{Kind: "ack"})
 
@@ -491,6 +507,12 @@ func (s *Server) tryRemoteYCollabRPC(ctx context.Context, room string, req colla
 		case <-rpcCtx.Done():
 			return collabRPCResp{}, false, acked
 		case <-ackC:
+			if req.Op == "sync" {
+				won, cerr := s.claimCollabRPC(ctx, req.ReqID, "local")
+				if cerr != nil || !won {
+					return collabRPCResp{}, false, true
+				}
+			}
 			return collabRPCResp{}, false, false
 		case r := <-replyCh:
 			switch r.Kind {
