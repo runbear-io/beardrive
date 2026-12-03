@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "./heat.ts";
-import { ageRange, ageSpanLabel, isFlatRange, FLAT_AGE_SPREAD, orphanPaths } from "./heat.ts";
+import { ageRange, ageSpanLabel, isFlatRange, minMax, FLAT_AGE_SPREAD, orphanPaths } from "./heat.ts";
 import { placeLabels, LABEL_MAX } from "./heat.ts";
 import { HEAT_DISCLOSURE } from "./heat.ts";
 import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote } from "./heat.ts";
@@ -266,4 +266,11 @@ test("staleNote flags only hot-and-stale files, and says how long", () => {
   assert.equal(staleNote(null, jan, now), "");
   assert.equal(staleNote(hot, undefined, now), "");
   assert.equal(staleNote(FIXTURE["notes/untouched.md"], jan, now), "");
+});
+
+test("minMax handles 200k entries without call stack overflow", () => {
+  const big = new Array<number>(200_000);
+  for (let i = 0; i < big.length; i++) big[i] = i - 500;
+  assert.deepEqual(minMax(big), { min: -500, max: 199_499 });
+  assert.equal(minMax([]), null);
 });

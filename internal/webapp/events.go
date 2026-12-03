@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,6 +343,24 @@ func (h *eventHub) fanout(project string, frame []byte) {
 	}
 }
 
+func (h *eventHub) fanoutAll(frame []byte) {
+	h.mu.Lock()
+	var subs []*subscriber
+	for _, m := range h.subs {
+		for sub := range m {
+			subs = append(subs, sub)
+		}
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		select {
+		case sub.ch <- frame:
+		default:
+			sub.lost.Store(true)
+		}
+	}
+}
+
 // publishChange announces a write to a project's listeners.
 //
 // Deliberately NOT folded into captureChange, which is the analytics path:
@@ -530,18 +551,70 @@ func frameFor(frame []byte, vis pathFilter) ([]byte, bool) {
 // folder. Re-reading is the registry's change-token check, not a load. False
 // when the project is gone or its reader may no longer read it.
 func (s *Server) streamVisibility(r *http.Request, project string) (pathFilter, bool) {
+	vis, _, ok := s.streamVisibilityWithTag(r, project)
+	return vis, ok
+}
+
+func (s *Server) streamVisibilityWithTag(r *http.Request, project string) (pathFilter, string, bool) {
 	if s.Projects == nil {
-		return pathFilter{}, true
+		return pathFilter{}, "", true
 	}
 	p, ok := s.Projects.Get(project)
 	if !ok {
-		return pathFilter{}, false
+		return pathFilter{}, "", false
 	}
 	base := s.projectPermOf(r, p)
 	if !atLeast(base, PermRead) {
-		return pathFilter{}, false
+		return pathFilter{}, "", false
 	}
-	return s.visibilityAt(r, p, base), true
+	email := normEmail(s.requestUser(r).Email)
+	if isAppPrincipal(email) {
+		p = s.honoredGrants(p, email)
+	}
+	tag := base + "." + scopeTag(p, email, base)
+	return s.visibilityAt(r, p, base), tag, true
+}
+
+func formatEventCursor(seq, rev, commentRev int64, scopeKey string) string {
+	return fmt.Sprintf("v1:%d:%d:%d:%s", seq, rev, commentRev, scopeKey)
+}
+
+func parseEventCursor(raw string) (seq, rev, commentRev int64, scopeKey string, ok bool) {
+	parts := strings.SplitN(strings.TrimSpace(raw), ":", 5)
+	if len(parts) != 5 || parts[0] != "v1" {
+		return 0, 0, 0, "", false
+	}
+	var err error
+	if seq, err = strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	if rev, err = strconv.ParseInt(parts[2], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	if commentRev, err = strconv.ParseInt(parts[3], 10, 64); err != nil {
+		return 0, 0, 0, "", false
+	}
+	return seq, rev, commentRev, parts[4], true
+}
+
+func jitteredStreamMaxAge(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	spread := base / 6
+	if spread <= 0 {
+		return base
+	}
+	offset := time.Duration(rand.Int64N(int64(2*spread)+1)) - spread
+	return base + offset
+}
+
+func frameEventType(frame []byte) string {
+	var head struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(frame, &head)
+	return head.Type
 }
 
 // newOpPaths is countOps' sibling: the paths of the ops this push actually
@@ -622,10 +695,61 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		return // the client hung up between the header and the first flush
 	}
 
+	ops := s.opStore()
+	var curSeq, curRev, curCommentRev int64
+	if ops != nil {
+		curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+	}
+	curVis, curScopeKey, visOK := s.streamVisibilityWithTag(r, project)
+	if !visOK {
+		return
+	}
+	curID := formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+
+	// Reconnect catch-up when Last-Event-ID (or query ?last_event_id=) is provided.
+	if lastID := r.Header.Get("Last-Event-ID"); lastID != "" || r.URL.Query().Get("last_event_id") != "" {
+		if lastID == "" {
+			lastID = r.URL.Query().Get("last_event_id")
+		}
+		pSeq, pRev, pCommentRev, pScopeKey, parsed := parseEventCursor(lastID)
+		if !parsed || ops == nil {
+			if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+				return
+			}
+		} else {
+			if pScopeKey != curScopeKey {
+				if !writeFrameWithID(w, rc, curID, scopeFrame) {
+					return
+				}
+				people, _ := visiblePeople(s.presence().roster(project), curVis)
+				roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people})
+				if rerr != nil || !writeFrameWithID(w, rc, curID, roster) {
+					return
+				}
+			}
+			if pSeq != curSeq || pRev != curRev {
+				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+					return
+				}
+			} else if pCommentRev != curCommentRev {
+				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"comments"}`)) {
+					return
+				}
+			}
+		}
+	}
+
+	if r.URL.Query().Get("cursor") == "1" {
+		if !writeCursorEvent(w, rc, curID) {
+			return
+		}
+	}
+
 	tick := time.NewTicker(keepalive)
 	defer tick.Stop()
-	old := time.NewTimer(streamMaxAge)
+	old := time.NewTimer(jitteredStreamMaxAge(streamMaxAge))
 	defer old.Stop()
+	keepaliveCount := 0
 	for {
 		select {
 		case <-r.Context().Done():
@@ -633,66 +757,59 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		case <-old.C:
 			return
 		case frame := <-sub.ch:
+			evType := frameEventType(frame)
+			if ops != nil && evType != "presence" {
+				curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+			}
+			vis, scopeKey, ok := s.streamVisibilityWithTag(r, project)
+			if !ok {
+				return // the project is gone, or this reader may no longer read it
+			}
+			curScopeKey = scopeKey
+			curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 			if sub.lost.Swap(false) {
 				// Frames were dropped between this one and the last: what the
 				// client missed is unknowable, so say so instead of guessing.
-				if !writeFrame(w, rc, []byte(`{"type":"resync"}`)) {
+				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
 					return
 				}
 			}
 			// Frames are published once for every listener, so what this one
 			// may see is decided here, on the way out, from the project as it
-			// stands NOW. Not cached for the stream: a rule set before this
-			// stream subscribed announces itself to nobody here, and a frame
-			// queued before a rule's scope frame would still cross the change
-			// under the old filter. Resolving per frame is the fence: the rules
-			// are read after the frame was dequeued, so after the change it
-			// describes, and a path reaches this reader only if it could read
-			// that path at that instant — what a listing fetched then would
-			// show. And the scope frame every rule or access change publishes
-			// is the fence on the wire: this goroutine reads the rules and
-			// writes a frame before it dequeues the next, so every frame
-			// written after the scope frame was filtered by rules at least as
-			// new as the change it announces, whatever order the fan-out
-			// queued them in.
-			vis, ok := s.streamVisibility(r, project)
-			if !ok {
-				return // the project is gone, or this reader may no longer read it
-			}
+			// stands NOW.
 			out, ok := frameFor(frame, vis)
 			if !ok {
 				continue
 			}
-			if !writeFrame(w, rc, out) {
+			if !writeFrameWithID(w, rc, curID, out) {
 				return
 			}
 			// A browser keeps the last roster it was sent, so after a scope
 			// change a teammate on a file that just became hidden would stay
-			// on screen until somebody moved. The roster is this process's,
-			// sent by every process to its own streams: the publisher's would
-			// leave out everyone whose stream lives elsewhere.
+			// on screen until somebody moved.
 			if bytes.Equal(frame, scopeFrame) {
 				people, _ := visiblePeople(s.presence().roster(project), vis)
 				roster, err := json.Marshal(changeEvent{Type: "presence", People: people})
-				if err != nil || !writeFrame(w, rc, roster) {
+				if err != nil || !writeFrameWithID(w, rc, curID, roster) {
 					return
 				}
 			}
 		case <-tick.C:
-			// The resync also rides the keepalive, not just the next frame:
-			// a client that overflowed and then saw the project go quiet
-			// would otherwise stay stale until its stream aged out, since
-			// the thing that tells it to refetch is the very traffic that
-			// has stopped.
-			// Access is re-checked here too, so a revocation that published
-			// no scope frame this process heard (a provider deleting an
-			// account on its own side) ends a quiet stream within one
-			// keepalive rather than at streamMaxAge.
-			if _, ok := s.streamVisibility(r, project); !ok {
-				return
+			keepaliveCount++
+			if keepaliveCount%3 == 0 {
+				_, scopeKey, ok := s.streamVisibilityWithTag(r, project)
+				if !ok {
+					return
+				}
+				curScopeKey = scopeKey
+				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 			}
 			if sub.lost.Swap(false) {
-				if !writeFrame(w, rc, []byte(`{"type":"resync"}`)) {
+				if ops != nil {
+					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+					curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+				}
+				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
 					return
 				}
 				continue
@@ -708,6 +825,15 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 }
 
 func writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte) bool {
+	return writeFrameWithID(w, rc, "", frame)
+}
+
+func writeFrameWithID(w http.ResponseWriter, rc *http.ResponseController, id string, frame []byte) bool {
+	if id != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
+			return false
+		}
+	}
 	if _, err := w.Write([]byte("data: ")); err != nil {
 		return false
 	}
@@ -715,6 +841,16 @@ func writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte
 		return false
 	}
 	if _, err := w.Write([]byte("\n\n")); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
+}
+
+func writeCursorEvent(w http.ResponseWriter, rc *http.ResponseController, id string) bool {
+	if id == "" {
+		return true
+	}
+	if _, err := fmt.Fprintf(w, "event: cursor\nid: %s\ndata: 1\n\n", id); err != nil {
 		return false
 	}
 	return rc.Flush() == nil

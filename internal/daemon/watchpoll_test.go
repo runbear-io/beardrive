@@ -1276,7 +1276,7 @@ func newFakeHub(t *testing.T) *fakeHub {
 		h.mu.Lock()
 		h.scopes++
 		h.mu.Unlock()
-		writeJSON(w, map[string]any{"read_only": []string{}, "deny": []string{}, "tag": "t1"})
+		writeJSON(w, map[string]any{"readonly": []string{}, "deny": []string{}, "scope": "t1"})
 	})
 
 	mux.HandleFunc("/api/p/{project}/store/list", func(w http.ResponseWriter, r *http.Request) {

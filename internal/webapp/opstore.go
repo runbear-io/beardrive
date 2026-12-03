@@ -196,7 +196,8 @@ func (s *OpStore) migrate() error {
 			seq BIGINT NOT NULL DEFAULT 0,
 			rev BIGINT NOT NULL DEFAULT 0,
 			backfilled INTEGER NOT NULL DEFAULT 0,
-			max_lamport BIGINT NOT NULL DEFAULT 0
+			max_lamport BIGINT NOT NULL DEFAULT 0,
+			comment_rev BIGINT NOT NULL DEFAULT 0
 		)`},
 		{"table", "journal_ops", `CREATE TABLE IF NOT EXISTS journal_ops (
 			project TEXT NOT NULL,
@@ -380,9 +381,19 @@ func (s *OpStore) migrate() error {
 		if err := s.ensureProjectSeqMaxLamportPG(pgConn); err != nil {
 			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
 		}
+		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
+			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
+		}
 	} else {
 		if err := s.ensureProjectSeqMaxLamportSQLite(); err != nil {
 			return fmt.Errorf("migrate opstore project_seq columns: %w", err)
+		}
+		if err := s.ensureTableColumns("project_seq", []colDef{
+			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
 	}
 	if s.d != dialectPostgres || !existingIndexes["idx_jops_dev_offset"] {
@@ -2220,6 +2231,27 @@ func (s *OpStore) ProjectState(ctx context.Context, project string) (seq, rev in
 		return 0, 0, nil
 	}
 	return seq, rev, err
+}
+
+// EventCursor returns (seq, rev, commentRev) for SSE Last-Event-ID construction
+// and reconnect catch-up in a single primary-key lookup.
+func (s *OpStore) EventCursor(ctx context.Context, project string) (seq, rev, commentRev int64, err error) {
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT seq, rev, comment_rev FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev, &commentRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, 0, nil
+	}
+	return seq, rev, commentRev, err
+}
+
+// BumpCommentRev advances project_seq.comment_rev so reconnecting SSE clients
+// know whether review comments changed while they were disconnected.
+func (s *OpStore) BumpCommentRev(ctx context.Context, project string) error {
+	if s == nil || project == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project)
+	return err
 }
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).

@@ -1,54 +1,65 @@
 import type { ChangeFileDelta, Node } from "../api/types";
 
-const cloneTreeNode = (n: Node): Node => ({
-  ...n,
-  children: n.children?.map(cloneTreeNode),
-});
-
-const sortTreeNodes = (n: Node): void => {
-  if (!n.children) return;
-  n.children.sort((a, b) => {
-    if (!!a.dir !== !!b.dir) return a.dir ? -1 : 1;
-    const an = a.name.toLowerCase();
-    const bn = b.name.toLowerCase();
-    return an < bn ? -1 : an > bn ? 1 : 0;
-  });
-  for (const c of n.children) if (c.dir) sortTreeNodes(c);
+const cmpTreeNodes = (a: Node, b: Node): number => {
+  if (!!a.dir !== !!b.dir) return a.dir ? -1 : 1;
+  const an = a.name.toLowerCase();
+  const bn = b.name.toLowerCase();
+  return an < bn ? -1 : an > bn ? 1 : 0;
 };
 
-const refreshDirectoryTimes = (n: Node): string | undefined => {
-  if (!n.dir) return n.time;
-  let newest = "";
-  for (const c of n.children || []) {
-    const time = refreshDirectoryTimes(c);
-    if (!time) continue;
-    if (!newest || (Date.parse(time) || 0) > (Date.parse(newest) || 0)) newest = time;
-  }
-  n.time = newest || undefined;
-  return n.time;
-};
-
-/** Apply a complete small SSE change frame without fetching /tree. */
+/** Apply a complete small SSE change frame without fetching /tree using O(depth) structural sharing. */
 export function applyTreeDeltas(root: Node, deltas: ChangeFileDelta[]): Node {
-  const next = cloneTreeNode(root);
-  if (!next.children) next.children = [];
+  if (!deltas.length) return root;
+
+  const cloned = new Set<Node>();
+  const touchedDirs = new Set<Node>();
+  let next: Node | null = null;
+
+  const ensureClone = (orig: Node): Node => {
+    if (cloned.has(orig)) return orig;
+    const copy: Node = {
+      ...orig,
+      children: orig.children ? orig.children.slice() : undefined,
+    };
+    cloned.add(copy);
+    return copy;
+  };
+
+  const ensureNext = (): Node => {
+    if (!next) {
+      next = ensureClone(root);
+      if (!next.children) next.children = [];
+    }
+    return next;
+  };
 
   for (const delta of deltas) {
     const parts = delta.path.split("/").filter(Boolean);
     if (!parts.length) continue;
     const leaf = parts[parts.length - 1];
+
     if (delta.op === "put") {
-      let parent = next;
+      let parent = ensureNext();
       for (let i = 0; i < parts.length - 1; i++) {
         const name = parts[i];
         const path = parts.slice(0, i + 1).join("/");
-        let child = parent.children!.find((c) => c.name === name);
-        if (!child || !child.dir) {
+        const kids = parent.children || (parent.children = []);
+        const idx = kids.findIndex((c) => c.name === name);
+        let child: Node;
+        if (idx < 0 || !kids[idx].dir) {
           child = { name, path, dir: true, children: [] };
-          parent.children = parent.children!.filter((c) => c.name !== name);
-          parent.children!.push(child);
-        } else if (!child.children) {
-          child.children = [];
+          cloned.add(child);
+          if (idx >= 0) kids[idx] = child;
+          else kids.push(child);
+          // Also drop any duplicate entries matching name if input wasn't deduplicated.
+          for (let j = kids.length - 1; j >= 0; j--) {
+            if (kids[j] !== child && kids[j].name === name) kids.splice(j, 1);
+          }
+          touchedDirs.add(parent);
+        } else {
+          child = ensureClone(kids[idx]);
+          if (!child.children) child.children = [];
+          if (kids[idx] !== child) kids[idx] = child;
         }
         parent = child;
       }
@@ -63,26 +74,69 @@ export function applyTreeDeltas(root: Node, deltas: ChangeFileDelta[]): Node {
         device: delta.device,
         link: delta.link,
       };
-      parent.children = (parent.children || []).filter((c) => c.name !== leaf);
-      parent.children.push(file);
-    } else if (delta.op === "delete") {
-      const remove = (dir: Node, at: number): boolean => {
-        if (!dir.children) return false;
-        const name = parts[at];
-        if (at === parts.length - 1) {
-          const before = dir.children.length;
-          dir.children = dir.children.filter((c) => c.name !== name || c.dir);
-          return before !== dir.children.length && dir.children.length === 0;
+      const kids = parent.children || (parent.children = []);
+      let replaced = false;
+      for (let j = kids.length - 1; j >= 0; j--) {
+        if (kids[j].name === leaf) {
+          if (!replaced) {
+            kids[j] = file;
+            replaced = true;
+          } else {
+            kids.splice(j, 1);
+          }
         }
-        const child = dir.children.find((c) => c.name === name && c.dir);
-        if (!child || !remove(child, at + 1)) return false;
-        dir.children = dir.children.filter((c) => c !== child);
-        return dir.children.length === 0;
-      };
-      remove(next, 0);
+      }
+      if (!replaced) kids.push(file);
+      touchedDirs.add(parent);
+    } else if (delta.op === "delete") {
+      const base = next ?? root;
+      const chain: Array<{ dir: Node; childIdx: number }> = [];
+      let cur: Node = base;
+      let foundDirChain = true;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const idx = cur.children?.findIndex((c) => c.name === parts[i] && c.dir) ?? -1;
+        if (idx < 0) {
+          foundDirChain = false;
+          break;
+        }
+        chain.push({ dir: cur, childIdx: idx });
+        cur = cur.children![idx];
+      }
+      if (!foundDirChain || !cur.children) continue;
+      if (!cur.children.some((c) => c.name === leaf && !c.dir)) continue;
+
+      // Leaf exists: clone along chain root -> cur and mutate only touched dirs.
+      let parent = ensureNext();
+      const clonedChain: Array<{ dir: Node; childIdx: number }> = [];
+      for (const step of chain) {
+        const kids = parent.children!;
+        const child = ensureClone(kids[step.childIdx]);
+        kids[step.childIdx] = child;
+        clonedChain.push({ dir: parent, childIdx: step.childIdx });
+        parent = child;
+      }
+      const leafKids = parent.children || (parent.children = []);
+      for (let j = leafKids.length - 1; j >= 0; j--) {
+        if (leafKids[j].name === leaf && !leafKids[j].dir) {
+          leafKids.splice(j, 1);
+        }
+      }
+      touchedDirs.add(parent);
+      // Prune newly empty directories bottom-up (never prune root).
+      let prunedChildEmpty = leafKids.length === 0;
+      for (let i = clonedChain.length - 1; i >= 0 && prunedChildEmpty; i--) {
+        const ancestor = clonedChain[i].dir;
+        const pKids = ancestor.children!;
+        pKids.splice(clonedChain[i].childIdx, 1);
+        touchedDirs.add(ancestor);
+        prunedChildEmpty = pKids.length === 0;
+      }
     }
-    sortTreeNodes(next);
-    refreshDirectoryTimes(next);
+  }
+
+  if (!next) return root;
+  for (const dir of touchedDirs) {
+    dir.children?.sort(cmpTreeNodes);
   }
   return next;
 }

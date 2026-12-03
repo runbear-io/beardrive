@@ -235,29 +235,31 @@ func (db *OrgDB) putMemberGuarded(prev, next Org, email, role string) error {
 // Gated on the store's change token (Versioned) like ProjectDB.refresh: still
 // a re-read on every authorization read, but only when something moved.
 func (db *OrgDB) refresh() {
-	token, stale := db.ver.stale(db.repo, &db.mu)
-	if !stale {
-		return
-	}
-	orgs, invites, err := db.repo.Load()
+	err := db.ver.syncLoad(db.repo, &db.mu, func() (func() bool, error) {
+		orgs, invites, loadErr := db.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		nextOrgs := make(map[string]Org, len(orgs))
+		for _, o := range orgs {
+			nextOrgs[o.ID] = o
+		}
+		nextInvites := make(map[string]OrgInvite, len(invites))
+		for _, i := range invites {
+			nextInvites[i.Token] = i
+		}
+		return func() bool {
+			db.warned = false
+			db.byID, db.invites = nextOrgs, nextInvites
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !db.warned {
 			db.warned = true
 			log.Printf("beardrive: org registry re-read failed, serving the last known memberships: %v", err)
 		}
-		return
 	}
-	db.warned = false
-	db.ver.fresh(token)
-	nextOrgs := make(map[string]Org, len(orgs))
-	for _, o := range orgs {
-		nextOrgs[o.ID] = o
-	}
-	nextInvites := make(map[string]OrgInvite, len(invites))
-	for _, i := range invites {
-		nextInvites[i.Token] = i
-	}
-	db.byID, db.invites = nextOrgs, nextInvites
 }
 
 // Create makes a new org owned by ownerEmail.

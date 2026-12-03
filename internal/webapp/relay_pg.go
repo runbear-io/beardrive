@@ -47,12 +47,17 @@ const pgNotifyChannel = "bdrive_events"
 const pgNotifyMax = 7900
 
 type pgRelay struct {
-	db     *sql.DB
-	dsn    string
-	origin relayOrigin
+	db          *sql.DB
+	dsn         string
+	origin      relayOrigin
+	onReconnect func()
 
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+func (r *pgRelay) setOnReconnect(fn func()) {
+	r.onReconnect = fn
 }
 
 // NewPostgresRelay carries change frames between hub processes over
@@ -119,6 +124,9 @@ func (r *pgRelay) listen(conn *pgx.Conn, deliver func(project string, frame []by
 			conn = r.redial(&backoff)
 			if conn == nil {
 				return
+			}
+			if r.onReconnect != nil {
+				r.onReconnect()
 			}
 			continue
 		}

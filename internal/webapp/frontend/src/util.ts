@@ -71,6 +71,74 @@ export function splitWikiTarget(target: string): { file: string; fragment: strin
   return { file, fragment: "#" + (block ? rest : headingSlug(rest)) };
 }
 
+const NON_ASCII = /[^\x00-\x7f]/;
+const AMBIGUOUS = Symbol("ambiguous");
+
+interface WikiIndex<F extends { path: string; name: string }> {
+  exactRaw: Map<string, F | typeof AMBIGUOUS>;
+  byPath: Map<string, F | typeof AMBIGUOUS>;
+  exactBase: Map<string, F | typeof AMBIGUOUS>;
+  byBase: Map<string, F | typeof AMBIGUOUS>;
+  allASCII: boolean;
+}
+
+const wikiIndexCache = new WeakMap<readonly unknown[], WikiIndex<any>>();
+
+function addWikiKey<F extends { path: string; name: string }>(
+  map: Map<string, F | typeof AMBIGUOUS>,
+  key: string,
+  file: F,
+) {
+  const prev = map.get(key);
+  if (prev === undefined) {
+    map.set(key, file);
+  } else if (prev !== AMBIGUOUS && prev !== file) {
+    map.set(key, AMBIGUOUS);
+  }
+}
+
+function addWikiEntry<F extends { path: string; name: string }>(
+  map: Map<string, F | typeof AMBIGUOUS>,
+  key: string,
+  file: F,
+) {
+  addWikiKey(map, key, file);
+  if (key.endsWith(".md")) addWikiKey(map, key.slice(0, -3), file);
+}
+
+function getWikiIndex<F extends { path: string; name: string }>(files: readonly F[]): WikiIndex<F> {
+  const cached = wikiIndexCache.get(files) as WikiIndex<F> | undefined;
+  if (cached) return cached;
+
+  const exactRaw = new Map<string, F | typeof AMBIGUOUS>();
+  const exactBase = new Map<string, F | typeof AMBIGUOUS>();
+  let allASCII = true;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (allASCII && (NON_ASCII.test(f.path) || NON_ASCII.test(f.name))) allASCII = false;
+    addWikiEntry(exactRaw, f.path.toLowerCase(), f);
+    addWikiEntry(exactBase, f.name.toLowerCase(), f);
+  }
+
+  let byPath = exactRaw;
+  let byBase = exactBase;
+  if (!allASCII) {
+    byPath = new Map<string, F | typeof AMBIGUOUS>();
+    byBase = new Map<string, F | typeof AMBIGUOUS>();
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const p = NON_ASCII.test(f.path) ? f.path.normalize("NFC").toLowerCase() : f.path.toLowerCase();
+      const n = NON_ASCII.test(f.name) ? f.name.normalize("NFC").toLowerCase() : f.name.toLowerCase();
+      addWikiEntry(byPath, p, f);
+      addWikiEntry(byBase, n, f);
+    }
+  }
+
+  const idx: WikiIndex<F> = { exactRaw, byPath, exactBase, byBase, allASCII };
+  wikiIndexCache.set(files, idx);
+  return idx;
+}
+
 /* Obsidian-style wikilink target -> file. Exact path first, then basename;
    ".md" is optional on both; everything case-insensitive, and compared in
    NFC — a file synced from a Mac carries an NFD name, which the same visible
@@ -80,32 +148,22 @@ export function splitWikiTarget(target: string): { file: string; fragment: strin
    cannot live in FileView). */
 export function resolveWiki<F extends { path: string; name: string }>(target: string, files: F[]): F | undefined {
   const raw = splitWikiTarget(target).file;
-  const want = raw.normalize("NFC").toLowerCase();
+  const want = (NON_ASCII.test(raw) ? raw.normalize("NFC") : raw).toLowerCase();
   if (!want) return undefined;
   const rawLower = raw.toLowerCase();
-  const exactRaw = files.filter((f) => {
-    const p = f.path.toLowerCase();
-    return p === rawLower || p === rawLower + ".md";
-  });
-  if (exactRaw.length === 1) return exactRaw[0];
-  const fold = (s: string) => s.normalize("NFC").toLowerCase();
-  const byPath = files.filter((f) => {
-    const p = fold(f.path);
-    return p === want || p === want + ".md";
-  });
-  if (byPath.length === 1) return byPath[0];
-  if (byPath.length > 1) return undefined;
-  const exactBase = files.filter((f) => {
-    const n = f.name.toLowerCase();
-    return n === rawLower || n === rawLower + ".md";
-  });
-  if (exactBase.length === 1) return exactBase[0];
-  const byBase = files.filter((f) => {
-    const n = fold(f.name);
-    return n === want || n === want + ".md";
-  });
-  if (byBase.length === 1) return byBase[0];
-  return undefined;
+  const idx = getWikiIndex(files);
+
+  const r1 = idx.exactRaw.get(rawLower);
+  if (r1 !== undefined && r1 !== AMBIGUOUS) return r1;
+
+  const r2 = idx.byPath.get(want);
+  if (r2 !== undefined) return r2 === AMBIGUOUS ? undefined : r2;
+
+  const r3 = idx.exactBase.get(rawLower);
+  if (r3 !== undefined && r3 !== AMBIGUOUS) return r3;
+
+  const r4 = idx.byBase.get(want);
+  return r4 !== undefined && r4 !== AMBIGUOUS ? r4 : undefined;
 }
 
 /* A wikilink target resolved to the file's ACTUAL path (its own Unicode

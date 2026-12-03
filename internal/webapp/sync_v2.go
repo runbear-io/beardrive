@@ -137,7 +137,13 @@ func validateIncomingOp(dev string, op journal.Op) (string, int) {
 func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.ResponseWriter, r *http.Request, dev string, ops []journal.Op, requireKeepExisting, includeReserved bool) (CommitOpsResult, bool) {
 	opsStore := rs.ops
 	project := projectID(r)
-	org := s.orgOf(project)
+	pObj, hasProj := projectFromCtx(r)
+	org := ""
+	if hasProj {
+		org = pObj.Org
+	} else {
+		org = s.orgOf(project)
+	}
 	s.reconcileGrants(r.Context(), project, rs.Backend)
 
 	reserved := int64(0)
@@ -152,10 +158,13 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 		}
 	}
 
-	pObj, hasProj := projectFromCtx(r)
 	baseLevel := PermAdmin
 	if hasProj {
-		baseLevel = s.projectPermOf(r, pObj)
+		if b, ok := basePermFromCtx(r); ok {
+			baseLevel = b
+		} else {
+			baseLevel = s.projectPermOf(r, pObj)
+		}
 	}
 	email := normEmail(s.requestUser(r).Email)
 	if hasProj && isAppPrincipal(email) {
@@ -163,6 +172,19 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 	}
 	scopeHeader := r.Header.Get(remote.PermsCapability)
 	hasFolderRules := hasProj && len(pObj.Folders) > 0 && baseLevel != PermAdmin
+
+	// Run CheckWrite optimistically outside CommitOps so Postgres project_seq
+	// FOR UPDATE and writer connections are never held across billing/network I/O.
+	// If the worst-case non-deduplicated payload fails quota, ScopeCheck re-checks
+	// using the exact deduplicated committed bytes.
+	preCheckedQuotaOK := false
+	if len(ops) > 0 {
+		if encodedAll, merr := json.Marshal(ops); merr == nil {
+			if err := s.quota().CheckWrite(org, int64(len(encodedAll))+reserved); err == nil {
+				preCheckedQuotaOK = true
+			}
+		}
+	}
 
 	res, err := opsStore.CommitOps(r.Context(), CommitOpsRequest{
 		Project:             project,
@@ -188,8 +210,10 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 				return merr
 			}
 			billed = int64(len(encoded))
-			if err := s.quota().CheckWrite(org, billed+reserved); err != nil {
-				return &scopeForbiddenError{msg: err.Error()}
+			if !preCheckedQuotaOK {
+				if err := s.quota().CheckWrite(org, billed+reserved); err != nil {
+					return &scopeForbiddenError{msg: err.Error()}
+				}
 			}
 			return nil
 		},

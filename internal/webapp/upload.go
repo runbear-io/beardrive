@@ -724,13 +724,21 @@ func (s *Server) handleUploadInit(v *volume, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	project := r.PathValue("project")
-	if rs, ok := v.source.(*RemoteSource); ok {
-		s.reconcileGrants(r.Context(), project, rs.Backend)
+	org := ""
+	if pObj, ok := projectFromCtx(r); ok {
+		org = pObj.Org
+	} else {
+		org = s.orgOf(project)
 	}
-	org := s.orgOf(project)
 	if err := s.quota().CheckWrite(org, req.Size+s.reservedBytes(org)); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
-		return
+		if rs, ok := v.source.(*RemoteSource); ok && s.reservedBytes(org) > 0 {
+			s.reconcileGrants(r.Context(), project, rs.Backend)
+			err = s.quota().CheckWrite(org, req.Size+s.reservedBytes(org))
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 	}
 	if direct, isDirect := up.(DirectUploader); isDirect {
 		if _, exists, err := direct.BlobSize(r.Context(), req.SHA256); err == nil && exists {
@@ -745,8 +753,14 @@ func (s *Server) handleUploadInit(v *volume, w http.ResponseWriter, r *http.Requ
 		// to commit is therefore still billed. Check and reservation are one
 		// critical section (see reserveIfFits).
 		if err := s.reserveIfFits(project, org, "blobs/"+req.SHA256, req.Size, s.Upload.ttl()); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
+			if rs, ok := v.source.(*RemoteSource); ok && s.reservedBytes(org) > 0 {
+				s.reconcileGrants(r.Context(), project, rs.Backend)
+				err = s.reserveIfFits(project, org, "blobs/"+req.SHA256, req.Size, s.Upload.ttl())
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
 		}
 		signed, err := direct.SignBlobPut(r.Context(), req.SHA256, req.Size, s.Upload.ttl())
 		if err == nil {

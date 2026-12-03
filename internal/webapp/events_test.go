@@ -311,3 +311,85 @@ func TestEventStreamDeliversAWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestEventStreamCompositeCursorCatchup(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	readInitialCursor := func(url string, lastID string) (cursorID string, dataFrames []string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lastID != "" {
+			req.Header.Set("Last-Event-ID", lastID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sc := bufio.NewScanner(resp.Body)
+			var curEvent, curID string
+			for sc.Scan() {
+				line := sc.Text()
+				switch {
+				case line == "":
+					curEvent, curID = "", ""
+				case strings.HasPrefix(line, "event: "):
+					curEvent = strings.TrimPrefix(line, "event: ")
+				case strings.HasPrefix(line, "id: "):
+					curID = strings.TrimPrefix(line, "id: ")
+				case strings.HasPrefix(line, "data: "):
+					data := strings.TrimPrefix(line, "data: ")
+					if curEvent == "cursor" {
+						cursorID = curID
+						cancel()
+						return
+					}
+					dataFrames = append(dataFrames, data)
+				}
+			}
+		}()
+		<-done
+		return cursorID, dataFrames
+	}
+
+	// 1. Connect with ?cursor=1 -> receives event: cursor id cleanly.
+	curID, frames := readInitialCursor(ts.URL+"/api/p/"+p.ID+"/events?cursor=1", "")
+	if curID == "" {
+		t.Fatal("expected initial cursor id from ?cursor=1")
+	}
+	if len(frames) != 0 {
+		t.Fatalf("unexpected data frames on initial connect: %v", frames)
+	}
+
+	// 2. Reconnect with unchanged cursor -> 0 catch-up data frames.
+	curID2, frames2 := readInitialCursor(ts.URL+"/api/p/"+p.ID+"/events?cursor=1", curID)
+	if curID2 != curID {
+		t.Fatalf("cursor moved unexpectedly: %q -> %q", curID, curID2)
+	}
+	if len(frames2) != 0 {
+		t.Fatalf("expected 0 catch-up frames when unchanged, got %v", frames2)
+	}
+
+	// 3. Advance comment_rev -> reconnect receives {"type":"comments"}.
+	if err := srv.opStore().BumpCommentRev(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	curID3, frames3 := readInitialCursor(ts.URL+"/api/p/"+p.ID+"/events?cursor=1", curID)
+	if curID3 == curID {
+		t.Fatal("expected cursor id to advance after comment_rev bump")
+	}
+	if len(frames3) != 1 || !strings.Contains(frames3[0], `"comments"`) {
+		t.Fatalf("expected comments catch-up frame, got %v", frames3)
+	}
+}

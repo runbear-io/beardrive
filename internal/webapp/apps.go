@@ -109,21 +109,33 @@ func (db *AppDB) install(apps []App, keys []AppKey) {
 
 // refresh re-reads the registry when the store has moved. Callers hold mu.
 func (db *AppDB) refresh() {
-	token, stale := db.ver.stale(db.repo, &db.mu)
-	if !stale {
-		return
-	}
-	apps, keys, err := db.repo.Load()
+	err := db.ver.syncLoad(db.repo, &db.mu, func() (func() bool, error) {
+		apps, keys, loadErr := db.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		nextApps := make(map[string]App, len(apps))
+		for _, a := range apps {
+			nextApps[a.ID] = a
+		}
+		nextKeys := make(map[string]AppKey, len(keys))
+		nextDigest := make(map[string]string, len(keys))
+		for _, k := range keys {
+			nextKeys[k.ID] = k
+			nextDigest[k.Digest] = k.ID
+		}
+		return func() bool {
+			db.warned = false
+			db.apps, db.keys, db.digest = nextApps, nextKeys, nextDigest
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !db.warned {
 			db.warned = true
 			log.Printf("beardrive: app registry re-read failed, serving the last known keys: %v", err)
 		}
-		return
 	}
-	db.warned = false
-	db.ver.fresh(token)
-	db.install(apps, keys)
 }
 
 // Get returns an app.

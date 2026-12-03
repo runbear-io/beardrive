@@ -108,6 +108,20 @@ export function ageRange(days: number[]): { min: number; max: number } | null {
   return { min, max };
 }
 
+/* Loop-based min/max for arbitrarily large numeric arrays without exceeding JS
+   argument-stack limits on Math.min(...arr) / Math.max(...arr). */
+export function minMax(nums: number[]): { min: number; max: number } | null {
+  if (!nums.length) return null;
+  let min = nums[0],
+    max = nums[0];
+  for (let i = 1; i < nums.length; i++) {
+    const v = nums[i];
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return { min, max };
+}
+
 export const isFlatRange = (min: number, max: number) => max - min < FLAT_AGE_SPREAD;
 
 /* "0–3d" / "2d" — a rounded span, collapsed when both ends round alike. */

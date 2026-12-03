@@ -263,3 +263,39 @@ func TestCoalescedReadSharesOnlyLaterReads(t *testing.T) {
 		t.Fatalf("%d reads for %d callers, want 2", n, late+1)
 	}
 }
+
+func TestDeviceTouchLastSeenDoesNotBumpDevicesVersion(t *testing.T) {
+	st, err := OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg, err := NewDeviceRegistry(st.Devices())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := DeviceInfo{ID: "dev-hb-1", Name: "laptop", OS: "darwin", User: "alice@x.io", IP: "10.0.0.1"}
+	reg.Observe(dev)
+
+	verBefore, err := st.Devices().(Versioned).Version()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Backdate lastSav > 1m so next Observe triggers TouchLastSeen.
+	reg.mu.Lock()
+	for k := range reg.lastSav {
+		reg.lastSav[k] = time.Now().Add(-2 * time.Minute)
+	}
+	reg.mu.Unlock()
+
+	reg.Observe(dev)
+
+	verAfter, err := st.Devices().(Versioned).Version()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verAfter != verBefore {
+		t.Fatalf("meta_version('devices') changed on heartbeat: %q -> %q", verBefore, verAfter)
+	}
+}

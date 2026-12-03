@@ -247,38 +247,46 @@ func (a *BuiltinAuth) SetPolicy(requireVerification, requireApproval bool) error
 // Gated on the store's change token (Versioned) like ProjectDB.refresh: still
 // a re-read on every authenticated request, but only when something moved.
 func (a *BuiltinAuth) refresh() {
-	token, stale := a.ver.stale(a.store, &a.mu)
-	if !stale {
-		return
-	}
-	users, tokens, policy, err := a.store.Load()
+	var (
+		users  []*authUser
+		tokens []authToken
+		policy *authPolicy
+	)
+	err := a.ver.syncLoad(a.store, &a.mu, func() (func() bool, error) {
+		var loadErr error
+		users, tokens, policy, loadErr = a.store.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		nextUsers := make(map[string]*authUser, len(users))
+		for _, u := range users {
+			nextUsers[u.ID] = u
+		}
+		nextTokens := make(map[string]authToken, len(tokens))
+		for _, t := range tokens {
+			nextTokens[t.Hash] = t
+		}
+		return func() bool {
+			a.warnedLoad = false
+			a.users, a.tokens = nextUsers, nextTokens
+			if policy != nil && (a.policySeen == nil || *policy != *a.policySeen) {
+				if a.pinnedVerification == nil {
+					a.RequireVerification = policy.RequireVerification
+				}
+				if a.pinnedApproval == nil {
+					a.RequireApproval = policy.RequireApproval
+				}
+				p := *policy
+				a.policySeen = &p
+			}
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !a.warnedLoad {
 			a.warnedLoad = true
 			log.Printf("beardrive: account store re-read failed, serving the last known accounts: %v", err)
 		}
-		return
-	}
-	a.warnedLoad = false
-	a.ver.fresh(token)
-	nextUsers := make(map[string]*authUser, len(users))
-	for _, u := range users {
-		nextUsers[u.ID] = u
-	}
-	nextTokens := make(map[string]authToken, len(tokens))
-	for _, t := range tokens {
-		nextTokens[t.Hash] = t
-	}
-	a.users, a.tokens = nextUsers, nextTokens
-	if policy != nil && (a.policySeen == nil || *policy != *a.policySeen) {
-		if a.pinnedVerification == nil {
-			a.RequireVerification = policy.RequireVerification
-		}
-		if a.pinnedApproval == nil {
-			a.RequireApproval = policy.RequireApproval
-		}
-		p := *policy
-		a.policySeen = &p
 	}
 }
 

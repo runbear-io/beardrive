@@ -260,25 +260,27 @@ func (db *ProjectDB) putPerm(prev, next Project, email, level string) error {
 // It is NOT a TTL — a token that moved is always followed by the full re-read,
 // so the staleness window this removes stays removed.
 func (db *ProjectDB) refresh() {
-	token, stale := db.ver.stale(db.repo, &db.mu)
-	if !stale {
-		return
-	}
-	list, err := db.repo.Load()
+	err := db.ver.syncLoad(db.repo, &db.mu, func() (func() bool, error) {
+		list, loadErr := db.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		next := make(map[string]Project, len(list))
+		for _, p := range list {
+			next[p.ID] = p
+		}
+		return func() bool {
+			db.warned = false
+			db.byID = next
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !db.warned {
 			db.warned = true
 			log.Printf("beardrive: project registry re-read failed, serving the last known grants: %v", err)
 		}
-		return
 	}
-	db.warned = false
-	db.ver.fresh(token)
-	next := make(map[string]Project, len(list))
-	for _, p := range list {
-		next[p.ID] = p
-	}
-	db.byID = next
 }
 
 // list returns projects sorted by name. Callers hold mu.

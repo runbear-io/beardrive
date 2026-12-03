@@ -395,6 +395,9 @@ export function VisualEdit({
       return release;
     };
 
+    let disposed = false;
+    let drained = false;
+
     const file = (fileRef.current = openSharedFile({
       apiBase,
       path,
@@ -456,14 +459,28 @@ export function VisualEdit({
         docReady = true;
         void anchorRanges();
       },
-      onState: (s) => cb.current.onStateChange?.(s),
-      onCollab: (s) => cb.current.onCollab?.(s),
-      onPeers: (n) => cb.current.onPeers?.(n),
-      onSaved: (t) => cb.current.onSaved?.(t),
-      onWriting: () => cb.current.onWriting?.(),
+      onState: (s) => {
+        if (!disposed) cb.current.onStateChange?.(s);
+      },
+      onCollab: (s) => {
+        if (!disposed) cb.current.onCollab?.(s);
+      },
+      onPeers: (n) => {
+        if (!disposed) cb.current.onPeers?.(n);
+      },
+      onSaved: (t) => {
+        if (disposed) return;
+        seed.current = t;
+        cb.current.onSaved?.(t);
+      },
+      onWriting: () => {
+        if (!disposed) cb.current.onWriting?.();
+      },
       onBaseChange: (savedText, nextBaseSha) => {
+        if (disposed) return;
         latestSavedText = savedText;
         latestBaseSha = nextBaseSha;
+        seed.current = savedText;
         syncExitWorker();
       },
       soloText: () => (stageDoc ? stageDoc.getText("body").toString() : seed.current),
@@ -482,13 +499,18 @@ export function VisualEdit({
     let savingFrame: Promise<boolean> | null = null;
     const exposed: SharedFile = {
       ...file,
-      saveNow: () => {
+      saveNow: (opts) => {
         let release = () => {};
+        drained = false;
         return (savingFrame ??= saveLocked(
           async () => {
             release = await lockFrame();
           },
-          () => file.saveNow(),
+          () =>
+            file.saveNow(opts).then((ok) => {
+              if (ok) drained = true;
+              return ok;
+            }),
           () => release(),
         ).finally(() => {
           savingFrame = null;
@@ -746,6 +768,7 @@ export function VisualEdit({
     window.addEventListener("pagehide", onParentUnload);
     window.addEventListener("pageshow", onPageShow);
     return () => {
+      disposed = true;
       if (handle?.current === exposed) handle.current = null;
       if (helloTake.current === adoptPort) helloTake.current = null;
       window.removeEventListener("blur", noteFrameInteraction);
@@ -759,25 +782,21 @@ export function VisualEdit({
       clearTimeout(mismatchTimer);
       clearTimeout(stageTimer);
       file.collab.text.unobserve(retry);
-      /* Torn down a beat later, so a patch already in flight still lands.
-
-         Defensive, and honestly so: with the iframe's debounce gone a patch is
-         posted during the keystroke itself, so by the time a click reaches
-         Done the browser has long since delivered it — removing this delay
-         does not fail any test here. It stays because the thing it guards is
-         silent: postMessage is asynchronous, this listener disappearing a tick
-         early would drop the message with no error anywhere, and the reader
-         would simply find their last word missing. 300ms of late teardown is a
-         cheap price for not having to be right about task ordering across
-         browsers. */
-      setTimeout(() => {
+      const teardown = () => {
         appPort?.close();
         appPort = null;
         clearTimeout(stageTimer);
         file.destroy();
         disarmExitWorker();
         stageDoc?.destroy();
-      }, 300);
+      };
+      // Already drained & locked via saveNow() (Done or Edit source/page switch):
+      // tear down immediately so activeFiles & the Yjs room never keep a ghost peer.
+      if (drained) {
+        teardown();
+      } else {
+        setTimeout(teardown, 300);
+      }
     };
     // The document, and the render generation. Not the callbacks: they are
     // inline arrows at the call site and would rebuild the room — and with it

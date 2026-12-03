@@ -207,17 +207,25 @@ type readAdder interface {
 	AddBatch(deltas []ReadStat) error
 }
 
+// deviceHeartbeatWriter updates last_seen for an existing device row without
+// bumping meta_version('devices'), so per-minute heartbeats do not force every
+// hub process to reload device_rows under lock.
+type deviceHeartbeatWriter interface {
+	TouchLastSeen(user, id string, at time.Time) error
+}
+
 var (
-	_ ownerGuardedOrgRepo = (*fileOrgRepo)(nil)
-	_ ownerGuardedOrgRepo = (*sqlOrgRepo)(nil)
-	_ orgCreator          = (*fileOrgRepo)(nil)
-	_ orgCreator          = (*sqlOrgRepo)(nil)
-	_ projectCreator      = (*fileProjectRepo)(nil)
-	_ projectCreator      = (*sqlProjectRepo)(nil)
-	_ shareExpiryUpdater  = (*fileShareRepo)(nil)
-	_ shareExpiryUpdater  = (*sqlShareRepo)(nil)
-	_ readAdder           = (*fileReadRepo)(nil)
-	_ readAdder           = (*sqlReadRepo)(nil)
+	_ ownerGuardedOrgRepo   = (*fileOrgRepo)(nil)
+	_ ownerGuardedOrgRepo   = (*sqlOrgRepo)(nil)
+	_ orgCreator            = (*fileOrgRepo)(nil)
+	_ orgCreator            = (*sqlOrgRepo)(nil)
+	_ projectCreator        = (*fileProjectRepo)(nil)
+	_ projectCreator        = (*sqlProjectRepo)(nil)
+	_ shareExpiryUpdater    = (*fileShareRepo)(nil)
+	_ shareExpiryUpdater    = (*sqlShareRepo)(nil)
+	_ readAdder             = (*fileReadRepo)(nil)
+	_ readAdder             = (*sqlReadRepo)(nil)
+	_ deviceHeartbeatWriter = (*sqlDeviceRepo)(nil)
 )
 
 // SessionReadRepo persists which paths one agent session read (see
@@ -257,9 +265,40 @@ type Versioned interface {
 // of the last SUCCESSFUL load, so a load that failed never leaves the registry
 // marked fresh. Callers hold the registry's own mutex — refresh() already does.
 type versionGate struct {
-	token string
-	valid bool
-	reads coalescedRead
+	token  string
+	valid  bool
+	reads  coalescedRead
+	loadMu sync.Mutex
+}
+
+// syncLoad checks whether repo moved since the last load and, if stale, runs
+// loadFn outside mu (serialized by loadMu) before swapping state under mu.
+// Callers hold mu on entry and keep holding mu on return. If loadFn returns
+// err == nil and apply returns true, token is recorded as fresh.
+func (g *versionGate) syncLoad(repo any, mu *sync.Mutex, loadFn func() (apply func() bool, err error)) error {
+	token, stale := g.stale(repo, mu)
+	if !stale {
+		return nil
+	}
+	mu.Unlock()
+	g.loadMu.Lock()
+	mu.Lock()
+	if g.valid && token != "" && g.token == token {
+		g.loadMu.Unlock()
+		return nil
+	}
+	mu.Unlock()
+	apply, err := loadFn()
+	mu.Lock()
+	if err != nil {
+		g.loadMu.Unlock()
+		return err
+	}
+	if apply == nil || apply() {
+		g.fresh(token)
+	}
+	g.loadMu.Unlock()
+	return nil
 }
 
 // stale reports whether repo may have changed since the last successful load,

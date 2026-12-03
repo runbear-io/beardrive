@@ -145,9 +145,10 @@ func (r *fileDeviceRepo) withDeviceLock(write func([]DeviceInfo) error) error {
 type DeviceRegistry struct {
 	repo DeviceRepo
 
-	mu     sync.Mutex
-	ver    versionGate // skips the re-read when the store has not moved
-	byKey  map[devKey]DeviceInfo
+	mu         sync.Mutex
+	ver        versionGate // skips the re-read when the store has not moved
+	releaseGen uint64
+	byKey      map[devKey]DeviceInfo
 	latest map[string]devKey // id → most recently observed row, for display joins
 	// lastSav throttles disk writes per row.
 	lastSav map[devKey]time.Time
@@ -204,29 +205,31 @@ func OpenDeviceRegistry(path string) (*DeviceRegistry, error) {
 // per-request hot path, it only merges the caller's own row, and every gate
 // above it (OwnerOf, MayActAs) refreshes before deciding.
 func (r *DeviceRegistry) refresh() {
-	token, stale := r.ver.stale(r.repo, &r.mu)
-	if !stale {
-		return
-	}
-	list, err := r.repo.Load()
+	err := r.ver.syncLoad(r.repo, &r.mu, func() (func() bool, error) {
+		list, loadErr := r.repo.Load()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		byKey := make(map[devKey]DeviceInfo, len(list))
+		latest := make(map[string]devKey, len(list))
+		for _, d := range list {
+			d.ID = canonDeviceID(d.ID)
+			k := devKey{d.User, d.ID}
+			byKey[k] = d
+			latest[d.ID] = k
+		}
+		return func() bool {
+			r.warnedR = false
+			r.byKey, r.latest = byKey, latest
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !r.warnedR {
 			r.warnedR = true
 			log.Printf("beardrive: device registry re-read failed, serving the last known claims: %v", err)
 		}
-		return
 	}
-	r.warnedR = false
-	r.ver.fresh(token)
-	byKey := make(map[devKey]DeviceInfo, len(list))
-	latest := make(map[string]devKey, len(list))
-	for _, d := range list {
-		d.ID = canonDeviceID(d.ID)
-		k := devKey{d.User, d.ID}
-		byKey[k] = d
-		latest[d.ID] = k
-	}
-	r.byKey, r.latest = byKey, latest
 }
 
 // Observe merges what a request revealed about a device, into the row owned by
@@ -311,10 +314,10 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		cur.IP = d.IP
 	}
 	cur.LastSeen = time.Now().UTC()
-	if claim || changed || time.Since(r.lastSav[k]) > time.Minute {
+	if claim {
 		var err error
 		if writer, ok := r.repo.(deviceClaimWriter); ok {
-			err = writer.putDevice(cur, claim)
+			err = writer.putDevice(cur, true)
 		} else {
 			err = r.repo.Put(cur)
 		}
@@ -324,19 +327,87 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 				return err
 			}
 			if !r.warned {
-				// Silently discarded, this made a registry that reports a device
-				// as observed while nothing about it ever reaches disk. Telemetry
-				// still must not fail the request, so it logs once and the next
-				// observation retries.
 				r.warned = true
 				log.Printf("beardrive: device registry write failed (will retry): %v", err)
 			}
 			return err
 		}
+		r.warned = false
 		r.lastSav[k] = time.Now()
+		r.byKey[k] = cur
+		r.latest[d.ID] = k
+		return nil
 	}
-	r.byKey[k] = cur
-	r.latest[d.ID] = k
+	if !changed {
+		r.byKey[k] = cur
+		r.latest[d.ID] = k
+		if time.Since(r.lastSav[k]) <= time.Minute {
+			return nil
+		}
+		if hb, ok := r.repo.(deviceHeartbeatWriter); ok {
+			user, id, at := cur.User, cur.ID, cur.LastSeen
+			relGen := r.releaseGen
+			r.mu.Unlock()
+			err := hb.TouchLastSeen(user, id, at)
+			r.mu.Lock()
+			if err != nil {
+				if !r.warned {
+					r.warned = true
+					log.Printf("beardrive: device heartbeat update failed (will retry): %v", err)
+				}
+				return err
+			}
+			r.warned = false
+			if r.releaseGen == relGen {
+				r.lastSav[k] = time.Now()
+			}
+			return nil
+		}
+		relGen := r.releaseGen
+		r.mu.Unlock()
+		err := r.repo.Put(cur)
+		r.mu.Lock()
+		if err != nil {
+			if !r.warned {
+				r.warned = true
+				log.Printf("beardrive: device registry write failed (will retry): %v", err)
+			}
+			return err
+		}
+		r.warned = false
+		if r.releaseGen == relGen {
+			r.lastSav[k] = time.Now()
+		}
+		return nil
+	}
+	// Identity or metadata changed for a non-claim observation: persist outside
+	// r.mu so SQL writes never stall hub-wide OwnerOf/MayActAs callers.
+	relGen := r.releaseGen
+	r.mu.Unlock()
+	var err error
+	if writer, ok := r.repo.(deviceClaimWriter); ok {
+		err = writer.putDevice(cur, false)
+	} else {
+		err = r.repo.Put(cur)
+	}
+	r.mu.Lock()
+	if err != nil {
+		if !r.warned {
+			// Silently discarded, this made a registry that reports a device
+			// as observed while nothing about it ever reaches disk. Telemetry
+			// still must not fail the request, so it logs once and the next
+			// observation retries.
+			r.warned = true
+			log.Printf("beardrive: device registry write failed (will retry): %v", err)
+		}
+		return err
+	}
+	r.warned = false
+	if r.releaseGen == relGen {
+		r.lastSav[k] = time.Now()
+		r.byKey[k] = cur
+		r.latest[d.ID] = k
+	}
 	return nil
 }
 
@@ -387,6 +458,35 @@ func (r *DeviceRegistry) LookupIn(id string, allowed func(user string) bool) (De
 		}
 	}
 	return best, found
+}
+
+// LookupAllIn resolves each requested device id whose owner passes allowed in
+// a single registry lock and refresh, avoiding repeated meta_version checks when
+// rendering feeds or heat maps.
+func (r *DeviceRegistry) LookupAllIn(ids []string, allowed func(user string) bool) map[string]DeviceInfo {
+	if r == nil || len(ids) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		want[canonDeviceID(id)] = struct{}{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refresh()
+	out := make(map[string]DeviceInfo, len(want))
+	for k, d := range r.byKey {
+		if _, need := want[k.ID]; !need {
+			continue
+		}
+		if !allowed(k.User) {
+			continue
+		}
+		if prev, ok := out[k.ID]; !ok || claimedBefore(d, prev) {
+			out[k.ID] = d
+		}
+	}
+	return out
 }
 
 // claimedBefore orders two rows for the same id by when their account first
@@ -544,6 +644,7 @@ func (r *DeviceRegistry) Release(user string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refresh()
+	r.releaseGen++
 	for k := range r.byKey {
 		if normEmail(k.User) != e {
 			continue
@@ -733,11 +834,23 @@ func (s *Server) deviceVisibleIn(projectID string) func(string) bool {
 		return func(string) bool { return true }
 	}
 	org := s.orgOf(projectID)
+	var seen map[string]bool
 	return func(user string) bool {
 		if user == "" {
 			return true
 		}
-		return org != "" && s.Dir.Role(org, user) != ""
+		if org == "" {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+		}
+		if v, ok := seen[user]; ok {
+			return v
+		}
+		v := s.Dir.Role(org, user) != ""
+		seen[user] = v
+		return v
 	}
 }
 

@@ -239,8 +239,9 @@ type Server struct {
 	presOnce sync.Once
 	pres     *presenceHub // who is looking at what (presence.go)
 
-	resMu  sync.Mutex
-	grants []grant // outstanding presigned upload reservations (reserve.go)
+	resMu          sync.Mutex
+	grants         []grant // outstanding presigned upload reservations (reserve.go)
+	grantSweepOnce sync.Once
 
 	// Ops persists the authoritative per-project op log and materialized tables.
 	// Optional in unit tests: when nil in non-Desktop Hub mode, Server opens a
@@ -2166,15 +2167,15 @@ func (s *Server) Handler() http.Handler {
 			}
 			// p, not id: the resolver has already read the registry once for
 			// this request and re-reading it is the hub's per-request cost.
-			if !s.requirePermOn(w, r, p, level) {
+			basePerm := s.projectPermOf(r, p)
+			if !s.permit(w, basePerm, level) {
 				return
 			}
 			// Read recording (and anything else downstream) finds the project
 			// id in the context; permission has already passed at this point.
-			// The resolved Project rides along too, so a handler needing the
-			// FOLDER level for a path it only learns from its own body
-			// (folders.go) does not re-read the registry a third time.
-			h(v, w, withProject(withProjectID(r, id), p))
+			// The resolved Project and basePerm ride along too, so downstream
+			// folder gates do not re-read the org/project registries again.
+			h(v, w, withBasePerm(withProject(withProjectID(r, id), p), basePerm))
 		}
 	}
 
@@ -3140,9 +3141,38 @@ func renderETag(path string, fi FileInfo) string {
 	return fmt.Sprintf(`"r-%x"`, sum[:12])
 }
 
+const maxRenderBytes = 2 << 20
+
+var errRenderTooLarge = errors.New("file too large to render")
+
+func writeRenderTooLarge(w http.ResponseWriter, size int64) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": errRenderTooLarge.Error(),
+		"size":  size,
+		"limit": maxRenderBytes,
+	})
+}
+
+func readLimitedRender(rc io.ReadCloser) ([]byte, bool, error) {
+	defer rc.Close()
+	src, err := io.ReadAll(io.LimitReader(rc, maxRenderBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(src) > maxRenderBytes {
+		return nil, true, nil
+	}
+	return src, false, nil
+}
+
 // buildRenderDoc builds the rendered Markdown JSON payload shared by
 // handleRender and inline POST /ycollab/sync?render=1 responses.
 func buildRenderDoc(p string, fi FileInfo, src []byte) (map[string]any, error) {
+	if len(src) > maxRenderBytes {
+		return nil, errRenderTooLarge
+	}
 	pairs, html, err := RenderMarkdownPairs(src)
 	if err != nil {
 		return nil, err
@@ -3187,6 +3217,10 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 	}
 	setCanonical(w, r, p)
 	s.recordRead(r, p)
+	if fi.Size > maxRenderBytes {
+		writeRenderTooLarge(w, fi.Size)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	etag := renderETag(p, fi)
 	w.Header().Set("ETag", etag)
@@ -3199,14 +3233,21 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 		storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
 		return
 	}
-	src, err := io.ReadAll(rc)
-	rc.Close()
+	src, tooLarge, err := readLimitedRender(rc)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	if tooLarge {
+		writeRenderTooLarge(w, fi.Size)
+		return
+	}
 	doc, err := buildRenderDoc(p, fi, src)
 	if err != nil {
+		if errors.Is(err, errRenderTooLarge) {
+			writeRenderTooLarge(w, fi.Size)
+			return
+		}
 		http.Error(w, fmt.Sprintf("render: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -3259,10 +3300,13 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
-	src, err := io.ReadAll(rc)
-	rc.Close()
+	src, tooLarge, err := readLimitedRender(rc)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if tooLarge {
+		writeRenderTooLarge(w, int64(len(src)))
 		return
 	}
 	pairs, html, err := RenderMarkdownPairs(src)

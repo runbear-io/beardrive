@@ -196,40 +196,37 @@ refresh re-reads the grants and clients when the store says they moved.
 	consent that is mid-flight.
 */
 func (m *MCPAuth) refresh() {
-	token, stale := m.ver.stale(m.repo, &m.mu)
-	if !stale {
-		return
-	}
-	gs, err := m.repo.LoadGrants()
+	err := m.ver.syncLoad(m.repo, &m.mu, func() (func() bool, error) {
+		gs, loadErr := m.repo.LoadGrants()
+		if loadErr != nil {
+			return nil, fmt.Errorf("grants: %w", loadErr)
+		}
+		cs, loadErr := m.repo.LoadClients()
+		if loadErr != nil {
+			return nil, fmt.Errorf("clients: %w", loadErr)
+		}
+		return func() bool {
+			m.warned = false
+			// Rebuilt rather than merged: a revocation is an ABSENCE, and merging can
+			// only ever add. Leaving the old maps in place is the bug this fixes.
+			m.grants = make(map[string]MCPGrant, len(gs))
+			m.byToken = make(map[string]string, len(gs))
+			m.byFresh = make(map[string]string, len(gs))
+			for _, g := range gs {
+				m.index(g)
+			}
+			m.clients = make(map[string]MCPClient, len(cs))
+			for _, c := range cs {
+				m.clients[c.ID] = c
+			}
+			return true
+		}, nil
+	})
 	if err != nil {
 		if !m.warned {
 			m.warned = true
-			log.Printf("beardrive: MCP grant re-read failed, serving the last known grants: %v", err)
+			log.Printf("beardrive: MCP registry re-read failed, serving the last known grants: %v", err)
 		}
-		return
-	}
-	cs, err := m.repo.LoadClients()
-	if err != nil {
-		if !m.warned {
-			m.warned = true
-			log.Printf("beardrive: MCP client re-read failed, serving the last known clients: %v", err)
-		}
-		return
-	}
-	m.warned = false
-	m.ver.fresh(token)
-
-	// Rebuilt rather than merged: a revocation is an ABSENCE, and merging can
-	// only ever add. Leaving the old maps in place is the bug this fixes.
-	m.grants = make(map[string]MCPGrant, len(gs))
-	m.byToken = make(map[string]string, len(gs))
-	m.byFresh = make(map[string]string, len(gs))
-	for _, g := range gs {
-		m.index(g)
-	}
-	m.clients = make(map[string]MCPClient, len(cs))
-	for _, c := range cs {
-		m.clients[c.ID] = c
 	}
 }
 

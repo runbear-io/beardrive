@@ -40,22 +40,15 @@ type grant struct {
 // through reserveIfFits instead, which is the same thing plus the cap check in
 // the same critical section.
 func (s *Server) reserve(project, org, key string, size int64, ttl time.Duration) {
+	s.ensureGrantSweeper()
 	s.resMu.Lock()
 	defer s.resMu.Unlock()
 	s.dropStaleLocked()
 	s.grants = append(s.grants, grant{project, org, key, size, time.Now().Add(ttl)})
 }
 
-// reserveIfFits asks the quota provider about this write plus everything this
-// org already has outstanding, and books the grant only if the outstanding
-// total has not grown in the meantime. Read-check-act with the ledger unlocked
-// in between let every concurrent caller see the same zero reservation, so N
-// grants that each fit the allowance were all signed against an allowance that
-// fits one — round 2's seat-check race, on the new ledger. Compare-and-set
-// closes that without holding the lock across CheckWrite: the provider is a
-// third-party seam (a network hop to a billing service), and resMu is hub-wide,
-// so waiting on it there stalls every other project's sync cycle.
 func (s *Server) reserveIfFits(project, org, key string, size int64, ttl time.Duration) error {
+	s.ensureGrantSweeper()
 	for {
 		s.resMu.Lock()
 		s.dropStaleLocked()
@@ -177,4 +170,59 @@ func (s *Server) dropLocked(match func(grant) bool) {
 		}
 	}
 	s.grants = kept
+}
+
+var grantSweepInterval = time.Minute
+
+func (s *Server) ensureGrantSweeper() {
+	s.grantSweepOnce.Do(func() {
+		ctx := s.collabContext()
+		if ctx.Err() != nil {
+			return
+		}
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			ticker := time.NewTicker(grantSweepInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					s.sweepGrants(ctx)
+				}
+			}
+		}()
+	})
+}
+
+func (s *Server) sweepGrants(ctx context.Context) {
+	s.resMu.Lock()
+	s.dropStaleLocked()
+	if len(s.grants) == 0 {
+		s.resMu.Unlock()
+		return
+	}
+	seen := make(map[string]struct{}, len(s.grants))
+	var projects []string
+	for _, g := range s.grants {
+		if _, ok := seen[g.project]; !ok {
+			seen[g.project] = struct{}{}
+			projects = append(projects, g.project)
+		}
+	}
+	s.resMu.Unlock()
+	for _, project := range projects {
+		if ctx.Err() != nil {
+			return
+		}
+		_, v, err := s.projectVolume(project)
+		if err != nil {
+			continue
+		}
+		if rs, ok := v.source.(*RemoteSource); ok {
+			s.reconcileGrants(ctx, project, rs.Backend)
+		}
+	}
 }
