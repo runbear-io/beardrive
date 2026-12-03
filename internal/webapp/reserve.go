@@ -2,6 +2,7 @@ package webapp
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/runbear-io/beardrive/internal/remote"
@@ -116,9 +117,10 @@ func (s *Server) claimGrant(project, key string) bool {
 func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.Backend) {
 	s.resMu.Lock()
 	s.dropStaleLocked()
+	now := time.Now()
 	var mine []grant
 	for _, g := range s.grants {
-		if g.project == project {
+		if g.project == project && (!strings.HasPrefix(g.key, "sync-push/") || now.After(g.expires)) {
 			mine = append(mine, g)
 		}
 	}
@@ -204,9 +206,13 @@ func (s *Server) sweepGrants(ctx context.Context) {
 		s.resMu.Unlock()
 		return
 	}
+	now := time.Now()
 	seen := make(map[string]struct{}, len(s.grants))
 	var projects []string
 	for _, g := range s.grants {
+		if strings.HasPrefix(g.key, "sync-push/") && !now.After(g.expires) {
+			continue
+		}
 		if _, ok := seen[g.project]; !ok {
 			seen[g.project] = struct{}{}
 			projects = append(projects, g.project)

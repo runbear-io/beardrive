@@ -362,6 +362,7 @@ classDiagram
         +hasActor(project, actor) bool
         +publish(project, changeEvent)
         +fanout(project, frame)
+        +fanoutAll(frame)
         -relay eventRelay
     }
     class eventRelay {
@@ -765,6 +766,8 @@ classDiagram
 
     class DeviceRegistry {
         -repo DeviceRepo
+        -writeMu sync.Mutex
+        -releaseGen atomic.Uint64
         -byKey devKey → row
         -latest id → newest key
         +Observe(DeviceInfo)
@@ -773,7 +776,8 @@ classDiagram
         +OwnerOf(id) owner, known
         +MayActAs(user, id) bool
         +LookupIn(id, allowed) DeviceInfo
-        -refresh re-reads the store before every decision
+        +LookupAllIn(ids, allowed) map
+        -refresh re-reads the store via syncLoad
     }
     class devKey {
         +User account email
@@ -817,7 +821,8 @@ classDiagram
         -sessions SessionReadRepo
         -retention, sessionRetention
         -byProject project→bucket map, dirty, seen, pendingSess
-        -pendingDeltas unflushed increments only
+        -inflightDeltas, flushGen, closed
+        -flushMu sync.Mutex, flushWG sync.WaitGroup
         -ver versionGate, lastRefresh
         -refreshLocked() sibling totals plus local deltas
         +Record(...)
@@ -826,6 +831,7 @@ classDiagram
         +SessionPaths(project, session, device)
         +WithSessions(repo, days)
         +ShareOpens(project)
+        +Close()
     }
     note for ReadLedger "In-tree repos implement readAdder: flush adds only this process's pending increments and keeps the later Last. Heat reloads sibling totals at most every two seconds and overlays unflushed increments; retention folds still use absolute PutBatch. Failed flushes retain their queued deltas."
     class ReadStat {
@@ -1212,9 +1218,13 @@ classDiagram
     class versionGate {
         <<per registry>>
         -token, valid
+        -localGen uint64
         -reads coalescedRead
+        -loadMu sync.Mutex
         +stale(repo, mu) token, bool
+        +syncLoad(repo, mu, loadFn) error
         +fresh(token)
+        +noteMutation()
         +invalidate() force the next reload
     }
     class coalescedRead {
@@ -1260,7 +1270,11 @@ classDiagram
         <<optional interface>>
         +AddBatch(deltas) error
     }
-    note for ownerGuardedOrgRepo "db.go — optional store-side capabilities preserve the base MetaStore repo interfaces. Membership writes count owners under the write lock; org/project creation checks uniqueness there; expiry updates refuse a revoked share; additive read flushes retain sibling counts. Both in-tree backends implement every capability, with compile-time assertions."
+    class deviceHeartbeatWriter {
+        <<optional interface>>
+        +TouchLastSeen(user, id, at) error
+    }
+    note for ownerGuardedOrgRepo "db.go — optional store-side capabilities preserve the base MetaStore repo interfaces. Membership writes count owners under the write lock; org/project creation checks uniqueness there; expiry updates refuse a revoked share; additive read flushes retain sibling counts; per-minute device heartbeats update last_seen in place without bumping meta_version. Both in-tree backends implement every capability, with compile-time assertions."
 
     class storable {
         <<db.go — one gate>>
@@ -1377,11 +1391,13 @@ classDiagram
     sqlMetaStore ..> shareExpiryUpdater : share repo
     fileMetaStore ..> readAdder : read repo
     sqlMetaStore ..> readAdder : read repo
+    sqlMetaStore ..> deviceHeartbeatWriter : device repo
     OrgDB ..> ownerGuardedOrgRepo : last-owner guard
     OrgDB ..> orgCreator : deterministic personal-org creation
     ProjectDB ..> projectCreator : org and case-insensitive name uniqueness
     ShareDB ..> shareExpiryUpdater : update existing only
     ReadLedger ..> readAdder : flush local increments
+    DeviceRegistry ..> deviceHeartbeatWriter : heartbeat last_seen in place
     fileMetaStore ..> storable : before every write
     sqlMetaStore ..> storable : before every write
 ```

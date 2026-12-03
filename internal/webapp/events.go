@@ -727,22 +727,32 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 				return
 			}
 		} else {
-			if pScopeKey != curScopeKey {
-				if !writeFrameWithID(w, rc, curID, scopeFrame) {
+			// Advance each cursor component only after its corresponding catch-up
+			// frame is written, so a drop right after scope still recovers file/comment gaps.
+			sentSeq, sentRev, sentCommentRev, sentScopeKey := pSeq, pRev, pCommentRev, pScopeKey
+			if sentScopeKey != curScopeKey {
+				sentScopeKey = curScopeKey
+				scopeID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+				if !writeFrameWithID(w, rc, scopeID, scopeFrame) {
 					return
 				}
 				people, _ := visiblePeople(s.presence().roster(project), curVis)
 				roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people})
-				if rerr != nil || !writeFrameWithID(w, rc, curID, roster) {
+				if rerr != nil || !writeFrameWithID(w, rc, scopeID, roster) {
 					return
 				}
 			}
-			if pSeq != curSeq || pRev != curRev {
-				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+			if sentSeq != curSeq || sentRev != curRev {
+				sentSeq, sentRev = curSeq, curRev
+				resyncID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+				if !writeFrameWithID(w, rc, resyncID, []byte(`{"type":"resync"}`)) {
 					return
 				}
-			} else if pCommentRev != curCommentRev {
-				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"comments"}`)) {
+			}
+			if sentCommentRev != curCommentRev {
+				sentCommentRev = curCommentRev
+				commentID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+				if !writeFrameWithID(w, rc, commentID, []byte(`{"type":"comments"}`)) {
 					return
 				}
 			}
@@ -760,6 +770,7 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	old := time.NewTimer(jitteredStreamMaxAge(streamMaxAge))
 	defer old.Stop()
 	keepaliveCount := 0
+	pendingCommentRevs := map[int64]struct{}{}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -778,6 +789,7 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 				// client missed is unknowable, so advance to latest and say resync.
 				if ops != nil {
 					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+					clear(pendingCommentRevs)
 				}
 				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
@@ -799,29 +811,57 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 			case "resync":
 				if ops != nil {
 					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+					clear(pendingCommentRevs)
 				}
 			case "comments":
 				if meta.CommentRev > 0 {
-					if meta.CommentRev > curCommentRev {
+					// Advance curCommentRev strictly along contiguous revs without mutating
+					// out, so withheld comments on hidden files or out-of-order deliveries
+					// neither strip visible Paths nor mark an unconfirmed gap as delivered.
+					if ops != nil && meta.CommentRev > curCommentRev {
+						pendingCommentRevs[meta.CommentRev] = struct{}{}
+						for {
+							if _, ok := pendingCommentRevs[curCommentRev+1]; !ok {
+								break
+							}
+							curCommentRev++
+							delete(pendingCommentRevs, curCommentRev)
+						}
+					} else if meta.CommentRev > curCommentRev {
 						curCommentRev = meta.CommentRev
 					}
 				} else if ops != nil {
 					if _, _, nCRev, cerr := ops.EventCursor(r.Context(), project); cerr == nil && nCRev != curCommentRev {
 						curCommentRev = nCRev
+						clear(pendingCommentRevs)
 						out = []byte(`{"type":"comments"}`)
 					}
 				}
 			default:
 				if meta.Seq > 0 || meta.Rev > 0 {
-					if meta.Seq > curSeq {
-						curSeq = meta.Seq
-					}
-					if meta.Rev > curRev {
+					// If commits arrived out of order (meta.Rev skipped curRev+1),
+					// emit resync first so a disconnect after this frame does not mask the gap.
+					if ops != nil && meta.Rev > 0 && meta.Rev > curRev+1 {
+						if meta.Seq > curSeq {
+							curSeq = meta.Seq
+						}
 						curRev = meta.Rev
+						curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+						if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+							return
+						}
+					} else {
+						if meta.Seq > curSeq {
+							curSeq = meta.Seq
+						}
+						if meta.Rev > curRev {
+							curRev = meta.Rev
+						}
 					}
 				} else if ops != nil {
 					if nSeq, nRev, nCRev, cerr := ops.EventCursor(r.Context(), project); cerr == nil && (nSeq != curSeq || nRev != curRev) {
 						curSeq, curRev, curCommentRev = nSeq, nRev, nCRev
+						clear(pendingCommentRevs)
 						curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 						if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
 							return

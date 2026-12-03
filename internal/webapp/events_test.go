@@ -536,3 +536,176 @@ func TestEventStreamCursorDoesNotSkipQueuedCommits(t *testing.T) {
 		t.Fatalf("expected resync on reconnect after frameA drop, got %v", reconnectFrames)
 	}
 }
+
+func TestEventStreamOutOfOrderRevTriggersResync(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	ops := srv.opStore()
+	ctx := context.Background()
+
+	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type sseFrame struct {
+		event string
+		id    string
+		data  string
+	}
+	frames := make(chan sseFrame, 16)
+	go func() {
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		var f sseFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if f.data != "" || f.event != "" {
+					frames <- f
+				}
+				f = sseFrame{}
+			case strings.HasPrefix(line, "event: "):
+				f.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "id: "):
+				f.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "data: "):
+				f.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	first := <-frames
+	if first.event != "cursor" {
+		t.Fatalf("expected initial cursor frame, got %+v", first)
+	}
+
+	_, err = ops.CommitOps(ctx, CommitOpsRequest{
+		Project:     p.ID,
+		StampDevice: Identity{ID: "dev1", Author: "alice@x.io"},
+		Ops:         []journal.Op{{Kind: journal.KindPut, Path: "a.md", Blob: "aa", Size: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:     p.ID,
+		StampDevice: Identity{ID: "dev1", Author: "alice@x.io"},
+		Ops:         []journal.Op{{Kind: journal.KindPut, Path: "b.md", Blob: "bb", Size: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate commit B arriving at publish() before commit A (gap: curRev=0 -> Rev=2).
+	srv.events().publish(p.ID, changeEvent{
+		Type: "change", Paths: []string{"b.md"}, Puts: 1,
+		Seq: resB.Seq, Rev: resB.Rev,
+	})
+
+	var got []sseFrame
+	deadline := time.After(2 * time.Second)
+	for len(got) < 2 {
+		select {
+		case f := <-frames:
+			if strings.Contains(f.data, `"presence"`) {
+				continue
+			}
+			got = append(got, f)
+		case <-deadline:
+			t.Fatalf("timed out waiting for resync+change frames, got %+v", got)
+		}
+	}
+	cancel()
+
+	if !strings.Contains(got[0].data, `"resync"`) {
+		t.Fatalf("expected resync before out-of-order change B, got %+v", got[0])
+	}
+	if !strings.Contains(got[1].data, `"b.md"`) {
+		t.Fatalf("expected change frame for b.md second, got %+v", got[1])
+	}
+}
+
+func TestEventStreamCatchupAdvancesCursorPerStage(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	ctx := context.Background()
+	initialID := formatEventCursor(0, 0, 0, "stale-scope")
+	if _, err := srv.opStore().BumpCommentRev(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", initialID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	type sseFrame struct {
+		event string
+		id    string
+		data  string
+	}
+	var got []sseFrame
+	sc := bufio.NewScanner(resp.Body)
+	var cur sseFrame
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if cur.event == "cursor" {
+				cancel()
+				goto done
+			}
+			if cur.data != "" {
+				got = append(got, cur)
+			}
+			cur = sseFrame{}
+		case strings.HasPrefix(line, "event: "):
+			cur.event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "id: "):
+			cur.id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "data: "):
+			cur.data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+done:
+	if len(got) < 3 {
+		t.Fatalf("expected scope + presence + comments catch-up frames, got %+v", got)
+	}
+	if !strings.Contains(got[0].data, `"scope"`) {
+		t.Fatalf("first catch-up frame = %+v, want scope", got[0])
+	}
+	_, _, scopeFrameCRev, _, ok := parseEventCursor(got[0].id)
+	if !ok || scopeFrameCRev != 0 {
+		t.Fatalf("scope catch-up frame prematurely advanced comment_rev: id=%q comment_rev=%d", got[0].id, scopeFrameCRev)
+	}
+	last := got[len(got)-1]
+	if !strings.Contains(last.data, `"comments"`) {
+		t.Fatalf("expected trailing comments catch-up frame, got %+v", last)
+	}
+	_, _, commentFrameCRev, _, ok := parseEventCursor(last.id)
+	if !ok || commentFrameCRev != 1 {
+		t.Fatalf("comments catch-up frame comment_rev = %d, want 1 (id=%q)", commentFrameCRev, last.id)
+	}
+}
