@@ -709,3 +709,183 @@ done:
 		t.Fatalf("comments catch-up frame comment_rev = %d, want 1 (id=%q)", commentFrameCRev, last.id)
 	}
 }
+
+func TestEventStreamScopeCursorWaitsForScopeFrame(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	ctx := context.Background()
+	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type sseFrame struct {
+		event string
+		id    string
+		data  string
+	}
+	frames := make(chan sseFrame, 16)
+	go func() {
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		var f sseFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if f.data != "" || f.event != "" {
+					frames <- f
+				}
+				f = sseFrame{}
+			case strings.HasPrefix(line, "event: "):
+				f.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "id: "):
+				f.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "data: "):
+				f.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	initCursor := <-frames
+	if initCursor.event != "cursor" {
+		t.Fatalf("expected initial cursor frame, got %+v", initCursor)
+	}
+	_, _, _, initialScopeKey, ok := parseEventCursor(initCursor.id)
+	if !ok {
+		t.Fatalf("unparseable initCursor %q", initCursor.id)
+	}
+
+	// Change folder scope in the store without publishing scopeFrame yet.
+	if err := srv.Projects.SetFolder(p.ID, FolderRule{Prefix: "secret/", Default: PermRead}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := srv.opStore().CommitOps(ctx, CommitOpsRequest{
+		Project:     p.ID,
+		StampDevice: Identity{ID: "dev1", Author: "alice@x.io"},
+		Ops:         []journal.Op{{Kind: journal.KindPut, Path: "open.md", Blob: "oo", Size: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.events().publish(p.ID, changeEvent{
+		Type: "change", Paths: []string{"open.md"}, Puts: 1,
+		Seq: res.Seq, Rev: res.Rev,
+	})
+
+	var changeF sseFrame
+	for changeF.data == "" || strings.Contains(changeF.data, `"presence"`) {
+		changeF = <-frames
+	}
+	cancel()
+
+	_, _, _, changeScopeKey, ok := parseEventCursor(changeF.id)
+	if !ok || changeScopeKey != initialScopeKey {
+		t.Fatalf("non-scope change frame prematurely advanced scopeKey: got %q, want %q", changeScopeKey, initialScopeKey)
+	}
+
+	// Reconnecting with changeF's ID must emit scope catch-up because scopeFrame was not sent yet.
+	rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rCancel()
+	req2, err := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Last-Event-ID", changeF.id)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+
+	var recFrames []string
+	sc2 := bufio.NewScanner(resp2.Body)
+	var evType string
+	for sc2.Scan() {
+		line := sc2.Text()
+		if strings.HasPrefix(line, "event: ") {
+			evType = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			d := strings.TrimPrefix(line, "data: ")
+			if evType == "cursor" {
+				break
+			}
+			recFrames = append(recFrames, d)
+			evType = ""
+		} else if line == "" {
+			evType = ""
+		}
+	}
+	if len(recFrames) == 0 || !strings.Contains(recFrames[0], `"scope"`) {
+		t.Fatalf("expected scope catch-up after non-scope frame disconnect, got %v", recFrames)
+	}
+}
+
+func TestEventStreamCommentDirtyForcesReconnectResync(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	ops := srv.opStore()
+	ctx := context.Background()
+	staleID := formatEventCursor(0, 0, 0, "")
+	ops.MarkCommentDirty(p.ID)
+
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", staleID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var recFrames []string
+	sc := bufio.NewScanner(resp.Body)
+	var evType string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "event: ") {
+			evType = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			d := strings.TrimPrefix(line, "data: ")
+			if evType == "cursor" {
+				break
+			}
+			recFrames = append(recFrames, d)
+			evType = ""
+		} else if line == "" {
+			evType = ""
+		}
+	}
+	hasComments := false
+	for _, f := range recFrames {
+		if strings.Contains(f, `"comments"`) {
+			hasComments = true
+			break
+		}
+	}
+	if !hasComments {
+		t.Fatalf("expected comments resync when CommentDirty is set, got %v", recFrames)
+	}
+	if _, err := ops.BumpCommentRev(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ops.CommentDirty(p.ID) {
+		t.Fatal("expected BumpCommentRev to clear CommentDirty")
+	}
+}

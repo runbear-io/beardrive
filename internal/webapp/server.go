@@ -240,6 +240,7 @@ type Server struct {
 	pres     *presenceHub // who is looking at what (presence.go)
 
 	resMu          sync.Mutex
+	resGen         uint64
 	grants         []grant // outstanding presigned upload reservations (reserve.go)
 	grantSweepOnce sync.Once
 

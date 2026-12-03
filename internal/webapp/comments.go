@@ -752,12 +752,66 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	if after, err := s.loadCommentEvents(addCommentReceipts(ctx, ev.key), project); err == nil && !slices.ContainsFunc(after, func(e commentEvent) bool { return e.key == ev.key }) {
 		return "", errCommentLimit{"this project has reached its limit of comments"}
 	}
+	s.bumpAndPublishComments(ctx, project, commentPath(ev, evs))
+	return ev.key, nil
+}
+
+// bumpAndPublishComments advances project_seq.comment_rev cleanly with brief retry
+// and marks the project dirty + schedules background recovery if the DB bump fails,
+// so reconnecting SSE streams never miss a persisted comment update.
+func (s *Server) bumpAndPublishComments(ctx context.Context, project, path string) {
 	var commentRev int64
 	if ops := s.opStore(); ops != nil {
-		commentRev, _ = ops.BumpCommentRev(ctx, project)
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				if ctx.Err() != nil {
+					break
+				}
+				time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+			}
+			commentRev, err = ops.BumpCommentRev(ctx, project)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			log.Printf("beardrive: bump comment_rev for %s failed (marking dirty for resync): %v", project, err)
+			ops.MarkCommentDirty(project)
+			s.scheduleCommentRevRecovery(project)
+		}
 	}
-	s.publishComments(project, commentPath(ev, evs), commentRev)
-	return ev.key, nil
+	s.publishComments(project, path, commentRev)
+}
+
+func (s *Server) scheduleCommentRevRecovery(project string) {
+	ops := s.opStore()
+	if ops == nil {
+		return
+	}
+	bgCtx := s.collabContext()
+	if bgCtx.Err() != nil {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		delay := 100 * time.Millisecond
+		for attempt := 0; attempt < 5; attempt++ {
+			t := time.NewTimer(delay)
+			select {
+			case <-bgCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			if rev, err := ops.BumpCommentRev(bgCtx, project); err == nil {
+				s.publishComments(project, "", rev)
+				return
+			}
+			delay *= 2
+		}
+	}()
 }
 
 // commentPath is the file a comment event is about: its own path when it
@@ -1188,11 +1242,7 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	}
 	pc.listedAt = time.Time{}
 	c.mu.Unlock()
-	var commentRev int64
-	if ops := s.opStore(); ops != nil {
-		commentRev, _ = ops.BumpCommentRev(ctx, project)
-	}
-	s.publishComments(project, path, commentRev)
+	s.bumpAndPublishComments(ctx, project, path)
 	return key, nil
 }
 

@@ -60,6 +60,9 @@ type OpStore struct {
 	largeStreamOnce sync.Once
 	largeStreamSem  chan struct{}
 	leaseSeq        atomic.Uint64
+
+	commentDirtyMu sync.Mutex
+	commentDirty   map[string]bool
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
@@ -2265,7 +2268,41 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.ClearCommentDirty(project)
 	return rev, nil
+}
+
+// MarkCommentDirty marks project as having comment writes whose DB comment_rev
+// bump failed transiently so reconnecting clients still receive a comments resync.
+func (s *OpStore) MarkCommentDirty(project string) {
+	if s == nil || project == "" {
+		return
+	}
+	s.commentDirtyMu.Lock()
+	if s.commentDirty == nil {
+		s.commentDirty = map[string]bool{}
+	}
+	s.commentDirty[project] = true
+	s.commentDirtyMu.Unlock()
+}
+
+func (s *OpStore) ClearCommentDirty(project string) {
+	if s == nil || project == "" {
+		return
+	}
+	s.commentDirtyMu.Lock()
+	delete(s.commentDirty, project)
+	s.commentDirtyMu.Unlock()
+}
+
+func (s *OpStore) CommentDirty(project string) bool {
+	if s == nil || project == "" {
+		return false
+	}
+	s.commentDirtyMu.Lock()
+	dirty := s.commentDirty[project]
+	s.commentDirtyMu.Unlock()
+	return dirty
 }
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).

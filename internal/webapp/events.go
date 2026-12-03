@@ -683,6 +683,18 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	// this connection rather than of a timer (presence.go). Same fallback the
 	// presence handler uses: an account email, else the device, else nobody.
 	actor := presenceActor(s, r)
+	ops := s.opStore()
+	var preSeq, preRev, preCommentRev int64
+	if ops != nil {
+		preSeq, preRev, preCommentRev, _ = ops.EventCursor(r.Context(), project)
+	}
+	preVis, preScopeKey, visOK := s.streamVisibilityWithTag(r, project)
+	if !visOK {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	// Subscribe AFTER sampling the pre-subscribe cursor so postSeq/postScopeKey
+	// below detects any commit that raced between sampling and subscription.
 	sub, ok := s.events().subscribe(project, actor)
 	if !ok {
 		http.Error(w, "too many event streams open; try again shortly", http.StatusServiceUnavailable)
@@ -705,14 +717,18 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		return // the client hung up between the header and the first flush
 	}
 
-	ops := s.opStore()
-	var curSeq, curRev, curCommentRev int64
+	curSeq, curRev, curCommentRev := preSeq, preRev, preCommentRev
+	curVis, curScopeKey := preVis, preScopeKey
+	postCommentDirty := ops != nil && ops.CommentDirty(project)
 	if ops != nil {
-		curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+		if nSeq, nRev, nCRev, err := ops.EventCursor(r.Context(), project); err == nil {
+			curSeq, curRev, curCommentRev = nSeq, nRev, nCRev
+		}
 	}
-	curVis, curScopeKey, visOK := s.streamVisibilityWithTag(r, project)
-	if !visOK {
+	if nVis, nScopeKey, ok := s.streamVisibilityWithTag(r, project); !ok {
 		return
+	} else {
+		curVis, curScopeKey = nVis, nScopeKey
 	}
 	curID := formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 
@@ -724,6 +740,9 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		pSeq, pRev, pCommentRev, pScopeKey, parsed := parseEventCursor(lastID)
 		if !parsed || ops == nil {
 			if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+				return
+			}
+			if postCommentDirty && !writeFrameWithID(w, rc, curID, []byte(`{"type":"comments"}`)) {
 				return
 			}
 		} else {
@@ -749,12 +768,42 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 					return
 				}
 			}
-			if sentCommentRev != curCommentRev {
+			if sentCommentRev != curCommentRev || postCommentDirty {
 				sentCommentRev = curCommentRev
 				commentID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
 				if !writeFrameWithID(w, rc, commentID, []byte(`{"type":"comments"}`)) {
 					return
 				}
+			}
+		}
+	} else if curSeq != preSeq || curRev != preRev || curCommentRev != preCommentRev || curScopeKey != preScopeKey || postCommentDirty {
+		// Something changed between pre-subscribe sampling and finishing subscribe;
+		// emit catch-up frames with per-step cursors before advertising curID.
+		sentSeq, sentRev, sentCommentRev, sentScopeKey := preSeq, preRev, preCommentRev, preScopeKey
+		if sentScopeKey != curScopeKey {
+			sentScopeKey = curScopeKey
+			scopeID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+			if !writeFrameWithID(w, rc, scopeID, scopeFrame) {
+				return
+			}
+			people, _ := visiblePeople(s.presence().roster(project), curVis)
+			roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people})
+			if rerr != nil || !writeFrameWithID(w, rc, scopeID, roster) {
+				return
+			}
+		}
+		if sentSeq != curSeq || sentRev != curRev {
+			sentSeq, sentRev = curSeq, curRev
+			resyncID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+			if !writeFrameWithID(w, rc, resyncID, []byte(`{"type":"resync"}`)) {
+				return
+			}
+		}
+		if sentCommentRev != curCommentRev || postCommentDirty {
+			sentCommentRev = curCommentRev
+			commentID := formatEventCursor(sentSeq, sentRev, sentCommentRev, sentScopeKey)
+			if !writeFrameWithID(w, rc, commentID, []byte(`{"type":"comments"}`)) {
+				return
 			}
 		}
 	}
@@ -783,13 +832,23 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 			if !ok {
 				return // the project is gone, or this reader may no longer read it
 			}
-			curScopeKey = scopeKey
 			if sub.lost.Swap(false) {
 				// Frames were dropped between this one and the last: what the
 				// client missed is unknowable, so advance to latest and say resync.
 				if ops != nil {
 					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
 					clear(pendingCommentRevs)
+				}
+				if scopeKey != curScopeKey {
+					curScopeKey = scopeKey
+					curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+					if !writeFrameWithID(w, rc, curID, scopeFrame) {
+						return
+					}
+					people, _ := visiblePeople(s.presence().roster(project), vis)
+					if roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people}); rerr != nil || !writeFrameWithID(w, rc, curID, roster) {
+						return
+					}
 				}
 				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
@@ -803,15 +862,27 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 			if !ok {
 				continue
 			}
-			// Advance the stream cursor only to this frame's own commit so a
-			// later commit queued behind it in sub.ch is never masked if the
-			// client disconnects before receiving the later frame.
+			// Advance each cursor component only when its own invalidation/commit
+			// frame is delivered (never jump curScopeKey on non-scope change frames).
 			switch meta.Type {
-			case "presence", "scope":
+			case "presence":
+			case "scope":
+				curScopeKey = scopeKey
 			case "resync":
 				if ops != nil {
 					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
 					clear(pendingCommentRevs)
+				}
+				if scopeKey != curScopeKey {
+					curScopeKey = scopeKey
+					curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+					if !writeFrameWithID(w, rc, curID, scopeFrame) {
+						return
+					}
+					people, _ := visiblePeople(s.presence().roster(project), vis)
+					if roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people}); rerr != nil || !writeFrameWithID(w, rc, curID, roster) {
+						return
+					}
 				}
 			case "comments":
 				if meta.CommentRev > 0 {
@@ -886,18 +957,29 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		case <-tick.C:
 			keepaliveCount++
 			if keepaliveCount%3 == 0 {
-				_, scopeKey, ok := s.streamVisibilityWithTag(r, project)
-				if !ok {
+				if _, _, ok := s.streamVisibilityWithTag(r, project); !ok {
 					return
 				}
-				curScopeKey = scopeKey
-				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 			}
 			if sub.lost.Swap(false) {
 				if ops != nil {
 					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
-					curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+					clear(pendingCommentRevs)
 				}
+				if vis, scopeKey, ok := s.streamVisibilityWithTag(r, project); !ok {
+					return
+				} else if scopeKey != curScopeKey {
+					curScopeKey = scopeKey
+					curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+					if !writeFrameWithID(w, rc, curID, scopeFrame) {
+						return
+					}
+					people, _ := visiblePeople(s.presence().roster(project), vis)
+					if roster, rerr := json.Marshal(changeEvent{Type: "presence", People: people}); rerr != nil || !writeFrameWithID(w, rc, curID, roster) {
+						return
+					}
+				}
+				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
 					return
 				}

@@ -261,6 +261,7 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 
 	if len(res.Committed) > 0 {
 		s.quota().RecordUsage(org, billed)
+		s.noteQuotaChange()
 		if reservedGrantKey != "" {
 			s.claimGrant(project, reservedGrantKey)
 			reservedGrantKey = ""

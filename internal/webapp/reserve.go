@@ -45,7 +45,14 @@ func (s *Server) reserve(project, org, key string, size int64, ttl time.Duration
 	s.resMu.Lock()
 	defer s.resMu.Unlock()
 	s.dropStaleLocked()
+	s.resGen++
 	s.grants = append(s.grants, grant{project, org, key, size, time.Now().Add(ttl)})
+}
+
+func (s *Server) noteQuotaChange() {
+	s.resMu.Lock()
+	s.resGen++
+	s.resMu.Unlock()
 }
 
 func (s *Server) reserveIfFits(project, org, key string, size int64, ttl time.Duration) error {
@@ -53,6 +60,7 @@ func (s *Server) reserveIfFits(project, org, key string, size int64, ttl time.Du
 	for {
 		s.resMu.Lock()
 		s.dropStaleLocked()
+		gen := s.resGen
 		outstanding := s.outstandingLocked(org)
 		s.resMu.Unlock()
 
@@ -62,14 +70,13 @@ func (s *Server) reserveIfFits(project, org, key string, size int64, ttl time.Du
 
 		s.resMu.Lock()
 		s.dropStaleLocked()
-		if s.outstandingLocked(org) > outstanding {
-			// Someone booked while we were asking, so the answer we hold was
-			// about a smaller total: ask again. This terminates — the retry
-			// happens only because another caller made progress, and a growing
-			// total is what makes CheckWrite refuse.
+		if s.resGen != gen || s.outstandingLocked(org) > outstanding {
+			// Usage/grants changed while CheckWrite ran (including full A reserve+commit+claim
+			// cycles); re-evaluate against the new state before admitting this reservation.
 			s.resMu.Unlock()
 			continue
 		}
+		s.resGen++
 		s.grants = append(s.grants, grant{project, org, key, size, time.Now().Add(ttl)})
 		s.resMu.Unlock()
 		return nil
@@ -107,7 +114,11 @@ func (s *Server) claimGrant(project, key string) bool {
 	defer s.resMu.Unlock()
 	before := len(s.grants)
 	s.dropLocked(func(g grant) bool { return g.project == project && g.key == key })
-	return len(s.grants) != before
+	if len(s.grants) != before {
+		s.resGen++
+		return true
+	}
+	return false
 }
 
 // reconcileGrants charges the grants of one project whose bytes have arrived
@@ -143,10 +154,14 @@ func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.
 		before := len(s.grants)
 		s.dropLocked(func(o grant) bool { return o.project == g.project && o.key == g.key })
 		retired := before != len(s.grants)
+		if retired {
+			s.resGen++
+		}
 		s.resMu.Unlock()
 		if retired && exists {
 			// Charged once, by whichever request got here first.
 			s.quota().RecordUsage(g.org, g.size)
+			s.noteQuotaChange()
 		}
 	}
 }
