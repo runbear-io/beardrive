@@ -736,7 +736,16 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	if err := s.quota().CheckWrite(org, int64(len(data))+s.reservedBytes(org)); err != nil {
 		return "", errCommentLimit{err.Error()}
 	}
+	ops := s.opStore()
+	if ops != nil {
+		if err := ops.BeginCommentWrite(ctx, project); err != nil {
+			return "", fmt.Errorf("begin comment write: %w", err)
+		}
+	}
 	if err := be.Put(ctx, ev.key, bytes.NewReader(data), int64(len(data))); err != nil {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project)
+		}
 		return "", err
 	}
 	s.quota().RecordUsage(org, int64(len(data)))
@@ -750,38 +759,47 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	// key rides as a receipt, so a listing that trails the write cannot pass
 	// for a lost slot.
 	if after, err := s.loadCommentEvents(addCommentReceipts(ctx, ev.key), project); err == nil && !slices.ContainsFunc(after, func(e commentEvent) bool { return e.key == ev.key }) {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project)
+		}
 		return "", errCommentLimit{"this project has reached its limit of comments"}
 	}
-	s.bumpAndPublishComments(ctx, project, commentPath(ev, evs))
+	commentRev, err := s.bumpCommentRev(ctx, project)
+	if err != nil {
+		// comment_intent > comment_rev is already durable in shared project_seq,
+		// so reconnects across pods or restarts still force a comments catch-up frame.
+		log.Printf("beardrive: bump comment_rev failed for %s (%s): %v", project, ev.key, err)
+		s.scheduleCommentRevRecovery(project)
+		return "", fmt.Errorf("record comment cursor: %w", err)
+	}
+	s.publishComments(project, commentPath(ev, evs), commentRev)
 	return ev.key, nil
 }
 
-// bumpAndPublishComments advances project_seq.comment_rev cleanly with brief retry
-// and marks the project dirty + schedules background recovery if the DB bump fails,
-// so reconnecting SSE streams never miss a persisted comment update.
-func (s *Server) bumpAndPublishComments(ctx context.Context, project, path string) {
-	var commentRev int64
-	if ops := s.opStore(); ops != nil {
-		var err error
-		for attempt := 0; attempt < 3; attempt++ {
-			if attempt > 0 {
-				if ctx.Err() != nil {
-					break
-				}
-				time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
-			}
-			commentRev, err = ops.BumpCommentRev(ctx, project)
-			if err == nil {
+// bumpCommentRev advances project_seq.comment_rev cleanly with brief retries so
+// transient contention is absorbed before triggering rollback.
+func (s *Server) bumpCommentRev(ctx context.Context, project string) (int64, error) {
+	ops := s.opStore()
+	if ops == nil {
+		return 0, nil
+	}
+	var (
+		commentRev int64
+		err        error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
 				break
 			}
+			time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
 		}
-		if err != nil {
-			log.Printf("beardrive: bump comment_rev for %s failed (marking dirty for resync): %v", project, err)
-			ops.MarkCommentDirty(project)
-			s.scheduleCommentRevRecovery(project)
+		commentRev, err = ops.BumpCommentRev(ctx, project)
+		if err == nil {
+			return commentRev, nil
 		}
 	}
-	s.publishComments(project, path, commentRev)
+	return 0, err
 }
 
 func (s *Server) scheduleCommentRevRecovery(project string) {
@@ -1221,8 +1239,17 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	if err := s.quota().CheckWrite(org, int64(len(data))+s.reservedBytes(org)); err != nil {
 		return "", errCommentLimit{err.Error()}
 	}
+	ops := s.opStore()
+	if ops != nil {
+		if err := ops.BeginCommentWrite(ctx, project); err != nil {
+			return "", fmt.Errorf("begin comment delete: %w", err)
+		}
+	}
 	key := commentsPrefix + thread + "/deleted.json"
 	if err := be.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+		if ops != nil {
+			_ = ops.CancelCommentWrite(context.Background(), project)
+		}
 		return "", err
 	}
 	s.quota().RecordUsage(org, int64(len(data)))
@@ -1242,7 +1269,13 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	}
 	pc.listedAt = time.Time{}
 	c.mu.Unlock()
-	s.bumpAndPublishComments(ctx, project, path)
+	commentRev, err := s.bumpCommentRev(ctx, project)
+	if err != nil {
+		log.Printf("beardrive: bump comment_rev on delete failed for %s (%s): %v", project, key, err)
+		s.scheduleCommentRevRecovery(project)
+		return "", fmt.Errorf("record comment delete cursor: %w", err)
+	}
+	s.publishComments(project, path, commentRev)
 	return key, nil
 }
 

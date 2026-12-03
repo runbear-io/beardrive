@@ -60,9 +60,6 @@ type OpStore struct {
 	largeStreamOnce sync.Once
 	largeStreamSem  chan struct{}
 	leaseSeq        atomic.Uint64
-
-	commentDirtyMu sync.Mutex
-	commentDirty   map[string]bool
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
@@ -200,7 +197,8 @@ func (s *OpStore) migrate() error {
 			rev BIGINT NOT NULL DEFAULT 0,
 			backfilled INTEGER NOT NULL DEFAULT 0,
 			max_lamport BIGINT NOT NULL DEFAULT 0,
-			comment_rev BIGINT NOT NULL DEFAULT 0
+			comment_rev BIGINT NOT NULL DEFAULT 0,
+			comment_intent BIGINT NOT NULL DEFAULT 0
 		)`},
 		{"table", "journal_ops", `CREATE TABLE IF NOT EXISTS journal_ops (
 			project TEXT NOT NULL,
@@ -386,6 +384,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+			{"comment_intent", "BIGINT NOT NULL DEFAULT 0"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -395,6 +394,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumns("project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+			{"comment_intent", "BIGINT NOT NULL DEFAULT 0"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -2236,14 +2236,37 @@ func (s *OpStore) ProjectState(ctx context.Context, project string) (seq, rev in
 	return seq, rev, err
 }
 
-// EventCursor returns (seq, rev, commentRev) for SSE Last-Event-ID construction
-// and reconnect catch-up in a single primary-key lookup.
-func (s *OpStore) EventCursor(ctx context.Context, project string) (seq, rev, commentRev int64, err error) {
-	err = s.r.QueryRowContext(ctx, s.q(`SELECT seq, rev, comment_rev FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev, &commentRev)
+// EventCursor returns (seq, rev, commentRev, commentDirty) for SSE Last-Event-ID
+// construction and reconnect catch-up in a single primary-key lookup.
+func (s *OpStore) EventCursor(ctx context.Context, project string) (seq, rev, commentRev int64, commentDirty bool, err error) {
+	var dirty int
+	err = s.r.QueryRowContext(ctx, s.q(`SELECT seq, rev, comment_rev, CASE WHEN comment_intent > comment_rev THEN 1 ELSE 0 END FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev, &commentRev, &dirty)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, 0, nil
+		return 0, 0, 0, false, nil
 	}
-	return seq, rev, commentRev, err
+	return seq, rev, commentRev, dirty != 0, err
+}
+
+// BeginCommentWrite records a durable comment write-intent in project_seq
+// before writing to object storage so across-pod or restart reconnects never
+// miss a persisted comment if the post-write BumpCommentRev call fails.
+func (s *OpStore) BeginCommentWrite(ctx context.Context, project string) error {
+	if s == nil || project == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_intent) VALUES (?, 1)
+		ON CONFLICT(project) DO UPDATE SET comment_intent = CASE WHEN project_seq.comment_intent >= project_seq.comment_rev THEN project_seq.comment_intent + 1 ELSE project_seq.comment_rev + 1 END`), project)
+	return err
+}
+
+// CancelCommentWrite rolls back one un-committed comment write-intent when object
+// storage persistence was aborted before reaching BumpCommentRev.
+func (s *OpStore) CancelCommentWrite(ctx context.Context, project string) error {
+	if s == nil || project == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, s.q(`UPDATE project_seq SET comment_intent = CASE WHEN comment_intent > comment_rev THEN comment_intent - 1 ELSE comment_rev END WHERE project = ?`), project)
+	return err
 }
 
 // BumpCommentRev advances project_seq.comment_rev so reconnecting SSE clients
@@ -2257,8 +2280,13 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
-		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, comment_intent) VALUES (?, 1, 1)
+		ON CONFLICT(project) DO UPDATE SET
+			comment_rev = project_seq.comment_rev + 1,
+			comment_intent = CASE
+				WHEN project_seq.comment_intent < project_seq.comment_rev + 1 THEN project_seq.comment_rev + 1
+				ELSE project_seq.comment_intent
+			END`), project); err != nil {
 		return 0, err
 	}
 	var rev int64
@@ -2268,41 +2296,24 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	s.ClearCommentDirty(project)
 	return rev, nil
 }
 
-// MarkCommentDirty marks project as having comment writes whose DB comment_rev
-// bump failed transiently so reconnecting clients still receive a comments resync.
-func (s *OpStore) MarkCommentDirty(project string) {
-	if s == nil || project == "" {
-		return
-	}
-	s.commentDirtyMu.Lock()
-	if s.commentDirty == nil {
-		s.commentDirty = map[string]bool{}
-	}
-	s.commentDirty[project] = true
-	s.commentDirtyMu.Unlock()
-}
-
-func (s *OpStore) ClearCommentDirty(project string) {
-	if s == nil || project == "" {
-		return
-	}
-	s.commentDirtyMu.Lock()
-	delete(s.commentDirty, project)
-	s.commentDirtyMu.Unlock()
-}
-
-func (s *OpStore) CommentDirty(project string) bool {
+// CommentDirty reports whether shared project_seq has un-acknowledged comment
+// writes (comment_intent > comment_rev); DB lookup errors fail-safe to true.
+func (s *OpStore) CommentDirty(ctx context.Context, project string) bool {
 	if s == nil || project == "" {
 		return false
 	}
-	s.commentDirtyMu.Lock()
-	dirty := s.commentDirty[project]
-	s.commentDirtyMu.Unlock()
-	return dirty
+	var dirty int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT CASE WHEN comment_intent > comment_rev THEN 1 ELSE 0 END FROM project_seq WHERE project = ?`), project).Scan(&dirty)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return dirty != 0
 }
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).

@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -479,4 +480,114 @@ func TestCommentsS2DoNotLoadFullSnapshot(t *testing.T) {
 	if snap != nil {
 		t.Fatalf("comment operations on S2 unexpectedly loaded full project snapshot")
 	}
+}
+
+func TestCommentWriteIntentDurableAcrossPodsAndRestarts(t *testing.T) {
+	h, srv, c, p, _ := commentHub(t)
+	ops := srv.opStore()
+	ctx := context.Background()
+	th := postComment(t, h, p.ID, map[string]any{"path": "wiki/report.md", "body": "initial"}, c["bob"])
+
+	// (a) If BeginCommentWrite fails before object persistence, POST and DELETE fail
+	// closed with 500 without leaving un-indexed comment objects in storage.
+	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_intent BEFORE UPDATE OF comment_intent ON project_seq
+		WHEN NEW.comment_intent > OLD.comment_intent
+		BEGIN SELECT RAISE(ABORT, 'injected comment_intent failure'); END;`); err != nil {
+		t.Fatalf("create intent trigger: %v", err)
+	}
+	if rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments", map[string]string{
+		"path": "wiki/report.md", "body": "blocked before put",
+	}, c["bob"]); rec.Code != http.StatusBadGateway {
+		t.Fatalf("create with blocked intent status = %d %s, want 502", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, "DELETE", "/api/p/"+p.ID+"/comments/"+th.ID, nil, c["bob"]); rec.Code != http.StatusBadGateway {
+		t.Fatalf("delete with blocked intent status = %d %s, want 502", rec.Code, rec.Body)
+	}
+	srv.comments = newCommentCache()
+	if got := listComments(t, h, p.ID, "?status=all", c["bob"]); len(got) != 1 || got[0].ID != th.ID || len(got[0].Messages) != 1 {
+		t.Fatalf("storage mutated when BeginCommentWrite failed: %+v", got)
+	}
+	if _, err := ops.w.Exec(`DROP TRIGGER block_comment_intent;`); err != nil {
+		t.Fatalf("drop intent trigger: %v", err)
+	}
+
+	// (b) If BumpCommentRev fails after BeginCommentWrite + be.Put, the handler
+	// propagates 502 (never swallowing the failure) and comment_intent > comment_rev
+	// remains durable across pods and restarts.
+	if _, err := ops.w.Exec(`CREATE TRIGGER block_comment_rev BEFORE UPDATE OF comment_rev ON project_seq
+		WHEN NEW.comment_rev > OLD.comment_rev
+		BEGIN SELECT RAISE(ABORT, 'injected comment_rev failure'); END;`); err != nil {
+		t.Fatalf("create rev trigger: %v", err)
+	}
+	if rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments", map[string]string{
+		"path": "wiki/report.md", "body": "persisted with pending cursor",
+	}, c["bob"]); rec.Code != http.StatusBadGateway {
+		t.Fatalf("create with blocked comment_rev status = %d %s, want 502", rec.Code, rec.Body)
+	}
+	if !ops.CommentDirty(ctx, p.ID) {
+		t.Fatal("expected CommentDirty=true while comment_intent > comment_rev")
+	}
+
+	// Simulate another pod or restarted process opening the same shared DB.
+	var seqCol int
+	var nameCol, dbFile string
+	if err := ops.r.QueryRow(`PRAGMA database_list`).Scan(&seqCol, &nameCol, &dbFile); err != nil {
+		t.Fatalf("database_list: %v", err)
+	}
+	pod2Ops, err := OpenOpStore("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("open second pod opstore %q: %v", dbFile, err)
+	}
+	defer pod2Ops.Close()
+	_, _, _, dirtyOnPod2, err := pod2Ops.EventCursor(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("pod2 EventCursor: %v", err)
+	}
+	if !dirtyOnPod2 {
+		t.Fatal("expected second OpStore instance to observe commentDirty=true")
+	}
+
+	// (c) Removing the fault lets BumpCommentRev converge comment_rev == comment_intent.
+	if _, err := ops.w.Exec(`DROP TRIGGER block_comment_rev;`); err != nil {
+		t.Fatalf("drop rev trigger: %v", err)
+	}
+	if _, err := pod2Ops.BumpCommentRev(ctx, p.ID); err != nil {
+		t.Fatalf("recovery BumpCommentRev: %v", err)
+	}
+	if ops.CommentDirty(ctx, p.ID) || pod2Ops.CommentDirty(ctx, p.ID) {
+		t.Fatal("expected CommentDirty=false after recovery BumpCommentRev")
+	}
+}
+
+func TestOpStoreCommentWriteIntentCrossDialect(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		pid := "proj-comment-intent-" + driver
+		if err := ops.BeginCommentWrite(ctx, pid); err != nil {
+			t.Fatalf("BeginCommentWrite: %v", err)
+		}
+		if !ops.CommentDirty(ctx, pid) {
+			t.Fatal("expected CommentDirty=true after BeginCommentWrite")
+		}
+		if err := ops.CancelCommentWrite(ctx, pid); err != nil {
+			t.Fatalf("CancelCommentWrite: %v", err)
+		}
+		if ops.CommentDirty(ctx, pid) {
+			t.Fatal("expected CommentDirty=false after CancelCommentWrite")
+		}
+		if err := ops.BeginCommentWrite(ctx, pid); err != nil {
+			t.Fatalf("BeginCommentWrite 2: %v", err)
+		}
+		rev, err := ops.BumpCommentRev(ctx, pid)
+		if err != nil {
+			t.Fatalf("BumpCommentRev: %v", err)
+		}
+		_, _, gotRev, dirty, err := ops.EventCursor(ctx, pid)
+		if err != nil {
+			t.Fatalf("EventCursor: %v", err)
+		}
+		if gotRev != rev || dirty {
+			t.Fatalf("EventCursor = (rev=%d, dirty=%v), want (%d, false)", gotRev, dirty, rev)
+		}
+	})
 }

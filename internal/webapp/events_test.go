@@ -839,7 +839,9 @@ func TestEventStreamCommentDirtyForcesReconnectResync(t *testing.T) {
 	ops := srv.opStore()
 	ctx := context.Background()
 	staleID := formatEventCursor(0, 0, 0, "")
-	ops.MarkCommentDirty(p.ID)
+	if err := ops.BeginCommentWrite(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -885,7 +887,154 @@ func TestEventStreamCommentDirtyForcesReconnectResync(t *testing.T) {
 	if _, err := ops.BumpCommentRev(ctx, p.ID); err != nil {
 		t.Fatal(err)
 	}
-	if ops.CommentDirty(p.ID) {
+	if ops.CommentDirty(ctx, p.ID) {
 		t.Fatal("expected BumpCommentRev to clear CommentDirty")
+	}
+}
+
+func TestEventStreamResyncPreservesScopeAndEmitsTrailingComments(t *testing.T) {
+	h, srv, c, p, _ := permHubAt(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	type sseFrame struct {
+		id         string
+		typ        string
+		seq, rev   int64
+		commentRev int64
+		scopeKey   string
+	}
+	startReader := func(resp *http.Response) <-chan sseFrame {
+		ch := make(chan sseFrame, 16)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var curID, curData string
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, "id: ") {
+					curID = strings.TrimPrefix(line, "id: ")
+				} else if strings.HasPrefix(line, "data: ") {
+					curData = strings.TrimPrefix(line, "data: ")
+				} else if line == "" && curData != "" {
+					var ev struct {
+						Type string `json:"type"`
+					}
+					if err := json.Unmarshal([]byte(curData), &ev); err == nil {
+						seq, rev, cRev, sKey, ok := parseEventCursor(curID)
+						if ok {
+							ch <- sseFrame{id: curID, typ: ev.Type, seq: seq, rev: rev, commentRev: cRev, scopeKey: sKey}
+						}
+					}
+					curID, curData = "", ""
+				}
+			}
+			close(ch)
+		}()
+		return ch
+	}
+	readFrames := func(ch <-chan sseFrame, want int) []sseFrame {
+		t.Helper()
+		var out []sseFrame
+		deadline := time.After(5 * time.Second)
+		for len(out) < want {
+			select {
+			case f, ok := <-ch:
+				if !ok {
+					t.Fatalf("SSE stream closed early after %d/%d frames: %+v", len(out), want, out)
+				}
+				out = append(out, f)
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d SSE frames, got %+v", want, out)
+			}
+		}
+		return out
+	}
+
+	// Capture Bob's initial cursor while seq/rev/comment_rev are at baseline and
+	// publish one resync while CommentRev is bumped in OpStore.
+	ctx := context.Background()
+	ops := srv.opStore()
+	initSeq, initRev, initCRev, _, err := ops.EventCursor(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req0, _ := http.NewRequest("GET", ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	req0.AddCookie(c["bob"])
+	resp0, err := http.DefaultClient.Do(req0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch0 := startReader(resp0)
+	// Wait for the subscriber to register on the hub before bumping/publishing once.
+	regDeadline := time.After(5 * time.Second)
+	for {
+		srv.events().mu.Lock()
+		n := len(srv.events().subs[p.ID])
+		srv.events().mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-regDeadline:
+			resp0.Body.Close()
+			t.Fatal("timed out waiting for subscriber registration")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := ops.BumpCommentRev(ctx, p.ID); err != nil {
+		resp0.Body.Close()
+		t.Fatal(err)
+	}
+	srv.events().publish(p.ID, changeEvent{Type: "resync"})
+	liveFrames := readFrames(ch0, 2)
+	resp0.Body.Close()
+	if liveFrames[0].typ != "resync" || liveFrames[0].commentRev != initCRev {
+		t.Fatalf("live resync frame = %+v, want commentRev=%d before trailing comments", liveFrames[0], initCRev)
+	}
+	if liveFrames[1].typ != "comments" || liveFrames[1].commentRev != initCRev+1 {
+		t.Fatalf("live trailing frame = %+v, want comments commentRev=%d", liveFrames[1], initCRev+1)
+	}
+	oldScopeKey := liveFrames[0].scopeKey
+
+	// Now advance ALL three axes while disconnected: scope (folder rule),
+	// seq/rev (RecordPush / upload), and comment_rev (BumpCommentRev).
+	if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/upload/content?path=wiki/new.md", []byte("hi"), c["alice"]); rec.Code != 200 {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := ops.BumpCommentRev(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	rule := map[string]any{"prefix": "secret", "default": PermNone}
+	if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/folders", rule, c["alice"]); rec.Code != 200 {
+		t.Fatalf("set rule: %d %s", rec.Code, rec.Body)
+	}
+	newSeq, newRev, newCRev, _, err := ops.EventCursor(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lastID := formatEventCursor(initSeq, initRev, initCRev, oldScopeKey)
+	req1, _ := http.NewRequest("GET", ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	req1.AddCookie(c["bob"])
+	req1.Header.Set("Last-Event-ID", lastID)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp1.Body.Close()
+
+	// Catch-up must emit: scope (old seq/rev/cRev, new scopeKey) -> presence -> resync (new seq/rev, old cRev) -> comments (new cRev).
+	got := readFrames(startReader(resp1), 4)
+	if got[0].typ != "scope" || got[0].seq != initSeq || got[0].rev != initRev || got[0].commentRev != initCRev || got[0].scopeKey == oldScopeKey {
+		t.Fatalf("step 0 (scope) = %+v, want old (%d,%d,%d) and new scopeKey != %q", got[0], initSeq, initRev, initCRev, oldScopeKey)
+	}
+	if got[1].typ != "presence" || got[1].id != got[0].id {
+		t.Fatalf("step 1 (presence) = %+v, want same cursor as scope %q", got[1], got[0].id)
+	}
+	if got[2].typ != "resync" || got[2].seq != newSeq || got[2].rev != newRev || got[2].commentRev != initCRev || got[2].scopeKey != got[0].scopeKey {
+		t.Fatalf("step 2 (resync) = %+v, want (%d,%d,commentRev=%d,%q)", got[2], newSeq, newRev, initCRev, got[0].scopeKey)
+	}
+	if got[3].typ != "comments" || got[3].seq != newSeq || got[3].rev != newRev || got[3].commentRev != newCRev || got[3].scopeKey != got[0].scopeKey {
+		t.Fatalf("step 3 (comments) = %+v, want (%d,%d,%d,%q)", got[3], newSeq, newRev, newCRev, got[0].scopeKey)
 	}
 }
