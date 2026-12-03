@@ -1415,3 +1415,154 @@ func TestOpStoreYDocHeadsAndHasBlob(t *testing.T) {
 		}
 	})
 }
+
+func TestOpStorePathFoldAndTargetedQueries(t *testing.T) {
+	// Verify Go pathFold matches Unicode SimpleFold equivalence classes and NOT PG LOWER().
+	if pathFold("K") != pathFold("k") || pathFold("K") != pathFold("\u212a") {
+		t.Fatalf("pathFold Kelvin equivalence mismatch: %q %q %q", pathFold("K"), pathFold("k"), pathFold("\u212a"))
+	}
+	if pathFold("S") != pathFold("s") || pathFold("S") != pathFold("\u017f") {
+		t.Fatalf("pathFold long-s equivalence mismatch: %q %q %q", pathFold("S"), pathFold("s"), pathFold("\u017f"))
+	}
+	if pathFold("ß") == pathFold("ss") {
+		t.Fatalf("pathFold should not fold ß to ss (Go strings.EqualFold keeps them distinct)")
+	}
+	if pathFold("Cafe\u0301.md") != pathFold("Café.md") {
+		t.Fatalf("pathFold NFC normalization mismatch: %q vs %q", pathFold("Cafe\u0301.md"), pathFold("Café.md"))
+	}
+
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-b2-%s-%d", driver, time.Now().UnixNano())
+		baseT := time.Now().UTC().Add(-time.Hour)
+
+		seedOps := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: baseT, Device: "d1", Kind: journal.KindPut, Path: "Docs/Plan.md", Blob: testSHA("plan"), Size: 10},
+			{Seq: 2, Lamport: 2, Time: baseT.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/Café.md", Blob: testSHA("cafe"), Size: 12},
+			{Seq: 3, Lamport: 3, Time: baseT.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/kelvin.md", Blob: testSHA("kelvin"), Size: 8},
+			{Seq: 4, Lamport: 4, Time: baseT.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "Docs/ß.md", Blob: testSHA("eszett"), Size: 6},
+			{Seq: 5, Lamport: 5, Time: baseT.Add(4 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "sub/a/b/deep.md", Blob: testSHA("deep"), Size: 4},
+			{Seq: 6, Lamport: 6, Time: baseT.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "sub/top.md", Blob: testSHA("top"), Size: 3},
+			{Seq: 7, Lamport: 7, Time: baseT.Add(6 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "zdir/inside.md", Blob: testSHA("inside"), Size: 6},
+			{Seq: 8, Lamport: 8, Time: baseT.Add(7 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/hidden.md", Blob: testSHA("hidden"), Size: 6},
+			{Seq: 9, Lamport: 9, Time: baseT.Add(8 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "Docs/old-share.md"},
+			{Seq: 10, Lamport: 10, Time: baseT.Add(8*time.Second + 100*time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "Docs/moved-share.md", Blob: testSHA("share"), Size: 42},
+		}
+		// Seed Docs/old-share.md first so the move leaves it live at Docs/moved-share.md.
+		shareSeed := journal.Op{Seq: 1, Lamport: 1, Time: baseT.Add(-time.Minute), Device: "d0", Kind: journal.KindPut, Path: "Docs/old-share.md", Blob: testSHA("share"), Size: 42}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d0", Ops: []journal.Op{shareSeed}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: seedOps}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate pre-B.2 legacy rows with empty path_fold to exercise lazy chunked backfill.
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_files SET path_fold = '' WHERE project = ? AND path IN (?, ?)`),
+			proj, "Docs/Plan.md", "Docs/kelvin.md"); err != nil {
+			t.Fatalf("clear path_fold: %v", err)
+		}
+
+		cases := []struct {
+			probe string
+			want  string
+		}{
+			{"Docs/Plan.md", ""},
+			{"docs/plan.md", "Docs/Plan.md"},
+			{"Docs/PLAN.MD", "Docs/Plan.md"},
+			{"Docs/Cafe\u0301.md", "Docs/Café.md"},
+			{"Docs/\u212aelvin.md", "Docs/kelvin.md"},
+			{"Docs/SS.md", ""},
+		}
+		for _, tc := range cases {
+			got, err := ops.FindLiveTwin(ctx, proj, tc.probe)
+			if err != nil {
+				t.Fatalf("FindLiveTwin(%q): %v", tc.probe, err)
+			}
+			if got != tc.want {
+				t.Fatalf("FindLiveTwin(%q) = %q, want %q", tc.probe, got, tc.want)
+			}
+		}
+
+		// Folder visibility filter hiding secret/.
+		vis := pathFilter{
+			project: Project{
+				ID: proj,
+				Folders: []FolderRule{{
+					Prefix:  "secret/",
+					Default: PermNone,
+				}},
+			},
+			email: "reader@example.com",
+			base:  PermRead,
+			on:    true,
+		}
+
+		if first, fi, ok, err := ops.FirstLiveFileUnder(ctx, proj, "secret/", vis); err != nil || ok || first != "" || fi.Blob != "" {
+			t.Fatalf("FirstLiveFileUnder(secret/) = (%q, %v, %v), want empty/false", first, ok, err)
+		}
+		if first, fi, ok, err := ops.FirstLiveFileUnder(ctx, proj, "sub/", vis); err != nil || !ok || first != "sub/a/b/deep.md" || fi.Size != 4 {
+			t.Fatalf("FirstLiveFileUnder(sub/) = (%q, size=%d, %v, %v)", first, fi.Size, ok, err)
+		}
+
+		// FollowFileResult.File for shares.
+		fres, err := ops.FollowFilesBatch(ctx, proj, []FollowFileReq{{Path: "Docs/old-share.md", Since: baseT.Add(-2 * time.Minute)}})
+		if err != nil || len(fres) != 1 || !fres[0].Live || fres[0].Last != "Docs/moved-share.md" || fres[0].File.Blob != testSHA("share") || fres[0].File.Size != 42 {
+			t.Fatalf("FollowFilesBatch = %+v, err=%v", fres, err)
+		}
+
+		// LiveFilesBatch & HasLivePrefix respect visibility.
+		batch, err := ops.LiveFilesBatch(ctx, proj, []string{"Docs/Plan.md", "secret/hidden.md", "missing.md"}, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) != 1 || batch["Docs/Plan.md"].Size != 10 {
+			t.Fatalf("LiveFilesBatch = %+v", batch)
+		}
+		if hasSec, err := ops.HasLivePrefix(ctx, proj, "secret/", vis); err != nil || hasSec {
+			t.Fatalf("HasLivePrefix(secret/) = (%v, %v), want false", hasSec, err)
+		}
+		if hasSub, err := ops.HasLivePrefix(ctx, proj, "sub/", vis); err != nil || !hasSub {
+			t.Fatalf("HasLivePrefix(sub/) = (%v, %v), want true", hasSub, err)
+		}
+
+		// ListLiveDir skip-scan across depth=1 and depth=2.
+		dirs, entries, trunc, err := ops.ListLiveDir(ctx, proj, "", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trunc || len(entries) != 0 || strings.Join(dirs, ",") != "Docs/,sub/,zdir/" {
+			t.Fatalf("ListLiveDir(root, depth=1) = dirs=%v entries=%v trunc=%v", dirs, entries, trunc)
+		}
+		dirs2, entries2, _, err := ops.ListLiveDir(ctx, proj, "sub/", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(dirs2, ",") != "a/" || len(entries2) != 1 || entries2[0].Name != "top.md" {
+			t.Fatalf("ListLiveDir(sub/, depth=1) = dirs=%v entries=%+v", dirs2, entries2)
+		}
+
+		// MaxEntries truncation still discovers later subdirs (zdir/).
+		dirsT, entriesT, truncT, err := ops.ListLiveDir(ctx, proj, "", 1, 1, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if truncT || len(entriesT) != 0 || strings.Join(dirsT, ",") != "Docs/,sub/,zdir/" {
+			t.Fatalf("ListLiveDir(root, max=1) = dirs=%v entries=%v trunc=%v", dirsT, entriesT, truncT)
+		}
+
+		// ScanLiveFilesKeyset respects visibility and stops early.
+		var seen []string
+		if err := ops.ScanLiveFilesKeyset(ctx, proj, "", vis, func(path string, fi FileInfo) (bool, error) {
+			seen = append(seen, path)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range seen {
+			if strings.HasPrefix(p, "secret/") {
+				t.Fatalf("ScanLiveFilesKeyset leaked hidden path %q", p)
+			}
+		}
+	})
+}

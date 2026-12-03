@@ -21,7 +21,7 @@ const VERSIONS = 6;
 
 // What POST /restore answers that the host needs: whether a live room
 // already folded the restore in, and the blob it restored.
-export type RestoreAnswer = { folded?: boolean; blob?: string };
+export type RestoreAnswer = { folded?: boolean; blob?: string; text?: string };
 export type RestoreHost = (post: () => Promise<RestoreAnswer>) => Promise<{ reconciled: boolean }>;
 
 export function EditRail(props: {
@@ -204,7 +204,7 @@ function Versions({
     const when = new Date(e.time).toLocaleString();
     setBusy(e.blob!);
     try {
-      const post = () => postJSON<RestoreAnswer>(apiBase + "restore", { path, sha: e.blob });
+      const post = () => postJSON<RestoreAnswer>(apiBase + "restore?text=1", { path, sha: e.blob });
       // The text is NOT touched here: the host folds the restored head into
       // the open document first (with `held` for a live room) and only then
       // updates the text query — a read racing ahead of that merge, whether

@@ -54,12 +54,29 @@ func (s *Server) handleGrep(v *volume, w http.ResponseWriter, r *http.Request) {
 	if maxMatches <= 0 || maxMatches > 5*maxGrepMatches {
 		maxMatches = maxGrepMatches
 	}
-	snap, err := v.snapshotForRequest(r)
-	if err != nil {
-		http.Error(w, "project unavailable", http.StatusServiceUnavailable)
-		return
+	var files map[string]FileInfo
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			http.Error(w, "project unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		qPaths := req.Paths
+		if len(qPaths) > maxGrepFiles {
+			qPaths = qPaths[:maxGrepFiles]
+		}
+		files, err = rs.ops.LiveFilesBatch(r.Context(), rs.project, qPaths, s.visibility(r))
+		if err != nil {
+			http.Error(w, "project unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	} else {
+		snap, err := v.snapshotForRequest(r)
+		if err != nil {
+			http.Error(w, "project unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		files = visibleFiles(snap.files, s.visibility(r))
 	}
-	files := visibleFiles(snap.files, s.visibility(r))
 	out := remote.GrepResponse{Matches: []remote.GrepMatch{}, Files: []string{}}
 	var bytesRead int64
 	for i, p := range req.Paths {

@@ -1305,6 +1305,19 @@ func (s *Server) notifyRoomExternalWrite(project string, paths []string) {
 // no room means no document to keep in step. A version too large for a room
 // to hold ends the room instead.
 func (s *Server) foldIntoRoom(ctx context.Context, project, path, sha string) bool {
+	room := project + "/" + path
+	if _, _, ok := s.rooms().get(room); ok {
+		return s.foldIntoRoomLocal(ctx, project, path, sha)
+	}
+	if s.collabRelay != nil {
+		if folded, handled := s.tryRemoteFoldRPC(ctx, project, path, sha); handled {
+			return folded
+		}
+	}
+	return s.foldIntoRoomLocal(ctx, project, path, sha)
+}
+
+func (s *Server) foldIntoRoomLocal(ctx context.Context, project, path, sha string) bool {
 	return s.foldRoomWrite(ctx, project, path, sha, nil)
 }
 

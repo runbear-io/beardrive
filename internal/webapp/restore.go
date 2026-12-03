@@ -1,11 +1,13 @@
 package webapp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 )
@@ -156,6 +158,22 @@ func (s *Server) handleRestore(v *volume, w http.ResponseWriter, r *http.Request
 	// "folded" tells the editor that asked that the room already holds the
 	// restored text, so it must not splice it in a second time.
 	resp := map[string]any{"ok": true, "blob": req.SHA, "size": found.Size, "folded": folded}
+	const maxInlineRestoreBytes = 1 << 20
+	if r.URL.Query().Get("text") == "1" && found.Size >= 0 && found.Size <= maxInlineRestoreBytes {
+		if rc, oerr := rs.OpenBlob(r.Context(), req.SHA); oerr == nil {
+			body, rerr := io.ReadAll(io.LimitReader(rc, maxInlineRestoreBytes+1))
+			_ = rc.Close()
+			if rerr == nil && len(body) <= maxInlineRestoreBytes {
+				head := body
+				if len(head) > 8192 {
+					head = head[:8192]
+				}
+				if !bytes.Contains(head, []byte{0}) && utf8.Valid(body) {
+					resp["text"] = string(body)
+				}
+			}
+		}
+	}
 	// The restore's own op: a reader on another hub process that echoes it
 	// gets the restored version, never the one it replaced.
 	stampReceipt(w, resp, sink.String())

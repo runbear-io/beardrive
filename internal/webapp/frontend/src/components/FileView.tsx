@@ -670,32 +670,46 @@ function EditView(props: Parameters<typeof FileView>[0]) {
          lands (pendingHeld). The loop also ends when this document is gone,
          or a newer restore has already merged its own head. */
       let reconciled = true;
-      for (let attempt = 0; ; attempt++) {
-        if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
-        await qc.cancelQueries({ queryKey: textKey });
-        try {
-          const head = await fetchBlobText(fileURL);
-          if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
+      if (typeof out?.text === "string") {
+        if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
+          const head = { kind: "text" as const, text: out.text, sha: out.blob };
           const f = fileHandle.current;
-          if (head.kind === "text" && f) {
+          if (f) {
             const held = folded && !!out?.blob && head.sha === out.blob;
             setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
           }
           qc.setQueryData(textKey, head);
           restoreMerged.current = Math.max(restoreMerged.current, mine);
           setPendingRestore(null);
-          break;
-        } catch (err) {
-          if (attempt < 4 && isTransientBlobError(err)) {
-            await new Promise((r) => setTimeout(r, 1_000 * 2 ** attempt));
-            continue;
+        }
+      } else {
+        for (let attempt = 0; ; attempt++) {
+          if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
+          await qc.cancelQueries({ queryKey: textKey });
+          try {
+            const head = await fetchBlobText(fileURL);
+            if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
+            const f = fileHandle.current;
+            if (head.kind === "text" && f) {
+              const held = folded && !!out?.blob && head.sha === out.blob;
+              setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
+            }
+            qc.setQueryData(textKey, head);
+            restoreMerged.current = Math.max(restoreMerged.current, mine);
+            setPendingRestore(null);
+            break;
+          } catch (err) {
+            if (attempt < 4 && isTransientBlobError(err)) {
+              await new Promise((r) => setTimeout(r, 1_000 * 2 ** attempt));
+              continue;
+            }
+            if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
+              setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
+              void qc.invalidateQueries({ queryKey: textKey });
+            }
+            reconciled = false;
+            break;
           }
-          if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
-            setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
-            void qc.invalidateQueries({ queryKey: textKey });
-          }
-          reconciled = false;
-          break;
         }
       }
       void qc.invalidateQueries({ queryKey: ["render", apiBase, path] });

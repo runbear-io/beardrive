@@ -791,13 +791,23 @@ func guardUploadTwin(w http.ResponseWriter, r *http.Request, v *volume, p string
 			return false
 		}
 		// Overwriting an existing path cannot create an NFC/case twin; only
-		// genuinely new paths need the project-wide snapshot collision scan.
+		// genuinely new paths need the folded collision lookup.
 		if _, found, err := rs.ops.LiveFile(r.Context(), rs.project, p); err != nil {
 			storageErr(w, http.StatusBadGateway, "could not check the file name", err)
 			return false
 		} else if found {
 			return true
 		}
+		existing, err := rs.ops.FindLiveTwin(r.Context(), rs.project, p)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "could not check the file name", err)
+			return false
+		}
+		if existing != "" {
+			http.Error(w, fmt.Sprintf("a file named %q already exists (macOS/Windows treat these names as the same file)", existing), http.StatusConflict)
+			return false
+		}
+		return true
 	}
 	snap, err := v.current(r.Context())
 	if err != nil {

@@ -908,3 +908,75 @@ func TestYCollabKeepLeaseEagerAcquireEnablesImmediateColdBRPC(t *testing.T) {
 		t.Fatal("Cold-B opened local room instead of forwarding via Redis RPC")
 	}
 }
+
+func TestYCollabColdBRestoreRemoteFoldAndInlineText(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	const mdPath = "notes/restore-rpc.md"
+
+	// Commit v1, then open holder room on A and overwrite with v2 so A holds live room at v2.
+	rec1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "v1 text\n", "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("put v1: %d %s", rec1.Code, rec1.Body)
+	}
+	var out1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &out1)
+
+	_, sha2 := openHolderRoomWithLease(t, a, p, mdPath, "v2 text\n")
+	if sha2 == out1.Sha {
+		t.Fatalf("expected distinct shas for v1 and v2")
+	}
+
+	// Restore to v1 via Cold-B with ?text=1: Cold-B must fold A's live room remotely and return inline text.
+	reqBody, _ := json.Marshal(map[string]string{"path": mdPath, "sha": out1.Sha})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/restore?text=1", bytes.NewReader(reqBody))
+	req = withUser(req, coEditor)
+	rec := httptest.NewRecorder()
+	b.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Cold-B restore?text=1 = %d %s", rec.Code, rec.Body)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res["folded"] != true {
+		t.Fatalf("expected folded=true via remote fold RPC, got %+v", res)
+	}
+	if res["blob"] != out1.Sha {
+		t.Fatalf("expected blob=%q, got %+v", out1.Sha, res)
+	}
+	if res["text"] != "v1 text\n" {
+		t.Fatalf("expected inline restored text, got %+v", res)
+	}
+
+	// Binary file restored with ?text=1 must omit text field.
+	const binPath = "assets/bin.dat"
+	bin1 := []byte{0x00, 0x01, 0x02, 0xff}
+	recB1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+binPath, string(bin1), "")
+	if recB1.Code != http.StatusOK {
+		t.Fatalf("put bin1: %d %s", recB1.Code, recB1.Body)
+	}
+	var outB1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(recB1.Body.Bytes(), &outB1)
+	recB2 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+binPath, "non-binary overwrite\n", "")
+	if recB2.Code != http.StatusOK {
+		t.Fatalf("put bin2: %d %s", recB2.Code, recB2.Body)
+	}
+	reqBinBody, _ := json.Marshal(map[string]string{"path": binPath, "sha": outB1.Sha})
+	reqBin := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/restore?text=1", bytes.NewReader(reqBinBody))
+	reqBin = withUser(reqBin, coEditor)
+	recBin := httptest.NewRecorder()
+	b.Handler().ServeHTTP(recBin, reqBin)
+	if recBin.Code != http.StatusOK {
+		t.Fatalf("binary restore?text=1 = %d %s", recBin.Code, recBin.Body)
+	}
+	var resBin map[string]any
+	_ = json.Unmarshal(recBin.Body.Bytes(), &resBin)
+	if _, hasText := resBin["text"]; hasText {
+		t.Fatalf("expected binary restore?text=1 to omit text field, got %+v", resBin)
+	}
+}
