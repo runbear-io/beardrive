@@ -382,7 +382,7 @@ func TestEventStreamCompositeCursorCatchup(t *testing.T) {
 	}
 
 	// 3. Advance comment_rev -> reconnect receives {"type":"comments"}.
-	if err := srv.opStore().BumpCommentRev(context.Background(), p.ID); err != nil {
+	if _, err := srv.opStore().BumpCommentRev(context.Background(), p.ID); err != nil {
 		t.Fatal(err)
 	}
 	curID3, frames3 := readInitialCursor(ts.URL+"/api/p/"+p.ID+"/events?cursor=1", curID)
@@ -391,5 +391,148 @@ func TestEventStreamCompositeCursorCatchup(t *testing.T) {
 	}
 	if len(frames3) != 1 || !strings.Contains(frames3[0], `"comments"`) {
 		t.Fatalf("expected comments catch-up frame, got %v", frames3)
+	}
+}
+
+func TestEventStreamCursorDoesNotSkipQueuedCommits(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.Close(context.Background())
+
+	ops := srv.opStore()
+	ctx := context.Background()
+	sub, ok := srv.events().subscribe(p.ID, "alice@x.io")
+	if !ok {
+		t.Fatal("subscribe failed")
+	}
+	srv.events().unsubscribe(p.ID, sub)
+
+	// Open an active stream before committing two rapid writes A and B.
+	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type sseFrame struct {
+		event string
+		id    string
+		data  string
+	}
+	frames := make(chan sseFrame, 16)
+	go func() {
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		var f sseFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if f.data != "" || f.event != "" {
+					frames <- f
+				}
+				f = sseFrame{}
+			case strings.HasPrefix(line, "event: "):
+				f.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "id: "):
+				f.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "data: "):
+				f.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	// Wait for initial cursor event so the stream is subscribed at seq=0.
+	first := <-frames
+	if first.event != "cursor" {
+		t.Fatalf("expected initial cursor frame, got %+v", first)
+	}
+
+	// Commit A and B directly to opstore before delivering A's frame so the DB
+	// cursor is already at B's seq when handleEvents writes A.
+	resA, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:     p.ID,
+		StampDevice: Identity{ID: "dev1", Author: "alice@x.io"},
+		Ops:         []journal.Op{{Kind: journal.KindPut, Path: "a.md", Blob: "aa", Size: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:     p.ID,
+		StampDevice: Identity{ID: "dev1", Author: "alice@x.io"},
+		Ops:         []journal.Op{{Kind: journal.KindPut, Path: "b.md", Blob: "bb", Size: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resB.Seq <= resA.Seq {
+		t.Fatalf("expected B seq > A seq (%d <= %d)", resB.Seq, resA.Seq)
+	}
+
+	srv.events().publish(p.ID, changeEvent{
+		Type: "change", Paths: []string{"a.md"}, Puts: 1,
+		Seq: resA.Seq, Rev: resA.Rev,
+	})
+	srv.events().publish(p.ID, changeEvent{
+		Type: "change", Paths: []string{"b.md"}, Puts: 1,
+		Seq: resB.Seq, Rev: resB.Rev,
+	})
+
+	// Read frame A and disconnect immediately (simulating drop before frame B).
+	var frameA sseFrame
+	for frameA.data == "" || strings.Contains(frameA.data, `"presence"`) {
+		frameA = <-frames
+	}
+	cancel()
+
+	seqA, _, _, _, ok := parseEventCursor(frameA.id)
+	if !ok {
+		t.Fatalf("unparseable frameA cursor %q", frameA.id)
+	}
+	if seqA != resA.Seq {
+		t.Fatalf("frameA cursor seq = %d, want %d (must not skip ahead to B seq %d)", seqA, resA.Seq, resB.Seq)
+	}
+
+	// Reconnecting with frameA's Last-Event-ID must trigger resync because B was not confirmed.
+	rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer rCancel()
+	req2, err := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Last-Event-ID", frameA.id)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+
+	var reconnectFrames []string
+	sc2 := bufio.NewScanner(resp2.Body)
+	var evType string
+	for sc2.Scan() {
+		line := sc2.Text()
+		if strings.HasPrefix(line, "event: ") {
+			evType = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			d := strings.TrimPrefix(line, "data: ")
+			if evType == "cursor" {
+				break
+			}
+			reconnectFrames = append(reconnectFrames, d)
+			evType = ""
+		} else if line == "" {
+			evType = ""
+		}
+	}
+	if len(reconnectFrames) == 0 || !strings.Contains(reconnectFrames[0], `"resync"`) {
+		t.Fatalf("expected resync on reconnect after frameA drop, got %v", reconnectFrames)
 	}
 }

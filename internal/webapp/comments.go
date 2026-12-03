@@ -752,10 +752,11 @@ func (s *Server) writeCommentEvent(ctx context.Context, project string, ev comme
 	if after, err := s.loadCommentEvents(addCommentReceipts(ctx, ev.key), project); err == nil && !slices.ContainsFunc(after, func(e commentEvent) bool { return e.key == ev.key }) {
 		return "", errCommentLimit{"this project has reached its limit of comments"}
 	}
+	var commentRev int64
 	if ops := s.opStore(); ops != nil {
-		_ = ops.BumpCommentRev(ctx, project)
+		commentRev, _ = ops.BumpCommentRev(ctx, project)
 	}
-	s.publishComments(project, commentPath(ev, evs))
+	s.publishComments(project, commentPath(ev, evs), commentRev)
 	return ev.key, nil
 }
 
@@ -1187,10 +1188,11 @@ func (s *Server) retireThread(ctx context.Context, project, thread, email, name 
 	}
 	pc.listedAt = time.Time{}
 	c.mu.Unlock()
+	var commentRev int64
 	if ops := s.opStore(); ops != nil {
-		_ = ops.BumpCommentRev(ctx, project)
+		commentRev, _ = ops.BumpCommentRev(ctx, project)
 	}
-	s.publishComments(project, path)
+	s.publishComments(project, path, commentRev)
 	return key, nil
 }
 

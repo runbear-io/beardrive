@@ -325,8 +325,9 @@ func (m *MCPAuth) Revoke(email, id string) bool {
 	}
 	m.deindex(id)
 	delete(m.grants, id)
-	m.mu.Unlock()
+	m.ver.noteMutation()
 	_ = m.repo.DeleteGrant(id)
+	m.mu.Unlock()
 	return true
 }
 
@@ -649,13 +650,12 @@ func (m *MCPAuth) pruneOrphanGrants() {
 	}
 	for _, id := range dead {
 		delete(m.grants, id)
-	}
-	m.mu.Unlock()
-	for _, id := range dead {
+		m.ver.noteMutation()
 		if err := m.repo.DeleteGrant(id); err != nil {
 			log.Printf("beardrive: could not delete an unclaimed MCP grant: %v", err)
 		}
 	}
+	m.mu.Unlock()
 }
 
 func (m *MCPAuth) token(w http.ResponseWriter, r *http.Request) {
@@ -775,12 +775,13 @@ func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) 
 	g.RefreshDigest = hashToken(refresh)
 	g.Expires = time.Now().UTC().Add(mcpAccessTTL)
 	m.index(g)
-	m.mu.Unlock()
-
+	m.ver.noteMutation()
 	if err := m.repo.PutGrant(g); err != nil {
+		m.mu.Unlock()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	m.mu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{
 		"access_token":  access,

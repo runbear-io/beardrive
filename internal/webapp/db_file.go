@@ -1191,26 +1191,11 @@ func (r *fileDeviceRepo) write() error {
 }
 
 func (r *fileDeviceRepo) Put(d DeviceInfo) error {
-	if err := checkDevice(d); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, err := r.reload(); err != nil {
-		return err
-	}
-	r.rows[devKey{d.User, d.ID}] = d
-	return r.write()
+	return r.putDevice(d, false)
 }
 
 func (r *fileDeviceRepo) Delete(user, id string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, err := r.reload(); err != nil {
-		return err
-	}
-	delete(r.rows, devKey{user, id})
-	return r.write()
+	return r.deleteDevice(user, id)
 }
 
 // ---- reads (reads.json) ----

@@ -96,6 +96,7 @@ func (db *ShareDB) refresh() {
 // NewShareDB builds the registry over a repo, loading its contents.
 func NewShareDB(repo ShareRepo) (*ShareDB, error) {
 	db := &ShareDB{repo: repo, byToken: make(map[string]Share)}
+	initTok := versionBefore(repo)
 	list, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -103,6 +104,7 @@ func NewShareDB(repo ShareRepo) (*ShareDB, error) {
 	for _, s := range list {
 		db.byToken[s.Token] = s
 	}
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -130,8 +132,10 @@ func (db *ShareDB) Create(project, p, creator string, ttl time.Duration) (Share,
 		s.Expires = time.Now().UTC().Add(ttl)
 	}
 	db.byToken[s.Token] = s
+	db.ver.noteMutation()
 	if err := db.repo.Put(s); err != nil {
 		delete(db.byToken, s.Token)
+		db.ver.noteMutation()
 		return Share{}, err
 	}
 	return s, nil
@@ -176,12 +180,14 @@ func (db *ShareDB) Revoke(token string) bool {
 		return false
 	}
 	delete(db.byToken, token)
+	db.ver.noteMutation()
 	if err := db.repo.Delete(token); err != nil {
 		// Revocation is the emergency stop for a leaked public URL: a delete
 		// the store refused comes back at the next restart, so put the row
 		// back and report the failure rather than reporting a revocation that
 		// isn't one. Same shape as OrgDB.RevokeInvite.
 		db.byToken[token] = sh
+		db.ver.noteMutation()
 		return false
 	}
 	return true
@@ -217,6 +223,7 @@ func (db *ShareDB) SetExpiry(token string, ttl time.Duration) (Share, bool, erro
 		return Share{}, false, err
 	}
 	db.byToken[token] = s
+	db.ver.noteMutation()
 	return s, true, nil
 }
 

@@ -256,6 +256,8 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 		}
 		if ev, ok := changeEventFor(r, "sync", paths, puts, deletes); ok {
 			ev.Receipt = res.Receipt
+			ev.Seq = res.Seq
+			ev.Rev = res.Rev
 			if !ev.More && len(paths) <= eventPathLimit {
 				files := buildChangeDeltasFromTouched(paths, res.Touched)
 				probe := ev

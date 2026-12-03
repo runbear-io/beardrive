@@ -85,11 +85,13 @@ type AppDB struct {
 
 func NewAppDB(repo AppRepo) (*AppDB, error) {
 	db := &AppDB{repo: repo}
+	initTok := versionBefore(repo)
 	apps, keys, err := repo.Load()
 	if err != nil {
 		return nil, err
 	}
 	db.install(apps, keys)
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -179,6 +181,7 @@ func (db *AppDB) Create(org, name, creator string) (App, error) {
 		return App{}, err
 	}
 	db.apps[a.ID] = a
+	db.ver.noteMutation()
 	return a, nil
 }
 
@@ -196,6 +199,7 @@ func (db *AppDB) Delete(id string) error {
 			delete(db.digest, k.Digest)
 		}
 	}
+	db.ver.noteMutation()
 	return nil
 }
 
@@ -213,6 +217,7 @@ func (db *AppDB) Mint(app, by string) (string, AppKey, error) {
 	}
 	db.keys[k.ID] = k
 	db.digest[k.Digest] = k.ID
+	db.ver.noteMutation()
 	return token, k, nil
 }
 
@@ -234,6 +239,7 @@ func (db *AppDB) Revoke(app, id string) error {
 	}
 	delete(db.keys, id)
 	delete(db.digest, k.Digest)
+	db.ver.noteMutation()
 	return nil
 }
 
@@ -256,6 +262,7 @@ func (db *AppDB) Authenticate(token string) (App, AppKey, bool) {
 		k.LastUsed = now
 		if err := db.repo.TouchKey(id, now); err == nil {
 			db.keys[id] = k
+			db.ver.noteMutation()
 		}
 	}
 	return a, k, true

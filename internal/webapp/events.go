@@ -103,10 +103,13 @@ type changeEvent struct {
 	// header — display-grade, exactly like the one History already shows
 	// every project member — never an authorization input.
 	Device   string `json:"device,omitempty"`
-	User     string `json:"user,omitempty"`
-	UserName string `json:"user_name,omitempty"`
-	Kind     string `json:"kind,omitempty"`    // "put" | "delete" for single-kind frames
-	Receipt  string `json:"receipt,omitempty"` // "<device>:<seq>" so SSE refetches fence sibling hubs
+	User       string `json:"user,omitempty"`
+	UserName   string `json:"user_name,omitempty"`
+	Kind       string `json:"kind,omitempty"`    // "put" | "delete" for single-kind frames
+	Receipt    string `json:"receipt,omitempty"` // "<device>:<seq>" so SSE refetches fence sibling hubs
+	Seq        int64  `json:"seq,omitempty"`
+	Rev        int64  `json:"rev,omitempty"`
+	CommentRev int64  `json:"comment_rev,omitempty"`
 }
 
 type subscriber struct {
@@ -382,11 +385,13 @@ func changeEventFor(r *http.Request, source string, paths []string, puts, delete
 	if puts+deletes == 0 {
 		return changeEvent{}, false
 	}
+	seq, rev := contextEventCursor(r.Context())
 	ev := changeEvent{
 		Type: "change", Puts: puts, Deletes: deletes,
 		Source: source, Agent: source == "sync",
 		Device: deviceID(r), DeviceName: r.Header.Get("X-Bdrive-Device-Name"),
 		Receipt: contextReceipt(r.Context()),
+		Seq:     seq, Rev: rev,
 	}
 	if deletes > 0 && puts == 0 {
 		ev.Kind = "delete"
@@ -428,8 +433,8 @@ func (s *Server) publishScope(project string) {
 // frame names the file, so a reader who cannot see it is not told that
 // something happened there (frameFor); a viewer that is told refetches its own
 // comment list, which is filtered.
-func (s *Server) publishComments(project, path string) {
-	ev := changeEvent{Type: "comments"}
+func (s *Server) publishComments(project, path string, commentRev int64) {
+	ev := changeEvent{Type: "comments", CommentRev: commentRev}
 	if path != "" {
 		ev.Paths = []string{path}
 	}
@@ -609,12 +614,17 @@ func jitteredStreamMaxAge(base time.Duration) time.Duration {
 	return base + offset
 }
 
-func frameEventType(frame []byte) string {
-	var head struct {
-		Type string `json:"type"`
-	}
-	_ = json.Unmarshal(frame, &head)
-	return head.Type
+type eventFrameMeta struct {
+	Type       string `json:"type"`
+	Seq        int64  `json:"seq"`
+	Rev        int64  `json:"rev"`
+	CommentRev int64  `json:"comment_rev"`
+}
+
+func parseEventFrameMeta(frame []byte) eventFrameMeta {
+	var meta eventFrameMeta
+	_ = json.Unmarshal(frame, &meta)
+	return meta
 }
 
 // newOpPaths is countOps' sibling: the paths of the ops this push actually
@@ -757,19 +767,19 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		case <-old.C:
 			return
 		case frame := <-sub.ch:
-			evType := frameEventType(frame)
-			if ops != nil && evType != "presence" {
-				curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
-			}
+			meta := parseEventFrameMeta(frame)
 			vis, scopeKey, ok := s.streamVisibilityWithTag(r, project)
 			if !ok {
 				return // the project is gone, or this reader may no longer read it
 			}
 			curScopeKey = scopeKey
-			curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 			if sub.lost.Swap(false) {
 				// Frames were dropped between this one and the last: what the
-				// client missed is unknowable, so say so instead of guessing.
+				// client missed is unknowable, so advance to latest and say resync.
+				if ops != nil {
+					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+				}
+				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
 					return
 				}
@@ -781,6 +791,45 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 			if !ok {
 				continue
 			}
+			// Advance the stream cursor only to this frame's own commit so a
+			// later commit queued behind it in sub.ch is never masked if the
+			// client disconnects before receiving the later frame.
+			switch meta.Type {
+			case "presence", "scope":
+			case "resync":
+				if ops != nil {
+					curSeq, curRev, curCommentRev, _ = ops.EventCursor(r.Context(), project)
+				}
+			case "comments":
+				if meta.CommentRev > 0 {
+					if meta.CommentRev > curCommentRev {
+						curCommentRev = meta.CommentRev
+					}
+				} else if ops != nil {
+					if _, _, nCRev, cerr := ops.EventCursor(r.Context(), project); cerr == nil && nCRev != curCommentRev {
+						curCommentRev = nCRev
+						out = []byte(`{"type":"comments"}`)
+					}
+				}
+			default:
+				if meta.Seq > 0 || meta.Rev > 0 {
+					if meta.Seq > curSeq {
+						curSeq = meta.Seq
+					}
+					if meta.Rev > curRev {
+						curRev = meta.Rev
+					}
+				} else if ops != nil {
+					if nSeq, nRev, nCRev, cerr := ops.EventCursor(r.Context(), project); cerr == nil && (nSeq != curSeq || nRev != curRev) {
+						curSeq, curRev, curCommentRev = nSeq, nRev, nCRev
+						curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
+						if !writeFrameWithID(w, rc, curID, []byte(`{"type":"resync"}`)) {
+							return
+						}
+					}
+				}
+			}
+			curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 			if !writeFrameWithID(w, rc, curID, out) {
 				return
 			}

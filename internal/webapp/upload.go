@@ -415,6 +415,7 @@ func (r *RemoteSource) appendOpsIf(ctx context.Context, ops []journal.Op, base *
 			return err
 		}
 		noteReceipt(ctx, res.Committed)
+		noteEventCursor(ctx, res.Seq, res.Rev)
 		return nil
 	}
 	r.upmu.Lock()

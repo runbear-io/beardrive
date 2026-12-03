@@ -2245,13 +2245,27 @@ func (s *OpStore) EventCursor(ctx context.Context, project string) (seq, rev, co
 
 // BumpCommentRev advances project_seq.comment_rev so reconnecting SSE clients
 // know whether review comments changed while they were disconnected.
-func (s *OpStore) BumpCommentRev(ctx context.Context, project string) error {
+func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, error) {
 	if s == nil || project == "" {
-		return nil
+		return 0, nil
 	}
-	_, err := s.w.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
-		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project)
-	return err
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
+		return 0, err
+	}
+	var rev int64
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT comment_rev FROM project_seq WHERE project = ?`), project).Scan(&rev); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rev, nil
 }
 
 // LiveFiles returns the current live file map (matching journal.Replay LWW order).

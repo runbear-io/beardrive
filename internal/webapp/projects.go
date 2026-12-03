@@ -102,6 +102,7 @@ type ProjectDB struct {
 // NewProjectDB builds the registry over a repo, loading its current contents.
 func NewProjectDB(repo ProjectRepo) (*ProjectDB, error) {
 	db := &ProjectDB{repo: repo, byID: make(map[string]Project)}
+	initTok := versionBefore(repo)
 	list, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -109,6 +110,7 @@ func NewProjectDB(repo ProjectRepo) (*ProjectDB, error) {
 	for _, p := range list {
 		db.byID[p.ID] = p
 	}
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -197,6 +199,7 @@ type rowScopedProjectRepo interface {
 // rest.)
 func (db *ProjectDB) put(prev, p Project) error {
 	db.byID[p.ID] = p
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 		err = rs.PutMeta(p)
@@ -205,6 +208,7 @@ func (db *ProjectDB) put(prev, p Project) error {
 	}
 	if err != nil {
 		db.byID[p.ID] = prev
+		db.ver.noteMutation()
 		return err
 	}
 	return nil
@@ -214,6 +218,7 @@ func (db *ProjectDB) put(prev, p Project) error {
 // the grant is being removed entirely.
 func (db *ProjectDB) putPerm(prev, next Project, email, level string) error {
 	db.byID[next.ID] = next
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 		err = rs.PutPerm(next.ID, email, level, next.GrantedBy[email])
@@ -222,6 +227,7 @@ func (db *ProjectDB) putPerm(prev, next Project, email, level string) error {
 	}
 	if err != nil {
 		db.byID[next.ID] = prev
+		db.ver.noteMutation()
 		return err
 	}
 	return nil
@@ -346,6 +352,7 @@ func (db *ProjectDB) GetOrCreate(name, org string) (Project, bool, error) {
 		return Project{}, false, err
 	}
 	db.byID[p.ID] = p
+	db.ver.noteMutation()
 	return p.clone(), true, nil
 }
 
@@ -418,6 +425,7 @@ func (db *ProjectDB) Delete(id string) error {
 		return fmt.Errorf("no such project %q", id)
 	}
 	delete(db.byID, id)
+	db.ver.noteMutation()
 	return db.repo.Delete(id)
 }
 
@@ -618,6 +626,7 @@ func (db *ProjectDB) ClearFolder(id, prefix string) error {
 // the whole record, which is correct for the single-process file backend.
 func (db *ProjectDB) putFolder(prev, next Project, rule FolderRule, remove bool) error {
 	db.byID[next.ID] = next
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 		if remove {
@@ -630,6 +639,7 @@ func (db *ProjectDB) putFolder(prev, next Project, rule FolderRule, remove bool)
 	}
 	if err != nil {
 		db.byID[prev.ID] = prev
+		db.ver.noteMutation()
 		return err
 	}
 	return nil
@@ -655,6 +665,7 @@ func (db *ProjectDB) dropFolderGrants(id, email string) error {
 		delete(next.Folders[i].Perms, e)
 		delete(next.Folders[i].GrantedBy, e)
 		db.byID[id] = next
+		db.ver.noteMutation()
 		var err error
 		if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 			err = rs.DropFolderPerm(id, rule.Prefix, e)
@@ -663,6 +674,7 @@ func (db *ProjectDB) dropFolderGrants(id, email string) error {
 		}
 		if err != nil {
 			db.byID[id] = p
+			db.ver.noteMutation()
 			return err
 		}
 		p = next
@@ -734,6 +746,7 @@ func (db *ProjectDB) dropAppFolders(id, app string) error {
 // rollback put and putPerm have. Callers hold mu.
 func (db *ProjectDB) putAppFolder(prev, next Project, row func(rowScopedProjectRepo) error) error {
 	db.byID[next.ID] = next
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 		err = row(rs)
@@ -742,6 +755,7 @@ func (db *ProjectDB) putAppFolder(prev, next Project, row func(rowScopedProjectR
 	}
 	if err != nil {
 		db.byID[prev.ID] = prev
+		db.ver.noteMutation()
 	}
 	return err
 }
@@ -760,6 +774,7 @@ func (db *ProjectDB) SetData(id string, on bool) error {
 	next := p.clone()
 	next.Data = on
 	db.byID[id] = next
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedProjectRepo); ok {
 		err = rs.PutData(id, on)
@@ -768,6 +783,7 @@ func (db *ProjectDB) SetData(id string, on bool) error {
 	}
 	if err != nil {
 		db.byID[id] = p
+		db.ver.noteMutation()
 	}
 	return err
 }

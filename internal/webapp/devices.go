@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -145,9 +146,10 @@ func (r *fileDeviceRepo) withDeviceLock(write func([]DeviceInfo) error) error {
 type DeviceRegistry struct {
 	repo DeviceRepo
 
+	writeMu    sync.Mutex    // serializes Release against unlocked Observe writes
 	mu         sync.Mutex
-	ver        versionGate // skips the re-read when the store has not moved
-	releaseGen uint64
+	ver        versionGate   // skips the re-read when the store has not moved
+	releaseGen atomic.Uint64
 	byKey      map[devKey]DeviceInfo
 	latest map[string]devKey // id → most recently observed row, for display joins
 	// lastSav throttles disk writes per row.
@@ -164,6 +166,7 @@ func NewDeviceRegistry(repo DeviceRepo) (*DeviceRegistry, error) {
 		latest:  make(map[string]devKey),
 		lastSav: make(map[devKey]time.Time),
 	}
+	initTok := versionBefore(repo)
 	list, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -176,6 +179,7 @@ func NewDeviceRegistry(repo DeviceRepo) (*DeviceRegistry, error) {
 		r.byKey[k] = d
 		r.latest[d.ID] = k
 	}
+	r.ver.fresh(initTok)
 	return r, nil
 }
 
@@ -336,6 +340,7 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		r.lastSav[k] = time.Now()
 		r.byKey[k] = cur
 		r.latest[d.ID] = k
+		r.ver.noteMutation()
 		return nil
 	}
 	if !changed {
@@ -344,29 +349,12 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		if time.Since(r.lastSav[k]) <= time.Minute {
 			return nil
 		}
-		if hb, ok := r.repo.(deviceHeartbeatWriter); ok {
-			user, id, at := cur.User, cur.ID, cur.LastSeen
-			relGen := r.releaseGen
-			r.mu.Unlock()
-			err := hb.TouchLastSeen(user, id, at)
-			r.mu.Lock()
-			if err != nil {
-				if !r.warned {
-					r.warned = true
-					log.Printf("beardrive: device heartbeat update failed (will retry): %v", err)
-				}
-				return err
+		stale, err := r.writeSerialized(func() error {
+			if hb, ok := r.repo.(deviceHeartbeatWriter); ok {
+				return hb.TouchLastSeen(cur.User, cur.ID, cur.LastSeen)
 			}
-			r.warned = false
-			if r.releaseGen == relGen {
-				r.lastSav[k] = time.Now()
-			}
-			return nil
-		}
-		relGen := r.releaseGen
-		r.mu.Unlock()
-		err := r.repo.Put(cur)
-		r.mu.Lock()
+			return r.repo.Put(cur)
+		})
 		if err != nil {
 			if !r.warned {
 				r.warned = true
@@ -375,22 +363,21 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 			return err
 		}
 		r.warned = false
-		if r.releaseGen == relGen {
+		if !stale {
 			r.lastSav[k] = time.Now()
+			r.ver.noteMutation()
 		}
 		return nil
 	}
-	// Identity or metadata changed for a non-claim observation: persist outside
-	// r.mu so SQL writes never stall hub-wide OwnerOf/MayActAs callers.
-	relGen := r.releaseGen
-	r.mu.Unlock()
-	var err error
-	if writer, ok := r.repo.(deviceClaimWriter); ok {
-		err = writer.putDevice(cur, false)
-	} else {
-		err = r.repo.Put(cur)
-	}
-	r.mu.Lock()
+	// Identity or metadata changed for a non-claim observation: persist under
+	// writeMu outside r.mu so SQL writes never stall hub-wide OwnerOf/MayActAs
+	// callers while still staying serialized with Release.
+	stale, err := r.writeSerialized(func() error {
+		if writer, ok := r.repo.(deviceClaimWriter); ok {
+			return writer.putDevice(cur, false)
+		}
+		return r.repo.Put(cur)
+	})
 	if err != nil {
 		if !r.warned {
 			// Silently discarded, this made a registry that reports a device
@@ -403,12 +390,34 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		return err
 	}
 	r.warned = false
-	if r.releaseGen == relGen {
+	if !stale {
 		r.lastSav[k] = time.Now()
 		r.byKey[k] = cur
 		r.latest[d.ID] = k
+		r.ver.noteMutation()
 	}
 	return nil
+}
+
+// writeSerialized runs a non-claim repo write outside r.mu under writeMu so
+// slow SQL writes never block OwnerOf/MayActAs, while serializing against Release
+// and skipping stale writes queued before a Release. Callers enter and leave holding r.mu.
+func (r *DeviceRegistry) writeSerialized(fn func() error) (stale bool, err error) {
+	relGen := r.releaseGen.Load()
+	r.mu.Unlock()
+	r.writeMu.Lock()
+	if r.releaseGen.Load() != relGen {
+		r.writeMu.Unlock()
+		r.mu.Lock()
+		return true, nil
+	}
+	err = fn()
+	r.writeMu.Unlock()
+	r.mu.Lock()
+	if err != nil {
+		return false, err
+	}
+	return r.releaseGen.Load() != relGen, nil
 }
 
 // Get returns the most recently observed row for an id, whoever owns it. It is
@@ -641,10 +650,13 @@ func (r *DeviceRegistry) Release(user string) {
 	if e == "" {
 		return
 	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refresh()
-	r.releaseGen++
+	r.releaseGen.Add(1)
+	r.ver.noteMutation()
 	for k := range r.byKey {
 		if normEmail(k.User) != e {
 			continue

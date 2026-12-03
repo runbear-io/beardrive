@@ -61,6 +61,7 @@ func (db *OrgDB) RecordInviteUse(token string) {
 	if inv, ok := db.invites[token]; ok {
 		inv.Uses++
 		db.invites[token] = inv
+		db.ver.noteMutation()
 		db.repo.PutInvite(inv)
 	}
 }
@@ -100,6 +101,7 @@ func (db *OrgDB) SetSeniority(f func() []string) {
 // NewOrgDB builds the registry over a repo, loading orgs and invites.
 func NewOrgDB(repo OrgRepo) (*OrgDB, error) {
 	db := &OrgDB{repo: repo, byID: make(map[string]Org), invites: make(map[string]OrgInvite)}
+	initTok := versionBefore(repo)
 	orgs, invites, err := repo.Load()
 	if err != nil {
 		return nil, err
@@ -110,6 +112,7 @@ func NewOrgDB(repo OrgRepo) (*OrgDB, error) {
 	for _, i := range invites {
 		db.invites[i.Token] = i
 	}
+	db.ver.fresh(initTok)
 	return db, nil
 }
 
@@ -164,6 +167,7 @@ type rowScopedOrgRepo interface {
 // that un-demotes itself.
 func (db *OrgDB) putOrg(prev, o Org) error {
 	db.byID[o.ID] = o
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedOrgRepo); ok {
 		err = rs.PutOrgMeta(o)
@@ -172,6 +176,7 @@ func (db *OrgDB) putOrg(prev, o Org) error {
 	}
 	if err != nil {
 		db.byID[o.ID] = prev
+		db.ver.noteMutation()
 		return err
 	}
 	return nil
@@ -181,6 +186,7 @@ func (db *OrgDB) putOrg(prev, o Org) error {
 // means the row is being removed.
 func (db *OrgDB) putMember(prev, next Org, email, role string) error {
 	db.byID[next.ID] = next
+	db.ver.noteMutation()
 	var err error
 	if rs, ok := db.repo.(rowScopedOrgRepo); ok {
 		err = rs.PutMember(next.ID, email, role, next.Joined[email])
@@ -189,6 +195,7 @@ func (db *OrgDB) putMember(prev, next Org, email, role string) error {
 	}
 	if err != nil {
 		db.byID[next.ID] = prev
+		db.ver.noteMutation()
 		return err
 	}
 	return nil
@@ -205,6 +212,7 @@ func (db *OrgDB) putMemberGuarded(prev, next Org, email, role string) error {
 			return err
 		}
 		db.byID[next.ID] = next
+		db.ver.noteMutation()
 		return nil
 	}
 	return db.putMember(prev, next, email, role)
@@ -281,8 +289,10 @@ func (db *OrgDB) Create(name, ownerEmail string) (Org, error) {
 	defer db.mu.Unlock()
 	db.refresh()
 	db.byID[o.ID] = o
+	db.ver.noteMutation()
 	if err := db.repo.PutOrg(o); err != nil {
 		delete(db.byID, o.ID)
+		db.ver.noteMutation()
 		return Org{}, err
 	}
 	return o.clone(), nil
@@ -330,6 +340,7 @@ func (db *OrgDB) CreatePersonal(name, ownerEmail string) (Org, error) {
 		return Org{}, err
 	}
 	db.byID[id] = o
+	db.ver.noteMutation()
 	return o.clone(), nil
 }
 
@@ -616,12 +627,14 @@ func (db *OrgDB) RevokeInvite(token string) bool {
 		return false
 	}
 	delete(db.invites, token)
+	db.ver.noteMutation()
 	if err := db.repo.DeleteInvite(token); err != nil {
 		// Revocation is the emergency stop for a leaked join link, and on an
 		// invite-only hub that link bootstraps accounts. A delete the store
 		// refused would come back at the next restart, so put it back and
 		// report the failure instead of reporting a revocation that isn't one.
 		db.invites[token] = inv
+		db.ver.noteMutation()
 		return false
 	}
 	return true
@@ -643,8 +656,10 @@ func (db *OrgDB) CreateInvite(orgID, creator string, ttl time.Duration) (OrgInvi
 		Created: time.Now().UTC(), Expires: time.Now().UTC().Add(ttl),
 	}
 	db.invites[inv.Token] = inv
+	db.ver.noteMutation()
 	if err := db.repo.PutInvite(inv); err != nil {
 		delete(db.invites, inv.Token)
+		db.ver.noteMutation()
 		return OrgInvite{}, err
 	}
 	return inv, nil
@@ -721,6 +736,7 @@ func (db *OrgDB) liveLocked(inv OrgInvite) bool {
 // still stands, and the next process to read the token retires it again.
 func (db *OrgDB) retireLocked(token string) {
 	delete(db.invites, token)
+	db.ver.noteMutation()
 	if err := db.repo.DeleteInvite(token); err != nil {
 		log.Printf("beardrive: invite %s retired in memory but left on disk: %v", token, err)
 	}

@@ -3902,8 +3902,10 @@ func snapshotErr(w http.ResponseWriter, err error) {
 // receiptSink collects the receipt of the journal append a request made, for
 // write doors whose append sits several calls down (appendOpsIf).
 type receiptSink struct {
-	mu      sync.Mutex
-	receipt journalReceipt
+	mu        sync.Mutex
+	receipt   journalReceipt
+	cursorSeq int64
+	cursorRev int64
 }
 
 type receiptSinkKey struct{}
@@ -3931,6 +3933,34 @@ func noteReceipt(ctx context.Context, ops []journal.Op) {
 	if last.Seq > sink.receipt.seq || sink.receipt.dev != last.Device {
 		sink.receipt = journalReceipt{dev: last.Device, seq: last.Seq}
 	}
+}
+
+// noteEventCursor records the committed opstore (seq, rev) on ctx's sink
+// so SSE change frames carry only the cursor of the commit they announce.
+func noteEventCursor(ctx context.Context, seq, rev int64) {
+	sink, _ := ctx.Value(receiptSinkKey{}).(*receiptSink)
+	if sink == nil || (seq <= 0 && rev <= 0) {
+		return
+	}
+	sink.mu.Lock()
+	if seq > sink.cursorSeq {
+		sink.cursorSeq = seq
+	}
+	if rev > sink.cursorRev {
+		sink.cursorRev = rev
+	}
+	sink.mu.Unlock()
+}
+
+// contextEventCursor returns the opstore (seq, rev) recorded on ctx's sink.
+func contextEventCursor(ctx context.Context) (int64, int64) {
+	sink, _ := ctx.Value(receiptSinkKey{}).(*receiptSink)
+	if sink == nil {
+		return 0, 0
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	return sink.cursorSeq, sink.cursorRev
 }
 
 // String is the recorded receipt, "" when the request appended nothing.
