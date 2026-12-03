@@ -4268,7 +4268,7 @@ func (s *OpStore) UpsertYDocHeadMonotonic(ctx context.Context, project, path, sh
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (project, path) DO UPDATE
 		SET sha = excluded.sha, win = excluded.win, updated_at = excluded.updated_at
-		WHERE (ydoc_heads.sha = excluded.sha AND ydoc_heads.win != excluded.win)
+		WHERE (ydoc_heads.win = '' AND ydoc_heads.sha = excluded.sha AND excluded.win != '')
 		   OR (ydoc_heads.win != '' AND excluded.win > ydoc_heads.win)`),
 		project, sqlPathKey(path), sha, win, nowStr,
 	)

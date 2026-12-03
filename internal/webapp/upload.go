@@ -1115,18 +1115,6 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	// journals the op lands on — the only place a write from another hub
 	// process is guaranteed to be seen.
 	snapState, _ := r.Context().Value(snapshotPutStateKey{}).(*snapshotPutState)
-	var histErr error
-	var histDone chan struct{}
-	if snapState != nil && len(snapState.state) > 0 && len(snapState.state) <= maxHistoryBytes {
-		if rs, isRS := v.source.(*RemoteSource); isRS {
-			histDone = make(chan struct{})
-			stateCopy := snapState.state
-			go func() {
-				defer close(histDone)
-				histErr = rs.Backend.Put(r.Context(), historyKey(blob), bytes.NewReader(stateCopy), int64(len(stateCopy)))
-			}()
-		}
-	}
 	switch rs, ok := up.(*RemoteSource); {
 	case createOnly:
 		err = s.createAbsent(r.Context(), v, up, p, tmp, size, blob, s.requestUser(r))
@@ -1138,12 +1126,6 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 		}
 	default:
 		err = up.Upload(r.Context(), p, tmp, size, s.requestUser(r), "")
-	}
-	if histDone != nil {
-		<-histDone
-		if err == nil && histErr == nil {
-			snapState.historyStored.Store(true)
-		}
 	}
 	var stale *staleWriteError
 	if errors.As(err, &stale) {

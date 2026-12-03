@@ -18,7 +18,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/reearth/ygo/cluster"
@@ -1536,7 +1535,7 @@ func (s *Server) storeRoomHead(ctx context.Context, project, path, sha string, s
 	// newer reports whether rec may replace prev, or that nothing is to do.
 	newer := func(prev roomHeadRec) (write bool) {
 		if prev.SHA == sha {
-			return win != "" && prev.Win != win // learning the fence for the same head
+			return win != "" && (prev.Win == "" || win > prev.Win) // learning or advancing the fence monotonically
 		}
 		if prev.Win != "" && win != "" {
 			// Both ends of the comparison are journal positions: the head
@@ -1984,16 +1983,12 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		s.reconcile(ctx, room, who, text, "", true, string(cur), curSha, final)
 		return
 	}
-	snapState := &snapshotPutState{state: state}
+	snapState := &snapshotPutState{}
 	w := s.putAsWithState(ctx, who, project, path, text, base, snapState)
 	switch w.code {
 	case http.StatusOK:
 		if sha := reportedSha(w); sha != "" {
-			if snapState.historyStored.Load() {
-				s.storeRoomHead(ctx, project, path, sha, state)
-			} else {
-				s.storeRoomHistory(ctx, project, path, sha, state)
-			}
+			s.storeRoomHistory(ctx, project, path, sha, state)
 			s.rooms().rebase(room, sha)
 			wroteSha = sha
 			durableText = text
@@ -2668,10 +2663,7 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 	}()
 }
 
-type snapshotPutState struct {
-	state         []byte
-	historyStored atomic.Bool
-}
+type snapshotPutState struct{}
 
 type snapshotPutStateKey struct{}
 

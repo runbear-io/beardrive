@@ -160,16 +160,21 @@ func (s *Server) handleRestore(v *volume, w http.ResponseWriter, r *http.Request
 	resp := map[string]any{"ok": true, "blob": req.SHA, "size": found.Size, "folded": folded}
 	const maxInlineRestoreBytes = 1 << 20
 	if r.URL.Query().Get("text") == "1" && found.Size >= 0 && found.Size <= maxInlineRestoreBytes {
-		if rc, oerr := rs.OpenBlob(r.Context(), req.SHA); oerr == nil {
-			body, rerr := io.ReadAll(io.LimitReader(rc, maxInlineRestoreBytes+1))
-			_ = rc.Close()
-			if rerr == nil && len(body) <= maxInlineRestoreBytes {
-				head := body
-				if len(head) > 8192 {
-					head = head[:8192]
-				}
-				if !bytes.Contains(head, []byte{0}) && utf8.Valid(body) {
-					resp["text"] = string(body)
+		if headFI, hasHeadNow := s.headFile(r.Context(), v, p); hasHeadNow {
+			resp["head_blob"] = headFI.Blob
+			if headFI.Blob == req.SHA {
+				if rc, oerr := rs.OpenBlob(r.Context(), req.SHA); oerr == nil {
+					body, rerr := io.ReadAll(io.LimitReader(rc, maxInlineRestoreBytes+1))
+					_ = rc.Close()
+					if rerr == nil && len(body) <= maxInlineRestoreBytes {
+						head := body
+						if len(head) > 8192 {
+							head = head[:8192]
+						}
+						if !bytes.Contains(head, []byte{0}) && utf8.Valid(body) {
+							resp["text"] = string(body)
+						}
+					}
 				}
 			}
 		}

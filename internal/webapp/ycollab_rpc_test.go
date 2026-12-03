@@ -947,6 +947,9 @@ func TestYCollabColdBRestoreRemoteFoldAndInlineText(t *testing.T) {
 	if res["blob"] != out1.Sha {
 		t.Fatalf("expected blob=%q, got %+v", out1.Sha, res)
 	}
+	if res["head_blob"] != out1.Sha {
+		t.Fatalf("expected head_blob=%q, got %+v", out1.Sha, res)
+	}
 	if res["text"] != "v1 text\n" {
 		t.Fatalf("expected inline restored text, got %+v", res)
 	}
@@ -978,5 +981,65 @@ func TestYCollabColdBRestoreRemoteFoldAndInlineText(t *testing.T) {
 	_ = json.Unmarshal(recBin.Body.Bytes(), &resBin)
 	if _, hasText := resBin["text"]; hasText {
 		t.Fatalf("expected binary restore?text=1 to omit text field, got %+v", resBin)
+	}
+}
+
+func TestYCollabStaleConflictDoesNotOverwriteExistingHistory(t *testing.T) {
+	_, a, _, p := connectTestRedisPair(t)
+	cb := &ycollabCountBackend{Backend: a.Root}
+	a.Root = cb
+	a.volsMu.Lock()
+	delete(a.vols, p.ID)
+	a.volsMu.Unlock()
+
+	const mdPath = "notes/cas-history.md"
+	rec1 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "v1\n", "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("put v1: %d %s", rec1.Code, rec1.Body)
+	}
+	var out1 struct {
+		Sha string `json:"sha"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &out1)
+
+	// Open room at v1, then advance head externally to v2 (totally different line so 3-way merge won't resolve silently or just overwrite line 1 differently).
+	rec2 := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "conflicting-v2\n", out1.Sha)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("put v2: %d %s", rec2.Code, rec2.Body)
+	}
+
+	// Pre-populate ydoc/<shaTarget> with existing authoritative history for the target text.
+	targetText := "conflicting-v1-branch\n"
+	targetSum := sha256.Sum256([]byte(targetText))
+	targetSha := hex.EncodeToString(targetSum[:])
+	sentinel := []byte("authoritative-ydoc-history-sentinel")
+	be, ok := a.projectBackend(p.ID)
+	if !ok {
+		t.Fatal("missing project backend")
+	}
+	if err := be.Put(context.Background(), historyKey(targetSha), bytes.NewReader(sentinel), int64(len(sentinel))); err != nil {
+		t.Fatalf("seed history sentinel: %v", err)
+	}
+
+	cb.ydocBodyPuts.Store(0)
+	// Stale snapshot write anchored on out1.Sha while current head is conflicting-v2: CAS fails and parks copy instead.
+	w := a.putAsWithState(context.Background(), coEditor, p.ID, mdPath, targetText, out1.Sha, &snapshotPutState{})
+	if w.code == http.StatusOK {
+		t.Fatalf("expected CAS conflict on stale snapshot, got 200")
+	}
+	if got := cb.ydocBodyPuts.Load(); got != 0 {
+		t.Fatalf("stale CAS-rejected upload performed %d ydoc/<blob> PUTs, want 0", got)
+	}
+	rc, err := be.Get(context.Background(), historyKey(targetSha))
+	if err != nil {
+		t.Fatalf("get ydoc/<blob>: %v", err)
+	}
+	defer rc.Close()
+	gotSentinel, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotSentinel, sentinel) {
+		t.Fatalf("existing ydoc/%s was modified: got %q, want %q", targetSha, gotSentinel, sentinel)
 	}
 }

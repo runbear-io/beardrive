@@ -670,13 +670,12 @@ function EditView(props: Parameters<typeof FileView>[0]) {
          lands (pendingHeld). The loop also ends when this document is gone,
          or a newer restore has already merged its own head. */
       let reconciled = true;
-      if (typeof out?.text === "string") {
+      if (folded && typeof out?.text === "string" && !!out?.blob && out?.head_blob === out.blob) {
         if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
           const head = { kind: "text" as const, text: out.text, sha: out.blob };
           const f = fileHandle.current;
           if (f) {
-            const held = folded && !!out?.blob && head.sha === out.blob;
-            setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
+            setPeerWrote(f.merge(head.text, head.sha, { held: true }) === "blocked");
           }
           qc.setQueryData(textKey, head);
           restoreMerged.current = Math.max(restoreMerged.current, mine);

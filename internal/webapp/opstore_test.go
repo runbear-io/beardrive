@@ -1370,9 +1370,21 @@ func TestOpStoreYDocHeadsAndHasBlob(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("advance UpsertYDocHeadMonotonic = (%v, %v)", ok, err)
 		}
+		// Advance to A@0003, then verify delayed A@0001 cannot regress fence to 0001
+		// and allow a stale B@0002 to overwrite A@0003.
+		ok, err = ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0003")
+		if err != nil || !ok {
+			t.Fatalf("re-advance to sha1@0003 = (%v, %v)", ok, err)
+		}
+		if regressed, rerr := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha1", "0001"); rerr != nil || regressed {
+			t.Fatalf("delayed same-sha downgrade UpsertYDocHeadMonotonic(sha1@0001) = (%v, %v), want false/nil", regressed, rerr)
+		}
+		if overwrote, oerr := ops.UpsertYDocHeadMonotonic(ctx, proj, path, "sha2", "0002"); oerr != nil || overwrote {
+			t.Fatalf("delayed sha2@0002 after delayed sha1@0001 = (%v, %v), want false/nil", overwrote, oerr)
+		}
 		sha, win, found, err := ops.GetYDocHead(ctx, proj, path)
-		if err != nil || !found || sha != "sha2" || win != "0002" {
-			t.Fatalf("GetYDocHead = (%q, %q, %v, %v)", sha, win, found, err)
+		if err != nil || !found || sha != "sha1" || win != "0003" {
+			t.Fatalf("GetYDocHead = (%q, %q, %v, %v), want (sha1, 0003, true, nil)", sha, win, found, err)
 		}
 
 		// Empty-win CAS path.

@@ -21,7 +21,7 @@ const VERSIONS = 6;
 
 // What POST /restore answers that the host needs: whether a live room
 // already folded the restore in, and the blob it restored.
-export type RestoreAnswer = { folded?: boolean; blob?: string; text?: string };
+export type RestoreAnswer = { folded?: boolean; blob?: string; head_blob?: string; text?: string };
 export type RestoreHost = (post: () => Promise<RestoreAnswer>) => Promise<{ reconciled: boolean }>;
 
 export function EditRail(props: {
