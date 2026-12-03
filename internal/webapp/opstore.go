@@ -4371,7 +4371,7 @@ func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathF
 	}
 	rules := append([]FolderRule(nil), vis.project.Folders...)
 	sort.SliceStable(rules, func(i, j int) bool { return len(rules[i].Prefix) > len(rules[j].Prefix) })
-	b.WriteString(` AND (CASE`)
+	b.WriteString(` AND ((CASE`)
 	for _, r := range rules {
 		v := 0
 		if atLeast(folderLevel(vis.project, vis.email, r.Prefix, vis.base), PermRead) {
@@ -4397,7 +4397,47 @@ func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathF
 			*args = append(*args, escapeLikeSQL(r.Prefix)+"%")
 		}
 	}
-	fmt.Fprintf(b, ` ELSE %d END) = 1`, otherwise)
+	fmt.Fprintf(b, ` ELSE %d END) = 1 OR (%s >= ? AND %s < ?))`, otherwise, col, col)
+	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
+}
+
+const rawPathSQLUpper = "\x01b64;"
+
+type rawLiveEntry struct {
+	path string
+	fi   FileInfo
+}
+
+func appendExcludeRawPathSQL(b *strings.Builder, args *[]any) {
+	b.WriteString(` AND (path < ? OR path >= ?)`)
+	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
+}
+
+func (s *OpStore) listRawLiveFiles(ctx context.Context, project string, vis pathFilter) ([]rawLiveEntry, error) {
+	rows, err := s.r.QueryContext(ctx,
+		s.q(`SELECT `+liveFileCols+` FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ?`),
+		project, rawPathSQLPrefix, rawPathSQLUpper,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []rawLiveEntry
+	for rows.Next() {
+		p, fi, err := scanLiveFileRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		if vis.hides() && !vis.canRead(p) {
+			continue
+		}
+		out = append(out, rawLiveEntry{path: p, fi: fi})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	return out, nil
 }
 
 func appendPathScopeSQL(b *strings.Builder, args *[]any, rest string) {
@@ -4512,19 +4552,36 @@ func (s *OpStore) FirstLiveFileUnder(ctx context.Context, project, prefix string
 		b.WriteString(` AND path >= ? AND path < ?`)
 		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
 	}
+	appendExcludeRawPathSQL(&b, &args)
 	appendVisiblePathSQL(&b, &args, "path", vis)
 	b.WriteString(` ORDER BY path ASC LIMIT 1`)
-	p, fi, err := scanLiveFileRow(s.r.QueryRowContext(ctx, s.q(b.String()), args...))
+	candP, candFI, err := scanLiveFileRow(s.r.QueryRowContext(ctx, s.q(b.String()), args...))
+	hasCand := true
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", FileInfo{}, false, nil
+		hasCand = false
+	} else if err != nil {
+		return "", FileInfo{}, false, err
+	} else if vis.hides() && !vis.canRead(candP) {
+		hasCand = false
 	}
+
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
 	if err != nil {
 		return "", FileInfo{}, false, err
 	}
-	if vis.hides() && !vis.canRead(p) {
+	for _, r := range raws {
+		if prefix != "" && !strings.HasPrefix(r.path, prefix) {
+			continue
+		}
+		if !hasCand || r.path < candP {
+			return r.path, r.fi, true, nil
+		}
+		break
+	}
+	if !hasCand {
 		return "", FileInfo{}, false, nil
 	}
-	return p, fi, true, nil
+	return candP, candFI, true, nil
 }
 
 // LiveFilesBatch returns visible live FileInfo rows for the requested paths.
@@ -4596,14 +4653,27 @@ func (s *OpStore) HasLivePrefix(ctx context.Context, project, prefix string, vis
 		b.WriteString(` AND path >= ? AND path < ?`)
 		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
 	}
+	appendExcludeRawPathSQL(&b, &args)
 	appendVisiblePathSQL(&b, &args, "path", vis)
 	b.WriteString(` LIMIT 1`)
 	var one int
 	err := s.r.QueryRowContext(ctx, s.q(b.String()), args...).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	if err == nil {
+		return true, nil
 	}
-	return err == nil, err
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	raws, rerr := s.listRawLiveFiles(ctx, project, vis)
+	if rerr != nil {
+		return false, rerr
+	}
+	for _, r := range raws {
+		if prefix == "" || strings.HasPrefix(r.path, prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ListLivePathsPrefix returns sorted visible live paths under prefix.
@@ -4615,6 +4685,7 @@ func (s *OpStore) ListLivePathsPrefix(ctx context.Context, project, prefix strin
 		b.WriteString(` AND path >= ? AND path < ?`)
 		args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
 	}
+	appendExcludeRawPathSQL(&b, &args)
 	appendVisiblePathSQL(&b, &args, "path", vis)
 	b.WriteString(` ORDER BY path ASC`)
 	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
@@ -4639,6 +4710,15 @@ func (s *OpStore) ListLivePathsPrefix(ctx context.Context, project, prefix strin
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range raws {
+		if prefix == "" || strings.HasPrefix(r.path, prefix) {
+			out = append(out, r.path)
+		}
 	}
 	sort.Strings(out)
 	return out, nil
@@ -4690,6 +4770,7 @@ func (s *OpStore) ListLiveDir(ctx context.Context, project, prefix string, depth
 			b.WriteString(` AND path LIKE ? ESCAPE '\'`)
 			args = append(args, escapeLikeSQL(prefix)+"%/%")
 		}
+		appendExcludeRawPathSQL(&b, &args)
 		appendVisiblePathSQL(&b, &args, "path", vis)
 		b.WriteString(` ORDER BY path ASC LIMIT ?`)
 		args = append(args, pageSize)
@@ -4773,6 +4854,26 @@ func (s *OpStore) ListLiveDir(ctx context.Context, project, prefix string, depth
 		hasGE = false
 	}
 
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	for _, r := range raws {
+		if prefix != "" && !strings.HasPrefix(r.path, prefix) {
+			continue
+		}
+		tail := strings.TrimPrefix(r.path, prefix)
+		parts := strings.Split(tail, "/")
+		if len(parts) > depth {
+			dirSet[strings.Join(parts[:depth], "/")+"/"] = true
+			continue
+		}
+		entries = append(entries, LiveDirEntry{Name: tail, Info: r.fi})
+		if maxEntries > 0 && len(entries) > maxEntries {
+			truncated = true
+		}
+	}
+
 	dirs := make([]string, 0, len(dirSet))
 	for d := range dirSet {
 		dirs = append(dirs, d)
@@ -4794,6 +4895,7 @@ func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest str
 	args := []any{project}
 	b.WriteString(`SELECT path, op_time FROM project_files WHERE project = ? AND deleted = 0`)
 	appendPathScopeSQL(&b, &args, rest)
+	appendExcludeRawPathSQL(&b, &args)
 	appendVisiblePathSQL(&b, &args, "path", vis)
 	b.WriteString(` ORDER BY path ASC`)
 	rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
@@ -4824,6 +4926,17 @@ func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest str
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	raws, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range raws {
+		if clean != "" && r.path != clean && !strings.HasPrefix(r.path, clean+"/") {
+			continue
+		}
+		out = append(out, LivePathTime{Path: r.path, Time: r.fi.Time})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
 
@@ -4832,6 +4945,19 @@ func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest str
 func (s *OpStore) ScanLiveFilesKeyset(ctx context.Context, project, rest string, vis pathFilter, fn func(path string, fi FileInfo) (stop bool, err error)) error {
 	const pageSize = 256
 	clean := strings.TrimSuffix(rest, "/")
+	allRaw, err := s.listRawLiveFiles(ctx, project, vis)
+	if err != nil {
+		return err
+	}
+	raws := make([]rawLiveEntry, 0, len(allRaw))
+	for _, r := range allRaw {
+		if clean != "" && r.path != clean && !strings.HasPrefix(r.path, clean+"/") {
+			continue
+		}
+		raws = append(raws, r)
+	}
+	rawIdx := 0
+
 	hasGT := false
 	gtRaw := ""
 	type rowItem struct {
@@ -4845,6 +4971,7 @@ func (s *OpStore) ScanLiveFilesKeyset(ctx context.Context, project, rest string,
 		args := []any{project}
 		b.WriteString(`SELECT ` + liveFileCols + `, path FROM project_files WHERE project = ? AND deleted = 0`)
 		appendPathScopeSQL(&b, &args, rest)
+		appendExcludeRawPathSQL(&b, &args)
 		if hasGT {
 			b.WriteString(` AND path > ?`)
 			args = append(args, gtRaw)
@@ -4892,6 +5019,16 @@ func (s *OpStore) ScanLiveFilesKeyset(ctx context.Context, project, rest string,
 		}
 		rows.Close()
 		for _, item := range batch {
+			for rawIdx < len(raws) && raws[rawIdx].path < item.path {
+				stop, err := fn(raws[rawIdx].path, raws[rawIdx].fi)
+				if err != nil {
+					return err
+				}
+				if stop {
+					return nil
+				}
+				rawIdx++
+			}
 			stop, err := fn(item.path, item.fi)
 			if err != nil {
 				return err
@@ -4901,11 +5038,22 @@ func (s *OpStore) ScanLiveFilesKeyset(ctx context.Context, project, rest string,
 			}
 		}
 		if count < pageSize {
-			return nil
+			break
 		}
 		hasGT = true
 		gtRaw = lastRaw
 	}
+	for rawIdx < len(raws) {
+		stop, err := fn(raws[rawIdx].path, raws[rawIdx].fi)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
+		rawIdx++
+	}
+	return nil
 }
 
 // Keep unused imports clean; opWinHash uses sha256+hex and winKey uses binary.

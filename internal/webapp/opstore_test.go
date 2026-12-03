@@ -1578,3 +1578,83 @@ func TestOpStorePathFoldAndTargetedQueries(t *testing.T) {
 		}
 	})
 }
+
+func TestOpStoreNonUTF8PrefixQueries(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-nonutf8-%s-%d", driver, time.Now().UnixNano())
+		baseT := time.Now().UTC().Add(-time.Hour)
+
+		opsIn := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: baseT, Device: "d1", Kind: journal.KindPut, Path: "docs/a.md", Blob: testSHA("a"), Size: 1},
+			{Seq: 2, Lamport: 2, Time: baseT.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/\xff.txt", Blob: testSHA("raw1"), Size: 2},
+			{Seq: 3, Lamport: 3, Time: baseT.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/sub\xfe/leaf.md", Blob: testSHA("rawsub"), Size: 3},
+			{Seq: 4, Lamport: 4, Time: baseT.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "docs/z.md", Blob: testSHA("z"), Size: 4},
+			{Seq: 5, Lamport: 5, Time: baseT.Add(4 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "onlyraw/\xff.txt", Blob: testSHA("onlyraw"), Size: 5},
+			{Seq: 6, Lamport: 6, Time: baseT.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/\xff.txt", Blob: testSHA("secraw"), Size: 6},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", Ops: opsIn}); err != nil {
+			t.Fatal(err)
+		}
+
+		vis := pathFilter{
+			project: Project{
+				ID:      proj,
+				Folders: []FolderRule{{Prefix: "secret/", Default: PermNone}},
+			},
+			email: "reader@example.com",
+			base:  PermRead,
+			on:    true,
+		}
+
+		if has, err := ops.HasLivePrefix(ctx, proj, "onlyraw/", vis); err != nil || !has {
+			t.Fatalf("HasLivePrefix(onlyraw/) = (%v, %v), want true", has, err)
+		}
+		if has, err := ops.HasLivePrefix(ctx, proj, "secret/", vis); err != nil || has {
+			t.Fatalf("HasLivePrefix(secret/) = (%v, %v), want false", has, err)
+		}
+
+		if first, _, ok, err := ops.FirstLiveFileUnder(ctx, proj, "onlyraw/", vis); err != nil || !ok || first != "onlyraw/\xff.txt" {
+			t.Fatalf("FirstLiveFileUnder(onlyraw/) = (%q, %v, %v)", first, ok, err)
+		}
+
+		paths, err := ops.ListLivePathsPrefix(ctx, proj, "docs/", vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDocs := []string{"docs/a.md", "docs/sub\xfe/leaf.md", "docs/z.md", "docs/\xff.txt"}
+		if strings.Join(paths, "|") != strings.Join(wantDocs, "|") {
+			t.Fatalf("ListLivePathsPrefix(docs/) = %q, want %q", paths, wantDocs)
+		}
+
+		dirs, entries, _, err := ops.ListLiveDir(ctx, proj, "docs/", 1, 100, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dirs) != 1 || dirs[0] != "sub\xfe/" {
+			t.Fatalf("ListLiveDir(docs/) dirs = %q, want [sub\\xfe/]", dirs)
+		}
+		if len(entries) != 3 || entries[0].Name != "a.md" || entries[1].Name != "z.md" || entries[2].Name != "\xff.txt" {
+			t.Fatalf("ListLiveDir(docs/) entries = %+v", entries)
+		}
+
+		times, err := ops.ListLivePathTimesPrefix(ctx, proj, "docs", vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(times) != 4 || times[3].Path != "docs/\xff.txt" {
+			t.Fatalf("ListLivePathTimesPrefix(docs) = %+v", times)
+		}
+
+		var scanned []string
+		if err := ops.ScanLiveFilesKeyset(ctx, proj, "docs", vis, func(path string, _ FileInfo) (bool, error) {
+			scanned = append(scanned, path)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(scanned, "|") != strings.Join(wantDocs, "|") {
+			t.Fatalf("ScanLiveFilesKeyset(docs) = %q, want %q", scanned, wantDocs)
+		}
+	})
+}
