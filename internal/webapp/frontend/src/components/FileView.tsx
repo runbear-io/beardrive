@@ -3,7 +3,8 @@ import { Button } from "@/components/ui/button";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import type { HeatMap, Node, RenderDoc } from "../api/types";
-import { fetchBlobText, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
+import { fetchBlobTextRevalidated, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
+import { reconcileRestoreHead } from "../lib/restoreHead";
 import type { SharedFile } from "../lib/sharedfile";
 import {
   CSV_EXT,
@@ -670,45 +671,38 @@ function EditView(props: Parameters<typeof FileView>[0]) {
          lands (pendingHeld). The loop also ends when this document is gone,
          or a newer restore has already merged its own head. */
       let reconciled = true;
-      if (folded && typeof out?.text === "string" && !!out?.blob && out?.head_blob === out.blob) {
-        if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
-          const head = { kind: "text" as const, text: out.text, sha: out.blob };
-          const f = fileHandle.current;
-          if (f) {
-            setPeerWrote(f.merge(head.text, head.sha, { held: true }) === "blocked");
+      for (let attempt = 0; ; attempt++) {
+        if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
+        try {
+          let applied = false;
+          await reconcileRestoreHead(out, {
+            cancelQueries: () => qc.cancelQueries({ queryKey: textKey }),
+            fetchHead: (inline) => fetchBlobTextRevalidated(fileURL, inline),
+            applyHead: (head, held) => {
+              if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) return;
+              const f = fileHandle.current;
+              if (head.kind === "text" && f) {
+                setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
+              }
+              qc.setQueryData(textKey, head);
+              restoreMerged.current = Math.max(restoreMerged.current, mine);
+              setPendingRestore(null);
+              applied = true;
+            },
+          });
+          if (!applied) break;
+          break;
+        } catch (err) {
+          if (attempt < 4 && isTransientBlobError(err)) {
+            await new Promise((r) => setTimeout(r, 1_000 * 2 ** attempt));
+            continue;
           }
-          qc.setQueryData(textKey, head);
-          restoreMerged.current = Math.max(restoreMerged.current, mine);
-          setPendingRestore(null);
-        }
-      } else {
-        for (let attempt = 0; ; attempt++) {
-          if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
-          await qc.cancelQueries({ queryKey: textKey });
-          try {
-            const head = await fetchBlobText(fileURL);
-            if (!mounted.current || openURL.current !== fileURL || restoreMerged.current > mine) break;
-            const f = fileHandle.current;
-            if (head.kind === "text" && f) {
-              const held = folded && !!out?.blob && head.sha === out.blob;
-              setPeerWrote(f.merge(head.text, head.sha, { held }) === "blocked");
-            }
-            qc.setQueryData(textKey, head);
-            restoreMerged.current = Math.max(restoreMerged.current, mine);
-            setPendingRestore(null);
-            break;
-          } catch (err) {
-            if (attempt < 4 && isTransientBlobError(err)) {
-              await new Promise((r) => setTimeout(r, 1_000 * 2 ** attempt));
-              continue;
-            }
-            if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
-              setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
-              void qc.invalidateQueries({ queryKey: textKey });
-            }
-            reconciled = false;
-            break;
+          if (mounted.current && openURL.current === fileURL && restoreMerged.current <= mine) {
+            setPendingRestore({ url: fileURL, folded, blob: out?.blob, at: Date.now() });
+            void qc.invalidateQueries({ queryKey: textKey });
           }
+          reconciled = false;
+          break;
         }
       }
       void qc.invalidateQueries({ queryKey: ["render", apiBase, path] });

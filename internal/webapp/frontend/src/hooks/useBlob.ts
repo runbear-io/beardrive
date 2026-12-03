@@ -1,5 +1,5 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
-import { getJSON, getResponse, HttpError, latestProjectReceipt } from "../api/http";
+import { getConditionalResponse, getJSON, getResponse, HttpError, latestProjectReceipt } from "../api/http";
 import { MAX_BYTES, sniffBytes, type BlobText } from "../lib/sniff";
 
 // One URL's bytes, decoded as text when they are text. The sniff itself
@@ -21,14 +21,7 @@ export function blobURL(apiBase: string, sha: string, name?: string, download?: 
 // `quiet` is for the boot prefetch, which must never navigate: a refusal is
 // a plain error left in the cache, and the mounting hook's own read (not
 // quiet) is what sends a signed-out visitor to sign in.
-export async function fetchBlobText(url: string, quiet = false, signal?: AbortSignal): Promise<BlobText> {
-  let r: Response;
-  if (quiet) {
-    r = await fetch(url, { signal });
-    if (!r.ok) throw new Error(url + ": " + r.status);
-  } else {
-    r = await getResponse(url, signal ? { signal } : undefined);
-  }
+async function responseToBlobText(r: Response): Promise<BlobText> {
   // Cheap out before reading the body when the server tells us the size.
   // Content-Length is a hint, not a guarantee (a chunked or proxied
   // response may omit it), so sniffBytes checks the real length too.
@@ -43,6 +36,32 @@ export async function fetchBlobText(url: string, quiet = false, signal?: AbortSi
   if (len > MAX_BYTES) return { kind: "too-large", size: len, sha: etag };
   const out = sniffBytes(new Uint8Array(await r.arrayBuffer()));
   return etag ? { ...out, sha: etag } : out;
+}
+
+export async function fetchBlobText(url: string, quiet = false, signal?: AbortSignal): Promise<BlobText> {
+  let r: Response;
+  if (quiet) {
+    r = await fetch(url, { signal });
+    if (!r.ok) throw new Error(url + ": " + r.status);
+  } else {
+    r = await getResponse(url, signal ? { signal } : undefined);
+  }
+  return responseToBlobText(r);
+}
+
+// Revalidates inline restore text against the current head using If-None-Match.
+// 304 Not Modified reuses the inline text with zero blob egress; 200 OK parses
+// the newer head directly so a concurrent write is never overwritten.
+export async function fetchBlobTextRevalidated(
+  url: string,
+  inline?: { sha: string; text: string },
+): Promise<BlobText> {
+  if (!inline) return fetchBlobText(url);
+  const res = await getConditionalResponse(url, `"${inline.sha}"`);
+  if (res.notModified) {
+    return { kind: "text", text: inline.text, sha: inline.sha };
+  }
+  return responseToBlobText(res.response);
 }
 
 export async function fetchFileHeadSha(url: string): Promise<{ exists: true; sha: string } | { exists: false }> {
