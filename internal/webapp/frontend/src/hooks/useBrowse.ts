@@ -23,7 +23,7 @@ export function useTree(apiBase: string, enabled = true) {
     // re-send 480 KB of derivable strings (22% of this response even after
     // gzip) was paying for the same information twice. An older hub ignores
     // the parameter and sends them, which costs nothing but the bytes.
-    queryFn: () => getJSON<Node>(apiBase + "tree?slim=1"),
+    queryFn: ({ signal }) => getJSON<Node>(apiBase + "tree?slim=1", signal),
     enabled,
     refetchInterval: 300_000,
   });

@@ -169,6 +169,9 @@ export function FileView(props: {
   // timer or room snapshot. False: the save is waiting on a question to the
   // user (a sharp shrink), which leaving would withdraw unanswered.
   flushRef?: { current: (() => Promise<boolean>) | null };
+  // False while Browser is still loading /tree so speculative renders keep
+  // showing the skeleton instead of flashing an error for symlinks/folders.
+  treeLoaded?: boolean;
 }) {
   const { apiBase, path, version, onMeta } = props;
   const fileURL = fileURLFor(apiBase, path, version);
@@ -306,7 +309,7 @@ function SniffView(
   useEffect(() => {
     if (data) onRendered?.();
   }, [data, onRendered]);
-  if (error) return <LoadError version={version} err={error as Error} />;
+  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!data) return <FileSkeleton />;
   if (data.kind === "text")
     return (
@@ -457,9 +460,9 @@ function EditView(props: Parameters<typeof FileView>[0]) {
      /edit/ link keeps its boot read, the one request it needs. */
   const ownRead = useMemo(() => {
     const s = qcEarly.getQueryState(textQueryOptions(fileURL).queryKey);
-    return s?.data !== undefined || (s?.fetchStatus === "fetching" && readsBeforeEdit.has(fileURL));
+    return s?.fetchStatus === "fetching" && readsBeforeEdit.has(fileURL);
   }, [qcEarly, fileURL]);
-  const text = useQuery({ ...textQueryOptions(fileURL), refetchOnMount: "always" });
+  const text = useQuery({ ...textQueryOptions(fileURL), refetchOnMount: ownRead ? false : "always" });
   const { error, data, refetch } = text;
   useEffect(() => {
     readsBeforeEdit.delete(fileURL);
@@ -723,9 +726,10 @@ function EditView(props: Parameters<typeof FileView>[0]) {
       for (;;) {
         const cur = fileHandle.current;
         if (!cur) return true;
+        const isMd = MD_EXT.test(path);
         let saved = false;
         try {
-          saved = await cur.saveNow();
+          saved = await cur.saveNow({ render: isMd });
         } catch {
           return false;
         }
@@ -738,12 +742,20 @@ function EditView(props: Parameters<typeof FileView>[0]) {
         const changed = edited.current || !(before?.kind === "text" && before.text === now.text);
         const seeded: BlobText = now.sha ? { kind: "text", text: now.text, sha: now.sha } : { kind: "text", text: now.text };
         qc.setQueryData(textKey, seeded);
-        if (MD_EXT.test(path)) {
+        let fetchedRender: RenderDoc | undefined;
+        if (isMd) {
           const render = renderQuery(apiBase, path);
-          const held = qc.getQueryState(render.queryKey);
-          if (changed || !held?.data || held.isInvalidated) {
+          const held = qc.getQueryState<RenderDoc>(render.queryKey);
+          const inlineRender = now.render && (!now.sha || now.render.sha === now.sha) ? now.render : undefined;
+          const cachedMatchesSha = !!(held?.data?.sha && now.sha && held.data.sha === now.sha && !held.isInvalidated);
+          if (inlineRender) {
+            qc.setQueryData(render.queryKey, inlineRender);
+            fetchedRender = inlineRender;
+          } else if (cachedMatchesSha) {
+            fetchedRender = held?.data;
+          } else if (changed || !held?.data || held.isInvalidated) {
             try {
-              await qc.fetchQuery({ ...render, staleTime: 0, retry: false });
+              fetchedRender = await qc.fetchQuery({ ...render, staleTime: 0, retry: false });
             } catch {
               // MarkdownView retries it.
             }
@@ -752,10 +764,15 @@ function EditView(props: Parameters<typeof FileView>[0]) {
             if (fileHandle.current && fileHandle.current !== cur) continue;
             const after = cur.settled();
             if (!after.clean || after.text !== now.text || cur.askingShrink()) continue;
+          } else {
+            fetchedRender = held?.data;
           }
         }
-        // Confirmed in the background; the cache already shows the answer.
-        void qc.invalidateQueries({ queryKey: ["text", fileURL], refetchType: "none" });
+        const needTextConfirm = isMd ? !(now.sha && fetchedRender?.sha === now.sha) : !now.sha;
+        if (needTextConfirm) {
+          // Confirmed in the background; the cache already shows the answer.
+          void qc.invalidateQueries({ queryKey: ["text", fileURL], refetchType: "none" });
+        }
         return true;
       }
     };
@@ -1039,9 +1056,10 @@ function EditView(props: Parameters<typeof FileView>[0]) {
 export function renderQuery(apiBase: string, path: string, version?: string) {
   return {
     queryKey: ["render", apiBase, path, version || ""],
-    queryFn: () =>
+    queryFn: ({ signal }: { signal?: AbortSignal } = {}) =>
       getJSON<RenderDoc>(
         apiBase + "render?path=" + encodeURIComponent(path) + (version ? "&sha=" + version : ""),
+        signal,
       ),
     // A blob that isn't there will not appear on a retry, and the retry's
     // delay is a blank pane the reader has no explanation for.
@@ -1139,7 +1157,7 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
     if (html) onRendered?.();
   }, [html, diagrams, onRendered]);
 
-  if (error) return <LoadError version={version} err={error as Error} />;
+  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!doc) return <FileSkeleton />;
   // Read counts belong to the path, not to one version — showing them beside
   // content the banner just called historical reads as if they counted views
@@ -1389,7 +1407,7 @@ function TextView(
     () => (delim && text != null ? parseDelimited(text, delim, CSV_ROWS) : null),
     [text, delim],
   );
-  if (error) return <LoadError version={version} err={error as Error} />;
+  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!data) return <FileSkeleton />;
   if (data.kind !== "text") {
     return (

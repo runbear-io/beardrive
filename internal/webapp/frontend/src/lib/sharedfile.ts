@@ -2,6 +2,7 @@ import { CollabDoc, type CollabStatus } from "./collab";
 import { hasCollabRoute } from "./collabroute";
 import { diffSplices, merge3ForPath, retainsChanges } from "./merge3";
 import { HttpError, putText, syncCollab } from "../api/http";
+import type { RenderDoc } from "../api/types";
 import { conflictName } from "./conflict";
 import { fetchBlobText, fileURLFor } from "../hooks/useBlob";
 import { byteLength, sharpShrink } from "./meeting";
@@ -100,7 +101,7 @@ export type SharedFile = {
   /** Force a save now, skipping the idle wait (Done, Mod-s). In a live room
       this hands the hub the room's state only when this tab has typing no
       snapshot carries yet; clean or a bystander, it sends nothing. */
-  saveNow(): Promise<boolean>;
+  saveNow(opts?: { render?: boolean }): Promise<boolean>;
   /** A shrink question is waiting on the user: leaving now would leave it
       unanswered (Done stays on the editor). */
   askingShrink(): boolean;
@@ -109,7 +110,7 @@ export type SharedFile = {
       head it learned) — undefined when the hub wrote it from the room and the
       version is still on its way back through the change stream. Done hands
       it to the reading view so the page it opens shows these bytes at once. */
-  settled(): { text: string; sha?: string; clean: boolean };
+  settled(): { text: string; sha?: string; clean: boolean; render?: RenderDoc };
   /** Fold an outside write — an agent, a CLI, another device — into the open
       document. "blocked" means the caller should SAY so instead, because this
       refused to resolve it. `held` says the hub has already put this text
@@ -257,11 +258,21 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const adopt = (text: string, sha?: string) => {
     saved = text;
     savedSha = sha;
+    if (sha !== lastRenderSha) {
+      lastRender = undefined;
+      lastRenderSha = undefined;
+    }
     rebase(sha);
     // Only room states NEWER than `saved` stay recognisable as this room's
     // own past; a text not among them (an outside write, a restore) leaves
     // nothing older to match.
-    const idx = seenRoomTexts.lastIndexOf(text);
+    let idx = -1;
+    for (let i = seenRoomTexts.length - 1; i >= 0; i--) {
+      if (seenRoomTexts[i].text === text) {
+        idx = i;
+        break;
+      }
+    }
     if (idx >= 0) seenRoomTexts.splice(0, idx + 1);
     else seenRoomTexts.length = 0;
   };
@@ -354,10 +365,14 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      adopt() drops everything up to the adopted text, so a restore to a state
      from before `saved` is never mistaken for one. Bounded: a snapshot older
      than this still passes when the room carries every edit it made. */
-  const seenRoomTexts: string[] = [];
-  const seeRoomText = (t: string) => {
-    if (seenRoomTexts.at(-1) === t) return;
-    seenRoomTexts.push(t);
+  const seenRoomTexts: Array<{ text: string; localSeq: number }> = [];
+  const seeRoomText = (t: string, seq: number) => {
+    const prev = seenRoomTexts.at(-1);
+    if (prev && prev.text === t) {
+      prev.localSeq = seq;
+      return;
+    }
+    seenRoomTexts.push({ text: t, localSeq: seq });
     if (seenRoomTexts.length > SEEN_ROOM_TEXTS) seenRoomTexts.shift();
   };
   /* Typing in a held room that no snapshot is known to carry yet — what an
@@ -410,6 +425,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const contentURL = (p: string) =>
     opts.apiBase + "upload/content?path=" + encodeURIComponent(p);
   const syncURL = opts.apiBase + "ycollab/sync?path=" + encodeURIComponent(opts.path);
+  let wantRender = false;
+  let lastRender: RenderDoc | undefined;
+  let lastRenderSha: string | undefined;
+  const syncURLFor = (render?: boolean) => (render ? syncURL + "&render=1" : syncURL);
 
   /* A save the network or the hub failed for a moment (a 5xx, a 429, no
      answer) is tried again on its own, backing off to a cap, for as long as
@@ -644,11 +663,12 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const sendRoom = async (text: string): Promise<"done" | "rebased" | "stop"> => {
     inFlightSentText = text;
     disturbed = false;
-    let out: { sha: string; text: string; update?: string };
+    const reqWantRender = wantRender;
+    let out: { sha: string; text: string; update?: string; render?: RenderDoc };
     const before = ambiguousRoomCheckpoint;
     try {
       ambiguousRoomCheckpoint = { sent: text, from: saved, prev: before };
-      out = await syncCollab(syncURL, { ...roomPayload(text, before), ...(confirmShrinkOnce ? { confirm_shrink: true } : {}) });
+      out = await syncCollab(syncURLFor(reqWantRender), { ...roomPayload(text, before), ...(confirmShrinkOnce ? { confirm_shrink: true } : {}) });
     } catch (e) {
       inFlightSentText = null;
       // Refusals the hub gives before it touches the room's document; any
@@ -712,7 +732,13 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     // The buffer is now built on `out.text` even with typing past `text` in
     // it: that is the base the join and the next checkpoint diff against.
     if (res.ok && applyText(res.text)) {
-      if (!disturbed) adopt(out.text, out.sha);
+      if (!disturbed) {
+        adopt(out.text, out.sha);
+        if (reqWantRender && out.render) {
+          lastRender = out.render;
+          lastRenderSha = out.sha;
+        }
+      }
     }
     // Otherwise the newest typing could not be carried across here; `saved`
     // stays where it was and the hub's own merge decides on the next checkpoint.
@@ -963,9 +989,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
         while (!live && !gone && !asking && offlineAckedSeq < offlineEditSeq) {
           const targetSeq = offlineEditSeq;
           const sentRoomSeq = localRoomSeq;
-          let out: { sha: string };
+          const reqWantRender = wantRender;
+          let out: { sha: string; text?: string; render?: RenderDoc };
           try {
-            out = await syncCollab(syncURL, { update: collab.encodeState(), base }, false);
+            out = await syncCollab(syncURLFor(reqWantRender), { update: collab.encodeState(), base }, false);
           } catch (e) {
             /* Refused for sharply shrinking the file: no retry can land it
                until the user agrees, so ask now — Done waits on the answer. */
@@ -978,7 +1005,15 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
             retryOffline();
             return;
           }
-          rebase(out.sha);
+          if (typeof out.text === "string") {
+            adopt(out.text, out.sha);
+          } else {
+            rebase(out.sha);
+          }
+          if (reqWantRender && out.render) {
+            lastRender = out.render;
+            lastRenderSha = out.sha;
+          }
           offlineAcked(targetSeq, sentRoomSeq);
         }
       } finally {
@@ -1010,7 +1045,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     joinTimer = null;
     roomNeedsFlush = false;
     hubHoldsIt = true;
-    seeRoomText(collab.text.toString());
+    seeRoomText(collab.text.toString(), localRoomSeq);
     then?.();
     if (readyWaiting) {
       readyWaiting = false;
@@ -1188,13 +1223,16 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      (docs/hub-load-prd.md Stage 4). The hub writes it, once. */
   const onDocChange = (_e: unknown, tx: { origin?: unknown }) => {
     const roomText = hubHoldsIt ? collab.text.toString() : null;
-    if (roomText !== null) seeRoomText(roomText);
-    if (collab.isRemote(tx?.origin)) return;
+    if (collab.isRemote(tx?.origin)) {
+      if (roomText !== null) seeRoomText(roomText, localRoomSeq);
+      return;
+    }
     setState("dirty");
     if (hubHoldsIt) {
       localDirtyInRoom = true;
       lastLocalRoomText = roomText;
       localRoomSeq += 1;
+      if (roomText !== null) seeRoomText(roomText, localRoomSeq);
       if (!live) {
         // Counted whether or not the caller shows it (VisualEdit passes no
         // onPending): `pending` is what tells flushOffline there is anything
@@ -1284,7 +1322,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
          would apply it twice; refusing it would raise a banner over nothing.
          It is the file now, so it is the base the next write builds on. */
       const prevSaved = saved;
-      const roomAlreadyHasIt = seenRoomTexts.includes(next) || retainsChanges(prevSaved, next, cur);
+      const roomAlreadyHasIt = seenRoomTexts.some((e) => e.text === next) || retainsChanges(prevSaved, next, cur);
       if (roomAlreadyHasIt) {
         adopt(next, nextSha);
         if (
@@ -1351,12 +1389,17 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   // One live pass: the room's state to the hub, answered once storage holds it.
   const flushLive = async (): Promise<boolean> => {
     const sentRoomSeq = localRoomSeq;
+    const reqWantRender = wantRender;
     setState("saving");
     try {
-      const out = await syncCollab(syncURL, { update: collab.encodeState() });
+      const out = await syncCollab(syncURLFor(reqWantRender), { update: collab.encodeState() });
       if (gone) return false;
       if (out.update) collab.applyRemoteUpdate(out.update);
       adopt(out.text, out.sha);
+      if (reqWantRender && out.render) {
+        lastRender = out.render;
+        lastRenderSha = out.sha;
+      }
       // Typing that landed while this was out is not in it: owed still.
       roomHandedOver(sentRoomSeq);
       setState(localDirtyInRoom ? "dirty" : "clean");
@@ -1379,14 +1422,16 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     }
   };
   let explicitSaving: Promise<boolean> | null = null;
-  const saveNow = (): Promise<boolean> => {
+  const saveNow = (saveOpts?: { render?: boolean }): Promise<boolean> => {
     if (explicitSaving) {
+      if (saveOpts?.render) wantRender = true;
       // Typing since the pass on the wire: the save loop sends it next.
       if (saving) dirtyWhileSaving = true;
       return explicitSaving;
     }
     if (gone || asking) return Promise.resolve(false);
     if (!owesSave()) return Promise.resolve(true);
+    wantRender = Boolean(saveOpts?.render);
     const p = (async (): Promise<boolean> => {
       while (!gone && !asking && owesSave()) {
         if (askIfShrunk()) return false;
@@ -1416,7 +1461,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       return !gone && !asking && !owesSave();
     })();
     const run = p.finally(() => {
-      if (explicitSaving === run) explicitSaving = null;
+      if (explicitSaving === run) {
+        explicitSaving = null;
+        wantRender = false;
+      }
     });
     explicitSaving = run;
     return run;
@@ -1620,16 +1668,32 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
 
   const confirmSha = async (sha: string): Promise<{ matched: boolean; text: string }> => {
     if (gone || !sha || !hubHoldsIt) return { matched: false, text: "" };
-    const cur = current();
-    const hex = await sha256Hex(cur);
-    if (!hex || hex !== sha || gone || !hubHoldsIt || current() !== cur) {
-      return { matched: false, text: "" };
+    const candidates: Array<{ text: string; localSeq: number }> = [];
+    const seen = new Set<string>();
+    const addCandidate = (text: string, seq: number) => {
+      if (seen.has(text)) return;
+      seen.add(text);
+      candidates.push({ text, localSeq: seq });
+    };
+    addCandidate(current(), localRoomSeq);
+    for (let i = seenRoomTexts.length - 1; i >= 0; i--) {
+      addCandidate(seenRoomTexts[i].text, seenRoomTexts[i].localSeq);
     }
-    adopt(cur, sha);
-    roomCaughtUp();
-    setState("clean");
-    opts.onSaved?.(cur);
-    return { matched: true, text: cur };
+    let matched: { text: string; localSeq: number } | null = null;
+    for (const c of candidates) {
+      const hex = await sha256Hex(c.text);
+      if (gone || !hubHoldsIt) return { matched: false, text: "" };
+      if (hex && hex === sha) {
+        matched = c;
+        break;
+      }
+    }
+    if (!matched) return { matched: false, text: "" };
+    adopt(matched.text, sha);
+    roomHandedOver(matched.localSeq);
+    setState(localDirtyInRoom ? "dirty" : "clean");
+    opts.onSaved?.(matched.text);
+    return { matched: true, text: matched.text };
   };
 
   const key = activeFileKey(opts.apiBase, opts.path);
@@ -1643,7 +1707,12 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     askingShrink: () => asking !== null,
     settled: () => {
       const text = current();
-      return { text, sha: text === saved ? base : undefined, clean: !owesSave() && asking === null };
+      const sha = text === saved ? base : undefined;
+      const clean = !owesSave() && asking === null;
+      if (lastRender && sha && lastRenderSha === sha) {
+        return { text, sha, clean, render: lastRender };
+      }
+      return { text, sha, clean };
     },
     destroy() {
       const set = activeFiles.get(key);

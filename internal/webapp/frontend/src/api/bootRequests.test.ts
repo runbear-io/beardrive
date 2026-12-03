@@ -29,7 +29,7 @@ test("the keys are the ones the hooks read", () => {
     ["tree", base],
     ["render", base, "a.md", ""],
     ["heat", base],
-    ["comments", base, "a.md"],
+    ["comments", base, "file", "a.md"],
     ["text", `${base}file?path=a.md`],
   ]);
 });

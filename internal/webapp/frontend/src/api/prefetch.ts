@@ -21,8 +21,8 @@ import { bootRequests } from "./bootRequests";
    fetchBlobText — the same decoder the ["text", url] query uses, so the cache
    holds one shape under that key whoever filled it. */
 
-async function quietJSON<T>(url: string): Promise<T> {
-  const r = await fetch(url, { headers: { Accept: "application/json" } });
+async function quietJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(url, { headers: { Accept: "application/json" }, signal });
   if (!r.ok) throw new Error(url + ": " + r.status);
   return r.json();
 }
@@ -32,7 +32,7 @@ export function prefetchForURL(qc: QueryClient, url: string) {
   for (const { queryKey, url: u, kind } of bootRequests(route, (p) => MD_EXT.test(p))) {
     qc.prefetchQuery({
       queryKey,
-      queryFn: kind === "blob" ? () => fetchBlobText(u, true) : () => quietJSON(u),
+      queryFn: kind === "blob" ? ({ signal }) => fetchBlobText(u, true, signal) : ({ signal }) => quietJSON(u, signal),
       retry: false,
     });
   }

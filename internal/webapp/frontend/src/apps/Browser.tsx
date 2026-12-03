@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
 import { getJSON, postJSON, putText } from "../api/http";
-import type { Node, Project, ServerConfig, UndoPlan } from "../api/types";
+import type { ChangeFileDelta, Node, Project, ServerConfig, UndoPlan } from "../api/types";
 import { applyTreeDeltas, useHeat, useTree } from "../hooks/useBrowse";
 import { useProjectEvents } from "../hooks/useProjectEvents";
 import { usePresence } from "../hooks/usePresence";
@@ -13,7 +13,7 @@ import { useFolders, useShares } from "../hooks/useHub";
 import { ruleFor } from "../lib/folders";
 import { urlForPath, urlForView, withoutFull, type Route } from "../router";
 import { currentNavType, navigate, useLocationPath } from "../nav";
-import { CSV_EXT, HTML_EXT, IMG_EXT, MD_EXT, PDF_EXT, copyText, headingSlug } from "../util";
+import { CSV_EXT, HTML_EXT, IMG_EXT, MD_EXT, PDF_EXT, TEXT_EXT, copyText, headingSlug } from "../util";
 import { toast } from "../toast";
 import { modalConfirm, modalPrompt } from "../modal";
 import { onSearchRequest } from "../search";
@@ -119,6 +119,10 @@ export default function Browser(props: {
   // version (?v=) is the exception: it names exact bytes, which outlive the
   // file, so a deleted file's past versions stay openable.
   const isFile = !!path && loaded && !isDir && flatFiles.some((f) => f.path === path);
+  // Allow cold file routes (Markdown, text, CSV, or pinned ?v=) to paint
+  // immediately without blocking on /tree?slim=1; corrected smoothly once /tree lands.
+  const speculativeFile =
+    !loaded && !!path && !route.view && !route.editing && (!!version || MD_EXT.test(path) || TEXT_EXT.test(path) || CSV_EXT.test(path));
   /* The same name in another Unicode form. A Mac writes names decomposed
      (NFD), a typed or pasted URL is composed (NFC): /notes/한글.md and the
      synced file look identical and compare unequal. The tree's own spelling
@@ -430,7 +434,7 @@ export default function Browser(props: {
      "a hub that keeps them, on the current version of a file being read".
      Not on a pinned ?v=: a comment there would quote bytes the file no
      longer has. Not while editing: the editor owns selection then. */
-  const commentsOn = !panel && hub && !!project && !!config.comments && isFile && !version && !route.editing;
+  const commentsOn = !panel && hub && !!project && !!config.comments && (isFile || speculativeFile) && !version && !route.editing;
   const { data: threads } = useComments(apiBase, path, commentsOn);
   const fileThreads = useMemo(() => threads || [], [threads]);
   const openThreads = fileThreads.filter((t) => !t.resolved).length;
@@ -669,7 +673,13 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        if (qc.getQueryData<Node>(["tree", apiBase])) {
+          qc.setQueryData<Node>(["tree", apiBase], (t) =>
+            t ? applyTreeDeltas(t, [{ path: p, op: "put", sha, time: new Date().toISOString() }]) : t,
+          );
+        } else {
+          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        }
         // Reset, not just invalidated: an invalidated query keeps painting
         // its old data while it refetches, which showed the overwritten
         // version for a moment on opening the file after a restore.
@@ -707,9 +717,15 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        if (qc.getQueryData<Node>(["tree", apiBase])) {
+          qc.setQueryData<Node>(["tree", apiBase], (t) =>
+            t ? applyTreeDeltas(t, [{ path: p, op: "delete" }]) : t,
+          );
+        } else {
+          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        }
         qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
-        qc.invalidateQueries({ queryKey: ["text"] });
+        qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
         toast("Removed " + p + " — it syncs to every device like any other change.");
       } catch (err) {
         toast("Remove failed: " + (err as Error).message, true);
@@ -800,9 +816,19 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        qc.invalidateQueries({ queryKey: ["tree", apiBase] });
-        qc.invalidateQueries({ queryKey: ["render", apiBase] });
-        qc.invalidateQueries({ queryKey: ["text"] });
+        if (done.undone.length <= 16 && qc.getQueryData<Node>(["tree", apiBase])) {
+          const nowIso = new Date().toISOString();
+          const deltas: ChangeFileDelta[] = done.undone.map((a) =>
+            a.action === "remove" ? { path: a.path, op: "delete" } : { path: a.path, op: "put", time: nowIso },
+          );
+          qc.setQueryData<Node>(["tree", apiBase], (t) => (t ? applyTreeDeltas(t, deltas) : t));
+        } else {
+          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        }
+        for (const a of done.undone) {
+          qc.invalidateQueries({ queryKey: ["render", apiBase, a.path] });
+          qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, a.path)] });
+        }
         const skipped = done.skipped.length ? `, skipped ${done.skipped.length} (already current)` : "";
         toast(`Undid ${done.undone.length} file${done.undone.length === 1 ? "" : "s"}${skipped}.`);
       } catch (err) {
@@ -983,7 +1009,9 @@ export default function Browser(props: {
         qc.setQueryData(textQueryOptions(fileURLFor(apiBase, p)).queryKey, seeded);
         navigate(urlForPath(p, project?.id, undefined, false, true));
         closeSidebarOnMobile();
-        void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        if (!qc.getQueryData(["tree", apiBase])) {
+          void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        }
       } catch (err) {
         toast("Could not create " + p + ": " + (err as Error).message, true);
       }
@@ -1098,7 +1126,7 @@ export default function Browser(props: {
       />
     );
   } else if (path) {
-    if (!loaded || nfcTwin) {
+    if ((!loaded && !speculativeFile) || nfcTwin) {
       view = MD_EXT.test(path) ? <FileSkeleton /> : <div className="empty">Loading…</div>;
     } else if (ambiguousNfcTwins) {
       const unicodeForm = (s: string) =>
@@ -1224,6 +1252,7 @@ export default function Browser(props: {
                 me={editorIdentity}
                 commentable={commentsOn}
                 flushRef={editFlushRef}
+                treeLoaded={loaded}
               />
             );
             if (!commentsOn) return file;

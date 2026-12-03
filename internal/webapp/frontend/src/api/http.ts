@@ -3,6 +3,7 @@
 // resolution.
 
 import { track } from "../analytics";
+import type { RenderDoc } from "./types";
 // Product events, derived from the write that just succeeded rather than
 // hand-fired at each button. Every mutating call in the app goes through
 // api() or postJSON(), so this table is the whole instrumentation surface —
@@ -322,10 +323,10 @@ async function projectFetch(url: string, init: RequestInit = {}): Promise<Respon
   return r;
 }
 
-export async function getJSON<T>(url: string): Promise<T> {
+export async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   // Explicit Accept so endpoints that content-negotiate (e.g. /billing:
   // JSON data vs the app shell) know this is a data fetch.
-  const r = await projectFetch(url, { headers: { Accept: "application/json" } });
+  const r = await projectFetch(url, { headers: { Accept: "application/json" }, signal });
   if (r.status === 401) toLogin();
   if (!r.ok) await fail(r);
   return r.json();
@@ -477,7 +478,7 @@ export async function syncCollab(
     park_on_conflict?: boolean;
   },
   keepalive = false,
-): Promise<{ sha: string; text: string; merged?: boolean; update?: string; parked?: string; receipt?: string }> {
+): Promise<{ sha: string; text: string; merged?: boolean; update?: string; parked?: string; receipt?: string; render?: RenderDoc }> {
   const body = JSON.stringify(payload);
   const bodyBytes = new TextEncoder().encode(body).byteLength;
   // Through projectFetch so the receipt of what the room wrote is held for
@@ -489,5 +490,5 @@ export async function syncCollab(
     keepalive: Boolean(keepalive && bodyBytes <= KEEPALIVE_MAX_BYTES),
   });
   if (!r.ok) await fail(r);
-  return (await r.json()) as { sha: string; text: string; merged?: boolean; update?: string; parked?: string; receipt?: string };
+  return (await r.json()) as { sha: string; text: string; merged?: boolean; update?: string; parked?: string; receipt?: string; render?: RenderDoc };
 }

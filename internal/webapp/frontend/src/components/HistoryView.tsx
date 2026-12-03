@@ -318,6 +318,7 @@ export function HistoryView(props: {
   // Day headers sit between rows as siblings, never wrappers, so every row
   // stays a direct child of the feed.
   let lastDay = "";
+  let runIdx = 0;
   const dayCount = new Map<string, number>();
   for (const e of entries) {
     const d = localDay(new Date(e.time));
@@ -385,25 +386,30 @@ export function HistoryView(props: {
               </div>
             ) : null;
           lastDay = day;
-          const row = item.run ? (
-            <RunGroup
-              key={"g" + runKey(item.run)}
-              run={item.run}
-              known={known}
-              onOpen={props.onOpen}
-              apiBase={apiBase}
-              prevBlob={prevBlob}
-              keyOf={(i) => keys[i]}
-              removable={removable}
-              restoreSha={restoreSha}
-              recreates={recreates}
-              restore={restore}
-              remove={remove}
-              undoRun={undoRun}
-              sel={sel}
-              onSelect={setSel}
-            />
-          ) : (
+          const row = item.run ? (() => {
+            const defaultOpen = runIdx === 0;
+            runIdx += 1;
+            return (
+              <RunGroup
+                key={"g" + runKey(item.run)}
+                run={item.run}
+                known={known}
+                onOpen={props.onOpen}
+                apiBase={apiBase}
+                prevBlob={prevBlob}
+                keyOf={(i) => keys[i]}
+                removable={removable}
+                restoreSha={restoreSha}
+                recreates={recreates}
+                restore={restore}
+                remove={remove}
+                undoRun={undoRun}
+                sel={sel}
+                onSelect={setSel}
+                defaultOpen={defaultOpen}
+              />
+            );
+          })() : (
             <HistoryRow
               key={"r" + keys[item.i]}
               idx={item.i}
@@ -745,6 +751,7 @@ function RunGroup({
   undoRun,
   sel,
   onSelect,
+  defaultOpen = true,
 }: {
   run: Run;
   known: Set<string>;
@@ -762,8 +769,10 @@ function RunGroup({
   undoRun?: UndoRunAction;
   sel: number | null;
   onSelect: (i: number) => void;
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
+  const cardRef = useRef<HTMLDivElement>(null);
   const first = run.entries[0];
   const who = whoChanged(first);
   const dev = [first.device.name || first.device.id, first.device.os].filter(Boolean).join(" · ");
@@ -773,13 +782,35 @@ function RunGroup({
   // own device reported.
   const sid = first.session;
   const did = first.device?.id;
+  const needReads = !!sid && !!did && open;
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (!needReads || visible) return;
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const ob = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          ob.disconnect();
+        }
+      },
+      { rootMargin: "100px" },
+    );
+    ob.observe(el);
+    return () => ob.disconnect();
+  }, [needReads, visible]);
   const { data: reads } = useQuery({
     queryKey: ["session-reads", apiBase, sid, did],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       getJSON<{ paths: string[] }>(
         apiBase + "heat?session=" + encodeURIComponent(sid!) + "&device=" + encodeURIComponent(did!),
+        signal,
       ),
-    enabled: !!sid && !!did,
+    enabled: needReads && visible,
     staleTime: 30_000,
   });
   const readPaths = new Set(reads?.paths ?? []);
@@ -795,7 +826,7 @@ function RunGroup({
   const n = runFileCount(run);
   const undoing = !!undoRun?.busy && undoRun.busy === (run.session || run.note);
   return (
-    <div className={"hrun" + (open ? " open" : "")}>
+    <div ref={cardRef} className={"hrun" + (open ? " open" : "")}>
       <div className="hrun-head">
         <button
           type="button"

@@ -52,7 +52,7 @@ registerHooks({
 
 // Dynamic, not static: static imports are linked before the hooks above exist.
 const { CollabDoc } = await import("./collab.ts");
-const { openSharedFile, SAVE_RETRY_MS } = await import("./sharedfile.ts");
+const { openSharedFile, SAVE_RETRY_MS, sha256Hex } = await import("./sharedfile.ts");
 const { parseConflict } = await import("./conflict.ts");
 const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await import("./merge3.ts");
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
@@ -3027,4 +3027,103 @@ test("recordProjectReceipt deduplicates per device, rejects malformed parts, and
   // Exceeding the 4-device header cap evicts the oldest device, so full-batch coverage honestly reports false.
   recordProjectReceipt(apiBase, "dev-three:1,dev-four:1");
   assert.equal(coversProjectReceipts(apiBase, ["dev-peer:11", "dev-four:1"]), false);
+});
+
+test("saveNow({ render: true }) requests &render=1 and settled() exposes inline render when sha matches", async () => {
+  const connect = mock.method(CollabDoc.prototype, "connect", () => {});
+  const syncUrls: string[] = [];
+  const inlineRender = { path: "notes.md", html: "<p>v2</p>", sha: "sha-v2", size: 2 };
+  globalThis.fetch = (async (url: RequestInfo | URL) => {
+    syncUrls.push(String(url));
+    return new Response(
+      JSON.stringify({ sha: "sha-v2", text: "v2", render: inlineRender }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  let buffer = "v1";
+  const file = openSharedFile({
+    apiBase: "/api/p/proj-inline/",
+    path: "notes.md",
+    seed: "v1",
+    baseSha: "sha-v1",
+    me: { name: "t", colour: "oklch(0.7 0.1 200)" },
+    onReady: () => {},
+    onSolo: () => {},
+    soloText: () => buffer,
+    soloApply: (e) => {
+      buffer = buffer.slice(0, e.from) + e.insert + buffer.slice(e.to);
+    },
+  });
+  try {
+    buffer = "v2";
+    assert.equal(await file.saveNow({ render: true }), true);
+    assert.equal(syncUrls.length, 1);
+    assert.match(syncUrls[0], /ycollab\/sync\?path=notes\.md&render=1$/);
+    same(file.settled(), { text: "v2", sha: "sha-v2", clean: true, render: inlineRender });
+
+    // A subsequent edit clears the stale inline render from settled().
+    buffer = "v3";
+    assert.equal(file.settled().render, undefined);
+  } finally {
+    file.destroy();
+    connect.mock.restore();
+  }
+});
+
+test("confirmSha matches earlier seenRoomTexts without clearing newer local edits via roomHandedOver", async () => {
+  const connect = mock.method(CollabDoc.prototype, "connect", () => {});
+  const states: string[] = [];
+  const saved: string[] = [];
+  let buffer = "base\n";
+  const file = openSharedFile({
+    apiBase: "/api/p/proj-confirm/",
+    path: "notes.md",
+    seed: "base\n",
+    baseSha: "sha-base",
+    me: { name: "t", colour: "oklch(0.7 0.1 200)" },
+    onReady: () => {},
+    onSolo: () => {},
+    onState: (s) => states.push(s),
+    onSaved: (t) => saved.push(t),
+    soloText: () => buffer,
+    soloApply: (e) => {
+      buffer = buffer.slice(0, e.from) + e.insert + buffer.slice(e.to);
+    },
+  });
+  try {
+    const c = file.collab as unknown as { ws: unknown; onStatus: (s: string) => void; onReady: () => void };
+    const sock = { destroy() {} };
+    c.ws = sock;
+    file.collab.doc.transact(() => file.collab.text.insert(0, "base\n"), sock);
+    c.onStatus("live");
+    c.onReady();
+
+    // Edit #1 in held room -> snapshot T1.
+    file.collab.text.insert(5, "one\n");
+    const t1 = file.current();
+    const sha1 = (await sha256Hex(t1))!;
+    assert.equal(states.at(-1), "dirty");
+
+    // Local Edit #2 happens before T1's SHA confirmation arrives via SSE.
+    file.collab.text.insert(t1.length, "two\n");
+    const t2 = file.current();
+    const sha2 = (await sha256Hex(t2))!;
+
+    const r1 = await file.confirmSha(sha1);
+    assert.deepEqual(r1, { matched: true, text: t1 });
+    // Newer local Edit #2 is still owed, so state MUST remain dirty!
+    assert.equal(states.at(-1), "dirty");
+    assert.equal(file.settled().clean, false);
+
+    // Confirming T2's SHA catches up completely to clean.
+    const r2 = await file.confirmSha(sha2);
+    assert.deepEqual(r2, { matched: true, text: t2 });
+    assert.equal(states.at(-1), "clean");
+    assert.equal(file.settled().clean, true);
+    same(saved, [t1, t2]);
+  } finally {
+    file.destroy();
+    connect.mock.restore();
+  }
 });

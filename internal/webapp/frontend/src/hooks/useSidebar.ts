@@ -61,7 +61,7 @@ export function useSyncLine(pid: string | undefined, readsEnabled: boolean) {
 // Open review threads per path, for the badges on pinned files.
 export function useOpenCommentCounts(apiBase: string, enabled: boolean): Map<string, number> {
   const q = useQuery({
-    queryKey: ["comments", apiBase, "open-all"],
+    queryKey: ["comments", apiBase, "open"],
     queryFn: () => getJSON<{ comments: CommentThread[] }>(apiBase + "comments?status=open"),
     enabled,
     retry: false,

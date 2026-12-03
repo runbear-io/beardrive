@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { postJSON, putText } from "../api/http";
+import type { ChangeFileDelta, Node } from "../api/types";
 import type { Conflict } from "../lib/conflict";
+import { applyTreeDeltas } from "../hooks/useBrowse";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { DiffView } from "./DiffView";
@@ -58,16 +60,20 @@ export function ConflictBanner(props: {
   const orig = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflict.original)), enabled: compare });
   const copy = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflictPath || "")), enabled: compare });
 
-  const invalidateChanges = () => {
-    qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+  const invalidateChanges = (deltas?: ChangeFileDelta[]) => {
+    if (deltas?.length && qc.getQueryData<Node>(["tree", apiBase])) {
+      qc.setQueryData<Node>(["tree", apiBase], (t) => (t ? applyTreeDeltas(t, deltas) : t));
+    } else {
+      qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+    }
     qc.invalidateQueries({ queryKey: ["history", apiBase] });
     qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
   };
 
-  const removeCopy = async (sha: string) => {
+  const removeCopy = async (sha: string, extraDeltas: ChangeFileDelta[] = []) => {
     if (!apiBase || !conflictPath) throw new Error("No conflict copy selected.");
     await postJSON(apiBase + "remove", { path: conflictPath, if_match: sha });
-    invalidateChanges();
+    invalidateChanges([...extraDeltas, { path: conflictPath, op: "delete" }]);
   };
 
   const beginRemove = async () => {
@@ -111,7 +117,8 @@ export function ConflictBanner(props: {
         false,
         !origHead.exists,
       );
-      qc.invalidateQueries({ queryKey: ["text"] });
+      qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, conflict.original)] });
+      qc.invalidateQueries({ queryKey: ["text", copyURL] });
       qc.invalidateQueries({ queryKey: ["render", apiBase, conflict.original] });
       if (res.merged || res.parked || (res.path && res.path !== conflict.original)) {
         invalidateChanges();
@@ -124,7 +131,7 @@ export function ConflictBanner(props: {
         return;
       }
       try {
-        await removeCopy(mine.sha);
+        await removeCopy(mine.sha, [{ path: conflict.original, op: "put", sha: res.sha, time: new Date().toISOString() }]);
       } catch {
         invalidateChanges();
         toast("Updated the original, but kept the conflict copy because it changed meanwhile", true);
