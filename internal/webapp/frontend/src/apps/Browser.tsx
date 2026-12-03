@@ -3,8 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
 import { getJSON, postJSON, putText } from "../api/http";
-import type { ChangeFileDelta, Node, Project, ServerConfig, UndoPlan } from "../api/types";
-import { applyTreeDeltas, useHeat, useTree } from "../hooks/useBrowse";
+import type { ChangeFileDelta, Project, ServerConfig, UndoPlan } from "../api/types";
+import { patchTreeAndRevalidate, useHeat, useTree } from "../hooks/useBrowse";
 import { useProjectEvents } from "../hooks/useProjectEvents";
 import { usePresence } from "../hooks/usePresence";
 import { PresenceBar } from "../components/PresenceBar";
@@ -673,13 +673,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        if (qc.getQueryData<Node>(["tree", apiBase])) {
-          qc.setQueryData<Node>(["tree", apiBase], (t) =>
-            t ? applyTreeDeltas(t, [{ path: p, op: "put", sha, time: new Date().toISOString() }]) : t,
-          );
-        } else {
-          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
-        }
+        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "put", sha, time: new Date().toISOString() }]);
         // Reset, not just invalidated: an invalidated query keeps painting
         // its old data while it refetches, which showed the overwritten
         // version for a moment on opening the file after a restore.
@@ -717,13 +711,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        if (qc.getQueryData<Node>(["tree", apiBase])) {
-          qc.setQueryData<Node>(["tree", apiBase], (t) =>
-            t ? applyTreeDeltas(t, [{ path: p, op: "delete" }]) : t,
-          );
-        } else {
-          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
-        }
+        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "delete" }]);
         qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
         qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
         toast("Removed " + p + " — it syncs to every device like any other change.");
@@ -816,15 +804,14 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        if (done.undone.length <= 16 && qc.getQueryData<Node>(["tree", apiBase])) {
-          const nowIso = new Date().toISOString();
-          const deltas: ChangeFileDelta[] = done.undone.map((a) =>
-            a.action === "remove" ? { path: a.path, op: "delete" } : { path: a.path, op: "put", time: nowIso },
-          );
-          qc.setQueryData<Node>(["tree", apiBase], (t) => (t ? applyTreeDeltas(t, deltas) : t));
-        } else {
-          qc.invalidateQueries({ queryKey: ["tree", apiBase] });
-        }
+        const nowIso = new Date().toISOString();
+        const deltas: ChangeFileDelta[] =
+          done.undone.length <= 16
+            ? done.undone.map((a) =>
+                a.action === "remove" ? { path: a.path, op: "delete" } : { path: a.path, op: "put", time: nowIso },
+              )
+            : [];
+        await patchTreeAndRevalidate(qc, apiBase, deltas);
         for (const a of done.undone) {
           qc.invalidateQueries({ queryKey: ["render", apiBase, a.path] });
           qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, a.path)] });
@@ -1001,17 +988,11 @@ export default function Browser(props: {
            read already in flight predates the create and would drop the row,
            so it is cancelled first; the refetch after carries this write's
            receipt, so whichever hub process answers includes the file. */
-        await qc.cancelQueries({ queryKey: ["tree", apiBase] });
-        qc.setQueryData<Node>(["tree", apiBase], (t) =>
-          t ? applyTreeDeltas(t, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]) : t,
-        );
+        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]);
         const seeded: BlobText = res.sha ? { kind: "text", text: "", sha: res.sha } : { kind: "text", text: "" };
         qc.setQueryData(textQueryOptions(fileURLFor(apiBase, p)).queryKey, seeded);
         navigate(urlForPath(p, project?.id, undefined, false, true));
         closeSidebarOnMobile();
-        if (!qc.getQueryData(["tree", apiBase])) {
-          void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
-        }
       } catch (err) {
         toast("Could not create " + p + ": " + (err as Error).message, true);
       }
