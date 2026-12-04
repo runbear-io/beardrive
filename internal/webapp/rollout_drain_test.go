@@ -325,6 +325,48 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 			t.Fatal("rev-b drained during 50/50 split")
 		}
 	})
+
+	t.Run("stalled canary after confirm window stops draining before active TTL expires", func(t *testing.T) {
+		a, b, p, mr := newRolloutTestPair(t, true)
+		// newRolloutTestPair configures DrainActiveTTL=5s while recentWindow is ~120ms,
+		// verifying recovery comes from recent-activity checks long before ActiveTTL expires.
+
+		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+
+		// Drive rev-b past confirm+quiet windows so rev-a enters draining=true.
+		stopB := make(chan struct{})
+		hb := b.Handler()
+		go func() {
+			tk := time.NewTicker(25 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopB:
+					return
+				case <-tk.C:
+					_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+				}
+			}
+		}()
+		waitCond(t, 3*time.Second, "rev-a draining=true", func() bool {
+			_, d := a.drainState()
+			return d
+		})
+
+		// Simulate rev-b failing/stopping without rev-a receiving any normal API traffic.
+		close(stopB)
+		_ = b.Close(context.Background())
+
+		// Even while rev-b's hash entry still exists inside DrainActiveTTL, rev-a
+		// must stop draining once rev-b misses the recent-activity window.
+		waitCond(t, 2*time.Second, "rev-a draining=false after canary stalls", func() bool {
+			_, d := a.drainState()
+			return !d
+		})
+		if val := mr.HGet(revActiveHashKey, "rev-b"); val == "" {
+			t.Fatal("expected rev-b hash entry to still be within DrainActiveTTL during recovery check")
+		}
+	})
 }
 
 func TestRolloutDrain_YCollabWebSocketPreservesEdits(t *testing.T) {

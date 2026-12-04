@@ -238,7 +238,9 @@ func (s *Server) runRolloutWatcher(watchCtx context.Context) {
 		}
 
 		everActive := selfMS > 0 || lastObservedSelfMS > 0 || s.rolloutLastTraffic.Load() > 0
-		newerActive := otherRev != "" && otherMS > selfMS
+		recentWindow := min(s.drainActiveTTL(), max(s.drainQuietWindow(), 2*s.drainPollInterval()))
+		otherFresh := otherRev != "" && (nowMS-otherMS) <= recentWindow.Milliseconds()
+		newerActive := otherFresh && otherMS > selfMS
 		if !newerActive {
 			seenOtherRev = ""
 			seenOtherFirstMS = 0
