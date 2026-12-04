@@ -655,7 +655,7 @@ export default function Browser(props: {
   // it from the proxied /permissions), so no desktop exception is needed here.
   const canRestore = hub && !!project && atLeast(project?.perm, "write");
   const onRestore = useCallback(
-    async (p: string, sha: string, recreates: boolean) => {
+    async (p: string, sha: string, recreates: boolean): Promise<boolean> => {
       if (
         !(await modalConfirm(
           "Restore this version of " + p + "?",
@@ -666,7 +666,7 @@ export default function Browser(props: {
           "Restore",
         ))
       )
-        return;
+        return false;
       setRestoring(p + sha);
       try {
         await postJSON(apiBase + "restore", { path: p, sha });
@@ -680,8 +680,10 @@ export default function Browser(props: {
         void qc.resetQueries({ queryKey: ["render", apiBase, p] });
         void qc.resetQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
         toast("Restored " + p + " — it syncs to every device like any other change.");
+        return true;
       } catch (err) {
         toast("Restore failed: " + (err as Error).message, true);
+        return false;
       } finally {
         setRestoring("");
       }
@@ -1189,7 +1191,7 @@ export default function Browser(props: {
               path={path}
               version={version}
               onViewCurrent={() => openPath(path)}
-              onRestore={canRestore && atLeast(folderPerm(path) ?? project?.perm, "write") ? () => void onRestore(path, version, !isFile) : undefined}
+              onRestore={canRestore && atLeast(folderPerm(path) ?? project?.perm, "write") ? () => void onRestore(path, version, !isFile).then((ok) => { if (ok) openPath(path); }) : undefined}
             />
           )}
           {!version && !conflict && conflictCopies.length > 0 && (

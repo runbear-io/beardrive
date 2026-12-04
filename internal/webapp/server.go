@@ -38,6 +38,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -215,6 +216,12 @@ type Server struct {
 	// already trusted without it (see clientIP). Setting it on a directly-
 	// reachable hub lets any client pick its own rate-limit bucket.
 	TrustProxy bool
+
+	// TrustedProxies holds CIDR ranges (or /32 /128 proxy IPs) for edge proxies
+	// such as Cloudflare whose hop precedes localPeer (e.g. Cloud Run GFE).
+	// Hops matching TrustedProxies are accepted peers and skipped right-to-left
+	// when reading X-Forwarded-For so the real client IP is recovered.
+	TrustedProxies []netip.Prefix
 
 	xffWarnOnce sync.Once
 	// unboundOnce logs, at most once, that this hub refused a journal write
@@ -2386,6 +2393,11 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /", s.frontend(static))
 	if s.Auth != nil {
+		// Wire clientIP before Register so CLIAuth device-flow IP resolution
+		// honors TrustProxy, TrustedProxies, and local/link-local proxies.
+		if ci, ok := s.Auth.(interface{ UseClientIP(func(*http.Request) string) }); ok {
+			ci.UseClientIP(s.clientIP)
+		}
 		// The provider registers /auth/* on the concrete mux: those routes are
 		// not per-project, so recording them would only add noise to the one
 		// consumer of the list.
@@ -3147,7 +3159,8 @@ func (s *Server) serveBlob(v *volume, w http.ResponseWriter, r *http.Request, at
 	} else if comment {
 		etag = `"` + fi.Blob + `-comment"`
 	}
-	if r.Header.Get("If-None-Match") == etag {
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		setConditionalCacheHeaders(w, etag, "private, no-cache")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -3161,7 +3174,7 @@ func (s *Server) serveBlob(v *volume, w http.ResponseWriter, r *http.Request, at
 	// read ahead — only the editable view does — after which it is rc with the
 	// read-ahead spliced back on the front.
 	var body io.Reader = rc
-	w.Header().Set("ETag", etag)
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	w.Header().Set("Content-Type", ct)
 	// nosniff on both branches, the sandbox CSP only on the inline one: an
 	// attachment is not rendered, and TestInlineHTMLIsSandboxed pins that
@@ -3415,6 +3428,12 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
+	etag := `"` + sha + `-render"`
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
 		http.Error(w, "no such version", http.StatusNotFound)
@@ -3446,6 +3465,7 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if f := renderFindings(src); len(f) > 0 {
 		doc["findings"] = f
 	}
+	setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
 	writeJSON(w, doc)
 }
 
@@ -3642,6 +3662,13 @@ func writeEncodedJSONWithETag(w http.ResponseWriter, r *http.Request, enc *encod
 		return
 	}
 	w.Write(enc.body)
+}
+
+func setConditionalCacheHeaders(w http.ResponseWriter, etag, cacheControl string) {
+	h := w.Header()
+	h.Set("ETag", etag)
+	h.Set("Cache-Control", cacheControl)
+	h.Set("Vary", "Accept-Encoding")
 }
 
 // etagMatches handles the header as sent: a comma-separated list, entries

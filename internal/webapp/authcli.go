@@ -30,8 +30,9 @@ import (
 // four-byte code to retype into a text box. One implementation, every
 // provider, nothing to keep in sync.
 type CLIAuth struct {
-	session func(*http.Request) (User, bool)
-	issue   func(w http.ResponseWriter, r *http.Request, userID, device string)
+	session  func(*http.Request) (User, bool)
+	issue    func(w http.ResponseWriter, r *http.Request, userID, device string)
+	clientIP func(*http.Request) string
 
 	/* Where pending sign-ins live.
 
@@ -87,6 +88,12 @@ func (c *CLIAuth) UsePending(r PendingRepo) {
 	if r != nil {
 		c.pending = r
 	}
+}
+
+// UseClientIP overrides how CLIAuth resolves a request's client IP (defaulting
+// to requestIP when unset) so a hub behind trusted proxies separates users.
+func (c *CLIAuth) UseClientIP(fn func(*http.Request) string) {
+	c.clientIP = fn
 }
 
 // NewCLIAuth wires the two provider-specific pieces. session resolves the
@@ -641,10 +648,14 @@ func (c *CLIAuth) apiDeviceStart(w http.ResponseWriter, r *http.Request) {
 	// cap is half the fix — 32 KiB of "A" pushed the System row, the Address row
 	// and the Approve button off the screen, so the reader approves a page whose
 	// evidence they never saw.
+	ipFn := requestIP
+	if c.clientIP != nil {
+		ipFn = c.clientIP
+	}
 	code := c.newGrant(cliGrant{
 		Kind: "device", Link: link,
 		Device: trimText(req.Device, 128), OS: trimText(req.OS, 128),
-		IP: requestIP(r),
+		IP: ipFn(r),
 	}, 10*time.Minute)
 	if code == "" {
 		// This route is unauthenticated, so the map is the one thing a

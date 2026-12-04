@@ -28,6 +28,8 @@ export function VersionBanner(props: {
     queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?" + qs + "&n=200"),
     staleTime: 15_000,
   });
+  const latest = data?.entries?.[0];
+  const isCurrent = !!latest && latest.kind !== "delete" && latest.blob === version;
   // Newest match: the same content hash recurs if a file is reverted to
   // bytes it already had, and the latest of those is the one just clicked.
   const entry =
@@ -47,13 +49,13 @@ export function VersionBanner(props: {
       </span>
       <div className="vb-text">
         <b>{[when && "Version from " + when, who && "by " + who].filter(Boolean).join(" ") || "Earlier version"}</b>
-        <span>This is not the current file.</span>
+        <span>{isCurrent ? "This is the current version." : "This is not the current file."}</span>
       </div>
       <div className="vb-actions">
         <button className="ai-btn" onClick={props.onViewCurrent}>
           View current
         </button>
-        {props.onRestore && (
+        {props.onRestore && !isCurrent && (
           <button className="ai-btn" onClick={() => props.onRestore!(when || "this version")}>
             Restore this version
           </button>

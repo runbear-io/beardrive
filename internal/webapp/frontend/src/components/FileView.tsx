@@ -762,9 +762,15 @@ function EditView(props: Parameters<typeof FileView>[0]) {
         try {
           saved = await cur.saveNow({ render: isMd });
         } catch {
+          toast("Could not save yet — please try again in a moment.", true);
           return false;
         }
-        if (!saved || cur.askingShrink()) return false;
+        if (!saved) {
+          if (!cur.askingShrink()) {
+            toast("Could not save yet — please try again in a moment.", true);
+          }
+          return false;
+        }
         if (fileHandle.current && fileHandle.current !== cur) continue;
         const now = cur.settled();
         if (!now.clean) continue;

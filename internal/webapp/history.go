@@ -656,12 +656,23 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
+	download := r.URL.Query().Get("download") == "1"
+	etag := `"` + sha + `"`
+	if download {
+		etag = `"` + sha + `-dl"`
+	}
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
 	defer rc.Close()
+	setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
 	name := r.URL.Query().Get("name")
 	pv := false
 	if name != "" {
@@ -671,7 +682,6 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", inlineType(ct))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		sandboxInline(w, ct)
-		download := r.URL.Query().Get("download") == "1"
 		if download {
 			w.Header().Set("Content-Type", ct)
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(name)))

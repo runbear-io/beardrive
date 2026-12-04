@@ -161,6 +161,13 @@ func (a *BuiltinAuth) UsePending(r PendingRepo) {
 	}
 }
 
+// UseClientIP forwards client IP resolution to this provider's CLIAuth flow.
+func (a *BuiltinAuth) UseClientIP(fn func(*http.Request) string) {
+	if a != nil && a.cli != nil {
+		a.cli.UseClientIP(fn)
+	}
+}
+
 // OpenBuiltinAuth loads (or starts) the file-backed account registry at path.
 func OpenBuiltinAuth(path string, allowSignup bool, mail *Mailer) (*BuiltinAuth, error) {
 	return NewBuiltinAuth(newFileAccountRepo(path), allowSignup, mail)

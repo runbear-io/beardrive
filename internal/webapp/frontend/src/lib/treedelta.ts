@@ -17,10 +17,15 @@ export function applyTreeDeltas(root: Node, deltas: ChangeFileDelta[]): Node {
 
   const ensureClone = (orig: Node): Node => {
     if (cloned.has(orig)) return orig;
-    const copy: Node = {
-      ...orig,
-      children: orig.children ? orig.children.slice() : undefined,
-    };
+    const children = orig.children ? orig.children.slice() : undefined;
+    let copy: Node;
+    if (orig.dir) {
+      const { time: _dropTime, ...rest } = orig;
+      void _dropTime;
+      copy = { ...rest, dir: true, children };
+    } else {
+      copy = { ...orig, children };
+    }
     cloned.add(copy);
     return copy;
   };

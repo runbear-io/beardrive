@@ -3420,3 +3420,46 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
     globalThis.fetch = realFetch;
   }
 });
+
+test("flushLive 503 failure transitions state to error and notifies onSaveError", async () => {
+  const realFetch = globalThis.fetch;
+  const connect = mock.method(CollabDoc.prototype, "connect", () => {});
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "the edit is not written yet", retry: true }), {
+        status: 503,
+      })) as typeof fetch;
+
+    const states: string[] = [];
+    const errors: unknown[] = [];
+    const file = openSharedFile({
+      apiBase: "/api/p/proj/",
+      path: "notes.md",
+      seed: "A\n",
+      baseSha: "sha-a",
+      me: { name: "t", colour: "oklch(0.7 0.1 200)" },
+      onReady: () => {},
+      onSolo: () => {},
+      onState: (s) => states.push(s),
+      onSaveError: (e) => errors.push(e),
+    });
+    assert.ok(connect.mock.callCount() > 0);
+
+    const sock = { destroy() {} };
+    const c = file.collab as unknown as { ws: unknown; onStatus: (s: string) => void; onReady: () => void };
+    c.ws = sock;
+    file.collab.doc.transact(() => file.collab.text.insert(0, "A\n"), sock);
+    c.onStatus("live");
+    c.onReady();
+
+    // Local edit while live so flushLive runs ycollab/sync and receives 503.
+    file.collab.doc.transact(() => file.collab.text.insert(2, "B\n"));
+    assert.equal(await file.saveNow(), false);
+    assert.equal(states.at(-1), "error");
+    assert.equal(errors.length, 1);
+    file.destroy();
+  } finally {
+    connect.mock.restore();
+    globalThis.fetch = realFetch;
+  }
+});

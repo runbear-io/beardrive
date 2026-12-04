@@ -409,3 +409,124 @@ func TestGzipResponses_AbortPanicSkipsEOFempTrailer(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
+	h, srv, c, p := permHub(t)
+	putAs := func(path, content string, cookie *http.Cookie) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/upload/content?path="+path, strings.NewReader(content))
+		r.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload %s: %d %s", path, rec.Code, rec.Body)
+		}
+		var out struct {
+			Sha string `json:"sha"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Sha == "" {
+			t.Fatalf("upload %s returned empty sha", path)
+		}
+		return out.Sha
+	}
+	getAs := func(url, inm string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, url, nil)
+		if inm != "" {
+			r.Header.Set("If-None-Match", inm)
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	sha := putAs("notes/doc.md", "# Versioned\n\nhello\n", c["alice"])
+	privSha := putAs("secret/only.md", "# Secret\n\nhidden\n", c["alice"])
+	if err := srv.Projects.SetFolder(p.ID, FolderRule{Prefix: "secret/", Default: PermNone}); err != nil {
+		t.Fatalf("SetFolder: %v", err)
+	}
+
+	// /file conditional headers & weak/list 304
+	recFile := getAs("/api/p/"+p.ID+"/file?path=notes/doc.md", "", c["alice"])
+	if recFile.Code != http.StatusOK {
+		t.Fatalf("GET /file = %d %s", recFile.Code, recFile.Body)
+	}
+	fileETag := recFile.Header().Get("ETag")
+	if fileETag == "" {
+		t.Fatal("/file missing ETag")
+	}
+	if got := recFile.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("/file Cache-Control = %q, want %q", got, "private, no-cache")
+	}
+	if got := recFile.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("/file Vary = %q, want %q", got, "Accept-Encoding")
+	}
+
+	recFile304 := getAs("/api/p/"+p.ID+"/file?path=notes/doc.md", `"other", W/`+fileETag, c["alice"])
+	if recFile304.Code != http.StatusNotModified {
+		t.Fatalf("GET /file weak/multi INM = %d, want 304", recFile304.Code)
+	}
+	if got := recFile304.Header().Get("ETag"); got != fileETag {
+		t.Fatalf("/file 304 ETag = %q, want %q", got, fileETag)
+	}
+	if got := recFile304.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("/file 304 Cache-Control = %q, want %q", got, "private, no-cache")
+	}
+	if got := recFile304.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("/file 304 Vary = %q, want %q", got, "Accept-Encoding")
+	}
+
+	// /blob inline & download=1 immutable headers + 304
+	recBlob := getAs("/api/p/"+p.ID+"/blob?sha="+sha, "", c["alice"])
+	if recBlob.Code != http.StatusOK {
+		t.Fatalf("GET /blob = %d %s", recBlob.Code, recBlob.Body)
+	}
+	if got, want := recBlob.Header().Get("ETag"), `"`+sha+`"`; got != want {
+		t.Fatalf("/blob ETag = %q, want %q", got, want)
+	}
+	if got := recBlob.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
+		t.Fatalf("/blob Cache-Control = %q", got)
+	}
+	if got := recBlob.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("/blob Vary = %q", got)
+	}
+	recBlob304 := getAs("/api/p/"+p.ID+"/blob?sha="+sha, `"`+sha+`"`, c["alice"])
+	if recBlob304.Code != http.StatusNotModified || recBlob304.Header().Get("ETag") != `"`+sha+`"` {
+		t.Fatalf("/blob 304 = %d etag=%q", recBlob304.Code, recBlob304.Header().Get("ETag"))
+	}
+
+	recBlobDL := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=doc.md&download=1", "", c["alice"])
+	if recBlobDL.Code != http.StatusOK || recBlobDL.Header().Get("ETag") != `"`+sha+`-dl"` {
+		t.Fatalf("/blob download=1 = %d etag=%q", recBlobDL.Code, recBlobDL.Header().Get("ETag"))
+	}
+
+	// /render?sha= immutable + 304
+	recRen := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+sha, "", c["alice"])
+	if recRen.Code != http.StatusOK {
+		t.Fatalf("GET /render?sha = %d %s", recRen.Code, recRen.Body)
+	}
+	if got, want := recRen.Header().Get("ETag"), `"`+sha+`-render"`; got != want {
+		t.Fatalf("/render?sha ETag = %q, want %q", got, want)
+	}
+	if got := recRen.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
+		t.Fatalf("/render?sha Cache-Control = %q", got)
+	}
+	recRen304 := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+sha, `"`+sha+`-render"`, c["alice"])
+	if recRen304.Code != http.StatusNotModified || recRen304.Header().Get("ETag") != `"`+sha+`-render"` {
+		t.Fatalf("/render?sha 304 = %d etag=%q", recRen304.Code, recRen304.Header().Get("ETag"))
+	}
+
+	// Folder-hidden SHA with matching If-None-Match must return 404 to bob, not 304.
+	if rec := getAs("/api/p/"+p.ID+"/blob?sha="+privSha, `"`+privSha+`"`, c["bob"]); rec.Code != http.StatusNotFound {
+		t.Fatalf("hidden /blob for bob with matching If-None-Match = %d, want 404", rec.Code)
+	}
+	if rec := getAs("/api/p/"+p.ID+"/render?path=secret/only.md&sha="+privSha, `"`+privSha+`-render"`, c["bob"]); rec.Code != http.StatusNotFound {
+		t.Fatalf("hidden /render?sha for bob with matching If-None-Match = %d, want 404", rec.Code)
+	}
+}
