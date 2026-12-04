@@ -555,10 +555,20 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 
 	applyCap := hasOff && maxLegacyJournalStreamBytes > 0
 	cacheEligible := !f.hides() && afterSeq == 0 && headBytes >= legacyJournalCacheMinBytes && headSHA != "" && maxSeq > 0 && (!applyCap || headBytes <= maxLegacyJournalStreamBytes)
+	var cacheBackend remote.Backend
 	var cacheKey string
 	if cacheEligible {
-		cacheKey = fmt.Sprintf("hub-cache/journal/%s.%d.%s.jsonl.gz", dev, maxSeq, strings.ToLower(headSHA))
-		if rc, gerr := rs.Backend.Get(r.Context(), cacheKey); gerr == nil {
+		// Isolate hub journal caches under the bucket-root hub-cache/ prefix in
+		// hub mode so GCS lifecycle rules targeting matches_prefix = ["hub-cache/"]
+		// never intersect project-scoped ydoc/head/, lease/, or archive/ops/ keys.
+		if s.Root != nil && project != "" {
+			cacheBackend = s.Root
+			cacheKey = fmt.Sprintf("hub-cache/%s/journal/%s.%d.%s.jsonl.gz", project, dev, maxSeq, strings.ToLower(headSHA))
+		} else {
+			cacheBackend = rs.Backend
+			cacheKey = fmt.Sprintf("hub-cache/journal/%s.%d.%s.jsonl.gz", dev, maxSeq, strings.ToLower(headSHA))
+		}
+		if rc, gerr := cacheBackend.Get(r.Context(), cacheKey); gerr == nil {
 			if useGzip {
 				writeHeaders(true)
 				copyOrAbort(cw, rc)
@@ -683,7 +693,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 			if fi, serr := tmpFile.Stat(); serr == nil && fi.Size() > 0 {
 				if _, skErr := tmpFile.Seek(0, io.SeekStart); skErr == nil {
 					_, perr, _ := rs.flight.Do("jcache\x00"+cacheKey, func() (any, error) {
-						return nil, rs.Backend.Put(context.WithoutCancel(r.Context()), cacheKey, tmpFile, fi.Size())
+						return nil, cacheBackend.Put(context.WithoutCancel(r.Context()), cacheKey, tmpFile, fi.Size())
 					})
 					if perr != nil {
 						log.Printf("beardrive: cache legacy journal %s: %v", cacheKey, perr)
