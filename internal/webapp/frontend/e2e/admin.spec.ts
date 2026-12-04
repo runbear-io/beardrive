@@ -131,7 +131,7 @@ test("member sees the org panel read-only", async ({ page }) => {
   // The chip is a sibling of the <h1>, not a child: inside it, the
   // accessible name of the heading came out as "defaultMember".
   await expect(page.locator(".role-chip")).toHaveText("Member");
-  await expect(page.locator(".admin-sub")).toContainText("Only owners");
+  await expect(page.locator(".role-chip-row + .admin-sub")).toContainText("Only owners");
   await expect(page.locator("#org-rename")).toHaveCount(0);
   await expect(page.locator(".admin-item select")).toHaveCount(0);
   await expect(page.locator(".admin-item .ai-tag").first()).toBeVisible(); // role tags

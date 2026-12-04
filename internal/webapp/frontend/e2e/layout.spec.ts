@@ -42,7 +42,7 @@ test("every view shares one column system", async ({ page }) => {
     }
   };
 
-  await visit("", "app"); // project home
+  await visit("", "wide"); // populated project home (two-column summary); empty home stays "app"
   await visit("/install", "app"); // the same guide, so the same column
   await visit("/settings", "app");
   await visit("/dashboard", "wide"); // data-dense: treemap and hot path side by side
@@ -128,6 +128,8 @@ test("settings shows Public links high, and #content shows it scrolls", async ({
     "General",
     "Public links",
     "People",
+    "Devices",
+    "Data",
     "About",
     "Danger zone",
   ]);
