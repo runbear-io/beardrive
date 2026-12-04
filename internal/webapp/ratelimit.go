@@ -1,7 +1,6 @@
 package webapp
 
 import (
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -111,22 +110,12 @@ func (s *Server) clientIP(r *http.Request) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	hops := forwardedForHops(r)
-	if len(hops) == 0 {
+	fwd := lastForwardedFor(r)
+	if fwd == "" {
 		return host
 	}
-	if s.TrustProxy || s.trustedPeer(host) {
-		if len(s.TrustedProxies) > 0 {
-			for i := len(hops) - 1; i >= 0; i-- {
-				addr, err := netip.ParseAddr(hops[i])
-				if err == nil && s.matchesTrustedProxy(addr.Unmap()) {
-					continue
-				}
-				return hops[i]
-			}
-			return hops[0]
-		}
-		return hops[len(hops)-1]
+	if s.TrustProxy || localPeer(host) {
+		return fwd
 	}
 	s.xffWarnOnce.Do(func() {
 		log.Printf("beardrive: ignoring X-Forwarded-For from %s — that is a public address, "+
@@ -135,78 +124,15 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
-// ParseTrustedProxies parses a comma-separated list of CIDR prefixes or single
-// proxy IP addresses into normalized netip.Prefix entries.
-func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	var out []netip.Prefix
-	for _, item := range strings.Split(raw, ",") {
-		s := strings.TrimSpace(item)
-		if s == "" {
-			continue
-		}
-		if p, err := netip.ParsePrefix(s); err == nil {
-			addr := p.Addr()
-			if addr.Is4In6() {
-				if p.Bits() < 96 {
-					return nil, fmt.Errorf("invalid IPv4-mapped trusted proxy prefix %q (prefix length must be >= 96)", s)
-				}
-				p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96)
-			}
-			out = append(out, p.Masked())
-			continue
-		}
-		if a, err := netip.ParseAddr(s); err == nil {
-			u := a.Unmap()
-			out = append(out, netip.PrefixFrom(u, u.BitLen()))
-			continue
-		}
-		return nil, fmt.Errorf("invalid trusted proxy entry %q", s)
-	}
-	return out, nil
-}
-
-// forwardedForHops collects every non-empty hop in order across all
-// X-Forwarded-For header lines.
-func forwardedForHops(r *http.Request) []string {
+// lastForwardedFor is the hop the nearest proxy appended: the last element of
+// the last field line, empty when there is no header.
+func lastForwardedFor(r *http.Request) string {
 	lines := r.Header.Values("X-Forwarded-For")
 	if len(lines) == 0 {
-		return nil
+		return ""
 	}
-	var hops []string
-	for _, line := range lines {
-		for _, part := range strings.Split(line, ",") {
-			if h := strings.TrimSpace(part); h != "" {
-				hops = append(hops, h)
-			}
-		}
-	}
-	return hops
-}
-
-func (s *Server) matchesTrustedProxy(addr netip.Addr) bool {
-	for _, p := range s.TrustedProxies {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) trustedPeer(host string) bool {
-	if localPeer(host) {
-		return true
-	}
-	if len(s.TrustedProxies) == 0 {
-		return false
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	return s.matchesTrustedProxy(addr.Unmap())
+	parts := strings.Split(lines[len(lines)-1], ",")
+	return strings.TrimSpace(parts[len(parts)-1])
 }
 
 // localPeer reports whether the connection came from an address only the

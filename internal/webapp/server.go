@@ -38,7 +38,6 @@ import (
 	"math"
 	"mime"
 	"net/http"
-	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -216,12 +215,6 @@ type Server struct {
 	// already trusted without it (see clientIP). Setting it on a directly-
 	// reachable hub lets any client pick its own rate-limit bucket.
 	TrustProxy bool
-
-	// TrustedProxies holds CIDR ranges (or /32 /128 proxy IPs) for edge proxies
-	// such as Cloudflare whose hop precedes localPeer (e.g. Cloud Run GFE).
-	// Hops matching TrustedProxies are accepted peers and skipped right-to-left
-	// when reading X-Forwarded-For so the real client IP is recovered.
-	TrustedProxies []netip.Prefix
 
 	xffWarnOnce sync.Once
 	// unboundOnce logs, at most once, that this hub refused a journal write
@@ -2388,7 +2381,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /", s.frontend(static))
 	if s.Auth != nil {
 		// Wire clientIP before Register so CLIAuth device-flow IP resolution
-		// honors TrustProxy, TrustedProxies, and local/link-local proxies.
+		// honors TrustProxy and local/link-local proxies.
 		if ci, ok := s.Auth.(interface{ UseClientIP(func(*http.Request) string) }); ok {
 			ci.UseClientIP(s.clientIP)
 		}
