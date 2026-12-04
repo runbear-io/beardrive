@@ -47,9 +47,10 @@ type backfillCall struct {
 // table, move-pair halves, data_dirty queue, and cold GCS archive watermark in
 // SQLite (self-hosted single binary) or PostgreSQL (Cloud).
 type OpStore struct {
-	w *sql.DB
-	r *sql.DB
-	d dialect
+	w      *sql.DB
+	r      *sql.DB
+	d      dialect
+	ownsDB bool
 
 	bfBaseCtx      context.Context
 	bfCancel       context.CancelFunc
@@ -126,9 +127,31 @@ func OpenOpStore(driver, dsn string) (*OpStore, error) {
 		return nil, fmt.Errorf("ping opstore read pool: %w", err)
 	}
 	bfBaseCtx, bfCancel := context.WithCancel(context.Background())
-	s := &OpStore{w: w, r: r, d: d, bfBaseCtx: bfBaseCtx, bfCancel: bfCancel}
+	s := &OpStore{w: w, r: r, d: d, ownsDB: true, bfBaseCtx: bfBaseCtx, bfCancel: bfCancel}
 	if err := s.migrate(); err != nil {
 		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// OpenOpStoreWithDB attaches an OpStore to an already-open shared Postgres
+// *sql.DB pool without taking ownership of its lifecycle or connection bounds.
+func OpenOpStoreWithDB(db *sql.DB, driver string) (*OpStore, error) {
+	if db == nil {
+		return nil, errors.New("opstore: nil shared db")
+	}
+	var d dialect
+	switch driver {
+	case "pgx", "postgres", "pgx/v5":
+		d = dialectPostgres
+	default:
+		return nil, fmt.Errorf("OpenOpStoreWithDB supports postgres/pgx only, got %q", driver)
+	}
+	bfBaseCtx, bfCancel := context.WithCancel(context.Background())
+	s := &OpStore{w: db, r: db, d: d, ownsDB: false, bfBaseCtx: bfBaseCtx, bfCancel: bfCancel}
+	if err := s.migrate(); err != nil {
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
@@ -142,6 +165,9 @@ func (s *OpStore) Close() error {
 		s.bfCancel()
 	}
 	s.bfWG.Wait()
+	if !s.ownsDB {
+		return nil
+	}
 	errW := s.w.Close()
 	errR := s.r.Close()
 	return errors.Join(errW, errR)
@@ -149,8 +175,10 @@ func (s *OpStore) Close() error {
 
 // SetMaxConns bounds OpStore's writer and reader connection pools.
 // On SQLite, writer concurrency stays capped at 1 to serialize WAL transactions.
+// When backed by a caller-owned shared Postgres pool, pool bounds belong to
+// the shared pool and are left unchanged.
 func (s *OpStore) SetMaxConns(writeMax, readMax int) {
-	if s == nil {
+	if s == nil || !s.ownsDB {
 		return
 	}
 	if writeMax > 0 && s.d != dialectSQLite {
@@ -324,6 +352,10 @@ func (s *OpStore) migrate() error {
 			win ` + pathCol + ` DEFAULT '',
 			updated_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, path)
+		)`},
+		{"table", "hub_revisions", `CREATE TABLE IF NOT EXISTS hub_revisions (
+			revision TEXT PRIMARY KEY,
+			last_active_ms BIGINT NOT NULL
 		)`},
 	}
 
@@ -5040,8 +5072,10 @@ func (s *OpStore) ArchiveBatch(ctx context.Context, project string, be remote.Ba
 		endSeq = seq
 		ops = append(ops, op)
 	}
-	if err := rows.Err(); err != nil || len(ops) == 0 {
-		return 0, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil || len(ops) == 0 {
+		return 0, rowsErr
 	}
 	raw, err := journal.Marshal(ops)
 	if err != nil {
@@ -6091,8 +6125,10 @@ func (s *OpStore) ListLivePathsPrefix(ctx context.Context, project, prefix strin
 		}
 		out = append(out, p)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
 	}
 	raws, err := s.listRawLiveFiles(ctx, project, vis)
 	if err != nil {
@@ -6306,8 +6342,10 @@ func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest str
 		}
 		out = append(out, LivePathTime{Path: p, Time: t})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
 	}
 	raws, err := s.listRawLiveFiles(ctx, project, vis)
 	if err != nil {
@@ -6321,6 +6359,79 @@ func (s *OpStore) ListLivePathTimesPrefix(ctx context.Context, project, rest str
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
+}
+
+// HeartbeatRevision records real traffic for revision (when recordTraffic is
+// true) and inspects active hub revisions within activeTTL. On Postgres,
+// server UTC time (EXTRACT(EPOCH FROM NOW())) avoids container clock skew.
+func (s *OpStore) HeartbeatRevision(ctx context.Context, revision string, recordTraffic bool, sqliteNowMS int64, activeTTL time.Duration) (selfMS int64, otherRev string, otherMS int64, serverNowMS int64, err error) {
+	if s == nil || revision == "" {
+		return 0, "", 0, 0, nil
+	}
+	if recordTraffic {
+		if s.d == dialectPostgres {
+			_, err = s.w.ExecContext(ctx, s.q(`INSERT INTO hub_revisions (revision, last_active_ms)
+				VALUES (?, (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT)
+				ON CONFLICT (revision) DO UPDATE SET last_active_ms = EXCLUDED.last_active_ms`), revision)
+		} else {
+			_, err = s.w.ExecContext(ctx, s.q(`INSERT INTO hub_revisions (revision, last_active_ms)
+				VALUES (?, ?)
+				ON CONFLICT (revision) DO UPDATE SET last_active_ms = excluded.last_active_ms`), revision, sqliteNowMS)
+		}
+		if err != nil {
+			return 0, "", 0, 0, err
+		}
+	}
+
+	var rows *sql.Rows
+	if s.d == dialectPostgres {
+		rows, err = s.r.QueryContext(ctx, `SELECT revision, last_active_ms, (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT FROM hub_revisions`)
+	} else {
+		serverNowMS = sqliteNowMS
+		rows, err = s.r.QueryContext(ctx, `SELECT revision, last_active_ms FROM hub_revisions`)
+	}
+	if err != nil {
+		return 0, "", 0, 0, err
+	}
+	defer rows.Close()
+
+	ttlMS := activeTTL.Milliseconds()
+	for rows.Next() {
+		var rev string
+		var ts, rowNow int64
+		if s.d == dialectPostgres {
+			if err := rows.Scan(&rev, &ts, &rowNow); err != nil {
+				return 0, "", 0, 0, err
+			}
+			serverNowMS = rowNow
+		} else {
+			if err := rows.Scan(&rev, &ts); err != nil {
+				return 0, "", 0, 0, err
+			}
+		}
+		if ttlMS > 0 && ts < serverNowMS-ttlMS {
+			continue
+		}
+		if rev == revision {
+			selfMS = ts
+		} else if ts > otherMS {
+			otherRev = rev
+			otherMS = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, "", 0, 0, err
+	}
+	_ = rows.Close()
+
+	// Periodically prune ancient entries only well past activeTTL.
+	if recordTraffic && serverNowMS > 0 {
+		pruneWindow := max(24*time.Hour, activeTTL*10).Milliseconds()
+		if cutoff := serverNowMS - pruneWindow; cutoff > 0 {
+			_, _ = s.w.ExecContext(ctx, s.q(`DELETE FROM hub_revisions WHERE last_active_ms < ?`), cutoff)
+		}
+	}
+	return selfMS, otherRev, otherMS, serverNowMS, nil
 }
 
 // ScanLiveFilesKeyset streams visible live files matching rest in sorted path

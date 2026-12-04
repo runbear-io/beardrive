@@ -213,9 +213,10 @@ func (s *Server) dataWrotePathsWithContent(ctx context.Context, id string, local
 	}
 
 	wasComplete := false
-	if rtx, err := s.Data.readTx(ctx); err == nil {
+	if rtx, release, err := s.Data.beginReadTx(ctx); err == nil {
 		wasComplete, _, _ = s.Data.state(ctx, rtx, id)
 		_ = rtx.Rollback()
+		release()
 	}
 
 	s.dataBehind(id)
@@ -832,11 +833,12 @@ func (s *Server) handleDataQuery(v *volume, w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), dataStatementTimeout+time.Second)
 	defer cancel()
-	tx, err := s.Data.readTx(ctx)
+	tx, release, err := s.Data.beginReadTx(ctx)
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "data is temporarily unavailable", err)
 		return
 	}
+	defer release()
 	defer tx.Rollback()
 
 	digest, errs, err := s.Data.rowsDigest(ctx, tx, plan.fileWhere, plan.fileArgs)
@@ -1124,11 +1126,12 @@ func (s *Server) handleDataDescribe(v *volume, w http.ResponseWriter, r *http.Re
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), dataStatementTimeout+time.Second)
 	defer cancel()
-	tx, err := s.Data.readTx(ctx)
+	tx, release, err := s.Data.beginReadTx(ctx)
 	if err != nil {
 		storageErr(w, http.StatusBadGateway, "data is temporarily unavailable", err)
 		return
 	}
+	defer release()
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, plan.sql, plan.args...)
 	if err != nil {

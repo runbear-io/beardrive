@@ -826,6 +826,20 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	defer tick.Stop()
 	old := time.NewTimer(jitteredStreamMaxAge(maxAge))
 	defer old.Stop()
+	drainCh, isDraining := s.drainState()
+	var drainTimer *time.Timer
+	var drainC <-chan time.Time
+	defer func() {
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+	}()
+	if isDraining {
+		d := min(drainJitter(s.drainGrace()), 2*time.Second)
+		drainTimer = time.NewTimer(d)
+		drainC = drainTimer.C
+		drainCh = nil
+	}
 	keepaliveCount := 0
 	pendingCommentRevs := map[int64]struct{}{}
 	for {
@@ -838,6 +852,27 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 			return
 		case <-old.C:
 			return
+		case <-drainCh:
+			drainCh = nil
+			d := drainJitter(s.drainGrace())
+			if drainTimer == nil {
+				drainTimer = time.NewTimer(d)
+			} else {
+				drainTimer.Reset(d)
+			}
+			drainC = drainTimer.C
+		case <-drainC:
+			_, stillDraining := s.drainState()
+			if stillDraining {
+				return
+			}
+			drainC = nil
+			drainCh, isDraining = s.drainState()
+			if isDraining {
+				d := min(drainJitter(s.drainGrace()), 2*time.Second)
+				drainTimer.Reset(d)
+				drainC = drainTimer.C
+			}
 		case frame := <-sub.ch:
 			meta := parseEventFrameMeta(frame)
 			vis, scopeKey, ok := s.streamVisibilityWithTag(r, project)

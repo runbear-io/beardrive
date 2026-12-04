@@ -47,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -237,6 +238,29 @@ type Server struct {
 	StreamMaxAge time.Duration
 	evOnce       sync.Once
 	ev           *eventHub // live change fan-out (events.go)
+
+	// Revision names the running hub revision (e.g. K_REVISION on Cloud Run).
+	// Empty disables cross-revision rollout-overlap detection and drain.
+	Revision string
+	// Rollout drain timing overrides for tests; zero uses production defaults.
+	DrainPollInterval time.Duration
+	DrainConfirmDelay time.Duration
+	DrainQuietWindow  time.Duration
+	DrainActiveTTL    time.Duration
+	DrainGrace        time.Duration
+
+	rolloutMu          sync.Mutex
+	rolloutDraining    bool
+	rolloutDrainCh     chan struct{}
+	rolloutStarted     bool
+	rolloutStopped     bool
+	rolloutCancel      context.CancelFunc
+	rolloutLastTraffic atomic.Int64 // UnixNano of last real non-stream request on this instance
+	rolloutBeatCh      chan struct{}
+	rolloutBeatOnce    sync.Once
+	rolloutBeatPending atomic.Bool
+	rolloutBeatLastNS  atomic.Int64
+	rolloutWG          sync.WaitGroup
 
 	presOnce sync.Once
 	pres     *presenceHub // who is looking at what (presence.go)
@@ -2398,7 +2422,7 @@ func (s *Server) Handler() http.Handler {
 		if !s.Desktop {
 			w.Header().Set("X-Bdrive-Sync", "2")
 		}
-		gzipResponses(s.rateLimitAuth(s.authGate(mux))).ServeHTTP(w, r)
+		gzipResponses(s.rateLimitAuth(s.authGate(s.trackRolloutTraffic(mux)))).ServeHTTP(w, r)
 	})
 	// Kept so MCP tools can re-enter the API as internal clients (mcp.go).
 	// The bare mux, NOT the wrapped handler: a tool call has already passed
