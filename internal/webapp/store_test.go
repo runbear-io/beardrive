@@ -406,13 +406,19 @@ func TestStoreGetJournal_AbortsOnMidStreamErrorInsteadOfCleanEOF(t *testing.T) {
 
 type hubCacheSpyBackend struct {
 	remote.Backend
-	puts atomic.Int64
-	gets atomic.Int64
+	puts    atomic.Int64
+	gets    atomic.Int64
+	mu      sync.Mutex
+	putKeys []string
+	getKeys []string
 }
 
 func (b *hubCacheSpyBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	if strings.HasPrefix(key, "hub-cache/") || strings.Contains(key, "/hub-cache/") {
 		b.puts.Add(1)
+		b.mu.Lock()
+		b.putKeys = append(b.putKeys, key)
+		b.mu.Unlock()
 	}
 	return b.Backend.Put(ctx, key, r, size)
 }
@@ -420,6 +426,9 @@ func (b *hubCacheSpyBackend) Put(ctx context.Context, key string, r io.Reader, s
 func (b *hubCacheSpyBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if strings.HasPrefix(key, "hub-cache/") || strings.Contains(key, "/hub-cache/") {
 		b.gets.Add(1)
+		b.mu.Lock()
+		b.getKeys = append(b.getKeys, key)
+		b.mu.Unlock()
 	}
 	return b.Backend.Get(ctx, key)
 }
@@ -500,6 +509,12 @@ func TestStoreGetJournal_LegacyImmutableCacheHitMissAndInvalidKey(t *testing.T) 
 	if spy.puts.Load() != 1 {
 		t.Fatalf("after miss puts = %d, want 1", spy.puts.Load())
 	}
+	spy.mu.Lock()
+	putKeys := append([]string(nil), spy.putKeys...)
+	spy.mu.Unlock()
+	if len(putKeys) != 1 || !strings.HasPrefix(putKeys[0], "hub-cache/"+p.ID+"/journal/deva.") || !strings.HasSuffix(putKeys[0], ".jsonl.gz") || strings.HasPrefix(putKeys[0], p.ID+"/") {
+		t.Fatalf("hub-cache put keys = %v, want single bucket-root hub-cache/%s/journal/deva.*.jsonl.gz", putKeys, p.ID)
+	}
 	// Verify committed cache object is valid and stored under immutable key.
 	if err := os.ErrExist; err != nil {
 		var lines []journal.Op
@@ -523,6 +538,12 @@ func TestStoreGetJournal_LegacyImmutableCacheHitMissAndInvalidKey(t *testing.T) 
 	}
 	if spy.gets.Load() != getsBefore+1 || spy.puts.Load() != 1 {
 		t.Fatalf("gzip hit gets=%d (want %d) puts=%d (want 1)", spy.gets.Load(), getsBefore+1, spy.puts.Load())
+	}
+	spy.mu.Lock()
+	lastGetKey := spy.getKeys[len(spy.getKeys)-1]
+	spy.mu.Unlock()
+	if lastGetKey != putKeys[0] {
+		t.Fatalf("cache hit read key %q, want %q", lastGetKey, putKeys[0])
 	}
 
 	// 3) Cache hit (plain identity): transparently decompresses cached .jsonl.gz.
