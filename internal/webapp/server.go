@@ -579,22 +579,22 @@ type snapshot struct {
 	tree   map[bool]*encodedJSON
 }
 
-func (s *snapshot) moveIndex(ctx context.Context) moveIndex {
+func (s *snapshot) moveIndex(ctx context.Context) (moveIndex, error) {
 	if s.movesLoader == nil {
-		return s.moves
+		return s.moves, nil
 	}
 	s.movesMu.Lock()
 	defer s.movesMu.Unlock()
 	if s.movesLoaded {
-		return s.moves
+		return s.moves, nil
 	}
 	m, err := s.movesLoader(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	s.moves = m
 	s.movesLoaded = true
-	return m
+	return m, nil
 }
 
 // encodedJSON is a response body encoded once: plain, gzipped, and its ETag.
@@ -3077,7 +3077,12 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 				log.Printf("beardrive: read project snapshot: %v", err)
 				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 			}
-			to, moved := resolveForward(snap.moveIndex(r.Context()), snap.files, p)
+			moves, err := snap.moveIndex(r.Context())
+			if err != nil {
+				log.Printf("beardrive: read move index: %v", err)
+				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+			}
+			to, moved := resolveForward(moves, snap.files, p)
 			if !moved {
 				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 			}
@@ -3113,7 +3118,12 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 		// LIVE path always wins, which falls out of the ordering: the
 		// snapshot hit above returns first, so nothing redirects while
 		// something still answers at the old address.
-		to, moved := resolveForward(snap.moveIndex(r.Context()), snap.files, p)
+		moves, err := snap.moveIndex(r.Context())
+		if err != nil {
+			log.Printf("beardrive: read move index: %v", err)
+			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+		}
+		to, moved := resolveForward(moves, snap.files, p)
 		if !moved {
 			return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 		}
@@ -3152,10 +3162,13 @@ func (s *Server) serveBlob(v *volume, w http.ResponseWriter, r *http.Request, at
 	// 304 for ?edit=1 and shows a page with nothing to click, which looks
 	// exactly like the feature being broken.
 	edit := !attach && editView(r, ct, true) && s.mayWritePath(r, p)
-	comment := !attach && !edit && commentView(r, ct) && s.commentsAvailable()
+	pvWanted := !attach && !edit && isPrintView(r, ct, true)
+	comment := !attach && !edit && !pvWanted && commentView(r, ct) && s.commentsAvailable()
 	etag := `"` + fi.Blob + `"`
 	if edit {
 		etag = `"` + fi.Blob + `-edit"`
+	} else if pvWanted {
+		etag = `"` + fi.Blob + `-print"`
 	} else if comment {
 		etag = `"` + fi.Blob + `-comment"`
 	}
@@ -3424,15 +3437,20 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	// Same gate as /blob: this door serves a past version by content address,
 	// so it must answer the same question about the same bytes.
-	if !s.visibility(r).visibleSHA(r.Context(), rs, sha) {
+	vis := s.visibility(r)
+	if !vis.visibleSHA(r.Context(), rs, sha) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
-	etag := `"` + sha + `-render"`
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
-		w.WriteHeader(http.StatusNotModified)
-		return
+	reqPath := r.URL.Query().Get("path")
+	psum := sha256.Sum256([]byte(reqPath))
+	etag := `"` + sha + `-render-` + hex.EncodeToString(psum[:6]) + `"`
+	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		if vis.hides() || vis.shaExists(r.Context(), rs, sha) {
+			setConditionalCacheHeaders(w, etag, "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
@@ -3465,7 +3483,7 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if f := renderFindings(src); len(f) > 0 {
 		doc["findings"] = f
 	}
-	setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	writeJSON(w, doc)
 }
 
@@ -3565,11 +3583,15 @@ const printSuffix = "<script>addEventListener('load',function(){print()})</scrip
 // hub serves inline is either not a document or not one a script belongs in.
 // Callers pass false for `inline` on the download doors: an attachment is
 // saved, not rendered, and appending to it would corrupt the file on disk.
-func printView(w http.ResponseWriter, r *http.Request, ct string, inline bool) bool {
+func isPrintView(r *http.Request, ct string, inline bool) bool {
 	if !inline || r.URL.Query().Get("print") != "1" {
 		return false
 	}
-	if !strings.HasPrefix(strings.ToLower(ct), "text/html") {
+	return strings.HasPrefix(strings.ToLower(ct), "text/html")
+}
+
+func printView(w http.ResponseWriter, r *http.Request, ct string, inline bool) bool {
+	if !isPrintView(r, ct, inline) {
 		return false
 	}
 	w.Header().Set("Content-Security-Policy", inlineSandbox+" allow-modals")
@@ -3668,7 +3690,7 @@ func setConditionalCacheHeaders(w http.ResponseWriter, etag, cacheControl string
 	h := w.Header()
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControl)
-	h.Set("Vary", "Accept-Encoding")
+	addVary(h, "Accept-Encoding")
 }
 
 // etagMatches handles the header as sent: a comma-separated list, entries

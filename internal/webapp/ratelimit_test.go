@@ -134,6 +134,9 @@ func TestParseTrustedProxiesAndRightToLeftStripping(t *testing.T) {
 	if _, err := ParseTrustedProxies("173.245.48.0/20, not-a-cidr"); err == nil {
 		t.Fatal("expected error for malformed CIDR")
 	}
+	if _, err := ParseTrustedProxies("::ffff:198.51.100.0/24"); err == nil {
+		t.Fatal("expected error for IPv4-mapped CIDR with prefix < 96")
+	}
 
 	req := func(remoteAddr string, xff ...string) *http.Request {
 		r := httptest.NewRequest("GET", "http://hub.test/", nil)

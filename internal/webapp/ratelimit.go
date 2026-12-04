@@ -150,12 +150,10 @@ func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		if p, err := netip.ParsePrefix(s); err == nil {
 			addr := p.Addr()
 			if addr.Is4In6() {
-				unmapped := addr.Unmap()
-				bits := p.Bits() - 96
-				if bits < 0 {
-					bits = 0
+				if p.Bits() < 96 {
+					return nil, fmt.Errorf("invalid IPv4-mapped trusted proxy prefix %q (prefix length must be >= 96)", s)
 				}
-				p = netip.PrefixFrom(unmapped, bits)
+				p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96)
 			}
 			out = append(out, p.Masked())
 			continue

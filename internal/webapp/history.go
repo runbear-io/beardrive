@@ -2,7 +2,9 @@ package webapp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -652,19 +654,36 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 	// references them. Answered before the fetch, and answered as a 404: a
 	// past version of a hidden file is exactly as absent as one that never
 	// existed.
-	if !s.visibility(r).visibleSHA(r.Context(), rs, sha) {
+	vis := s.visibility(r)
+	if !vis.visibleSHA(r.Context(), rs, sha) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
 	}
+	name := r.URL.Query().Get("name")
 	download := r.URL.Query().Get("download") == "1"
 	etag := `"` + sha + `"`
-	if download {
-		etag = `"` + sha + `-dl"`
+	var ct string
+	var pvWanted bool
+	if name != "" {
+		ct = contentType(name)
+		pvWanted = !download && isPrintView(r, ct, true)
+		nsum := sha256.Sum256([]byte(sanitizeFilename(name)))
+		suffix := hex.EncodeToString(nsum[:6])
+		switch {
+		case download:
+			etag = `"` + sha + `-dl-` + suffix + `"`
+		case pvWanted:
+			etag = `"` + sha + `-print-` + suffix + `"`
+		default:
+			etag = `"` + sha + `-` + suffix + `"`
+		}
 	}
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
-		w.WriteHeader(http.StatusNotModified)
-		return
+	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		if vis.hides() || vis.shaExists(r.Context(), rs, sha) {
+			setConditionalCacheHeaders(w, etag, "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
@@ -672,11 +691,9 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	setConditionalCacheHeaders(w, etag, "private, max-age=31536000, immutable")
-	name := r.URL.Query().Get("name")
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	pv := false
 	if name != "" {
-		ct := contentType(name)
 		// Same wall and the same inert declaration as the live-file door: a
 		// past version is the same bytes, so the two must never differ.
 		w.Header().Set("Content-Type", inlineType(ct))

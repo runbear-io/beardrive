@@ -452,8 +452,12 @@ func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
 		t.Fatalf("SetFolder: %v", err)
 	}
 
-	// /file conditional headers & weak/list 304
-	recFile := getAs("/api/p/"+p.ID+"/file?path=notes/doc.md", "", c["alice"])
+	// /file conditional headers & weak/list 304 (including receipt Vary preservation & ?print=1 distinctness)
+	rFile := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/file?path=notes/doc.md", nil)
+	rFile.Header.Set(receiptHeader, "dev1:1:1")
+	recFile := httptest.NewRecorder()
+	rFile.AddCookie(c["alice"])
+	h.ServeHTTP(recFile, rFile)
 	if recFile.Code != http.StatusOK {
 		t.Fatalf("GET /file = %d %s", recFile.Code, recFile.Body)
 	}
@@ -464,8 +468,20 @@ func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
 	if got := recFile.Header().Get("Cache-Control"); got != "private, no-cache" {
 		t.Fatalf("/file Cache-Control = %q, want %q", got, "private, no-cache")
 	}
-	if got := recFile.Header().Get("Vary"); got != "Accept-Encoding" {
-		t.Fatalf("/file Vary = %q, want %q", got, "Accept-Encoding")
+	varyJoined := strings.Join(recFile.Header().Values("Vary"), ",")
+	if !strings.Contains(varyJoined, "Accept-Encoding") || !strings.Contains(varyJoined, receiptHeader) {
+		t.Fatalf("/file Vary = %q, want both Accept-Encoding and %s", varyJoined, receiptHeader)
+	}
+
+	// HTML ?print=1 must have a distinct ETag from plain HTML on /file.
+	putAs("notes/page.html", "<h1>Hi</h1>", c["alice"])
+	recHTML := getAs("/api/p/"+p.ID+"/file?path=notes/page.html", "", c["alice"])
+	recHTMLPrint := getAs("/api/p/"+p.ID+"/file?path=notes/page.html&print=1", "", c["alice"])
+	if recHTML.Code != http.StatusOK || recHTMLPrint.Code != http.StatusOK {
+		t.Fatalf("HTML statuses = %d / %d", recHTML.Code, recHTMLPrint.Code)
+	}
+	if recHTML.Header().Get("ETag") == recHTMLPrint.Header().Get("ETag") {
+		t.Fatalf("/file HTML plain and ?print=1 share ETag %q", recHTML.Header().Get("ETag"))
 	}
 
 	recFile304 := getAs("/api/p/"+p.ID+"/file?path=notes/doc.md", `"other", W/`+fileETag, c["alice"])
@@ -478,11 +494,12 @@ func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
 	if got := recFile304.Header().Get("Cache-Control"); got != "private, no-cache" {
 		t.Fatalf("/file 304 Cache-Control = %q, want %q", got, "private, no-cache")
 	}
-	if got := recFile304.Header().Get("Vary"); got != "Accept-Encoding" {
-		t.Fatalf("/file 304 Vary = %q, want %q", got, "Accept-Encoding")
+	vary304 := strings.Join(recFile304.Header().Values("Vary"), ",")
+	if !strings.Contains(vary304, "Accept-Encoding") || !strings.Contains(vary304, receiptHeader) {
+		t.Fatalf("/file 304 Vary = %q, want both Accept-Encoding and %s", vary304, receiptHeader)
 	}
 
-	// /blob inline & download=1 immutable headers + 304
+	// /blob unnamed, named, print=1, and download=1 use private, no-cache and distinct ETags + 304
 	recBlob := getAs("/api/p/"+p.ID+"/blob?sha="+sha, "", c["alice"])
 	if recBlob.Code != http.StatusOK {
 		t.Fatalf("GET /blob = %d %s", recBlob.Code, recBlob.Body)
@@ -490,35 +507,46 @@ func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
 	if got, want := recBlob.Header().Get("ETag"), `"`+sha+`"`; got != want {
 		t.Fatalf("/blob ETag = %q, want %q", got, want)
 	}
-	if got := recBlob.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
-		t.Fatalf("/blob Cache-Control = %q", got)
+	if got := recBlob.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("/blob Cache-Control = %q, want private, no-cache", got)
 	}
-	if got := recBlob.Header().Get("Vary"); got != "Accept-Encoding" {
-		t.Fatalf("/blob Vary = %q", got)
+	if !strings.Contains(strings.Join(recBlob.Header().Values("Vary"), ","), "Accept-Encoding") {
+		t.Fatalf("/blob Vary = %q", recBlob.Header().Values("Vary"))
 	}
 	recBlob304 := getAs("/api/p/"+p.ID+"/blob?sha="+sha, `"`+sha+`"`, c["alice"])
 	if recBlob304.Code != http.StatusNotModified || recBlob304.Header().Get("ETag") != `"`+sha+`"` {
 		t.Fatalf("/blob 304 = %d etag=%q", recBlob304.Code, recBlob304.Header().Get("ETag"))
 	}
 
-	recBlobDL := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=doc.md&download=1", "", c["alice"])
-	if recBlobDL.Code != http.StatusOK || recBlobDL.Header().Get("ETag") != `"`+sha+`-dl"` {
-		t.Fatalf("/blob download=1 = %d etag=%q", recBlobDL.Code, recBlobDL.Header().Get("ETag"))
+	recBlobNamed := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=page.html", "", c["alice"])
+	recBlobPrint := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=page.html&print=1", "", c["alice"])
+	recBlobDL := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=page.html&download=1", "", c["alice"])
+	eUnnamed, eNamed, ePrint, eDL := recBlob.Header().Get("ETag"), recBlobNamed.Header().Get("ETag"), recBlobPrint.Header().Get("ETag"), recBlobDL.Header().Get("ETag")
+	if eNamed == eUnnamed || eNamed == ePrint || eNamed == eDL || ePrint == eDL {
+		t.Fatalf("/blob representation ETag collision: unnamed=%q named=%q print=%q dl=%q", eUnnamed, eNamed, ePrint, eDL)
+	}
+	if rec := getAs("/api/p/"+p.ID+"/blob?sha="+sha+"&name=page.html&download=1", eDL, c["alice"]); rec.Code != http.StatusNotModified {
+		t.Fatalf("/blob download=1 304 = %d, want 304", rec.Code)
 	}
 
-	// /render?sha= immutable + 304
+	// /render?sha= uses private, no-cache, varies ETag by path, and validates 304
 	recRen := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+sha, "", c["alice"])
 	if recRen.Code != http.StatusOK {
 		t.Fatalf("GET /render?sha = %d %s", recRen.Code, recRen.Body)
 	}
-	if got, want := recRen.Header().Get("ETag"), `"`+sha+`-render"`; got != want {
-		t.Fatalf("/render?sha ETag = %q, want %q", got, want)
+	renETag := recRen.Header().Get("ETag")
+	if renETag == "" {
+		t.Fatal("/render?sha missing ETag")
 	}
-	if got := recRen.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
-		t.Fatalf("/render?sha Cache-Control = %q", got)
+	recRenOtherPath := getAs("/api/p/"+p.ID+"/render?path=other/copy.md&sha="+sha, "", c["alice"])
+	if recRenOtherPath.Header().Get("ETag") == renETag {
+		t.Fatalf("/render?sha ETag collided across paths: %q", renETag)
 	}
-	recRen304 := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+sha, `"`+sha+`-render"`, c["alice"])
-	if recRen304.Code != http.StatusNotModified || recRen304.Header().Get("ETag") != `"`+sha+`-render"` {
+	if got := recRen.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("/render?sha Cache-Control = %q, want private, no-cache", got)
+	}
+	recRen304 := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+sha, renETag, c["alice"])
+	if recRen304.Code != http.StatusNotModified || recRen304.Header().Get("ETag") != renETag {
 		t.Fatalf("/render?sha 304 = %d etag=%q", recRen304.Code, recRen304.Header().Get("ETag"))
 	}
 
@@ -526,7 +554,19 @@ func TestConditionalCacheHeadersFileBlobAndRenderVersion(t *testing.T) {
 	if rec := getAs("/api/p/"+p.ID+"/blob?sha="+privSha, `"`+privSha+`"`, c["bob"]); rec.Code != http.StatusNotFound {
 		t.Fatalf("hidden /blob for bob with matching If-None-Match = %d, want 404", rec.Code)
 	}
-	if rec := getAs("/api/p/"+p.ID+"/render?path=secret/only.md&sha="+privSha, `"`+privSha+`-render"`, c["bob"]); rec.Code != http.StatusNotFound {
-		t.Fatalf("hidden /render?sha for bob with matching If-None-Match = %d, want 404", rec.Code)
+	if rec := getAs("/api/p/"+p.ID+"/render?path=secret/only.md&sha="+privSha, "*", c["bob"]); rec.Code != http.StatusNotFound {
+		t.Fatalf("hidden /render?sha for bob with If-None-Match * = %d, want 404", rec.Code)
+	}
+
+	// Nonexistent SHA even on a project with NO folder rules + If-None-Match: * must return 404, not 304.
+	if err := srv.Projects.SetFolder(p.ID, FolderRule{Prefix: "secret/", Default: PermRead}); err != nil {
+		t.Fatalf("clear FolderRule: %v", err)
+	}
+	missingSHA := strings.Repeat("e", 64)
+	if rec := getAs("/api/p/"+p.ID+"/blob?sha="+missingSHA, "*", c["alice"]); rec.Code != http.StatusNotFound {
+		t.Fatalf("nonexistent /blob with INM * = %d, want 404", rec.Code)
+	}
+	if rec := getAs("/api/p/"+p.ID+"/render?path=notes/doc.md&sha="+missingSHA, "*", c["alice"]); rec.Code != http.StatusNotFound {
+		t.Fatalf("nonexistent /render?sha with INM * = %d, want 404", rec.Code)
 	}
 }

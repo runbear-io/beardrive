@@ -1813,15 +1813,44 @@ func TestOpStore_HistorySummaryPushdownMatchesGoScan(t *testing.T) {
 		}
 		checkCases("incremental")
 
-		// Simulate pre-existing project before rollup migration (history_buckets_ready=0),
+		// Simulate pre-existing project before rollup migration (history_buckets_seq = -1),
 		// verify lazy rebuild restores exact rollup results cleanly.
 		if _, err := ops.w.ExecContext(ctx, ops.q(`DELETE FROM project_history_buckets WHERE project = ?`), proj); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_seq SET history_buckets_ready = 0 WHERE project = ?`), proj); err != nil {
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_seq SET history_buckets_seq = -1 WHERE project = ?`), proj); err != nil {
 			t.Fatal(err)
 		}
 		checkCases("lazy_rebuild")
+
+		// Simulate partial lag (mixed-version vN pod committed extra ops without updating rollup).
+		var maxSSeq int64
+		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT seq FROM project_seq WHERE project = ?`), proj).Scan(&maxSSeq); err != nil {
+			t.Fatal(err)
+		}
+		extra := journal.Op{
+			Seq: 99, Lamport: 999, Time: time.Date(2026, 3, 9, 12, 5, 0, 0, time.UTC),
+			Device: "d-old", User: "old@x.io", UserName: "Old", Author: "old@x.io",
+			Session: "sess-old", Kind: journal.KindPut, Path: "oldpod.md", Blob: testSHA("oldpod"), Size: 6, Mode: 0o644,
+		}
+		epUTF8, epRaw := encodeOpPath(extra.Path)
+		if _, err := ops.w.ExecContext(ctx, ops.q(`INSERT INTO journal_ops (
+			project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+			kind, path, blob, base, size, mode, link, user_email, user_name, author,
+			note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev, end_offset, prefix_sha
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+			proj, maxSSeq+1, "d-old", extra.Device, extra.Seq, extra.Lamport,
+			extra.Time.Format(time.RFC3339Nano), extra.Time.Unix(), int32(extra.Time.Nanosecond()),
+			extra.Kind, epUTF8, extra.Blob, "", extra.Size, int64(extra.Mode), "",
+			extra.User, extra.UserName, extra.Author, "", extra.Session, "", "", epRaw,
+			winKey(extra), int(histKindAdd), "", int64(0), "",
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_seq SET seq = ?, history_buckets_seq = ? WHERE project = ?`), maxSSeq+1, maxSSeq, proj); err != nil {
+			t.Fatal(err)
+		}
+		checkCases("watermark_catchup")
 	})
 }
 
@@ -1921,6 +1950,73 @@ func TestOpStore_ProjectStateAndCoversReceiptsAndSkipMoves(t *testing.T) {
 		dNoMoves, err := ops.LoadSnapshotDeltaWithMoves(ctx, proj, 0, 0, nil, nil, nil, false)
 		if err != nil || dNoMoves.Moves != nil || len(dNoMoves.Files) != 1 {
 			t.Fatalf("LoadSnapshotDeltaWithMoves(false) = (%+v, %v), want nil Moves and 1 file", dNoMoves, err)
+		}
+	})
+}
+
+func TestOpStore_BackfillOverlapAndNonMatKindPutParity(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		t0 := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+
+		// 1) Partial CommitOps before BackfillFromBackend must not double-count history buckets.
+		projOverlap := fmt.Sprintf("proj-bf-overlap-%s-%d", driver, time.Now().UnixNano())
+		b1 := testSHA("v1")
+		b2 := testSHA("v2")
+		op1 := journal.Op{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "a.md", Blob: b1, Size: 2, Mode: 0o644}
+		op2 := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "b.md", Blob: b2, Size: 2, Mode: 0o644, Session: "s1"}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: projOverlap, JournalDev: "d1", Ops: []journal.Op{op1}}); err != nil {
+			t.Fatal(err)
+		}
+		l1, err := marshalOpLine(op1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l2, err := marshalOpLine(op2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := append(l1, l2...)
+		memBe, err := remote.Open(ctx, "file://"+t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := memBe.Put(ctx, "journal/d1.jsonl", bytes.NewReader(raw), int64(len(raw))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.BackfillFromBackend(ctx, projOverlap, memBe); err != nil {
+			t.Fatal(err)
+		}
+		sum, err := ops.HistorySummary(ctx, projOverlap, "", histFilter{}, true, time.Time{}, 1, t0.Year(), t0.Month(), t0.Day(), time.UTC, pathFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Total != 2 || sum.Agent != 1 {
+			t.Fatalf("HistorySummary after overlap backfill = (total=%d agent=%d), want (2, 1)", sum.Total, sum.Agent)
+		}
+
+		// 2) Non-blob/non-link KindPut followed by regular KindPut matches opPathAccum hist_kind/hist_prev.
+		projNonMat := fmt.Sprintf("proj-nonmat-%s-%d", driver, time.Now().UnixNano())
+		nonMatFirst := journal.Op{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "p1.md", Blob: "inline-note", Size: 11, Mode: 0o644}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: projNonMat, JournalDev: "d1", MarkBackfil: true, Ops: []journal.Op{nonMatFirst}}); err != nil {
+			t.Fatal(err)
+		}
+		validAfter := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "p1.md", Blob: b1, Size: 2, Mode: 0o644}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: projNonMat, JournalDev: "d1", Ops: []journal.Op{validAfter}}); err != nil {
+			t.Fatal(err)
+		}
+		var hk int
+		var hp string
+		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT hist_kind, hist_prev FROM journal_ops WHERE project = ? AND dev_seq = 2`), projNonMat).Scan(&hk, &hp); err != nil {
+			t.Fatal(err)
+		}
+		if hk != int(histKindEdit) || hp != "inline-note" {
+			t.Fatalf("p1.md op2 hist=(kind=%d, prev=%q), want (edit=%d, %q)", hk, hp, histKindEdit, "inline-note")
+		}
+
+		// Clear dirty data path via both dialects cleanly.
+		if err := ops.clearDirtyDataPaths(ctx, projOverlap, []string{"a.md", "b.md"}, map[string]int64{"a.md": 1, "b.md": 1}, func(string) int64 { return 0 }); err != nil {
+			t.Fatalf("clearDirtyDataPaths: %v", err)
 		}
 	})
 }

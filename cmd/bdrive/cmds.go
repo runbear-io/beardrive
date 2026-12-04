@@ -150,7 +150,7 @@ list in .bdrive/config.json is never pruned against either.`,
 				daemon.EnsureRunningBestEffort(sess.Store.Dir(), 3*time.Second, 10*time.Second)
 				fmt.Printf("synced %s (project %q)\n", target, proj.Volume)
 				printCycle(res)
-				if res.ReadOnly || res.NoAccess {
+				if res.ReadOnly || res.NoAccess || res.PushConflict {
 					refused = append(refused, target)
 				}
 				return nil

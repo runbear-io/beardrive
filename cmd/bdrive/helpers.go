@@ -310,6 +310,9 @@ func printCycle(res *syncer.Result) {
 	case res.ReadOnly:
 		fmt.Printf("  remote:         read-only (pull only) — local changes stay on this device\n")
 		printReason(res.Reason())
+	case res.PushConflict:
+		fmt.Printf("  remote:         push conflict (pull only) — local changes stay on this device\n")
+		printReason(res.Reason())
 	case res.Pushed && res.OfflineErr != nil:
 		// Offline is a report, not a gate (see syncer.Result): a content-level
 		// problem with one object no longer withholds this device's push, so

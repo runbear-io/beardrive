@@ -3,7 +3,9 @@ package webapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -621,4 +623,63 @@ func TestOpStoreCommentWriteIntentCrossDialect(t *testing.T) {
 			t.Fatalf("EventCursor = (rev=%d, dirty=%v), want (2, false)", gotRev, dirty)
 		}
 	})
+}
+
+func TestMoveIndexErrorFailsClosed(t *testing.T) {
+	h, srv, c, p, f := commentHub(t)
+	// Create a thread on wiki/report.md, then move it to secret/moved.md.
+	rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/comments", map[string]string{
+		"path": "wiki/report.md",
+		"body": "secret review feedback",
+	}, c["alice"])
+	if rec.Code != 200 {
+		t.Fatalf("create comment: %d %s", rec.Code, rec.Body)
+	}
+	f.move("dev1", "wiki/report.md", "secret/moved.md", "# Q3\n\nRevenue grew by **12%** this quarter.\n", time.Now())
+	f.put("dev1", "wiki/report.md", "unrelated public replacement\n")
+	if err := srv.Projects.SetFolder(p.ID, FolderRule{Prefix: "secret/", Default: PermNone}); err != nil {
+		t.Fatalf("SetFolder: %v", err)
+	}
+
+	// Mint a share token on the project and put it through handleShared with failing movesLoader.
+	sh, err := srv.Shares.Create(p.ID, "wiki/report.md", "alice@x.io", 0)
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	srv.volsMu.Lock()
+	v, ok := srv.vols[p.ID]
+	srv.volsMu.Unlock()
+	if !ok || v == nil {
+		t.Fatal("missing volume")
+	}
+	snap, err := v.current(context.Background())
+	if err != nil {
+		t.Fatalf("v.current: %v", err)
+	}
+	failSnap := &snapshot{
+		files:       snap.files,
+		movesLoader: func(context.Context) (moveIndex, error) { return nil, errors.New("db timeout") },
+	}
+	if rs, ok := v.source.(*RemoteSource); ok {
+		rs.ops = nil // exercise the snapshot + placeThreads comment path directly
+	}
+	v.mu.Lock()
+	v.snap = failSnap
+	v.at = time.Now()
+	v.refresh = time.Minute
+	v.mu.Unlock()
+
+	// Comments must fail closed (502), not return the moved secret thread.
+	if res := doAs(t, h, "GET", "/api/p/"+p.ID+"/comments", nil, c["bob"]); res.Code != http.StatusBadGateway {
+		t.Fatalf("GET /comments status when moveIndex errored = %d, want 502 (body=%s)", res.Code, res.Body)
+	}
+
+	// Shared link must fail closed with 502, not fall back to serving wiki/report.md.
+	srec := httptest.NewRecorder()
+	sreq := httptest.NewRequest(http.MethodGet, "/s/"+sh.Token, nil)
+	h.ServeHTTP(srec, sreq)
+	if srec.Code != http.StatusBadGateway {
+		t.Fatalf("GET /s/%s status = %d, want 502 (body=%s)", sh.Token, srec.Code, srec.Body)
+	}
 }

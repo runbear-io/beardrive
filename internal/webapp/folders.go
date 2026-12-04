@@ -567,11 +567,7 @@ func (f pathFilter) visibleSHA(ctx context.Context, rs *RemoteSource, sha string
 		return true
 	}
 	if rs != nil && rs.ops != nil {
-		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
-			return false
-		}
-		vis, err := rs.ops.VisibleSHA(ctx, rs.project, sha, f)
-		return err == nil && vis
+		return f.shaExists(ctx, rs, sha)
 	}
 	shas, err := f.visibleSHASet(ctx, rs)
 	if err != nil {
@@ -582,6 +578,19 @@ func (f pathFilter) visibleSHA(ctx context.Context, rs *RemoteSource, sha string
 	}
 	_, ok := shas[sha]
 	return ok
+}
+
+// shaExists verifies via OpStore whether sha exists in the project and is
+// visible under f. Used to gate 304 fast-paths so nonexistent SHAs still 404.
+func (f pathFilter) shaExists(ctx context.Context, rs *RemoteSource, sha string) bool {
+	if rs == nil || rs.ops == nil {
+		return false
+	}
+	if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+		return false
+	}
+	vis, err := rs.ops.VisibleSHA(ctx, rs.project, sha, f)
+	return err == nil && vis
 }
 
 // visibleChunks is every chunk named by a manifest this account may read.

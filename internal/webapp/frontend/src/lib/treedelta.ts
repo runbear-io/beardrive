@@ -4,7 +4,8 @@ const cmpTreeNodes = (a: Node, b: Node): number => {
   if (!!a.dir !== !!b.dir) return a.dir ? -1 : 1;
   const an = a.name.toLowerCase();
   const bn = b.name.toLowerCase();
-  return an < bn ? -1 : an > bn ? 1 : 0;
+  if (an !== bn) return an < bn ? -1 : 1;
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 };
 
 /** Apply a complete small SSE change frame without fetching /tree using O(depth) structural sharing. */

@@ -3457,6 +3457,20 @@ test("flushLive 503 failure transitions state to error and notifies onSaveError"
     assert.equal(await file.saveNow(), false);
     assert.equal(states.at(-1), "error");
     assert.equal(errors.length, 1);
+
+    // If SSE confirms the saved sha while an in-flight ycollab/sync fails with 503,
+    // state recovers to clean and saveNow resolves true without sticking on error.
+    const gate = Promise.withResolvers<void>();
+    globalThis.fetch = (async () => {
+      await gate.promise;
+      return new Response("busy", { status: 503 });
+    }) as typeof fetch;
+    const inflight = file.saveNow();
+    assert.equal(file.merge("A\nB\n", "sha-b"), "same");
+    gate.resolve();
+    assert.equal(await inflight, true);
+    assert.equal(states.at(-1), "clean");
+    assert.equal(errors.length, 1);
     file.destroy();
   } finally {
     connect.mock.restore();

@@ -2309,10 +2309,10 @@ func TestOpStore_IncrementalRefoldPreservesHistoryAndRebuildBatch(t *testing.T) 
 	raw := buf.Bytes()
 	prefixSum := sha256.Sum256(raw)
 	prefixHex := fmt.Sprintf("%x", prefixSum[:])
-	afterSeq, headBytes, headSHA, exists, hit, err := ops.FindJournalTail(ctx, proj, "d1", int64(len(raw)), prefixHex)
-	if err != nil || !exists || !hit || afterSeq != 7 || headBytes != int64(len(raw)) || headSHA != prefixHex {
-		t.Fatalf("FindJournalTail after batched rebuild: exists=%v hit=%v afterSeq=%d bytes=%d wantBytes=%d sha=%s err=%v",
-			exists, hit, afterSeq, headBytes, len(raw), headSHA, err)
+	afterSeq, maxSeq, headBytes, headSHA, exists, hit, err := ops.FindJournalTail(ctx, proj, "d1", int64(len(raw)), prefixHex)
+	if err != nil || !exists || !hit || afterSeq != 7 || maxSeq != 7 || headBytes != int64(len(raw)) || headSHA != prefixHex {
+		t.Fatalf("FindJournalTail after batched rebuild: exists=%v hit=%v afterSeq=%d maxSeq=%d bytes=%d wantBytes=%d sha=%s err=%v",
+			exists, hit, afterSeq, maxSeq, headBytes, len(raw), headSHA, err)
 	}
 }
 

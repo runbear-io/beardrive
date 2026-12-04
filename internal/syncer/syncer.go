@@ -461,7 +461,15 @@ func accessReason(err error) string {
 
 // Reason is the hub's own words for a ReadOnly or NoAccess answer, empty when
 // the hub gave none. It is what the CLI prints under the summary line.
-func (r *Result) Reason() string { return accessReason(r.AccessErr) }
+func (r *Result) Reason() string {
+	if r.AccessErr != nil {
+		return accessReason(r.AccessErr)
+	}
+	if r.PushConflictErr != nil {
+		return accessReason(r.PushConflictErr)
+	}
+	return ""
+}
 
 func (r *Result) Activity() bool {
 	return r.LocalOps > 0 || r.PulledOps > 0 || r.Conflicts > 0 || r.Merged > 0 ||

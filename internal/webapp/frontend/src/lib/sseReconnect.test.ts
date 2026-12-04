@@ -87,6 +87,11 @@ test("createEventStreamController recovers on 503 CLOSED error and resets backof
   created[2].emitOpen(true);
   assert.equal(resyncs, 1);
 
+  // Subsequent automatic browser reopen on the same EventSource (e.g. streamMaxAge
+  // rotation with cursor support) must not trigger another redundant full resync.
+  created[2].emitOpen(true);
+  assert.equal(resyncs, 1);
+
   created[2].emitClosedError();
   assert.equal(scheduled[0].ms, 2000);
   ctrl.stop();

@@ -74,18 +74,23 @@ export function createEventStreamController(opts: ReconnectControllerOpts) {
     const cur = opts.create();
     es = cur;
     let serverSupportsCursor = false;
+    let pendingResync = resyncOnOpen;
     cur.addEventListener("cursor", () => {
       serverSupportsCursor = true;
     });
     cur.onopen = () => {
+      if (es !== cur || disposed || paused) return;
       retryAttempt = 0;
       clearTimer();
-      if ((opened && !serverSupportsCursor) || resyncOnOpen) {
+      const shouldResync = (opened && !serverSupportsCursor) || pendingResync;
+      pendingResync = false;
+      if (shouldResync) {
         opts.onResync();
       }
       opened = true;
     };
     cur.onmessage = (e) => {
+      if (es !== cur || disposed || paused) return;
       opts.onFrame(e.data);
     };
     cur.onerror = () => {

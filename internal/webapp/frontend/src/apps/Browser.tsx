@@ -1191,7 +1191,18 @@ export default function Browser(props: {
               path={path}
               version={version}
               onViewCurrent={() => openPath(path)}
-              onRestore={canRestore && atLeast(folderPerm(path) ?? project?.perm, "write") ? () => void onRestore(path, version, !isFile).then((ok) => { if (ok) openPath(path); }) : undefined}
+              onRestore={
+                canRestore && atLeast(folderPerm(path) ?? project?.perm, "write")
+                  ? () => {
+                      const here = window.location.pathname + window.location.search;
+                      void onRestore(path, version, !isFile).then((ok) => {
+                        if (ok && window.location.pathname + window.location.search === here) {
+                          openPath(path);
+                        }
+                      });
+                    }
+                  : undefined
+              }
             />
           )}
           {!version && !conflict && conflictCopies.length > 0 && (

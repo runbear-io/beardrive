@@ -3293,40 +3293,16 @@ func (r *roomRegistry) settle() {
 func (r *roomRegistry) writer(room string, u User) {
 	r.mu.Lock()
 	r.users[room] = u
-	r.mu.Unlock()
+	var ch chan struct{}
 	if u.Email != "" {
-		r.wakeLease(room)
+		ch = r.leaseWake[room]
 	}
-}
-
-func (r *roomRegistry) leaseWakeCh(room string) <-chan struct{} {
-	r.leaseMu.Lock()
-	defer r.leaseMu.Unlock()
-	if r.leaseWake == nil {
-		r.leaseWake = map[string]chan struct{}{}
-	}
-	ch := r.leaseWake[room]
-	if ch == nil {
-		ch = make(chan struct{}, 1)
-		r.leaseWake[room] = ch
-	}
-	return ch
-}
-
-func (r *roomRegistry) wakeLease(room string) {
-	r.leaseMu.Lock()
-	if r.leaseWake == nil {
-		r.leaseWake = map[string]chan struct{}{}
-	}
-	ch := r.leaseWake[room]
-	if ch == nil {
-		ch = make(chan struct{}, 1)
-		r.leaseWake[room] = ch
-	}
-	r.leaseMu.Unlock()
-	select {
-	case ch <- struct{}{}:
-	default:
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -3370,9 +3346,7 @@ func (r *roomRegistry) dropLocked(room string) {
 		close(stop)
 		delete(r.renewals, room)
 	}
-	r.leaseMu.Lock()
 	delete(r.leaseWake, room)
-	r.leaseMu.Unlock()
 	delete(r.waits, room)
 	delete(r.retries, room)
 	delete(r.shrinkOK, room)
@@ -3465,6 +3439,20 @@ func (s *Server) Close(ctx context.Context) error {
 	for _, room := range rooms {
 		r.drop(room)
 		s.releaseLease(ctx, room)
+	}
+	// Wait for in-flight keepLease goroutines (bounded by ctx) before sweeping
+	// dangling leases and closing Redis/relay so none populate r.leases afterward.
+	for {
+		r.mu.Lock()
+		renewing := r.renewing
+		r.mu.Unlock()
+		if renewing == 0 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	// Release any lease that remained in r.leases even if its doc was already
 	// unloaded (for example on a race between unload and Server.Close).

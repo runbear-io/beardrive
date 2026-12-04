@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -515,12 +517,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		if f.hides() {
 			afterSeq, headBytes, headSHA, exists, tailHit, err = rs.ops.FindFilteredJournalTail(r.Context(), project, dev, offset, prefixSHA, f)
 		} else {
-			afterSeq, headBytes, headSHA, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
-			if err == nil && exists && afterSeq == 0 && headBytes >= legacyJournalCacheMinBytes {
-				if ms, _, _, ok, jerr := rs.ops.JournalHead(r.Context(), project, dev); jerr == nil && ok {
-					maxSeq = ms
-				}
-			}
+			afterSeq, maxSeq, headBytes, headSHA, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
 		}
 	} else {
 		maxSeq, headBytes, headSHA, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
@@ -602,13 +599,22 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		}
 	}
 
+	var cacheHash [sha256.Size]byte
+	var cacheSum = sha256.New()
 	var emitted int64
 	capped := false
-	err = rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
+	streamMaxSeq := int64(0)
+	if cacheKey != "" {
+		streamMaxSeq = maxSeq
+	}
+	err = rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, streamMaxSeq, f, limitSQL, func(line []byte) error {
 		if applyCap && emitted > 0 && emitted+int64(len(line)) > maxLegacyJournalStreamBytes {
 			return errLegacyJournalCap
 		}
 		emitted += int64(len(line))
+		if tmpFile != nil {
+			_, _ = cacheSum.Write(line)
+		}
 		if !started {
 			started = true
 			writeHeaders(useGzip)
@@ -672,13 +678,16 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		m.RecordSyncEgress(s.orgOf(project), cw.n)
 	}
 	if started && !capped && tmpFile != nil && gzCloseErr == nil && cacheWriteErr == nil {
-		if fi, serr := tmpFile.Stat(); serr == nil && fi.Size() > 0 {
-			if _, skErr := tmpFile.Seek(0, io.SeekStart); skErr == nil {
-				_, perr, _ := rs.flight.Do("jcache\x00"+cacheKey, func() (any, error) {
-					return nil, rs.Backend.Put(context.WithoutCancel(r.Context()), cacheKey, tmpFile, fi.Size())
-				})
-				if perr != nil {
-					log.Printf("beardrive: cache legacy journal %s: %v", cacheKey, perr)
+		copy(cacheHash[:], cacheSum.Sum(nil))
+		if emitted == headBytes && hex.EncodeToString(cacheHash[:]) == strings.ToLower(headSHA) {
+			if fi, serr := tmpFile.Stat(); serr == nil && fi.Size() > 0 {
+				if _, skErr := tmpFile.Seek(0, io.SeekStart); skErr == nil {
+					_, perr, _ := rs.flight.Do("jcache\x00"+cacheKey, func() (any, error) {
+						return nil, rs.Backend.Put(context.WithoutCancel(r.Context()), cacheKey, tmpFile, fi.Size())
+					})
+					if perr != nil {
+						log.Printf("beardrive: cache legacy journal %s: %v", cacheKey, perr)
+					}
 				}
 			}
 		}

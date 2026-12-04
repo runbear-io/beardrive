@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -538,5 +537,21 @@ func TestStoreGetJournal_LegacyImmutableCacheHitMissAndInvalidKey(t *testing.T) 
 	if !bytes.Equal(plainRec.Body.Bytes(), wantRaw) {
 		t.Fatalf("plain hit body mismatch:\ngot =%q\nwant=%q", plainRec.Body.String(), string(wantRaw))
 	}
-	_ = fmt.Sprint(time.Second)
+
+	// 4) Bounded streaming stops at maxDevSeq even when newer ops commit.
+	ctx := context.Background()
+	extra := journal.Op{Seq: 3, Lamport: 3, Time: time.Now().UTC().Add(2 * time.Second), Device: "deva", Kind: journal.KindPut, Path: "notes/extra.md", Blob: testSHA("extra"), Size: 5, Mode: 0o644}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: p.ID, JournalDev: "deva", Ops: []journal.Op{extra}}); err != nil {
+		t.Fatal(err)
+	}
+	var bounded bytes.Buffer
+	if err := ops.StreamJournalOpsBounded(ctx, p.ID, "deva", 0, 2, pathFilter{}, false, func(line []byte) error {
+		_, werr := bounded.Write(line)
+		return werr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(bounded.Bytes(), wantRaw) {
+		t.Fatalf("StreamJournalOpsBounded(maxDevSeq=2) leaked seq 3:\ngot =%q\nwant=%q", bounded.String(), string(wantRaw))
+	}
 }

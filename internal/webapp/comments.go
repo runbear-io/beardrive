@@ -663,9 +663,12 @@ func sortThreads(out []*CommentThread) {
 	})
 }
 
-func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *snapshot, f pathFilter) []*CommentThread {
+func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *snapshot, f pathFilter) ([]*CommentThread, error) {
+	moves, err := snap.moveIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]*CommentThread, 0, len(threads))
-	moves := snap.moveIndex(ctx)
 	for _, t := range threads {
 		// Always followed, never "the old path still has a file": a file that
 		// moved or was deleted after the comment is not the one now sitting
@@ -683,7 +686,7 @@ func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *
 		out = append(out, t)
 	}
 	sortThreads(out)
-	return out
+	return out, nil
 }
 
 // errCommentLimit is a write refused by a cap or by the plan; the message is
@@ -1032,8 +1035,13 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		snapshotErr(w, err)
 		return
 	}
+	placed, err := placeThreads(r.Context(), threads, snap, s.visibility(r))
+	if err != nil {
+		snapshotErr(w, err)
+		return
+	}
 	out := []*CommentThread{}
-	for _, t := range placeThreads(r.Context(), threads, snap, s.visibility(r)) {
+	for _, t := range placed {
 		if !matchesPathPrefix(t.Path) {
 			continue
 		}
@@ -1342,7 +1350,11 @@ func (s *Server) visibleThread(v *volume, w http.ResponseWriter, r *http.Request
 		snapshotErr(w, err)
 		return nil, false
 	}
-	placed := placeThreads(r.Context(), map[string]*CommentThread{id: t}, snap, s.visibility(r))
+	placed, err := placeThreads(r.Context(), map[string]*CommentThread{id: t}, snap, s.visibility(r))
+	if err != nil {
+		snapshotErr(w, err)
+		return nil, false
+	}
 	if len(placed) == 0 {
 		http.Error(w, "no such comment", http.StatusNotFound)
 		return nil, false

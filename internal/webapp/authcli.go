@@ -93,7 +93,9 @@ func (c *CLIAuth) UsePending(r PendingRepo) {
 // UseClientIP overrides how CLIAuth resolves a request's client IP (defaulting
 // to requestIP when unset) so a hub behind trusted proxies separates users.
 func (c *CLIAuth) UseClientIP(fn func(*http.Request) string) {
+	c.mu.Lock()
 	c.clientIP = fn
+	c.mu.Unlock()
 }
 
 // NewCLIAuth wires the two provider-specific pieces. session resolves the
@@ -648,9 +650,11 @@ func (c *CLIAuth) apiDeviceStart(w http.ResponseWriter, r *http.Request) {
 	// cap is half the fix — 32 KiB of "A" pushed the System row, the Address row
 	// and the Approve button off the screen, so the reader approves a page whose
 	// evidence they never saw.
-	ipFn := requestIP
-	if c.clientIP != nil {
-		ipFn = c.clientIP
+	c.mu.Lock()
+	ipFn := c.clientIP
+	c.mu.Unlock()
+	if ipFn == nil {
+		ipFn = requestIP
 	}
 	code := c.newGrant(cliGrant{
 		Kind: "device", Link: link,

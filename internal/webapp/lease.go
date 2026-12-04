@@ -177,7 +177,12 @@ func (s *Server) keepLease(room string) {
 		return
 	}
 	stop := make(chan struct{})
+	wake := make(chan struct{}, 1)
+	if r.leaseWake == nil {
+		r.leaseWake = map[string]chan struct{}{}
+	}
 	r.renewals[room] = stop
+	r.leaseWake[room] = wake
 	every := leaseTTL / 3
 	r.renewing++
 	r.mu.Unlock()
@@ -187,7 +192,6 @@ func (s *Server) keepLease(room string) {
 			r.renewing--
 			r.mu.Unlock()
 		}()
-		wake := r.leaseWakeCh(room)
 		tryAcquireOrRenew := func() bool {
 			_, who, ok := r.get(room)
 			if !ok || (who.Email == "" && !s.holdsLease(room)) {
@@ -195,7 +199,7 @@ func (s *Server) keepLease(room string) {
 			}
 			if s.holdLease(bg, room) {
 				if _, _, stillOpen := r.get(room); !stillOpen {
-					s.releaseLease(bg, room)
+					s.releaseLease(s.collabHookContext(), room)
 					return false
 				}
 			}

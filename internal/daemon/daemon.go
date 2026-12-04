@@ -2368,6 +2368,9 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				cycleErr = rerr
 			}
 			mergeResult(r)
+			if r != nil && r.PushConflict {
+				skipPush = true
+			}
 			if r != nil && len(r.RetryPaths) > 0 {
 				var retryHint *syncer.ScanHint
 				for _, p := range r.RetryPaths {
@@ -2481,6 +2484,11 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			}
 		}
 
+		if res.Pushed && !res.PushConflict {
+			pushConflictUntil = time.Time{}
+			pushConflictStep = 0
+		}
+
 		switch {
 		case ctx.Err() != nil:
 			logger.Printf("daemon stopping")
@@ -2516,8 +2524,12 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				floor = time.Minute
 			}
 			backoff := floor << min(pushConflictStep, 4)
-			if backoff > 10*time.Minute {
-				backoff = 10 * time.Minute
+			maxCap := 10 * time.Minute
+			if floor > maxCap {
+				maxCap = floor
+			}
+			if backoff > maxCap {
+				backoff = maxCap
 			}
 			pushConflictStep++
 			pushConflictUntil = time.Now().Add(backoff)
@@ -2545,11 +2557,11 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			// device alternate between this line and the read-only one every few
 			// seconds: three cheap scan ticks run between remote passes, each
 			// cleared the flag, and the next remote pass set it again.
-			if res.Pushed {
-				pushConflictUntil = time.Time{}
-				pushConflictStep = 0
-			}
 			if doRemote && lastAccess != store.AccessOK && !(lastAccess == store.AccessConflict && skipPush) {
+				if lastAccess == store.AccessConflict {
+					pushConflictUntil = time.Time{}
+					pushConflictStep = 0
+				}
 				logger.Printf("access restored; syncing normally")
 				lastAccess = store.AccessOK
 			}

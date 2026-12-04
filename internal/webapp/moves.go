@@ -396,7 +396,11 @@ func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request
 	// that path once existed; the target, because it is what the answer names.
 	vis := s.visibility(r)
 	if _, live := snap.files[p]; !live && vis.canRead(p) {
-		moves := snap.moveIndex(r.Context())
+		moves, err := snap.moveIndex(r.Context())
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
 		if to, ok := resolveForward(moves, snap.files, p); ok && vis.canRead(to) {
 			writeJSON(w, map[string]string{"to": to, "kind": "file"})
 			return

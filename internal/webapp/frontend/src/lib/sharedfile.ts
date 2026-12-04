@@ -1416,6 +1416,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       return true;
     } catch (e) {
       if (gone) return false;
+      if (!localDirtyInRoom) {
+        setState("clean");
+        return true;
+      }
       /* The hub refused to write a document this much smaller than the
          file without a word from the user: ask now (the caller stays put
          until it is answered), rather than wait for the idle check. */

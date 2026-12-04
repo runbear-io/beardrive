@@ -27,6 +27,7 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -60,6 +61,7 @@ type OpStore struct {
 	largeStreamOnce sync.Once
 	largeStreamSem  chan struct{}
 	leaseSeq        atomic.Uint64
+	bucketFlight    singleflight.Group
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
@@ -198,7 +200,7 @@ func (s *OpStore) migrate() error {
 			backfilled INTEGER NOT NULL DEFAULT 0,
 			max_lamport BIGINT NOT NULL DEFAULT 0,
 			comment_rev BIGINT NOT NULL DEFAULT 0,
-			history_buckets_ready INTEGER NOT NULL DEFAULT 0
+			history_buckets_seq BIGINT NOT NULL DEFAULT -1
 		)`},
 		{"table", "project_history_buckets", `CREATE TABLE IF NOT EXISTS project_history_buckets (
 			project TEXT NOT NULL,
@@ -400,7 +402,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
-			{"history_buckets_ready", "INTEGER NOT NULL DEFAULT 0"},
+			{"history_buckets_seq", "BIGINT NOT NULL DEFAULT -1"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -410,7 +412,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumns("project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
-			{"history_buckets_ready", "INTEGER NOT NULL DEFAULT 0"},
+			{"history_buckets_seq", "BIGINT NOT NULL DEFAULT -1"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -1044,10 +1046,11 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, _, bucketsReady, err := s.lockProjectSeqTx(ctx, tx, req.Project)
+	curSeq, curRev, curMaxLam, _, curBucketsSeq, err := s.lockProjectSeqTx(ctx, tx, req.Project)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
+	bucketsInSync := curBucketsSeq == curSeq && curBucketsSeq >= 0
 
 	if req.Base != nil {
 		if err := s.checkBaseTx(ctx, tx, req.Project, req.Base); err != nil {
@@ -1190,7 +1193,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 
 	opRows := make([][]any, len(committed))
 	var bucketAcc map[historyBucketKey][2]int64
-	if bucketsReady && len(committed) > 0 {
+	if bucketsInSync && len(committed) > 0 {
 		bucketAcc = make(map[historyBucketKey][2]int64, min(len(committed), 16))
 	}
 	for i, op := range committed {
@@ -1273,8 +1276,8 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	if req.MarkBackfil {
 		backfilVal = 1
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END WHERE project = ?`),
-		nextSeq, nextRev, nextMaxLam, backfilVal, req.Project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END, history_buckets_seq = CASE WHEN history_buckets_seq = ? THEN ? ELSE history_buckets_seq END WHERE project = ?`),
+		nextSeq, nextRev, nextMaxLam, backfilVal, curSeq, nextSeq, req.Project); err != nil {
 		return CommitOpsResult{}, fmt.Errorf("advance project_seq: %w", err)
 	}
 
@@ -1442,24 +1445,24 @@ func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jde
 	return s.saveDevHeadTx(ctx, tx, project, jdev, maxSeq, off, stBytes, hexSum)
 }
 
-func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled, historyBucketsReady bool, err error) {
-	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport, history_buckets_ready) VALUES (?, 0, 0, 0, 0, 1) ON CONFLICT (project) DO NOTHING`), project); err != nil {
-		return 0, 0, 0, false, false, err
+func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled bool, historyBucketsSeq int64, err error) {
+	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport, history_buckets_seq) VALUES (?, 0, 0, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
+		return 0, 0, 0, false, -1, err
 	}
-	q := `SELECT seq, rev, max_lamport, backfilled, history_buckets_ready FROM project_seq WHERE project = ?`
+	q := `SELECT seq, rev, max_lamport, backfilled, history_buckets_seq FROM project_seq WHERE project = ?`
 	if s.d == dialectPostgres {
 		q += ` FOR UPDATE`
 	}
-	var bf, hbr int
-	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf, &hbr); err != nil {
-		return 0, 0, 0, false, false, err
+	var bf int
+	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf, &historyBucketsSeq); err != nil {
+		return 0, 0, 0, false, -1, err
 	}
 	if maxLamport < 0 {
 		if err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport); err != nil {
-			return 0, 0, 0, false, false, err
+			return 0, 0, 0, false, -1, err
 		}
 	}
-	return seq, rev, maxLamport, bf != 0, hbr != 0, nil
+	return seq, rev, maxLamport, bf != 0, historyBucketsSeq, nil
 }
 
 type opQuerier interface {
@@ -1680,17 +1683,19 @@ func (s *OpStore) checkBaseTx(ctx context.Context, tx *sql.Tx, project string, c
 }
 
 type opPathAccum struct {
-	fi       FileInfo
-	win      []byte
-	hasFile  bool
-	tomb     winOp
-	tombOp   journal.Op
-	hasTomb  bool
-	liveBlob string
-	hasLive  bool
-	everBlob bool
-	prevBlob string
-	exists   bool
+	fi        FileInfo
+	win       []byte
+	hasFile   bool
+	tomb      winOp
+	tombOp    journal.Op
+	hasTomb   bool
+	liveBlob  string
+	hasLive   bool
+	everBlob  bool
+	hasNonMat bool
+	nonMatWin []byte
+	prevBlob  string
+	exists    bool
 }
 
 func (st *opPathAccum) step(op journal.Op, win []byte) (hk uint8, prev string, half *moveHalfRow) {
@@ -1719,6 +1724,11 @@ func (st *opPathAccum) step(op journal.Op, win []byte) (hk uint8, prev string, h
 				st.fi = opStoreFileInfoFromOp(op)
 				st.win = win
 				st.hasFile = true
+			}
+		} else {
+			if !st.hasNonMat || bytes.Compare(st.nonMatWin, win) < 0 {
+				st.nonMatWin = win
+				st.hasNonMat = true
 			}
 		}
 		if isBlobSHA(op.Blob) {
@@ -1880,7 +1890,7 @@ func (s *OpStore) planIncrementalRefoldTx(ctx context.Context, tx *sql.Tx, proje
 		wrapped := make([]winOpEntry, len(pOps))
 		allRegularPut := true
 		for i, op := range pOps {
-			if op.Kind != journal.KindPut || !isBlobSHA(op.Blob) {
+			if op.Kind != journal.KindPut || op.Link != "" || !isBlobSHA(op.Blob) {
 				allRegularPut = false
 				break
 			}
@@ -2038,15 +2048,19 @@ func (s *OpStore) finishRefoldPathsTx(ctx context.Context, tx *sql.Tx, project s
 		if st.hasFile {
 			out[p] = useInfo
 		}
-		if len(st.win) > 0 {
+		pfWin := st.win
+		if len(pfWin) == 0 && st.hasNonMat {
+			pfWin = st.nonMatWin
+		}
+		if len(pfWin) > 0 {
 			opTimeStr := ""
 			if !useInfo.Time.IsZero() {
 				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
 			}
 			pfRows = append(pfRows, []any{
-				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
+				project, pKey, pfWin, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
-				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob), pathFold(p),
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob && !st.hasNonMat), pathFold(p),
 			})
 		}
 		moveDeleteKeys = append(moveDeleteKeys, pKey)
@@ -2313,13 +2327,14 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, already, bucketsReady, err := s.lockProjectSeqTx(ctx, tx, project)
+	curSeq, curRev, curMaxLam, already, curBucketsSeq, err := s.lockProjectSeqTx(ctx, tx, project)
 	if err != nil {
 		return stats, err
 	}
 	if already {
 		return stats, tx.Commit()
 	}
+	bucketsInSync := curSeq == 0 && curBucketsSeq == 0
 
 	objs, err := be.List(ctx, "journal/")
 	if err != nil {
@@ -2431,7 +2446,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 
 	nextSeq := curSeq
 	var bucketAcc map[historyBucketKey][2]int64
-	if bucketsReady && len(flat) > 0 {
+	if bucketsInSync && len(flat) > 0 {
 		bucketAcc = make(map[historyBucketKey][2]int64, min(len(flat), 32))
 	}
 	nextMaxLam := curMaxLam
@@ -2529,15 +2544,19 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 		if st.hasFile {
 			stats.Files++
 		}
-		if len(st.win) > 0 {
+		pfWin := st.win
+		if len(pfWin) == 0 && st.hasNonMat {
+			pfWin = st.nonMatWin
+		}
+		if len(pfWin) > 0 {
 			opTimeStr := ""
 			if !useInfo.Time.IsZero() {
 				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
 			}
 			fileRows = append(fileRows, []any{
-				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
+				project, pKey, pfWin, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
-				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob), pathFold(p),
+				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob && !st.hasNonMat), pathFold(p),
 			})
 		}
 		if dataExt(p) {
@@ -2589,8 +2608,12 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 		return stats, fmt.Errorf("backfill insert halves: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = 1 WHERE project = ?`),
-		nextSeq, curRev+1, nextMaxLam, project); err != nil {
+	nextBucketsSeq := int64(-1)
+	if bucketsInSync {
+		nextBucketsSeq = nextSeq
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = 1, history_buckets_seq = ? WHERE project = ?`),
+		nextSeq, curRev+1, nextMaxLam, nextBucketsSeq, project); err != nil {
 		return stats, err
 	}
 	if nextSeq > 0 {
@@ -2680,7 +2703,7 @@ func (s *OpStore) CompleteCommentWrite(ctx context.Context, project, writeID str
 		return 0, false, err
 	}
 	if n > 0 {
-		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_ready) VALUES (?, 1, 1)
+		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq) VALUES (?, 1, 0)
 			ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 			return 0, false, err
 		}
@@ -2705,7 +2728,7 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_ready) VALUES (?, 1, 1)
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq) VALUES (?, 1, 0)
 		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 		return 0, err
 	}
@@ -3924,40 +3947,139 @@ func (s *OpStore) upsertHistoryBucketsTx(ctx context.Context, tx *sql.Tx, projec
 	)
 }
 
+func (s *OpStore) queryHistoryBucketAgg(ctx context.Context, q opQuerier, project string, afterSeq, maxSeq int64) (map[historyBucketKey][2]int64, error) {
+	rows, err := q.QueryContext(ctx, s.q(`SELECT (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev, COUNT(*), COALESCE(SUM(CASE WHEN session <> '' THEN 1 ELSE 0 END), 0)
+		FROM journal_ops WHERE project = ? AND server_seq > ? AND server_seq <= ?
+		GROUP BY (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev`), project, afterSeq, maxSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	acc := make(map[historyBucketKey][2]int64)
+	for rows.Next() {
+		var bucket, totalCnt, agentCnt int64
+		var dev string
+		if err := rows.Scan(&bucket, &dev, &totalCnt, &agentCnt); err != nil {
+			return nil, err
+		}
+		acc[historyBucketKey{bucket: bucket, dev: dev}] = [2]int64{totalCnt, agentCnt}
+	}
+	return acc, rows.Err()
+}
+
 func (s *OpStore) ensureHistoryBucketsReady(ctx context.Context, project string) error {
-	var ready int
-	err := s.r.QueryRowContext(ctx, s.q(`SELECT history_buckets_ready FROM project_seq WHERE project = ?`), project).Scan(&ready)
+	var liveSeq, bucketSeq int64
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT seq, history_buckets_seq FROM project_seq WHERE project = ?`), project).Scan(&liveSeq, &bucketSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if ready != 0 {
+	if bucketSeq == liveSeq && bucketSeq >= 0 {
 		return nil
 	}
+	ch := s.bucketFlight.DoChan(project, func() (any, error) {
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return nil, s.rebuildOrCatchUpHistoryBuckets(bctx, project)
+	})
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *OpStore) rebuildOrCatchUpHistoryBuckets(ctx context.Context, project string) error {
+	// Aggregate outside project_seq FOR UPDATE so writers (CommitOps) are never
+	// blocked while scanning a large project's journal_ops history.
+	rtx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return err
+	}
+	var snapLiveSeq, snapBucketSeq int64
+	err = rtx.QueryRowContext(ctx, s.q(`SELECT seq, history_buckets_seq FROM project_seq WHERE project = ?`), project).Scan(&snapLiveSeq, &snapBucketSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = rtx.Rollback()
+		return nil
+	}
+	if err != nil {
+		_ = rtx.Rollback()
+		return err
+	}
+	if snapBucketSeq == snapLiveSeq && snapBucketSeq >= 0 {
+		_ = rtx.Rollback()
+		return nil
+	}
+	fullRebuild := snapBucketSeq < 0 || snapBucketSeq > snapLiveSeq
+	fromSeq := snapBucketSeq
+	if fullRebuild {
+		fromSeq = 0
+	}
+	var snapBuckets map[historyBucketKey][2]int64
+	if snapLiveSeq > fromSeq {
+		snapBuckets, err = s.queryHistoryBucketAgg(ctx, rtx, project, fromSeq, snapLiveSeq)
+		if err != nil {
+			_ = rtx.Rollback()
+			return err
+		}
+	}
+	_ = rtx.Rollback()
+
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, _, _, _, alreadyReady, err := s.lockProjectSeqTx(ctx, tx, project)
+	liveSeq, _, _, _, liveBucketSeq, err := s.lockProjectSeqTx(ctx, tx, project)
 	if err != nil {
 		return err
 	}
-	if alreadyReady {
+	if liveBucketSeq == liveSeq && liveBucketSeq >= 0 {
 		return tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_history_buckets WHERE project = ?`), project); err != nil {
-		return err
+
+	if liveBucketSeq != snapBucketSeq || liveSeq < snapLiveSeq {
+		// Another pod altered the watermark concurrently: recompute directly under lock.
+		full := liveBucketSeq < 0 || liveBucketSeq > liveSeq
+		baseSeq := liveBucketSeq
+		if full {
+			baseSeq = 0
+			if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_history_buckets WHERE project = ?`), project); err != nil {
+				return err
+			}
+		}
+		if liveSeq > baseSeq {
+			acc, err := s.queryHistoryBucketAgg(ctx, tx, project, baseSeq, liveSeq)
+			if err != nil {
+				return err
+			}
+			if err := s.upsertHistoryBucketsTx(ctx, tx, project, acc); err != nil {
+				return err
+			}
+		}
+	} else {
+		if fullRebuild {
+			if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_history_buckets WHERE project = ?`), project); err != nil {
+				return err
+			}
+		}
+		if err := s.upsertHistoryBucketsTx(ctx, tx, project, snapBuckets); err != nil {
+			return err
+		}
+		if liveSeq > snapLiveSeq {
+			tailBuckets, err := s.queryHistoryBucketAgg(ctx, tx, project, snapLiveSeq, liveSeq)
+			if err != nil {
+				return err
+			}
+			if err := s.upsertHistoryBucketsTx(ctx, tx, project, tailBuckets); err != nil {
+				return err
+			}
+		}
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_history_buckets (project, bucket_unix, journal_dev, total_cnt, agent_cnt)
-		SELECT project, (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev, COUNT(*), COALESCE(SUM(CASE WHEN session <> '' THEN 1 ELSE 0 END), 0)
-		FROM journal_ops WHERE project = ?
-		GROUP BY project, (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev`), project); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET history_buckets_ready = 1 WHERE project = ?`), project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET history_buckets_seq = ? WHERE project = ?`), liveSeq, project); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -4623,17 +4745,32 @@ func (s *OpStore) clearDirtyDataPaths(ctx context.Context, project string, paths
 			return err
 		}
 		var b strings.Builder
-		b.WriteString(`DELETE FROM data_dirty WHERE project = ? AND (`)
-		args := make([]any, 0, 1+3*len(chunk))
-		args = append(args, project)
-		for i, p := range chunk {
-			if i > 0 {
-				b.WriteString(` OR `)
+		var args []any
+		if s.d == dialectPostgres {
+			b.WriteString(`DELETE FROM data_dirty d USING (SELECT d2.ctid FROM data_dirty d2 JOIN (VALUES `)
+			args = make([]any, 0, 1+3*len(chunk))
+			for i, p := range chunk {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(`(CAST(? AS TEXT),CAST(? AS BIGINT),CAST(? AS BIGINT))`)
+				args = append(args, sqlPathKey(p), maxGen[p], maxEpoch(p))
 			}
-			b.WriteString(`(path = ? AND gen <= ? AND epoch <= ?)`)
-			args = append(args, sqlPathKey(p), maxGen[p], maxEpoch(p))
+			b.WriteString(`) AS v(path, max_gen, max_epoch) ON d2.project = ? AND d2.path = v.path AND d2.gen <= v.max_gen AND d2.epoch <= v.max_epoch ORDER BY d2.path COLLATE "C" ASC FOR UPDATE) s WHERE d.ctid = s.ctid`)
+			args = append(args, project)
+		} else {
+			b.WriteString(`DELETE FROM data_dirty WHERE project = ? AND (`)
+			args = make([]any, 0, 1+3*len(chunk))
+			args = append(args, project)
+			for i, p := range chunk {
+				if i > 0 {
+					b.WriteString(` OR `)
+				}
+				b.WriteString(`(path = ? AND gen <= ? AND epoch <= ?)`)
+				args = append(args, sqlPathKey(p), maxGen[p], maxEpoch(p))
+			}
+			b.WriteByte(')')
 		}
-		b.WriteByte(')')
 		if _, err := tx.ExecContext(ctx, s.q(b.String()), args...); err != nil {
 			tx.Rollback()
 			return err
@@ -5304,29 +5441,28 @@ func (s *OpStore) JournalHead(ctx context.Context, project, jdev string) (maxSeq
 
 // FindJournalTail resolves whether a legacy offset+prefix_sha256 matches either the
 // exact tail head (afterSeq == headSeq) or an interior committed op offset.
-func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, offset int64, prefixSHA string) (afterSeq, headBytes int64, headSHA string, exists, tailHit bool, err error) {
-	var maxSeq int64
+func (s *OpStore) FindJournalTail(ctx context.Context, project, jdev string, offset int64, prefixSHA string) (afterSeq, maxSeq, headBytes int64, headSHA string, exists, tailHit bool, err error) {
 	maxSeq, headBytes, headSHA, exists, err = s.JournalHead(ctx, project, jdev)
 	if err != nil || !exists || headBytes == 0 {
-		return 0, 0, "", exists && headBytes > 0, false, err
+		return 0, 0, 0, "", exists && headBytes > 0, false, err
 	}
 	if offset == 0 && prefixSHA == "" {
-		return 0, headBytes, headSHA, true, false, nil
+		return 0, maxSeq, headBytes, headSHA, true, false, nil
 	}
 	if offset == headBytes && strings.EqualFold(prefixSHA, headSHA) {
-		return maxSeq, headBytes, headSHA, true, true, nil
+		return maxSeq, maxSeq, headBytes, headSHA, true, true, nil
 	}
 	err = s.r.QueryRowContext(ctx, s.q(`SELECT dev_seq FROM journal_ops
 		WHERE project = ? AND journal_dev = ? AND end_offset = ? AND prefix_sha = ? LIMIT 1`),
 		project, jdev, offset, strings.ToLower(prefixSHA),
 	).Scan(&afterSeq)
 	if err == nil {
-		return afterSeq, headBytes, headSHA, true, true, nil
+		return afterSeq, maxSeq, headBytes, headSHA, true, true, nil
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, headBytes, headSHA, true, false, nil
+		return 0, maxSeq, headBytes, headSHA, true, false, nil
 	}
-	return 0, 0, "", false, false, err
+	return 0, 0, 0, "", false, false, err
 }
 
 // FindFilteredJournalTail resolves (offset, prefixSHA) against the visibility-filtered
@@ -5343,7 +5479,7 @@ func (s *OpStore) FindFilteredJournalTail(ctx context.Context, project, jdev str
 	var errTailMiss = errors.New("filtered tail missed")
 	h := sha256.New()
 	var total, lastMatchedSeq int64
-	streamErr := s.streamJournalOpsBoundedSeq(ctx, project, jdev, 0, filter, headBytes >= largeLegacyJournalBytes, func(seq int64, line []byte) error {
+	streamErr := s.streamJournalOpsBoundedSeq(ctx, project, jdev, 0, 0, filter, headBytes >= largeLegacyJournalBytes, func(seq int64, line []byte) error {
 		next := total + int64(len(line))
 		if next > offset {
 			return errTailMiss
@@ -5372,19 +5508,19 @@ func (s *OpStore) FindFilteredJournalTail(ctx context.Context, project, jdev str
 // StreamJournalOps streams canonical JSONL lines for (project, jdev) with
 // dev_seq > afterSeq in bounded 5,000-row keyset pages, applying filter when set.
 func (s *OpStore) StreamJournalOps(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, fn func(line []byte) error) error {
-	return s.StreamJournalOpsBounded(ctx, project, jdev, afterSeq, filter, false, fn)
+	return s.StreamJournalOpsBounded(ctx, project, jdev, afterSeq, 0, filter, false, fn)
 }
 
-// StreamJournalOpsBounded is like StreamJournalOps, and when limitLargeSQL is true
-// holds the per-store large-page slot strictly around each SQL page query (never
-// across fn(line) network writes).
-func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(line []byte) error) error {
-	return s.streamJournalOpsBoundedSeq(ctx, project, jdev, afterSeq, filter, limitLargeSQL, func(_ int64, line []byte) error {
+// StreamJournalOpsBounded is like StreamJournalOps, optionally bounding dev_seq
+// to maxDevSeq (> 0) and holding the per-store large-page slot strictly around each
+// SQL page query (never across fn(line) network writes).
+func (s *OpStore) StreamJournalOpsBounded(ctx context.Context, project, jdev string, afterSeq, maxDevSeq int64, filter pathFilter, limitLargeSQL bool, fn func(line []byte) error) error {
+	return s.streamJournalOpsBoundedSeq(ctx, project, jdev, afterSeq, maxDevSeq, filter, limitLargeSQL, func(_ int64, line []byte) error {
 		return fn(line)
 	})
 }
 
-func (s *OpStore) streamJournalOpsBoundedSeq(ctx context.Context, project, jdev string, afterSeq int64, filter pathFilter, limitLargeSQL bool, fn func(seq int64, line []byte) error) error {
+func (s *OpStore) streamJournalOpsBoundedSeq(ctx context.Context, project, jdev string, afterSeq, maxDevSeq int64, filter pathFilter, limitLargeSQL bool, fn func(seq int64, line []byte) error) error {
 	const pageSize = 5000
 	cursor := afterSeq
 	hiding := filter.hides()
@@ -5396,9 +5532,17 @@ func (s *OpStore) streamJournalOpsBoundedSeq(ctx context.Context, project, jdev 
 			}
 			defer release()
 		}
-		rows, err := s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
-			FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ?
-			ORDER BY dev_seq ASC LIMIT ?`), project, jdev, after, pageSize)
+		var rows *sql.Rows
+		var err error
+		if maxDevSeq > 0 {
+			rows, err = s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+				FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ? AND dev_seq <= ?
+				ORDER BY dev_seq ASC LIMIT ?`), project, jdev, after, maxDevSeq, pageSize)
+		} else {
+			rows, err = s.r.QueryContext(ctx, s.q(`SELECT device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw
+				FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq > ?
+				ORDER BY dev_seq ASC LIMIT ?`), project, jdev, after, pageSize)
+		}
 		if err != nil {
 			return nil, after, err
 		}

@@ -87,3 +87,15 @@ test("applyTreeDeltas never assigns or retains time on directory nodes", () => {
   };
   assertNoDirTime(updated);
 });
+
+test("applyTreeDeltas orders case-insensitive ties consistently by raw name", () => {
+  const root: Node = { name: "", path: "", dir: true, children: [] };
+  const updated = applyTreeDeltas(root, [
+    { path: "readme.md", op: "put", size: 1 },
+    { path: "README.md", op: "put", size: 2 },
+  ]);
+  assert.deepEqual(
+    updated.children?.map((c) => c.name),
+    ["README.md", "readme.md"],
+  );
+});
