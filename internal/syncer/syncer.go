@@ -747,7 +747,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		st.IgnoreAccepted != oldAccepted || st.IgnorePulled != oldPulled ||
 		s.Prune || scanHintTouchesIgnore(hint)
 	if fullScan {
-		hint = &ScanHint{Full: true}
+		hint = &ScanHint{Full: true, SkipPush: hint != nil && hint.SkipPush}
 	}
 	preScanIgnoreFP := computeIgnoreFingerprint(filter.RawIgnoreText(), proj.Include, st.IgnoreAccepted, st.IgnorePulled)
 	canUseFastScan := !s.Prune && !mountJoining &&

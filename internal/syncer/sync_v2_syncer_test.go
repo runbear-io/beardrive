@@ -671,4 +671,13 @@ func TestSyncV2_PushConflictStaysOnlineAndSupportsSkipPush(t *testing.T) {
 	if err != nil || st2.Access != store.AccessConflict {
 		t.Fatalf("sync state after SkipPush = %+v (err=%v), want AccessConflict preserved", st2, err)
 	}
+
+	// Cycle 3 with Full: true and SkipPush: true must preserve SkipPush across full-scan normalization.
+	res3, err := sess.CycleWithScanHint(context.Background(), &ScanHint{Full: true, SkipPush: true})
+	if err != nil {
+		t.Fatalf("cycle 3 err = %v", err)
+	}
+	if res3.PushConflict || res3.Offline || !res3.ScanFull || pushCalls.Load() != 1 {
+		t.Fatalf("cycle 3 res=%+v pushCalls=%d, want Full scan with skipped push", res3, pushCalls.Load())
+	}
 }
