@@ -768,21 +768,15 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 		if nextCov != v.snap.cov || v.snap.hasOpsState != hasOps || v.snap.seq != opsSeq || v.snap.rev != opsRev {
 			// Same listing, updated coverage or S2 seq/rev: clone container so
 			// previously published *snapshot pointers stay immutable for readers.
+			// Never copy old.moves: ops that leave the live file map intact
+			// (historical delete+recreate or move chains) still alter moveIndex.
 			old := v.snap
 			old.treeMu.Lock()
 			tree := maps.Clone(old.tree)
 			old.treeMu.Unlock()
-			oldMoves := old.moves
-			oldLoaded := old.movesLoaded
-			if old.movesLoader != nil {
-				old.movesMu.Lock()
-				oldMoves = old.moves
-				oldLoaded = old.movesLoaded
-				old.movesMu.Unlock()
-			}
 			v.snap = &snapshot{
 				gen: old.gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
-				files: old.files, moves: oldMoves, movesLoaded: oldLoaded, movesLoader: old.movesLoader,
+				files: old.files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
 				cov: nextCov, tree: tree,
 			}
 		}
