@@ -557,17 +557,17 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		err = nil
 	}
 	if err != nil {
-		if gz != nil {
-			_ = gz.Close()
-		}
 		if !started {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				http.Error(w, "large journal stream busy; retry", http.StatusServiceUnavailable)
 				return
 			}
 			storageErr(w, http.StatusBadGateway, "could not stream the journal", err)
+			return
 		}
-		return
+		// Never seal a partial journal stream with gz.Close(): abort immediately so
+		// clients detect an incomplete response instead of trusting truncated ops.
+		panic(http.ErrAbortHandler)
 	}
 	if !started {
 		writeHeaders(false)

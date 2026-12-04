@@ -360,3 +360,40 @@ func TestHTTPBackendThroughServer(t *testing.T) {
 		t.Fatalf("other project sees foreign blob: %v %v", ok, err)
 	}
 }
+
+type failAfterFirstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (f *failAfterFirstWriteRecorder) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return f.ResponseRecorder.Write(p)
+}
+
+func TestStoreGetJournal_AbortsOnMidStreamErrorInsteadOfCleanEOF(t *testing.T) {
+	srv, p, root := newHub(t, true, nil)
+	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+	f.put("deva", "a.md", "hello")
+	f.put("deva", "b.md", "world")
+	h := srv.Handler()
+
+	// Wrap ResponseRecorder so write #1 succeeds (started=true) and write #2 fails;
+	// handleStoreGetJournal must panic http.ErrAbortHandler rather than returning cleanly.
+	rec := &failAfterFirstWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal%2Fdeva.jsonl", nil)
+	req.Header.Set("X-Bdrive-Perms", "1")
+	req.Header.Set("Accept-Encoding", "identity")
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		h.ServeHTTP(rec, req)
+	}()
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("mid-stream journal write failure recovered %v, want http.ErrAbortHandler", recovered)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -48,8 +49,9 @@ const (
 	// open editor, which is not shared. A device holds one per mount. So
 	// these are far above any real deployment and exist only so an
 	// unauthenticated-adjacent surface cannot be made to allocate without end.
-	maxSubsPerProject = 256
-	maxSubsTotal      = 4096
+	maxSubsPerProject         = 256
+	maxSubsPerActorPerProject = 16
+	maxSubsTotal              = 4096
 	// eventPathLimit caps how many paths one frame names. A sync push can
 	// carry thousands of ops; past this the frame says "more" and the client
 	// refetches wholesale, which is cheaper than the frame would have been.
@@ -57,13 +59,11 @@ const (
 	// keepalive keeps intermediaries from reaping an idle stream. A comment
 	// line is not an event, so clients never see it.
 	keepalive = 20 * time.Second
-	// streamMaxAge ends a stream on purpose after an hour. Both clients
-	// re-dial (EventSource on its own, the daemon on a closed channel), so
-	// this costs nothing — and without it the only thing that ever frees a
-	// subscriber slot is the client hanging up, which a half-open connection
-	// never does. maxSubsTotal is a bound on concurrent streams, not on
-	// abandoned ones.
-	streamMaxAge = time.Hour
+	// streamMaxAge ends a stream cleanly before platform proxy deadlines (Cloud
+	// Run caps requests at 3600s). With ±1/9 jitter (~±5m), lifetimes stay in
+	// [40m, 50m] so Cloud Run never force-truncates live streams at 3600s.
+	streamMaxAge   = 45 * time.Minute
+	sseWriteBudget = 10 * time.Second
 )
 
 // changeFileDelta is the current metadata for one path named by a change
@@ -113,7 +113,9 @@ type changeEvent struct {
 }
 
 type subscriber struct {
-	ch chan []byte
+	id      uint64
+	ch      chan []byte
+	evicted chan struct{}
 	// lost is set when a frame could not be queued. The writer turns it into
 	// a single resync frame: a client that missed one change and a client
 	// that missed fifty need the same thing, which is to refetch.
@@ -131,9 +133,10 @@ type subscriber struct {
 type subscriberActor = string
 
 type eventHub struct {
-	mu    sync.Mutex
-	subs  map[string]map[*subscriber]struct{} // project id ("" in single-volume mode)
-	total int
+	mu        sync.Mutex
+	subs      map[string]map[*subscriber]struct{} // project id ("" in single-volume mode)
+	total     int
+	nextSubID uint64
 	// enrich fills small local change frames with the current file metadata.
 	// It is nil on hand-built test hubs and on servers without a volume.
 	enrich func(project string, ev *changeEvent)
@@ -247,19 +250,49 @@ func (s *Server) enrichChange(project string, ev *changeEvent) {
 	}
 }
 
-// subscribe registers a listener for one project, or reports that the hub is
-// already carrying as many streams as it will.
+// subscribe registers a listener for one project. If an authenticated actor
+// already holds maxSubsPerActorPerProject streams on that project, the oldest
+// stream for that actor is evicted cleanly instead of allowing one half-open
+// browser loop to exhaust the shared project quota and 503 other members.
 func (h *eventHub) subscribe(project string, actor subscriberActor) (*subscriber, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.total >= maxSubsTotal || len(h.subs[project]) >= maxSubsPerProject {
+	m := h.subs[project]
+	if actor != "" && maxSubsPerActorPerProject > 0 && len(m) > 0 {
+		for {
+			actorCount := 0
+			var oldest *subscriber
+			for s := range m {
+				if s.actor == actor {
+					actorCount++
+					if oldest == nil || s.id < oldest.id {
+						oldest = s
+					}
+				}
+			}
+			if actorCount < maxSubsPerActorPerProject || oldest == nil {
+				break
+			}
+			delete(m, oldest)
+			h.total--
+			close(oldest.evicted)
+		}
+	}
+	if h.total >= maxSubsTotal || len(m) >= maxSubsPerProject {
 		return nil, false
 	}
-	sub := &subscriber{ch: make(chan []byte, subBuffer), actor: actor}
-	if h.subs[project] == nil {
-		h.subs[project] = map[*subscriber]struct{}{}
+	h.nextSubID++
+	sub := &subscriber{
+		id:      h.nextSubID,
+		ch:      make(chan []byte, subBuffer),
+		evicted: make(chan struct{}),
+		actor:   actor,
 	}
-	h.subs[project][sub] = struct{}{}
+	if m == nil {
+		m = map[*subscriber]struct{}{}
+		h.subs[project] = m
+	}
+	m[sub] = struct{}{}
 	h.total++
 	return sub, true
 }
@@ -606,12 +639,24 @@ func jitteredStreamMaxAge(base time.Duration) time.Duration {
 	if base <= 0 {
 		return base
 	}
-	spread := base / 6
+	spread := base / 9
 	if spread <= 0 {
 		return base
 	}
 	offset := time.Duration(rand.Int64N(int64(2*spread)+1)) - spread
 	return base + offset
+}
+
+func writeSSE(rc *http.ResponseController, fn func() error) bool {
+	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteBudget)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	err := fn()
+	if err == nil {
+		err = rc.Flush()
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	return err == nil
 }
 
 type eventFrameMeta struct {
@@ -713,7 +758,10 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no") // nginx and friends
 	w.WriteHeader(http.StatusOK)
-	if err := rc.Flush(); err != nil {
+	if !writeSSE(rc, func() error {
+		_, err := w.Write([]byte("retry: 5000\n\n"))
+		return err
+	}) {
 		return // the client hung up between the header and the first flush
 	}
 
@@ -769,15 +817,24 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	maxAge := s.StreamMaxAge
+	if maxAge <= 0 {
+		maxAge = streamMaxAge
+	}
+	shutdownDone := s.collabContext().Done()
 	tick := time.NewTicker(keepalive)
 	defer tick.Stop()
-	old := time.NewTimer(jitteredStreamMaxAge(streamMaxAge))
+	old := time.NewTimer(jitteredStreamMaxAge(maxAge))
 	defer old.Stop()
 	keepaliveCount := 0
 	pendingCommentRevs := map[int64]struct{}{}
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-shutdownDone:
+			return
+		case <-sub.evicted:
 			return
 		case <-old.C:
 			return
@@ -950,10 +1007,10 @@ func (s *Server) handleEvents(v *volume, w http.ResponseWriter, r *http.Request)
 				curID = formatEventCursor(curSeq, curRev, curCommentRev, curScopeKey)
 				continue
 			}
-			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
-				return
-			}
-			if err := rc.Flush(); err != nil {
+			if !writeSSE(rc, func() error {
+				_, err := w.Write([]byte(": keepalive\n\n"))
+				return err
+			}) {
 				return
 			}
 		}
@@ -1005,29 +1062,29 @@ func writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte
 }
 
 func writeFrameWithID(w http.ResponseWriter, rc *http.ResponseController, id string, frame []byte) bool {
-	if id != "" {
-		if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
-			return false
+	return writeSSE(rc, func() error {
+		if id != "" {
+			if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := w.Write([]byte("data: ")); err != nil {
-		return false
-	}
-	if _, err := w.Write(frame); err != nil {
-		return false
-	}
-	if _, err := w.Write([]byte("\n\n")); err != nil {
-		return false
-	}
-	return rc.Flush() == nil
+		if _, err := w.Write([]byte("data: ")); err != nil {
+			return err
+		}
+		if _, err := w.Write(frame); err != nil {
+			return err
+		}
+		_, err := w.Write([]byte("\n\n"))
+		return err
+	})
 }
 
 func writeCursorEvent(w http.ResponseWriter, rc *http.ResponseController, id string) bool {
 	if id == "" {
 		return true
 	}
-	if _, err := fmt.Fprintf(w, "event: cursor\nid: %s\ndata: 1\n\n", id); err != nil {
-		return false
-	}
-	return rc.Flush() == nil
+	return writeSSE(rc, func() error {
+		_, err := fmt.Fprintf(w, "event: cursor\nid: %s\ndata: 1\n\n", id)
+		return err
+	})
 }

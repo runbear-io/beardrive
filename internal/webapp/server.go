@@ -233,8 +233,11 @@ type Server struct {
 	volsMu sync.Mutex
 	vols   map[string]*volume // hub mode: per-project, keyed by project id
 
-	evOnce sync.Once
-	ev     *eventHub // live change fan-out (events.go)
+	// evStop / StreamMaxAge: StreamMaxAge overrides the default 45m SSE stream
+	// lifetime when positive (always kept strictly below Cloud Run's 3600s limit).
+	StreamMaxAge time.Duration
+	evOnce       sync.Once
+	ev           *eventHub // live change fan-out (events.go)
 
 	presOnce sync.Once
 	pres     *presenceHub // who is looking at what (presence.go)

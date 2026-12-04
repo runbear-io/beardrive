@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -377,5 +378,34 @@ func TestSlimTreeOmitsDerivablePaths(t *testing.T) {
 	// And it still revalidates: the ETag is over what was actually sent.
 	if slim.Header().Get("ETag") == full.Header().Get("ETag") {
 		t.Error("slim and full share an ETag despite being different bodies")
+	}
+}
+
+func TestGzipResponses_AbortPanicSkipsEOFempTrailer(t *testing.T) {
+	rec := httptest.NewRecorder()
+	h := gzipResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"partial":true`)
+		panic(http.ErrAbortHandler)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/tree", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		h.ServeHTTP(rec, req)
+	}()
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
+	}
+	// If gzip.Writer.Close ran during unwind, gunzip would return nil EOF on truncated JSON.
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err == nil {
+		defer gr.Close()
+		_, rerr := io.ReadAll(gr)
+		if rerr == nil {
+			t.Fatalf("truncated gzipped response unpacked with nil error (trailer was falsely written)")
+		}
 	}
 }
