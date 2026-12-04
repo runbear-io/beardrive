@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -292,6 +293,11 @@ credentials); otherwise it is relayed through this server.`,
 				// The data index lives in the metadata database, or beside
 				// file metadata as a SQLite file of its own. It is derived from
 				// the projects, so losing it costs a rebuild, never data.
+				var (
+					sharedDataDB *sql.DB
+					dataIdx      *webapp.DataIndex
+					opStore      *webapp.OpStore
+				)
 				idxDriver, idxDSN := "sqlite", filepath.Join(filepath.Dir(projectsDB), "data-index.db")
 				if meta != nil {
 					idxDriver, idxDSN = cfg.Database.Driver, cfg.Database.DSN
@@ -299,22 +305,39 @@ credentials); otherwise it is relayed through this server.`,
 						idxDriver = "pgx"
 					}
 				}
-				dataIdx, err := webapp.OpenDataIndex(idxDriver, idxDSN)
-				if err != nil {
-					return fmt.Errorf("open data index: %w", err)
-				}
-				defer dataIdx.Close()
-				srv.Data = dataIdx
-
 				opsDriver, opsDSN := "sqlite", filepath.Join(filepath.Dir(projectsDB), "ops.db")
 				if meta != nil {
 					opsDriver, opsDSN = idxDriver, idxDSN
 				}
-				opStore, err := webapp.OpenOpStore(opsDriver, opsDSN)
-				if err != nil {
-					return fmt.Errorf("open op store: %w", err)
+				if meta != nil && idxDriver == "pgx" {
+					sharedDataDB, err = webapp.OpenSharedPostgresDataDB(idxDSN)
+					if err != nil {
+						return fmt.Errorf("open shared postgres data db: %w", err)
+					}
+					defer sharedDataDB.Close()
+					dataIdx, err = webapp.OpenDataIndexWithDB(sharedDataDB, idxDriver)
+					if err != nil {
+						return fmt.Errorf("open data index: %w", err)
+					}
+					defer dataIdx.Close()
+					opStore, err = webapp.OpenOpStoreWithDB(sharedDataDB, opsDriver)
+					if err != nil {
+						return fmt.Errorf("open op store: %w", err)
+					}
+					defer opStore.Close()
+				} else {
+					dataIdx, err = webapp.OpenDataIndex(idxDriver, idxDSN)
+					if err != nil {
+						return fmt.Errorf("open data index: %w", err)
+					}
+					defer dataIdx.Close()
+					opStore, err = webapp.OpenOpStore(opsDriver, opsDSN)
+					if err != nil {
+						return fmt.Errorf("open op store: %w", err)
+					}
+					defer opStore.Close()
 				}
-				defer opStore.Close()
+				srv.Data = dataIdx
 				srv.Ops = opStore
 				// Display name only — and it goes out in /api/config, which is
 				// readable anonymously, so it must not be derived from the
@@ -511,9 +534,13 @@ credentials); otherwise it is relayed through this server.`,
 				shown = "localhost" + shown
 			}
 			fmt.Printf("serving %s\n  volume: %s\n  url:    http://%s\n", display, srv.Volume, shown)
+			if rev := os.Getenv("K_REVISION"); rev != "" && !srv.Desktop {
+				srv.Revision = rev
+			}
 			if err := srv.ConnectCollab(cmd.Context()); err != nil {
 				return err
 			}
+			srv.StartRolloutWatcher(cmd.Context())
 			return serveUntilSignalled(srv, addr)
 		},
 	}

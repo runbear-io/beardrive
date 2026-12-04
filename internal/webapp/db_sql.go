@@ -46,11 +46,11 @@ type sqlMetaStore struct {
 	writeMu  sync.Mutex // serializes SQLite writers so concurrent bursts do not hit SQLITE_BUSY
 }
 
-// pgMaxOpenConns bounds this store's share of a Postgres server's connection
-// budget. Ten against the ~25 a db-f1-micro allows leaves room for the auth
-// pool, the relay when it is on, and a human with psql trying to find out
-// what is wrong — which is exactly when the last free connection matters.
-const pgMaxOpenConns = 10
+// pgMaxOpenConns bounds MetaStore's share of a Postgres server's connection
+// budget. With OpStore and DataIndex sharing an 8-connection pool per process,
+// 4 for MetaStore keeps total Postgres connections per hub instance at 12 and
+// leaves session lookups isolated from /data/query bursts.
+const pgMaxOpenConns = 4
 
 // SQLiteDSN is how every pool on a hub's SQLite file opens it for writing.
 // Several pools share one file (the metadata store, the data index, and
@@ -119,11 +119,11 @@ func OpenSQLStore(driver, dsn string) (MetaStore, error) {
 		   cost of being too high is a database that refuses everyone,
 		   including the requests that would have told you why. */
 		db.SetMaxOpenConns(pgMaxOpenConns)
-		db.SetMaxIdleConns(4)
+		db.SetMaxIdleConns(1)
 		// Cloud SQL hangs up on idle connections, and a pooled-but-dead one
 		// surfaces as a random query error rather than a reconnect.
 		db.SetConnMaxLifetime(30 * time.Minute)
-		db.SetConnMaxIdleTime(5 * time.Minute)
+		db.SetConnMaxIdleTime(45 * time.Second)
 	case "sqlite", "sqlite3":
 		d = dialectSQLite
 	default:
@@ -163,6 +163,28 @@ func (s *sqlMetaStore) SessionReads() SessionReadRepo { return s.sessions }
 func (s *sqlMetaStore) Pending() PendingRepo          { return s.pending }
 func (s *sqlMetaStore) Apps() AppRepo                 { return s.apps }
 func (s *sqlMetaStore) Close() error                  { return s.db.Close() }
+
+// OpenSharedPostgresDataDB opens the shared Postgres connection pool used by
+// OpStore and DataIndex in hub deployments so both stores stay within a single
+// bounded pool (8 open, 2 idle) alongside MetaStore's separate 4-connection pool.
+func OpenSharedPostgresDataDB(dsn string) (*sql.DB, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("open shared postgres data db: empty dsn")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open pgx: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(45 * time.Second)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("connect pgx: %w", err)
+	}
+	return db, nil
+}
 
 // q rebinds ?-placeholders to $1,$2,… for Postgres; SQLite keeps ?.
 func (s *sqlMetaStore) q(query string) string {

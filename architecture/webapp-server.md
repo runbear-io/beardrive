@@ -32,6 +32,9 @@ classDiagram
         +DesktopMe func() (email, name)
         +ReportRead func(project, path)
         +MCP *MCPAuth
+        +Data *DataIndex
+        +Ops *OpStore
+        +Revision string
         -apiMux the bare API mux, re-entered by MCP tools
         -vols per-project volume cache
         -grants reservation ledger
@@ -47,7 +50,10 @@ classDiagram
         -collabBG context.Context
         -collabCancel context.CancelFunc
         -collabClosing context.Context (only during Close)
+        +StartRolloutWatcher(ctx)
         +Close(ctx) error
+        -trackRolloutTraffic(next) real-traffic heartbeat + rollback clear
+        -drainState() / -setDraining(on) reversible drain signal
         -collabContext() process-lifetime context
         -collabHookContext() closing caller or process context
         -handleYCollabSync() POST {prefix}ycollab/sync, PermWrite
@@ -791,17 +797,37 @@ classDiagram
     }
     note for DeviceRegistry "A device is keyed by (account, id), not by id alone — two accounts naming the same id hold two independent rows, so nothing a stranger sends can overwrite yours. Hub-wide ownership is FIRST CLAIM WINS, decided by FirstSeen. Bind, at token issuance, is the only thing that creates a row for an id that has never synced: it refuses an id another account already owns when the caller can see that account (same org) and otherwise binds nothing and says nothing, so the error is never a cross-org existence oracle. OwnerOf is the write gate the /store journal door asks; MayActAs is the looser telemetry gate (mine, or unclaimed); Release is offboarding's half. IDs are shape-checked and lower-cased at one door (deviceID), so case alone can't fork an identity"
 
+    class sharedPostgresDataDB {
+        <<db_sql.go, Postgres hub mode>>
+        +OpenSharedPostgresDataDB(dsn) *sql.DB
+        8 MaxOpenConns, 2 MaxIdleConns, 45s Idle, 30m Lifetime
+    }
+    class OpStore {
+        <<opstore.go>>
+        -w, -r *sql.DB SQLite 1-conn writer + 4-conn query_only reader, Postgres shared caller-owned pool when !ownsDB
+        -ownsDB bool
+        +OpenOpStore(driver, dsn)
+        +OpenOpStoreWithDB(db, driver) ownsDB=false
+        +SetMaxConns(writeMax, readMax) guarded when !ownsDB
+        +HeartbeatRevision(...) SQL fallback for rollout_drain
+        +Close() leaves shared DB open when !ownsDB
+    }
     class DataIndex {
         <<dataindex.go>>
-        -w sql.DB the applier
-        -r sql.DB queries: READ ONLY, 4 conns, 2s statement timeout
+        -w, -r *sql.DB SQLite separate applier 2-conn and query_only 4-conn pools, Postgres shared caller-owned pool when !ownsDB, 2s statement timeout
+        -ownsDB bool
+        -querySem chan struct{} cap 4 dataQueryConns
+        +OpenDataIndex(driver, dsn)
+        +OpenDataIndexWithDB(db, driver) ownsDB=false
         +write(project, rows) only over an OLDER win
         +rowsDigest(where) visible (path, win)
+        -beginReadTx(ctx) bounded by querySem + readTx()
         +readTx() one snapshot per query
         +dropProject(project)
-        +SetMaxConns(applier, queries) a deployment's budget
+        +SetMaxConns(applier, queries) guarded when !ownsDB
+        +Close() leaves shared DB open when !ownsDB
     }
-    note for DataIndex "One row per JSON file, and per Markdown file's frontmatter, of every project whose Data setting is on: data_items(project, path, win, sha, changed_at, changed_by, doc, error, deleted) + data_projects(complete, applied_at, gen, epoch). gen fences each pass against later writes; epoch fences completion and cached winners against a sibling's partial rebuild. In the metadata SQL database, or data-index.db beside file metadata. DERIVED: dropped with the setting or the project, rebuilt by the next pass. win is winKey — journal.Less as bytes over the winning op — and every upsert carries WHERE data_items.win < excluded.win, so no older fold from any process can write over a newer row; a deletion is a tombstone keyed on the path's greatest delete op for the same reason. Queries never touch a snapshot or a blob, which is what makes them the same on every instance and fast on a cold one"
+    note for DataIndex "One row per JSON file, and per Markdown file's frontmatter, of every project whose Data setting is on: data_items(project, path, win, sha, changed_at, changed_by, doc, error, deleted) + data_projects(complete, applied_at, gen, epoch). gen fences each pass against later writes; epoch fences completion and cached winners against a sibling's partial rebuild. On SQLite, DataIndex owns separate applier (2) and query_only read (4) pools on data-index.db; on Postgres, OpenDataIndexWithDB and OpenOpStoreWithDB share one caller-owned 8-connection pool from OpenSharedPostgresDataDB (ownsDB=false so store Close/SetMaxConns leave it intact), while DataIndex.querySem bounds read concurrency at 4 (dataQueryConns) so heavy queries cannot starve OpStore or the separate 4-connection sqlMetaStore pool. DERIVED: dropped with the setting or the project, rebuilt by the next pass. win is winKey — journal.Less as bytes over the winning op — and every upsert carries WHERE data_items.win < excluded.win, so no older fold from any process can write over a newer row; a deletion is a tombstone keyed on the path's greatest delete op for the same reason. Queries never touch a snapshot or a blob, which is what makes them the same on every instance and fast on a cold one"
     class dataProject {
         <<dataapply.go, one per project>>
         -mu one pass at a time
@@ -920,6 +946,9 @@ classDiagram
     frameToken ..> Backend : hub/frame-key
     Server o-- ReadLedger
     Server o-- DataIndex : Data
+    Server o-- OpStore : Ops
+    DataIndex ..> sharedPostgresDataDB : shares Postgres pool (ownsDB=false)
+    OpStore ..> sharedPostgresDataDB : shares Postgres pool (ownsDB=false)
     Server *-- dataProject : per project
     dataProject ..> volume : snapshot.files, FileInfo win fields
     dataProject ..> RemoteSource : changed blobs, delete ops
@@ -1313,7 +1342,8 @@ classDiagram
     note for fileMu "The separate lock file survives data-file atomic renames. Reads can continue after an acquisition failure, while every write fails closed. Requires a shared filesystem with working flock; SQL transactions provide multi-host coordination."
     class sqlMetaStore {
         one database/sql impl
-        sqlite (modernc) or postgres (pgx)
+        sqlite (modernc) or postgres (pgx, pgMaxOpenConns=4 isolated)
+        +OpenSharedPostgresDataDB(dsn) shared 8-conn data pool
         +schema_meta version row
         +addColumns(cols, guarded) ALTER
         +device_rows keyed (user, id)

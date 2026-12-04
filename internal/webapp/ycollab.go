@@ -227,14 +227,16 @@ func (s *Server) handleYCollab(v *volume, w http.ResponseWriter, r *http.Request
 	// Held for the whole connection: an HTTP sync closing a room it opened
 	// must not delete it from under this socket's join (enter).
 	defer s.rooms().enter(room)()
-	s.ydocs().ServeHTTP(&deadlineResponseWriter{ResponseWriter: w, timeout: wsReadIdleTimeout}, r)
+	s.ydocs().ServeHTTP(&deadlineResponseWriter{ResponseWriter: w, timeout: wsReadIdleTimeout, srv: s}, r)
 }
 
 const wsReadIdleTimeout = 60 * time.Second
 
 type rollingDeadlineConn struct {
 	net.Conn
-	timeout time.Duration
+	timeout   time.Duration
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 func (c *rollingDeadlineConn) Read(b []byte) (int, error) {
@@ -244,9 +246,60 @@ func (c *rollingDeadlineConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+func (c *rollingDeadlineConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		if c.closed != nil {
+			close(c.closed)
+		}
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+func (c *rollingDeadlineConn) startDrainWatch(s *Server) {
+	if s == nil || s.Revision == "" {
+		return
+	}
+	collabDone := s.collabContext().Done()
+	go func() {
+		for {
+			drainCh, draining := s.drainState()
+			var wait time.Duration
+			if draining {
+				wait = min(drainJitter(s.drainGrace()), 2*time.Second)
+			} else {
+				select {
+				case <-c.closed:
+					return
+				case <-collabDone:
+					return
+				case <-drainCh:
+					wait = drainJitter(s.drainGrace())
+				}
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-c.closed:
+				timer.Stop()
+				return
+			case <-collabDone:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if _, stillDraining := s.drainState(); stillDraining {
+				_ = c.Close()
+				return
+			}
+		}
+	}()
+}
+
 type deadlineResponseWriter struct {
 	http.ResponseWriter
 	timeout time.Duration
+	srv     *Server
 }
 
 func (w *deadlineResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -260,7 +313,9 @@ func (w *deadlineResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return &rollingDeadlineConn{Conn: conn, timeout: w.timeout}, rw, nil
+	rc := &rollingDeadlineConn{Conn: conn, timeout: w.timeout, closed: make(chan struct{})}
+	rc.startDrainWatch(w.srv)
+	return rc, rw, nil
 }
 
 // collabRoomIdleTimeout is how long an empty room stays resident before ygo
@@ -3465,6 +3520,7 @@ func (s *Server) Close(ctx context.Context) error {
 	for _, room := range dangling {
 		s.releaseLease(ctx, room)
 	}
+	s.stopRolloutWatcher()
 	if s.collabFlushStop != nil {
 		s.collabFlushStop()
 	}

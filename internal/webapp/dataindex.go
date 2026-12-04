@@ -43,9 +43,11 @@ DataIndex is the hub's index of project data: one row per JSON file, and
 	and sync use.
 */
 type DataIndex struct {
-	w *sql.DB // the applier
-	r *sql.DB // queries: read-only, few connections, bounded statements
-	d dialect
+	w        *sql.DB // the applier
+	r        *sql.DB // queries: read-only, few connections, bounded statements
+	d        dialect
+	ownsDB   bool
+	querySem chan struct{}
 }
 
 const (
@@ -95,9 +97,36 @@ func OpenDataIndex(driver, dsn string) (*DataIndex, error) {
 			db.SetConnMaxIdleTime(5 * time.Minute)
 		}
 	}
-	x := &DataIndex{w: w, r: r, d: d}
+	x := &DataIndex{w: w, r: r, d: d, ownsDB: true, querySem: make(chan struct{}, dataQueryConns)}
 	if err := x.migrate(); err != nil {
 		x.Close()
+		return nil, err
+	}
+	return x, nil
+}
+
+// OpenDataIndexWithDB attaches a DataIndex to an already-open shared Postgres
+// *sql.DB pool without taking ownership of its lifecycle or connection limits.
+func OpenDataIndexWithDB(db *sql.DB, driver string) (*DataIndex, error) {
+	if db == nil {
+		return nil, errors.New("data index: nil shared db")
+	}
+	var d dialect
+	switch driver {
+	case "pgx", "postgres", "pgx/v5":
+		d = dialectPostgres
+	default:
+		return nil, fmt.Errorf("OpenDataIndexWithDB supports postgres/pgx only, got %q", driver)
+	}
+	x := &DataIndex{
+		w:        db,
+		r:        db,
+		d:        d,
+		ownsDB:   false,
+		querySem: make(chan struct{}, dataQueryConns),
+	}
+	if err := x.migrate(); err != nil {
+		_ = x.Close()
 		return nil, err
 	}
 	return x, nil
@@ -106,13 +135,24 @@ func OpenDataIndex(driver, dsn string) (*DataIndex, error) {
 // SetMaxConns bounds the index's two pools: the applier's and the queries'.
 // The defaults (2 and 4) assume a database with room to spare; a deployment
 // sharing a small one — a db-f1-micro allows about 25 connections for every
-// pool in the process — sizes them to its own budget.
+// pool in the process — sizes them to its own budget. When backed by a caller-
+// owned shared Postgres pool, pool bounds belong to the shared pool and are
+// left unchanged.
 func (x *DataIndex) SetMaxConns(applier, queries int) {
+	if x == nil || !x.ownsDB {
+		return
+	}
 	x.w.SetMaxOpenConns(applier)
 	x.r.SetMaxOpenConns(queries)
+	if queries > 0 {
+		x.querySem = make(chan struct{}, queries)
+	}
 }
 
 func (x *DataIndex) Close() error {
+	if x == nil || !x.ownsDB {
+		return nil
+	}
 	x.r.Close()
 	return x.w.Close()
 }
@@ -445,6 +485,29 @@ func (x *DataIndex) finish(ctx context.Context, project string, gen, epoch int64
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// beginReadTx acquires a query concurrency slot (preserving dataQueryConns
+// throttling even on a shared pool) and starts a read-only snapshot tx.
+func (x *DataIndex) beginReadTx(ctx context.Context) (*sql.Tx, func(), error) {
+	release := func() {}
+	if x.querySem != nil {
+		select {
+		case x.querySem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, release, ctx.Err()
+		}
+		var once sync.Once
+		release = func() {
+			once.Do(func() { <-x.querySem })
+		}
+	}
+	tx, err := x.readTx(ctx)
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return tx, release, nil
 }
 
 // readTx is a consistent, read-only view for one query: its ETag and its rows
