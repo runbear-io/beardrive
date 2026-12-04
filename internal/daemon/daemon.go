@@ -2004,6 +2004,8 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 	var lastBlobGC time.Time
 	var lastToken string
 	lastAccess := store.AccessOK
+	var pushConflictUntil time.Time
+	var pushConflictStep int
 	var watch <-chan struct{}
 	var watchCancel context.CancelFunc
 	vouch := newPulledVouch(volDir)
@@ -2296,6 +2298,13 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			if res.AccessErr == nil {
 				res.AccessErr = r.AccessErr
 			}
+			res.PushConflict = res.PushConflict || r.PushConflict
+			if res.PushConflictErr == nil {
+				res.PushConflictErr = r.PushConflictErr
+			}
+			if r.PushRetryAfter > res.PushRetryAfter {
+				res.PushRetryAfter = r.PushRetryAfter
+			}
 		}
 
 		// A full discovery consumes the current fence too: those events are
@@ -2322,6 +2331,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		retryHints := make(map[string]*syncer.ScanHint)
 		newRetriedOnce := make(map[string]bool)
 		cyclePanicked := false
+		skipPush := !pushConflictUntil.IsZero() && time.Now().Before(pushConflictUntil)
 		for i, target := range targets {
 			if i > 0 && ctx.Err() != nil {
 				break
@@ -2342,6 +2352,9 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				hint = &syncer.ScanHint{Full: true}
 			} else if hint == nil {
 				hint = &syncer.ScanHint{}
+			}
+			if skipPush {
+				hint.SkipPush = true
 			}
 			r, rerr, panicked := cycleSafely(ctx, sess, volDir, logger, hint)
 			if panicked {
@@ -2493,6 +2506,23 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				lastAccess = store.AccessReadOnly
 			}
 			lastRemote = time.Now()
+		case res.PushConflict:
+			if lastAccess != store.AccessConflict {
+				logger.Printf("journal conflict on push, pulling only and backing off push retries (%v)", res.PushConflictErr)
+				lastAccess = store.AccessConflict
+			}
+			floor := res.PushRetryAfter
+			if floor < time.Minute {
+				floor = time.Minute
+			}
+			backoff := floor << min(pushConflictStep, 4)
+			if backoff > 10*time.Minute {
+				backoff = 10 * time.Minute
+			}
+			pushConflictStep++
+			pushConflictUntil = time.Now().Add(backoff)
+			// Keep the backend and SSE watch stream open so remote pulls keep flowing.
+			lastRemote = time.Now()
 		case res.UpgradeRequired:
 			logger.Printf("hub requires newer bdrive CLI (run `brew upgrade beardrive`): %v", res.UpgradeErr)
 			if be != nil {
@@ -2515,7 +2545,11 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			// device alternate between this line and the read-only one every few
 			// seconds: three cheap scan ticks run between remote passes, each
 			// cleared the flag, and the next remote pass set it again.
-			if doRemote && lastAccess != store.AccessOK {
+			if res.Pushed {
+				pushConflictUntil = time.Time{}
+				pushConflictStep = 0
+			}
+			if doRemote && lastAccess != store.AccessOK && !(lastAccess == store.AccessConflict && skipPush) {
 				logger.Printf("access restored; syncing normally")
 				lastAccess = store.AccessOK
 			}

@@ -1730,3 +1730,183 @@ func TestOpStoreNonUTF8PrefixQueries(t *testing.T) {
 		}
 	})
 }
+
+func TestOpStore_HistorySummaryPushdownMatchesGoScan(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-hsum-%s-%d", driver, time.Now().UnixNano())
+		locNY, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Fatal(err)
+		}
+		locSeoul, err := time.LoadLocation("Asia/Seoul")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Anchor around US DST fall-back / spring-forward + regular UTC/Seoul days + future op.
+		opsBatch := []journal.Op{
+			// Outside 7-day window (older, counted only under all=1).
+			{Seq: 1, Lamport: 1, Time: time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC), Device: "dev-a", Kind: journal.KindPut, Path: "docs/old.md", Blob: testSHA("old"), Size: 3, Mode: 0o644, User: "alice@x.io"},
+			// Inside DST transition week (2026-03-08 07:30Z = 03:30 EDT; 06:30Z = 01:30 EST).
+			{Seq: 2, Lamport: 2, Time: time.Date(2026, 3, 8, 4, 30, 0, 123000000, time.UTC), Device: "dev-a", Kind: journal.KindPut, Path: "docs/a.md", Blob: testSHA("a1"), Size: 2, Mode: 0o644, User: "alice@x.io", Session: "sess-1"},
+			{Seq: 3, Lamport: 3, Time: time.Date(2026, 3, 8, 8, 15, 0, 0, time.UTC), Device: "dev-b", Kind: journal.KindPut, Path: "notes/sub/b.md", Blob: testSHA("b1"), Size: 2, Mode: 0o644, User: "bob@x.io"},
+			{Seq: 4, Lamport: 4, Time: time.Date(2026, 3, 10, 23, 59, 59, 500000000, locNY), Device: "dev-b", Kind: journal.KindDelete, Path: "notes/sub/b.md", User: "bob@x.io", Session: "sess-2"},
+			{Seq: 5, Lamport: 5, Time: time.Date(2026, 3, 11, 0, 0, 0, 0, locSeoul), Device: "dev-c", Kind: journal.KindPut, Path: "docs/c.md", Blob: testSHA("c1"), Size: 2, Mode: 0o644, User: "alice@x.io"},
+			// Future op past window end (must be excluded even under allTime=true).
+			{Seq: 6, Lamport: 6, Time: time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC), Device: "dev-a", Kind: journal.KindPut, Path: "docs/future.md", Blob: testSHA("fut"), Size: 3, Mode: 0o644, User: "alice@x.io"},
+		}
+		for _, dev := range []string{"dev-a", "dev-b", "dev-c"} {
+			var sub []journal.Op
+			for _, op := range opsBatch {
+				if op.Device == dev {
+					op.Seq = int64(len(sub) + 1)
+					sub = append(sub, op)
+				}
+			}
+			if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: dev, MarkBackfil: true, Ops: sub}); err != nil {
+				t.Fatalf("CommitOps %s: %v", dev, err)
+			}
+		}
+
+		// Force the existing Go scan path via a pathFilter rule that hides an unused folder,
+		// so every test op remains readable and pushdown vs Go-scan output must be 100% identical.
+		forceGoVis := pathFilter{
+			project: Project{ID: proj, Folders: []FolderRule{{Prefix: "__never_exists__/", Default: PermNone}}},
+			email:   "alice@x.io",
+			base:    PermRead,
+			on:      true,
+		}
+		y, m, d := 2026, time.March, 12
+		cases := []struct {
+			name    string
+			prefix  string
+			f       histFilter
+			allTime bool
+			days    int
+			loc     *time.Location
+		}{
+			{"utc_all", "", histFilter{}, true, 7, time.UTC},
+			{"utc_7d", "", histFilter{}, false, 7, time.UTC},
+			{"ny_dst_all", "", histFilter{}, true, 7, locNY},
+			{"seoul_prefix_docs", "docs", histFilter{}, true, 7, locSeoul},
+			{"actor_agent", "", histFilter{actor: "agent"}, true, 7, locNY},
+			{"user_bob_since_until", "", histFilter{user: "bob@x.io", since: time.Date(2026, 3, 7, 0, 0, 0, 0, time.UTC), until: time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC)}, false, 6, time.UTC},
+			{"zero_days_all", "", histFilter{}, true, 0, time.UTC},
+		}
+		for _, tc := range cases {
+			start := time.Date(y, m, d-tc.days+1, 0, 0, 0, 0, tc.loc)
+			gotPush, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, pathFilter{})
+			if err != nil {
+				t.Fatalf("%s pushdown: %v", tc.name, err)
+			}
+			gotGo, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, forceGoVis)
+			if err != nil {
+				t.Fatalf("%s go scan: %v", tc.name, err)
+			}
+			if fmt.Sprintf("%+v", gotPush) != fmt.Sprintf("%+v", gotGo) {
+				t.Fatalf("%s mismatch:\npush=%+v\ngo  =%+v", tc.name, gotPush, gotGo)
+			}
+		}
+	})
+}
+
+func TestOpStore_HistoryEmptiedMoveChainAndDeletedRecreate(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-empty-%s-%d", driver, time.Now().UnixNano())
+		t0 := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+		emptySHA := testSHA("")
+		nonEmptySHA := testSHA("content")
+		hiddenSHA := testSHA("secret content")
+
+		// Build scenarios:
+		// 1. always-empty.md: created empty -> NOT emptied
+		// 2. emptied-direct.md: non-empty -> emptied -> EMPTIED
+		// 3. moved-old.md (non-empty) -> moved-new.md -> emptied at moved-new.md -> EMPTIED (at moved-new.md)
+		// 4. del-recreate.md: non-empty -> deleted -> recreated empty -> NOT emptied
+		// 5. secret/orig.md (hidden, non-empty) -> public-after-secret.md (emptied):
+		//    owner sees it as emptied; restricted reader must NOT see hidden origin so NOT emptied.
+		batch := []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "always-empty.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+			{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "emptied-direct.md", Blob: nonEmptySHA, Size: 7, Mode: 0o644},
+			{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "emptied-direct.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+
+			{Seq: 4, Lamport: 4, Time: t0.Add(3 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "moved-old.md", Blob: nonEmptySHA, Size: 7, Mode: 0o644},
+			{Seq: 5, Lamport: 5, Time: t0.Add(4 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "moved-old.md"},
+			{Seq: 6, Lamport: 6, Time: t0.Add(4 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "moved-new.md", Blob: nonEmptySHA, Size: 7, Mode: 0o644},
+			{Seq: 7, Lamport: 7, Time: t0.Add(5 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "moved-new.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+
+			{Seq: 8, Lamport: 8, Time: t0.Add(6 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "del-recreate.md", Blob: nonEmptySHA, Size: 7, Mode: 0o644},
+			{Seq: 9, Lamport: 9, Time: t0.Add(7 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "del-recreate.md"},
+			{Seq: 10, Lamport: 10, Time: t0.Add(8 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "del-recreate.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+
+			{Seq: 11, Lamport: 11, Time: t0.Add(9 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/orig.md", Blob: hiddenSHA, Size: 14, Mode: 0o644},
+			{Seq: 12, Lamport: 12, Time: t0.Add(10 * time.Second), Device: "d1", Kind: journal.KindDelete, Path: "secret/orig.md"},
+			{Seq: 13, Lamport: 13, Time: t0.Add(10 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "public-after-secret.md", Blob: hiddenSHA, Size: 14, Mode: 0o644},
+			{Seq: 14, Lamport: 14, Time: t0.Add(11 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "public-after-secret.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+			{Seq: 15, Lamport: 15, Time: t0.Add(12 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/emptied.md", Blob: hiddenSHA, Size: 14, Mode: 0o644},
+			{Seq: 16, Lamport: 16, Time: t0.Add(13 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "secret/emptied.md", Blob: emptySHA, Size: 0, Mode: 0o644},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: proj, JournalDev: "d1", MarkBackfil: true, Ops: batch}); err != nil {
+			t.Fatalf("CommitOps: %v", err)
+		}
+
+		gotOwner, err := ops.HistoryEmptied(ctx, proj, pathFilter{})
+		if err != nil {
+			t.Fatalf("HistoryEmptied owner: %v", err)
+		}
+		wantOwner := "emptied-direct.md|moved-new.md|public-after-secret.md|secret/emptied.md"
+		if strings.Join(gotOwner, "|") != wantOwner {
+			t.Fatalf("HistoryEmptied owner = %q, want %q", gotOwner, wantOwner)
+		}
+
+		visRestricted := pathFilter{
+			project: Project{ID: proj, Folders: []FolderRule{{Prefix: "secret/", Default: PermNone}}},
+			email:   "bob@x.io",
+			base:    PermRead,
+			on:      true,
+		}
+		gotRestricted, err := ops.HistoryEmptied(ctx, proj, visRestricted)
+		if err != nil {
+			t.Fatalf("HistoryEmptied restricted: %v", err)
+		}
+		wantRestricted := "emptied-direct.md|moved-new.md|public-after-secret.md"
+		if strings.Join(gotRestricted, "|") != wantRestricted {
+			t.Fatalf("HistoryEmptied restricted = %q, want %q", gotRestricted, wantRestricted)
+		}
+	})
+}
+
+func TestOpStore_ProjectStateAndCoversReceiptsAndSkipMoves(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-cov-%s-%d", driver, time.Now().UnixNano())
+		t0 := time.Now().UTC()
+		b1 := testSHA("v1")
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1", MarkBackfil: true,
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "old.md", Blob: b1, Size: 2, Mode: 0o644},
+				{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindDelete, Path: "old.md"},
+				{Seq: 3, Lamport: 3, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "new.md", Blob: b1, Size: 2, Mode: 0o644},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		seq, rev, covered, err := ops.ProjectStateAndCoversReceipts(ctx, proj, []journalReceipt{{dev: "d1", seq: 3}})
+		if err != nil || !covered || seq != 3 || rev != 1 {
+			t.Fatalf("covered receipt = (%d, %d, %v, %v), want (3, 1, true, nil)", seq, rev, covered, err)
+		}
+		_, _, coveredMissing, err := ops.ProjectStateAndCoversReceipts(ctx, proj, []journalReceipt{{dev: "d1", seq: 4}})
+		if err != nil || coveredMissing {
+			t.Fatalf("uncovered receipt = (%v, %v), want (false, nil)", coveredMissing, err)
+		}
+
+		dNoMoves, err := ops.LoadSnapshotDeltaWithMoves(ctx, proj, 0, 0, nil, nil, nil, false)
+		if err != nil || dNoMoves.Moves != nil || len(dNoMoves.Files) != 1 {
+			t.Fatalf("LoadSnapshotDeltaWithMoves(false) = (%+v, %v), want nil Moves and 1 file", dNoMoves, err)
+		}
+	})
+}

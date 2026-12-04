@@ -205,8 +205,9 @@ type ScanEvent struct {
 // batch fence. Full requests deliberately carry no events: they invalidate
 // every cached path and use the ordinary walk.
 type ScanHint struct {
-	Full   bool
-	Events []ScanEvent
+	Full     bool
+	SkipPush bool
+	Events   []ScanEvent
 }
 
 // logInbound records one materialized peer path both ways: on this cycle's
@@ -421,6 +422,9 @@ type Result struct {
 	ReadOnly        bool // the hub refused our push: pull-only from here
 	NoAccess        bool // the hub refused our pull: sync paused, nothing touched
 	AccessErr       error
+	PushConflict    bool // the hub rejected our push with 409 Conflict: keep pulling, back off pushes
+	PushConflictErr error
+	PushRetryAfter  time.Duration
 	UpgradeRequired bool // hub returned 426 Upgrade Required (brew upgrade beardrive)
 	UpgradeErr      error
 }
@@ -445,6 +449,8 @@ func accessReason(err error) string {
 	}
 	msg := err.Error()
 	if _, rest, ok := strings.Cut(msg, "Forbidden: "); ok && rest != "" {
+		msg = rest
+	} else if _, rest, ok := strings.Cut(msg, "Conflict: "); ok && rest != "" {
 		msg = rest
 	}
 	if len([]rune(msg)) > 300 || !journal.SafeText(msg) {
@@ -1087,7 +1093,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.Reverted = s.reverted
 
 	// 5. Push our blobs and journal.
-	if s.Backend != nil && !blocked && int64(myOpCount) > st.PushedOps {
+	if s.Backend != nil && !blocked && (hint == nil || !hint.SkipPush) && int64(myOpCount) > st.PushedOps {
 		myOps, err := s.Store.DeviceOps(s.Device.ID)
 		if err != nil {
 			return nil, fmt.Errorf("read own journal: %w", err)
@@ -1104,6 +1110,17 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			// self-heals).
 			res.ReadOnly, res.AccessErr = true, err
 			st.Access, st.AccessReason = store.AccessReadOnly, accessReason(err)
+		case errors.Is(err, remote.ErrConflict):
+			// Append-only / journal conflict on push: pull and materialize already
+			// ran cleanly, so keep the session online (pulls and SSE keep flowing)
+			// and let the daemon back off push retries without wedging Offline.
+			res.PushConflict, res.PushConflictErr = true, err
+			if ra, ok := remote.ConflictRetryAfter(err); ok {
+				res.PushRetryAfter = ra
+			} else {
+				res.PushRetryAfter = time.Minute
+			}
+			st.Access, st.AccessReason = store.AccessConflict, accessReason(err)
 		case errors.Is(err, remote.ErrUpgradeRequired):
 			res.UpgradeRequired, res.UpgradeErr = true, err
 			blocked = true

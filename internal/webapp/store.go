@@ -468,10 +468,27 @@ func (s *Server) handleStoreGet(v *volume, w http.ResponseWriter, r *http.Reques
 
 const largeLegacyJournalBytes = 8 << 20
 
+type bestEffortTee struct {
+	primary  io.Writer
+	cache    io.Writer
+	cacheErr error
+}
+
+func (t *bestEffortTee) Write(p []byte) (int, error) {
+	n, err := t.primary.Write(p)
+	if err == nil && t.cache != nil && t.cacheErr == nil {
+		if _, cerr := t.cache.Write(p[:n]); cerr != nil {
+			t.cacheErr = cerr
+		}
+	}
+	return n, err
+}
+
 // maxLegacyJournalStreamBytes caps one legacy journal object response below
 // the client syncer's pull ceiling (100 MiB) on a complete JSONL line boundary
 // so truncated mid-line reads do not cause infinite offset=100MiB re-downloads.
 var (
+	legacyJournalCacheMinBytes  int64 = largeLegacyJournalBytes
 	maxLegacyJournalStreamBytes int64 = 100 << 20
 	errLegacyJournalCap               = errors.New("legacy journal chunk cap")
 )
@@ -489,18 +506,24 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 	offset, perr := strconv.ParseInt(offsetStr, 10, 64)
 	hasOff := offsetStr != "" && prefixSHA != "" && perr == nil && offset >= 0
 
-	var afterSeq, headBytes int64
+	var afterSeq, maxSeq, headBytes int64
+	var headSHA string
 	tailHdr := ""
 	var exists, tailHit bool
 	var err error
 	if hasOff {
 		if f.hides() {
-			afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindFilteredJournalTail(r.Context(), project, dev, offset, prefixSHA, f)
+			afterSeq, headBytes, headSHA, exists, tailHit, err = rs.ops.FindFilteredJournalTail(r.Context(), project, dev, offset, prefixSHA, f)
 		} else {
-			afterSeq, headBytes, _, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
+			afterSeq, headBytes, headSHA, exists, tailHit, err = rs.ops.FindJournalTail(r.Context(), project, dev, offset, prefixSHA)
+			if err == nil && exists && afterSeq == 0 && headBytes >= legacyJournalCacheMinBytes {
+				if ms, _, _, ok, jerr := rs.ops.JournalHead(r.Context(), project, dev); jerr == nil && ok {
+					maxSeq = ms
+				}
+			}
 		}
 	} else {
-		_, headBytes, _, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
+		maxSeq, headBytes, headSHA, exists, err = rs.ops.JournalHead(r.Context(), project, dev)
 		exists = exists && headBytes > 0
 	}
 	if err != nil {
@@ -519,6 +542,7 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 
 	cw := &countingWriter{w: w}
 	var gz *gzip.Writer
+	var cacheGZ *gzip.Writer
 	started := false
 	useGzip := remote.AcceptsGzip(r)
 	writeHeaders := func(compressed bool) {
@@ -533,7 +557,53 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 	}
 
 	applyCap := hasOff && maxLegacyJournalStreamBytes > 0
+	cacheEligible := !f.hides() && afterSeq == 0 && headBytes >= legacyJournalCacheMinBytes && headSHA != "" && maxSeq > 0 && (!applyCap || headBytes <= maxLegacyJournalStreamBytes)
+	var cacheKey string
+	if cacheEligible {
+		cacheKey = fmt.Sprintf("hub-cache/journal/%s.%d.%s.jsonl.gz", dev, maxSeq, strings.ToLower(headSHA))
+		if rc, gerr := rs.Backend.Get(r.Context(), cacheKey); gerr == nil {
+			if useGzip {
+				writeHeaders(true)
+				copyOrAbort(cw, rc)
+				_ = rc.Close()
+				if m, ok := s.quota().(SyncEgressRecorder); ok {
+					m.RecordSyncEgress(s.orgOf(project), cw.n)
+				}
+				return
+			}
+			gr, zerr := gzip.NewReader(rc)
+			if zerr == nil {
+				writeHeaders(false)
+				copyOrAbort(cw, gr)
+				if cerr := gr.Close(); cerr != nil {
+					_ = rc.Close()
+					panic(http.ErrAbortHandler)
+				}
+				_ = rc.Close()
+				if m, ok := s.quota().(SyncEgressRecorder); ok {
+					m.RecordSyncEgress(s.orgOf(project), cw.n)
+				}
+				return
+			}
+			_ = rc.Close()
+		}
+	}
+
+	var tmpFile *os.File
+	var cacheWriteErr error
+	var gzTee *bestEffortTee
+	if cacheKey != "" {
+		if tf, terr := os.CreateTemp("", "bdrive-jcache-*"); terr == nil {
+			tmpFile = tf
+			defer func() {
+				_ = tf.Close()
+				_ = os.Remove(tf.Name())
+			}()
+		}
+	}
+
 	var emitted int64
+	capped := false
 	err = rs.ops.StreamJournalOpsBounded(r.Context(), project, dev, afterSeq, f, limitSQL, func(line []byte) error {
 		if applyCap && emitted > 0 && emitted+int64(len(line)) > maxLegacyJournalStreamBytes {
 			return errLegacyJournalCap
@@ -543,17 +613,32 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 			started = true
 			writeHeaders(useGzip)
 			if useGzip {
-				gz = gzip.NewWriter(cw)
+				if tmpFile != nil {
+					gzTee = &bestEffortTee{primary: cw, cache: tmpFile}
+					gz = gzip.NewWriter(gzTee)
+				} else {
+					gz = gzip.NewWriter(cw)
+				}
+			} else if tmpFile != nil {
+				cacheGZ = gzip.NewWriter(tmpFile)
 			}
 		}
 		if gz != nil {
 			_, werr := gz.Write(line)
 			return werr
 		}
-		_, werr := cw.Write(line)
-		return werr
+		if _, werr := cw.Write(line); werr != nil {
+			return werr
+		}
+		if cacheGZ != nil && cacheWriteErr == nil {
+			if _, werr := cacheGZ.Write(line); werr != nil {
+				cacheWriteErr = werr
+			}
+		}
+		return nil
 	})
 	if errors.Is(err, errLegacyJournalCap) {
+		capped = true
 		err = nil
 	}
 	if err != nil {
@@ -569,13 +654,34 @@ func (s *Server) handleStoreGetJournal(rs *RemoteSource, w http.ResponseWriter, 
 		// clients detect an incomplete response instead of trusting truncated ops.
 		panic(http.ErrAbortHandler)
 	}
+	var gzCloseErr error
 	if !started {
 		writeHeaders(false)
 	} else if gz != nil {
-		_ = gz.Close()
+		gzCloseErr = gz.Close()
+		if gzCloseErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if gzTee != nil && gzTee.cacheErr != nil {
+			cacheWriteErr = gzTee.cacheErr
+		}
+	} else if cacheGZ != nil {
+		gzCloseErr = cacheGZ.Close()
 	}
 	if m, ok := s.quota().(SyncEgressRecorder); ok {
 		m.RecordSyncEgress(s.orgOf(project), cw.n)
+	}
+	if started && !capped && tmpFile != nil && gzCloseErr == nil && cacheWriteErr == nil {
+		if fi, serr := tmpFile.Stat(); serr == nil && fi.Size() > 0 {
+			if _, skErr := tmpFile.Seek(0, io.SeekStart); skErr == nil {
+				_, perr, _ := rs.flight.Do("jcache\x00"+cacheKey, func() (any, error) {
+					return nil, rs.Backend.Put(context.WithoutCancel(r.Context()), cacheKey, tmpFile, fi.Size())
+				})
+				if perr != nil {
+					log.Printf("beardrive: cache legacy journal %s: %v", cacheKey, perr)
+				}
+			}
+		}
 	}
 }
 

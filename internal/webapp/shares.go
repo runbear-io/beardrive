@@ -682,18 +682,18 @@ func (s *Server) handleShared(w http.ResponseWriter, r *http.Request) {
 		// when it moves — the opposite of a viewer URL, which is an address and
 		// always serves whatever lives there now. That also closes a leak: a
 		// share used to serve whatever unrelated file later occupied its path.
-		sp, ok = resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
+		sp, ok = resolveShare(snap.moveIndex(r.Context()), snap.files, sh.Path, sh.Created)
 		if !ok && !stale {
 			// The cached fold may predate the file: a link minted through a
 			// sibling hub process right after the file was written. One fresh
 			// fold (coalesced, cooled down per token) before answering 404.
 			found := func(n *snapshot) bool {
-				_, hit := resolveShare(n.moves, n.files, sh.Path, sh.Created)
+				_, hit := resolveShare(n.moveIndex(r.Context()), n.files, sh.Path, sh.Created)
 				return hit
 			}
 			if fresh, refolded := v.snapshotForShareMiss(r.Context(), sh.Token, snap, found); refolded {
 				snap = fresh
-				sp, ok = resolveShare(snap.moves, snap.files, sh.Path, sh.Created)
+				sp, ok = resolveShare(snap.moveIndex(r.Context()), snap.files, sh.Path, sh.Created)
 			}
 		}
 		if ok {

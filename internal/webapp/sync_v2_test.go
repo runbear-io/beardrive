@@ -2407,3 +2407,116 @@ func TestDataIndex_BatchedWriteRowsDuplicatePathRefusedExactness(t *testing.T) {
 		t.Fatalf("refused = %d, want 1", refused)
 	}
 }
+
+func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+	srv, p, _ := newHub(t, true, nil)
+	srv.Ops = ops
+	h := srv.Handler()
+
+	// Push 1 op via /sync/push and capture receipt + slim tree ETag.
+	blob := secfx4Sha("tree304")
+	if err := srv.Root.Put(context.Background(), p.ID+"/blobs/"+blob, strings.NewReader("hi"), 2); err != nil {
+		t.Fatal(err)
+	}
+	op := journal.Op{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-tree",
+		Kind: journal.KindPut, Path: "dir/Sub.md", Blob: blob, Size: 2, Mode: 0o644,
+	}
+	line, _ := json.Marshal(op)
+	pushReq := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/sync/push", strings.NewReader(`{"ops":[`+string(line)+`]}`))
+	pushReq.Header.Set("Content-Type", "application/json")
+	pushReq.Header.Set("X-Bdrive-Device", "dev-tree")
+	pushRec := httptest.NewRecorder()
+	h.ServeHTTP(pushRec, pushReq)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("push = %d %s", pushRec.Code, pushRec.Body.String())
+	}
+
+	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cold tree = %d %s", rec1.Code, rec1.Body.String())
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing tree ETag")
+	}
+
+	// Simulate a second pod whose in-memory volume snapshot is stale/cold (nil v.snap),
+	// receiving If-None-Match + X-Bdrive-Receipt for dev-tree:1. Must answer 304 without full fold!
+	srv2, _, _ := newHub(t, true, nil)
+	srv2.Projects = srv.Projects
+	srv2.Root = srv.Root
+	srv2.Ops = ops
+	h2 := srv2.Handler()
+
+	req304 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	req304.Header.Set("If-None-Match", etag)
+	req304.Header.Set(receiptHeader, "dev-tree:1")
+	rec304 := httptest.NewRecorder()
+	h2.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("stale-pod tree with covered receipt = %d, want 304", rec304.Code)
+	}
+	if rec304.Header().Get("ETag") != etag {
+		t.Fatalf("304 ETag = %q, want %q", rec304.Header().Get("ETag"), etag)
+	}
+	srv2.volsMu.Lock()
+	vol2 := srv2.vols[p.ID]
+	srv2.volsMu.Unlock()
+	vol2.mu.Lock()
+	snapAfter304 := vol2.snap
+	vol2.mu.Unlock()
+	if snapAfter304 != nil {
+		t.Fatalf("stale-pod 304 fast path loaded snapshot unnecessarily: %+v", snapAfter304)
+	}
+
+	// Uncovered future receipt must bypass the 304 fast path and fall back to snapshotForRequest
+	// (populating vol2.snap to verify receipt coverage against storage).
+	reqFut := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	reqFut.Header.Set("If-None-Match", etag)
+	reqFut.Header.Set(receiptHeader, "dev-tree:99")
+	recFut := httptest.NewRecorder()
+	h2.ServeHTTP(recFut, reqFut)
+	if recFut.Code != http.StatusNotModified {
+		t.Fatalf("uncovered future receipt fallback status = %d, want 304 for unchanged seq", recFut.Code)
+	}
+	vol2.mu.Lock()
+	snapAfterFut := vol2.snap
+	vol2.mu.Unlock()
+	if snapAfterFut == nil {
+		t.Fatal("uncovered future receipt stayed on 304 fast path instead of consulting snapshotForRequest")
+	}
+}
+
+func TestTree_BuildTreeZeroAllocOrderParity(t *testing.T) {
+	files := map[string]FileInfo{
+		"readme.md":        {Size: 1},
+		"README.md":        {Size: 2},
+		"b/file.md":        {Size: 3},
+		"A/nested/z.md":    {Size: 4},
+		"A/nested/a.md":    {Size: 5},
+		"A/top.md":         {Size: 6},
+		"a-file.md":        {Size: 7},
+		"docs/한글-가.md":    {Size: 8},
+		"docs/한글-나.md":    {Size: 9},
+		"docs/Ascii.md":    {Size: 10},
+	}
+	slim := buildTree(files, true)
+	if slim.Children[0].Name != "A" || !slim.Children[0].Dir || slim.Children[0].Path != "" {
+		t.Fatalf("slim dir sorting/path unexpected: %+v", slim.Children[0])
+	}
+	if slim.Children[1].Name != "b" || slim.Children[2].Name != "docs" {
+		t.Fatalf("dir order = %s, %s, want b, docs", slim.Children[1].Name, slim.Children[2].Name)
+	}
+	full := buildTree(files, false)
+	if full.Children[0].Path != "A" || full.Children[0].Children[0].Path != "A/nested" {
+		t.Fatalf("full paths missing: %+v", full.Children[0])
+	}
+}

@@ -563,3 +563,48 @@ func TestHTTPBackendScopeCacheAndInvalidations(t *testing.T) {
 		t.Fatalf("scopeCalls after stream close = %d, want 7", scopeCalls.Load())
 	}
 }
+
+func TestHubConflictIsSentinelWithRetryAfter(t *testing.T) {
+	var retryHdr atomic.Value
+	retryHdr.Store("42")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h, _ := retryHdr.Load().(string); h != "" {
+			w.Header().Set("Retry-After", h)
+		}
+		http.Error(w, "a journal is append-only; this push drops ops the hub already holds", http.StatusConflict)
+	}))
+	defer ts.Close()
+
+	be, err := Open(context.Background(), ts.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	osync := be.(OpSyncer)
+	ctx := context.Background()
+
+	_, err = osync.PushOps(ctx, "dev-1", nil)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("PushOps 409 error = %v, want ErrConflict", err)
+	}
+	if ra, ok := ConflictRetryAfter(err); !ok || ra != 42*time.Second {
+		t.Fatalf("ConflictRetryAfter = (%v, %v), want (42s, true)", ra, ok)
+	}
+
+	// Missing or invalid Retry-After defaults to 60s.
+	retryHdr.Store("not-a-number")
+	err = be.Put(ctx, "journal/dev-1.jsonl", strings.NewReader("{}\n"), 3)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Put 409 error = %v, want ErrConflict", err)
+	}
+	if ra, ok := ConflictRetryAfter(err); !ok || ra != 60*time.Second {
+		t.Fatalf("default ConflictRetryAfter = (%v, %v), want (60s, true)", ra, ok)
+	}
+
+	// Legacy /append 409 keeps returning ErrJournalPrefixMismatch so PUT fallback still works.
+	ap := be.(JournalAppender)
+	err = ap.AppendJournal(ctx, JournalAppendRequest{Device: "dev-1", PrevSize: 10, PrevSHA256: "abc", Data: []byte("{}\n")})
+	if !errors.Is(err, ErrJournalPrefixMismatch) || errors.Is(err, ErrConflict) {
+		t.Fatalf("AppendJournal 409 = %v, want ErrJournalPrefixMismatch (not ErrConflict)", err)
+	}
+}

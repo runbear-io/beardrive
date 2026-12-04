@@ -44,7 +44,6 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -554,10 +553,12 @@ type snapshot struct {
 	hasOpsState bool
 	files       map[string]FileInfo
 	// moves is the derived rename index (see moves.go), cached with the
-	// listing it was replayed alongside. Nil for a source that has no
-	// journals to derive it from — every resolver then answers "not found",
-	// so the DirSource exclusion falls out instead of needing a rule.
-	moves moveIndex
+	// listing it was replayed alongside, or loaded lazily via movesLoader on
+	// S2 hubs so cold /tree reads never scan project_move_halves unless needed.
+	moves       moveIndex
+	movesMu     sync.Mutex
+	movesLoaded bool
+	movesLoader func(context.Context) (moveIndex, error)
 	// cov reports which journal ops this listing folded in, per device, so a
 	// causal receipt (see snapshotWithReceipts) can be checked without storage. Nil for a
 	// source with no journals: every receipt then counts as covered.
@@ -569,6 +570,24 @@ type snapshot struct {
 	// was nearly all of what the endpoint cost a large project per request.
 	treeMu sync.Mutex
 	tree   map[bool]*encodedJSON
+}
+
+func (s *snapshot) moveIndex(ctx context.Context) moveIndex {
+	if s.movesLoader == nil {
+		return s.moves
+	}
+	s.movesMu.Lock()
+	defer s.movesMu.Unlock()
+	if s.movesLoaded {
+		return s.moves
+	}
+	m, err := s.movesLoader(ctx)
+	if err != nil {
+		return nil
+	}
+	s.moves = m
+	s.movesLoaded = true
+	return m
 }
 
 // encodedJSON is a response body encoded once: plain, gzipped, and its ETag.
@@ -583,8 +602,13 @@ func encodeJSON(v any) (*encodedJSON, error) {
 		return nil, err
 	}
 	var gz bytes.Buffer
-	zw := gzip.NewWriter(&gz)
-	zw.Write(body)
+	zw, err := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
+	if err != nil {
+		zw = gzip.NewWriter(&gz)
+	}
+	if _, err := zw.Write(body); err != nil {
+		return nil, err
+	}
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
@@ -599,10 +623,7 @@ func (s *snapshot) fullTree(slim bool) (*encodedJSON, error) {
 	if enc := s.tree[slim]; enc != nil {
 		return enc, nil
 	}
-	tree := buildTree(s.files)
-	if slim {
-		stripPaths(tree)
-	}
+	tree := buildTree(s.files, slim)
 	enc, err := encodeJSON(tree)
 	if err != nil {
 		return nil, err
@@ -686,9 +707,19 @@ func (v *volume) load(ctx context.Context) (map[string]FileInfo, moveIndex, *seq
 	return files, moves, cov, err
 }
 
+func (v *volume) newMoveLoader() func(context.Context) (moveIndex, error) {
+	rs, ok := v.source.(*RemoteSource)
+	if !ok || rs.ops == nil {
+		return nil
+	}
+	return func(ctx context.Context) (moveIndex, error) {
+		return rs.ops.MoveIndex(ctx, rs.project)
+	}
+}
+
 func (v *volume) loadState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if rs, ok := v.source.(*RemoteSource); ok {
-		return rs.filesMovesCoverageState(ctx)
+		return rs.filesMovesCoverageState(ctx, false)
 	}
 	if ms, ok := v.source.(MoveSource); ok {
 		files, moves, err := ms.FilesWithMoves(ctx)
@@ -715,6 +746,10 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 	if gen <= v.staleThrough {
 		at = time.Time{}
 	}
+	var loader func(context.Context) (moveIndex, error)
+	if moves == nil {
+		loader = v.newMoveLoader()
+	}
 	// The same fold as last time (see FilesWithMoves) keeps the same snapshot,
 	// and with it everything already encoded from it.
 	if v.snap != nil && sameMap(v.snap.files, files) {
@@ -730,14 +765,27 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 			old.treeMu.Lock()
 			tree := maps.Clone(old.tree)
 			old.treeMu.Unlock()
+			oldMoves := old.moves
+			oldLoaded := old.movesLoaded
+			if old.movesLoader != nil {
+				old.movesMu.Lock()
+				oldMoves = old.moves
+				oldLoaded = old.movesLoaded
+				old.movesMu.Unlock()
+			}
 			v.snap = &snapshot{
 				gen: old.gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
-				files: old.files, moves: old.moves, cov: nextCov, tree: tree,
+				files: old.files, moves: oldMoves, movesLoaded: oldLoaded, movesLoader: old.movesLoader,
+				cov: nextCov, tree: tree,
 			}
 		}
 		return
 	}
-	v.snap, v.at = &snapshot{gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps, files: files, moves: moves, cov: cov}, at
+	v.snap, v.at = &snapshot{
+		gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
+		files: files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
+		cov: cov,
+	}, at
 }
 
 // backgroundRebuildTimeout bounds one rebuild that no request is waiting on.
@@ -1841,11 +1889,11 @@ func (r *RemoteSource) FilesWithMoves(ctx context.Context) (map[string]FileInfo,
 // fold (see snapshotWithReceipts), so a snapshot always carries the coverage of the very
 // listing it was built from.
 func (r *RemoteSource) filesMovesCoverage(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
-	files, moves, cov, _, _, _, err := r.filesMovesCoverageState(ctx)
+	files, moves, cov, _, _, _, err := r.filesMovesCoverageState(ctx, true)
 	return files, moves, cov, err
 }
 
-func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
+func (r *RemoteSource) filesMovesCoverageState(ctx context.Context, includeMoves bool) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if r.ops != nil {
 		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
 			return nil, nil, nil, 0, 0, false, err
@@ -1855,7 +1903,7 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			return nil, nil, nil, 0, 0, false, err
 		}
 		fp := fmt.Sprintf("ops:%d:%d", seq, rev)
-		if files, moves, cov, ok := r.cachedFold(fp); ok {
+		if files, moves, cov, ok := r.cachedFold(fp); ok && (!includeMoves || moves != nil) {
 			return files, moves, cov, seq, rev, true, nil
 		}
 		type opFold struct {
@@ -1865,8 +1913,12 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			seq   int64
 			rev   int64
 		}
-		res, err, _ := r.flight.Do("fold\x00"+fp, func() (any, error) {
-			if files, moves, cov, ok := r.cachedFold(fp); ok {
+		flightKey := "fold\x00" + fp
+		if includeMoves {
+			flightKey = "foldm\x00" + fp
+		}
+		res, err, _ := r.flight.Do(flightKey, func() (any, error) {
+			if files, moves, cov, ok := r.cachedFold(fp); ok && (!includeMoves || moves != nil) {
 				return opFold{files, moves, cov, seq, rev}, nil
 			}
 			r.foldMu.Lock()
@@ -1874,15 +1926,24 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			prevFiles, prevMoves, prevCov := r.foldFiles, r.foldMoves, r.foldCov
 			r.foldMu.Unlock()
 
-			delta, err := r.ops.LoadSnapshotDelta(ctx, r.project, prevSeq, prevRev, prevFiles, prevMoves, prevCov)
+			delta, err := r.ops.LoadSnapshotDeltaWithMoves(ctx, r.project, prevSeq, prevRev, prevFiles, prevMoves, prevCov, includeMoves)
 			if err != nil {
 				return nil, err
 			}
 			r.foldMu.Lock()
-			if r.foldFiles == nil || delta.Seq > r.foldSeq || (delta.Seq == r.foldSeq && delta.Rev > r.foldRev) {
+			if r.foldFiles == nil || delta.Seq > r.foldSeq || (delta.Seq == r.foldSeq && delta.Rev > r.foldRev) || (includeMoves && r.foldMoves == nil && delta.Seq == r.foldSeq && delta.Rev == r.foldRev) {
+				sameState := delta.Seq == r.foldSeq && delta.Rev == r.foldRev
 				r.foldSeq, r.foldRev = delta.Seq, delta.Rev
 				r.foldFP = fmt.Sprintf("ops:%d:%d", delta.Seq, delta.Rev)
-				r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = delta.Files, nil, delta.Moves, delta.Cov
+				nextMoves := delta.Moves
+				if !includeMoves {
+					if sameState && r.foldMoves != nil {
+						nextMoves = r.foldMoves
+					} else {
+						nextMoves = nil
+					}
+				}
+				r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = delta.Files, nil, nextMoves, delta.Cov
 			}
 			r.foldMu.Unlock()
 			return opFold{delta.Files, delta.Moves, delta.Cov, delta.Seq, delta.Rev}, nil
@@ -2773,9 +2834,10 @@ func (s *Server) handleTree(v *volume, w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", receiptHeader)
 	vis := s.visibility(r)
 	slim := r.URL.Query().Get("slim") == "1"
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" && len(parseReceipts(r)) == 0 {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" {
 		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err == nil {
-			if seq, rev, err := rs.ops.ProjectState(r.Context(), rs.project); err == nil {
+			rcs := parseReceipts(r)
+			if seq, rev, covered, err := rs.ops.ProjectStateAndCoversReceipts(r.Context(), rs.project, rcs); err == nil && covered {
 				etag := treeStateETag(seq, rev, vis.tag, slim)
 				if etagMatches(r.Header.Get("If-None-Match"), etag) {
 					h := w.Header()
@@ -2824,10 +2886,7 @@ func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encod
 		return enc, nil
 	}
 	v.treeMu.Unlock()
-	tree := buildTree(visibleFiles(snap.files, vis))
-	if slim {
-		stripPaths(tree)
-	}
+	tree := buildTree(visibleFiles(snap.files, vis), slim)
 	enc, err := encodeJSON(tree)
 	if err != nil {
 		return nil, err
@@ -2855,14 +2914,6 @@ func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encod
 	return enc, nil
 }
 
-// stripPaths removes what the children chain already says.
-func stripPaths(n *Node) {
-	n.Path = ""
-	for _, c := range n.Children {
-		stripPaths(c)
-	}
-}
-
 // visibleFiles drops the entries this account may not read. It returns the
 // original map untouched when the filter hides nothing, which is every project
 // on a hub that has never used a folder rule — so the tree of a project with
@@ -2880,25 +2931,37 @@ func visibleFiles(files map[string]FileInfo, f pathFilter) map[string]FileInfo {
 	return out
 }
 
-func buildTree(files map[string]FileInfo) *Node {
+func buildTree(files map[string]FileInfo, slim bool) *Node {
 	root := &Node{Name: "/", Dir: true}
 	dirs := map[string]*Node{"": root}
-	for _, p := range slices.Sorted(maps.Keys(files)) {
-		fi := files[p]
+	for p, fi := range files {
 		parent := root
-		segs := strings.Split(p, "/")
-		for i := 0; i < len(segs)-1; i++ {
-			dp := strings.Join(segs[:i+1], "/")
+		off := 0
+		for {
+			slash := strings.IndexByte(p[off:], '/')
+			if slash < 0 {
+				break
+			}
+			dp := p[:off+slash]
 			n, ok := dirs[dp]
 			if !ok {
-				n = &Node{Name: segs[i], Path: dp, Dir: true}
+				var nodePath string
+				if !slim {
+					nodePath = dp
+				}
+				n = &Node{Name: p[off : off+slash], Path: nodePath, Dir: true}
 				dirs[dp] = n
 				parent.Children = append(parent.Children, n)
 			}
 			parent = n
+			off += slash + 1
+		}
+		var nodePath string
+		if !slim {
+			nodePath = p
 		}
 		parent.Children = append(parent.Children, &Node{
-			Name: segs[len(segs)-1], Path: p,
+			Name: p[off:], Path: nodePath,
 			Size: fi.Size, Time: fi.Time, Link: fi.Link,
 			User: fi.User, UserName: fi.UserName, Author: fi.Author, Device: fi.Device,
 		})
@@ -2907,14 +2970,66 @@ func buildTree(files map[string]FileInfo) *Node {
 	return root
 }
 
-func sortTree(n *Node) {
-	sort.SliceStable(n.Children, func(i, j int) bool {
-		a, b := n.Children[i], n.Children[j]
-		if a.Dir != b.Dir {
-			return a.Dir // folders first, like Obsidian
+func asciiLowerCmp(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			la, lb := strings.ToLower(a), strings.ToLower(b)
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
 		}
-		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
-	})
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func sortTree(n *Node) {
+	if len(n.Children) > 1 {
+		slices.SortFunc(n.Children, func(a, b *Node) int {
+			if a.Dir != b.Dir {
+				if a.Dir {
+					return -1 // folders first, like Obsidian
+				}
+				return 1
+			}
+			return asciiLowerCmp(a.Name, b.Name)
+		})
+	}
 	for _, c := range n.Children {
 		if c.Dir {
 			sortTree(c)
@@ -2950,7 +3065,7 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 				log.Printf("beardrive: read project snapshot: %v", err)
 				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 			}
-			to, moved := resolveForward(snap.moves, snap.files, p)
+			to, moved := resolveForward(snap.moveIndex(r.Context()), snap.files, p)
 			if !moved {
 				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 			}
@@ -2986,7 +3101,7 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 		// LIVE path always wins, which falls out of the ordering: the
 		// snapshot hit above returns first, so nothing redirects while
 		// something still answers at the old address.
-		to, moved := resolveForward(snap.moves, snap.files, p)
+		to, moved := resolveForward(snap.moveIndex(r.Context()), snap.files, p)
 		if !moved {
 			return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 		}

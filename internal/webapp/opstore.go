@@ -381,6 +381,12 @@ func (s *OpStore) migrate() error {
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
 			return fmt.Errorf("migrate opstore fold index: %w", err)
 		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_jops_summary ON journal_ops (project, op_unix, journal_dev, session)`); err != nil {
+			return fmt.Errorf("migrate opstore summary index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
+			return fmt.Errorf("migrate opstore empty index: %w", err)
+		}
 	}
 	if s.d == dialectPostgres {
 		if err := s.ensureProjectSeqMaxLamportPG(pgConn); err != nil {
@@ -413,62 +419,67 @@ func (s *OpStore) migrate() error {
 			}
 			migrateLockHeld = false
 		}
-		if err := s.ensureProjectFilesFoldIndexPG(pgConn); err != nil {
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_fold", 0x6264726976653032, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_jops_summary", 0x6264726976653033, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jops_summary ON journal_ops (project, op_unix, journal_dev, session)`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_empty", 0x6264726976653034, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *OpStore) ensureProjectFilesFoldIndexPG(pgConn *sql.Conn) error {
+func (s *OpStore) ensureConcurrentIndexPG(pgConn *sql.Conn, idxName string, lockID int64, createDDL string) error {
 	ctx := context.Background()
-	hasValidFoldIdx := func() (hasIdx, idxValid bool, err error) {
+	hasValidIdx := func() (hasIdx, idxValid bool, err error) {
 		rows, err := pgConn.QueryContext(ctx, `SELECT i.indisvalid
 			FROM pg_index i
 			JOIN pg_class c ON c.oid = i.indexrelid
 			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = current_schema() AND c.relname = 'idx_pfiles_live_fold'`)
+			WHERE n.nspname = current_schema() AND c.relname = $1`, idxName)
 		if err != nil {
-			return false, false, fmt.Errorf("migrate opstore fold index check: %w", err)
+			return false, false, fmt.Errorf("migrate opstore %s check: %w", idxName, err)
 		}
 		defer rows.Close()
 		if rows.Next() {
 			hasIdx = true
 			if err := rows.Scan(&idxValid); err != nil {
-				return false, false, fmt.Errorf("migrate opstore fold index scan: %w", err)
+				return false, false, fmt.Errorf("migrate opstore %s scan: %w", idxName, err)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return false, false, fmt.Errorf("migrate opstore fold index rows: %w", err)
+			return false, false, fmt.Errorf("migrate opstore %s rows: %w", idxName, err)
 		}
 		return hasIdx, idxValid, nil
 	}
 
-	if hasIdx, idxValid, err := hasValidFoldIdx(); err != nil {
+	if hasIdx, idxValid, err := hasValidIdx(); err != nil {
 		return err
 	} else if hasIdx && idxValid {
 		return nil
 	}
 
-	const foldIdxLockID int64 = 0x6264726976653032 // "bdrive02"
 	var acquired bool
-	if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, foldIdxLockID).Scan(&acquired); err != nil {
-		return fmt.Errorf("migrate opstore fold index lock: %w", err)
+	if err := pgConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&acquired); err != nil {
+		return fmt.Errorf("migrate opstore %s lock: %w", idxName, err)
 	}
 	if !acquired {
-		// Another instance holds foldIdxLockID and is building idx_pfiles_live_fold;
+		// Another instance holds lockID and is building this index;
 		// skip blocking on pg_advisory_lock so VirtualXIDs never form a cycle with
 		// CREATE INDEX CONCURRENTLY's WaitForLockers phase.
 		return nil
 	}
 	defer func() {
-		_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, foldIdxLockID)
+		_, _ = pgConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
 	}()
 
 	const maxAttempts = 3
 	var lastErr error
 	for attempt := range maxAttempts {
-		hasIdx, idxValid, err := hasValidFoldIdx()
+		hasIdx, idxValid, err := hasValidIdx()
 		if err != nil {
 			return err
 		}
@@ -476,8 +487,8 @@ func (s *OpStore) ensureProjectFilesFoldIndexPG(pgConn *sql.Conn) error {
 			return nil
 		}
 		if hasIdx && !idxValid {
-			if _, err := pgConn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS idx_pfiles_live_fold`); err != nil {
-				lastErr = fmt.Errorf("migrate opstore drop invalid fold index: %w", err)
+			if _, err := pgConn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+idxName); err != nil {
+				lastErr = fmt.Errorf("migrate opstore drop invalid %s: %w", idxName, err)
 				if attempt+1 < maxAttempts {
 					time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
 					continue
@@ -485,8 +496,8 @@ func (s *OpStore) ensureProjectFilesFoldIndexPG(pgConn *sql.Conn) error {
 				return lastErr
 			}
 		}
-		if _, err := pgConn.ExecContext(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
-			lastErr = fmt.Errorf("migrate opstore fold index: %w", err)
+		if _, err := pgConn.ExecContext(ctx, createDDL); err != nil {
+			lastErr = fmt.Errorf("migrate opstore %s: %w", idxName, err)
 			if attempt+1 < maxAttempts {
 				time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
 				continue
@@ -2736,6 +2747,13 @@ func (s *OpStore) beginReadSnapshotTx(ctx context.Context) (*sql.Tx, error) {
 // inside one snapshot-isolated read-only SQL transaction, falling back to a full load
 // when the cache is cold, regressed, or the delta exceeds maxSnapshotDeltaOps.
 func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq, prevRev int64, prevFiles map[string]FileInfo, prevMoves moveIndex, prevCov *seqCoverage) (SnapshotDeltaResult, error) {
+	return s.LoadSnapshotDeltaWithMoves(ctx, project, prevSeq, prevRev, prevFiles, prevMoves, prevCov, true)
+}
+
+// LoadSnapshotDeltaWithMoves is LoadSnapshotDelta with optional eager loading of
+// the rename moveIndex (callers that only need the file listing pass includeMoves=false
+// and load moves lazily when a missing path needs rename resolution).
+func (s *OpStore) LoadSnapshotDeltaWithMoves(ctx context.Context, project string, prevSeq, prevRev int64, prevFiles map[string]FileInfo, prevMoves moveIndex, prevCov *seqCoverage, includeMoves bool) (SnapshotDeltaResult, error) {
 	tx, err := s.beginReadSnapshotTx(ctx)
 	if err != nil {
 		return SnapshotDeltaResult{}, err
@@ -2750,10 +2768,14 @@ func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq
 		return SnapshotDeltaResult{}, err
 	}
 
-	if prevFiles != nil && prevMoves != nil && prevCov != nil && curSeq == prevSeq && curRev == prevRev {
+	if prevFiles != nil && (!includeMoves || prevMoves != nil) && prevCov != nil && curSeq == prevSeq && curRev == prevRev {
 		_ = tx.Commit()
+		var moves moveIndex
+		if includeMoves {
+			moves = prevMoves
+		}
 		return SnapshotDeltaResult{
-			Seq: curSeq, Rev: curRev, Files: prevFiles, Moves: prevMoves, Cov: prevCov, Unchanged: true,
+			Seq: curSeq, Rev: curRev, Files: prevFiles, Moves: moves, Cov: prevCov, Unchanged: true,
 		}, nil
 	}
 
@@ -2762,9 +2784,12 @@ func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq
 		if err != nil {
 			return SnapshotDeltaResult{}, err
 		}
-		moves, err := s.moveIndexWith(ctx, tx, project)
-		if err != nil {
-			return SnapshotDeltaResult{}, err
+		var moves moveIndex
+		if includeMoves {
+			moves, err = s.moveIndexWith(ctx, tx, project)
+			if err != nil {
+				return SnapshotDeltaResult{}, err
+			}
 		}
 		seqs, err := s.deviceSeqCoverageWith(ctx, tx, project)
 		if err != nil {
@@ -2776,7 +2801,7 @@ func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq
 		}, nil
 	}
 
-	if prevFiles == nil || prevMoves == nil || prevCov == nil || prevSeq <= 0 ||
+	if prevFiles == nil || (includeMoves && prevMoves == nil) || prevCov == nil || prevSeq <= 0 ||
 		curSeq < prevSeq || curRev < prevRev || (curSeq == prevSeq && curRev != prevRev) ||
 		curSeq-prevSeq > maxSnapshotDeltaOps {
 		return fullLoad()
@@ -2798,7 +2823,7 @@ func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq
 		}
 		p := decodeOpPath(rawP, pathRaw)
 		touchedSet[p] = struct{}{}
-		if !needMoveIndex {
+		if includeMoves && !needMoveIndex {
 			prevFI, wasLive := prevFiles[p]
 			if kind != journal.KindPut || link != "" || !isBlobSHA(blob) || !wasLive || prevFI.Link != "" || !isBlobSHA(prevFI.Blob) {
 				needMoveIndex = true
@@ -2885,11 +2910,14 @@ func (s *OpStore) LoadSnapshotDelta(ctx context.Context, project string, prevSeq
 		}
 	}
 
-	newMoves := prevMoves
-	if needMoveIndex {
-		newMoves, err = s.moveIndexWith(ctx, tx, project)
-		if err != nil {
-			return SnapshotDeltaResult{}, err
+	var newMoves moveIndex
+	if includeMoves {
+		newMoves = prevMoves
+		if needMoveIndex {
+			newMoves, err = s.moveIndexWith(ctx, tx, project)
+			if err != nil {
+				return SnapshotDeltaResult{}, err
+			}
 		}
 	}
 	seqs, err := s.deviceSeqCoverageWith(ctx, tx, project)
@@ -3829,10 +3857,79 @@ func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f 
 		Days    []histDay `json:"days"`
 	}{Days: make([]histDay, days)}
 	index := make(map[string]int, days)
-	for i := range out.Days {
-		day := time.Date(y, m, d-days+1+i, 0, 0, 0, 0, loc).Format("2006-01-02")
-		out.Days[i].Date = day
-		index[day] = i
+	dayBounds := make([]time.Time, days+1)
+	tzHasSubsecond := false
+	for i := 0; i <= days; i++ {
+		tLoc := time.Date(y, m, d-days+1+i, 0, 0, 0, 0, loc)
+		tUTC := tLoc.UTC()
+		dayBounds[i] = tUTC
+		if tUTC.Nanosecond() != 0 {
+			tzHasSubsecond = true
+		}
+		if i < days {
+			day := tLoc.Format("2006-01-02")
+			out.Days[i].Date = day
+			index[day] = i
+		}
+	}
+
+	loPfx, hiPfx, okPfx := slashPrefixRange(prefix)
+	canPushdown := !vis.hides() && f.needle == "" && !tzHasSubsecond && start.Equal(dayBounds[0]) && (prefix == "" || okPfx)
+	if canPushdown {
+		if !allTime && days == 0 {
+			return out, nil
+		}
+		windowEnd := dayBounds[days]
+		var b strings.Builder
+		args := make([]any, 0, days+8)
+		b.WriteString(`SELECT `)
+		if days == 0 {
+			b.WriteString(`-1 AS day_idx`)
+		} else {
+			b.WriteString(`CASE`)
+			for i := days - 1; i >= 0; i-- {
+				b.WriteString(` WHEN op_unix >= ? THEN `)
+				b.WriteString(fmt.Sprintf("%d", i))
+				args = append(args, dayBounds[i].Unix())
+			}
+			b.WriteString(` ELSE -1 END AS day_idx`)
+		}
+		b.WriteString(`, journal_dev, COUNT(*), COALESCE(SUM(CASE WHEN session <> '' THEN 1 ELSE 0 END), 0) FROM journal_ops WHERE project = ? AND op_unix < ?`)
+		args = append(args, project, windowEnd.Unix())
+		if !allTime {
+			b.WriteString(` AND op_unix >= ?`)
+			args = append(args, dayBounds[0].Unix())
+		}
+		if prefix != "" {
+			b.WriteString(` AND path >= ? AND path < ?`)
+			args = append(args, loPfx, hiPfx)
+		}
+		appendHistWhere(&b, &args, f, journal.Op{}, false)
+		b.WriteString(` GROUP BY day_idx, journal_dev`)
+
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return out, err
+		}
+		defer rows.Close()
+		devs := map[string]bool{}
+		for rows.Next() {
+			var dayIdx, totalCnt, agentCnt int
+			var from string
+			if err := rows.Scan(&dayIdx, &from, &totalCnt, &agentCnt); err != nil {
+				return out, err
+			}
+			out.Total += totalCnt
+			out.Agent += agentCnt
+			out.Human += totalCnt - agentCnt
+			devs[from] = true
+			if dayIdx >= 0 && dayIdx < days {
+				out.Days[dayIdx].Agent += agentCnt
+				out.Days[dayIdx].Human += totalCnt - agentCnt
+			}
+		}
+		out.Devices = len(devs)
+		return out, rows.Err()
 	}
 
 	var b strings.Builder
@@ -3846,9 +3943,9 @@ func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f 
 	cleanPfx := ""
 	if prefix != "" {
 		cleanPfx = strings.TrimSuffix(prefix, "/") + "/"
-		if lo, hi, ok := slashPrefixRange(prefix); ok {
+		if okPfx {
 			b.WriteString(` AND path >= ? AND path < ?`)
-			args = append(args, lo, hi)
+			args = append(args, loPfx, hiPfx)
 		}
 	}
 	appendHistWhere(&b, &args, f, journal.Op{}, false)
@@ -3900,10 +3997,217 @@ func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f 
 	return out, rows.Err()
 }
 
+// chainSegmentsBatch resolves the move segment chains for all paths inside tx using
+// batched BFS queries over project_move_halves (avoiding per-candidate N+1 queries).
+func (s *OpStore) chainSegmentsBatch(ctx context.Context, tx *sql.Tx, project string, paths []string) ([][]segment, error) {
+	type chainState struct {
+		cur   string
+		upper time.Time
+		seen  map[string]bool
+		segs  []segment
+		done  bool
+	}
+	type keyPair struct{ dev, blob string }
+
+	states := make([]chainState, len(paths))
+	for i, p := range paths {
+		states[i] = chainState{
+			cur:  p,
+			seen: map[string]bool{p: true},
+		}
+	}
+
+	const chunkLimit = 500
+	for hop := 0; hop < maxChain; hop++ {
+		pathSet := map[string]struct{}{}
+		for i := range states {
+			if !states[i].done {
+				pathSet[states[i].cur] = struct{}{}
+			}
+		}
+		if len(pathSet) == 0 {
+			break
+		}
+		curPaths := make([]string, 0, len(pathSet))
+		for p := range pathSet {
+			curPaths = append(curPaths, p)
+		}
+		sort.Strings(curPaths)
+
+		keysByPath := make(map[string][]keyPair, len(curPaths))
+		needKeys := map[keyPair]bool{}
+		needBlobsMap := map[string]struct{}{}
+		for start := 0; start < len(curPaths); start += chunkLimit {
+			end := min(start+chunkLimit, len(curPaths))
+			batch := curPaths[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT DISTINCT path, dev, blob FROM project_move_halves WHERE project = ? AND half_kind = 'C' AND path IN (`)
+			for i, p := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(p))
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var pKey, dev, blob string
+				if err := rows.Scan(&pKey, &dev, &blob); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				p := decodeSQLPathKey(pKey)
+				kp := keyPair{dev: dev, blob: blob}
+				keysByPath[p] = append(keysByPath[p], kp)
+				needKeys[kp] = true
+				needBlobsMap[blob] = struct{}{}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+
+		for i := range states {
+			st := &states[i]
+			if st.done {
+				continue
+			}
+			if len(keysByPath[st.cur]) == 0 {
+				st.segs = append(st.segs, segment{Path: st.cur, To: st.upper})
+				st.done = true
+			}
+		}
+		if len(needBlobsMap) == 0 {
+			break
+		}
+
+		needBlobs := make([]string, 0, len(needBlobsMap))
+		for bl := range needBlobsMap {
+			needBlobs = append(needBlobs, bl)
+		}
+		sort.Strings(needBlobs)
+
+		type bucket struct {
+			creates []moveHalf
+			deletes []moveHalf
+		}
+		buckets := map[keyPair]*bucket{}
+		for start := 0; start < len(needBlobs); start += chunkLimit {
+			end := min(start+chunkLimit, len(needBlobs))
+			batch := needBlobs[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, project)
+			b.WriteString(`SELECT half_kind, path, blob, dev, op_time FROM project_move_halves WHERE project = ? AND blob IN (`)
+			for i, bl := range batch {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, bl)
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var hk, pKey, blob, dev, opTime string
+				if err := rows.Scan(&hk, &pKey, &blob, &dev, &opTime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				kp := keyPair{dev: dev, blob: blob}
+				if !needKeys[kp] {
+					continue
+				}
+				bk := buckets[kp]
+				if bk == nil {
+					bk = &bucket{}
+					buckets[kp] = bk
+				}
+				ts, _ := time.Parse(time.RFC3339Nano, opTime)
+				mh := moveHalf{
+					path: decodeSQLPathKey(pKey),
+					blob: blob,
+					dev:  dev,
+					at:   ts.UTC(),
+				}
+				if hk == "C" {
+					bk.creates = append(bk.creates, mh)
+				} else {
+					bk.deletes = append(bk.deletes, mh)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+
+		// Invert paired moves per (dev, blob) by target path so state lookup is O(1).
+		inboundByKeyTo := make(map[keyPair]map[string][]inbound, len(buckets))
+		for kp, bk := range buckets {
+			mi := pairMoves(bk.creates, bk.deletes)
+			byTo := map[string][]inbound{}
+			for src, evs := range mi {
+				for _, e := range evs {
+					if e.To != "" {
+						byTo[e.To] = append(byTo[e.To], inbound{from: src, hop: e.hop()})
+					}
+				}
+			}
+			inboundByKeyTo[kp] = byTo
+		}
+
+		for i := range states {
+			st := &states[i]
+			if st.done {
+				continue
+			}
+			var inbounds []inbound
+			for _, kp := range keysByPath[st.cur] {
+				if list := inboundByKeyTo[kp][st.cur]; len(list) > 0 {
+					inbounds = append(inbounds, list...)
+				}
+			}
+			if len(inbounds) != 1 || st.seen[inbounds[0].from] {
+				st.segs = append(st.segs, segment{Path: st.cur, To: st.upper})
+				st.done = true
+				continue
+			}
+			st.segs = append(st.segs, segment{Path: st.cur, From: inbounds[0].hop, To: st.upper})
+			st.seen[inbounds[0].from] = true
+			st.cur, st.upper = inbounds[0].from, inbounds[0].hop
+		}
+	}
+
+	out := make([][]segment, len(states))
+	for i := range states {
+		out[i] = states[i].segs
+	}
+	return out, nil
+}
+
 // HistoryEmptied lists live 0-byte regular files that previously had >0 byte
 // content along their visible move chain.
 func (s *OpStore) HistoryEmptied(ctx context.Context, project string, vis pathFilter) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND size = 0 AND link = ''`), project)
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND size = 0 AND link = ''`), project)
 	if err != nil {
 		return nil, err
 	}
@@ -3924,57 +4228,121 @@ func (s *OpStore) HistoryEmptied(ctx context.Context, project string, vis pathFi
 		return nil, err
 	}
 	if len(candidates) == 0 {
+		_ = tx.Commit()
 		return []string{}, nil
 	}
 
-	paths := []string{}
-	for _, p := range candidates {
-		chain, err := s.ChainSegments(ctx, project, p)
-		if err != nil {
-			return nil, err
+	chains, err := s.chainSegmentsBatch(ctx, tx, project, candidates)
+	if err != nil {
+		return nil, err
+	}
+
+	// Query journal_ops once in chunks over the union of all chain paths instead of per candidate.
+	allPathSet := map[string]struct{}{}
+	for _, ch := range chains {
+		for _, seg := range ch {
+			allPathSet[seg.Path] = struct{}{}
 		}
+	}
+	allPaths := make([]string, 0, len(allPathSet))
+	for p := range allPathSet {
+		allPaths = append(allPaths, p)
+	}
+	sort.Strings(allPaths)
+
+	type emptyCheckOp struct {
+		opTime time.Time
+		kind   string
+		path   string
+		blob   string
+		size   int64
+		link   string
+		win    []byte
+	}
+	opsByPath := make(map[string][]emptyCheckOp, len(allPaths))
+	const chunkLimit = 500
+	for start := 0; start < len(allPaths); start += chunkLimit {
+		end := min(start+chunkLimit, len(allPaths))
+		batch := allPaths[start:end]
 		var b strings.Builder
-		args := []any{project}
-		b.WriteString(`SELECT op_time, kind, path, path_raw, blob, size, link FROM journal_ops WHERE project = ? AND path IN (`)
-		for i, seg := range chain {
+		args := make([]any, 0, 1+len(batch))
+		args = append(args, project)
+		b.WriteString(`SELECT op_time, kind, path, path_raw, blob, size, link, win FROM journal_ops WHERE project = ? AND path IN (`)
+		for i, cp := range batch {
 			if i > 0 {
-				b.WriteString(`,`)
+				b.WriteByte(',')
 			}
-			b.WriteString(`?`)
-			segUTF8, _ := encodeOpPath(seg.Path)
-			args = append(args, segUTF8)
+			b.WriteByte('?')
+			cpUTF8, _ := encodeOpPath(cp)
+			args = append(args, cpUTF8)
 		}
-		b.WriteString(`) ORDER BY win ASC`)
-		opRows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		b.WriteByte(')')
+		opRows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
 		if err != nil {
 			return nil, err
 		}
-		had := false
 		for opRows.Next() {
-			var opTime, kind, opPath, opPathRaw, blob, link string
+			var opTimeStr, kind, opPath, opPathRaw, blob, link string
 			var sz int64
-			if err := opRows.Scan(&opTime, &kind, &opPath, &opPathRaw, &blob, &sz, &link); err != nil {
+			var win []byte
+			if err := opRows.Scan(&opTimeStr, &kind, &opPath, &opPathRaw, &blob, &sz, &link, &win); err != nil {
 				opRows.Close()
 				return nil, err
 			}
 			opPath = decodeOpPath(opPath, opPathRaw)
-			if kind == journal.KindDelete {
-				if opPath == p {
+			if !vis.canRead(opPath) {
+				continue
+			}
+			ts, _ := time.Parse(time.RFC3339Nano, opTimeStr)
+			winCopy := make([]byte, len(win))
+			copy(winCopy, win)
+			opsByPath[opPath] = append(opsByPath[opPath], emptyCheckOp{
+				opTime: ts.UTC(),
+				kind:   kind,
+				path:   opPath,
+				blob:   blob,
+				size:   sz,
+				link:   link,
+				win:    winCopy,
+			})
+		}
+		if err := opRows.Err(); err != nil {
+			opRows.Close()
+			return nil, err
+		}
+		opRows.Close()
+	}
+	_ = tx.Commit()
+
+	paths := []string{}
+	for i, p := range candidates {
+		chain := chains[i]
+		seenSegPath := make(map[string]struct{}, len(chain))
+		var chainOps []emptyCheckOp
+		for _, seg := range chain {
+			if _, ok := seenSegPath[seg.Path]; ok {
+				continue
+			}
+			seenSegPath[seg.Path] = struct{}{}
+			chainOps = append(chainOps, opsByPath[seg.Path]...)
+		}
+		sort.Slice(chainOps, func(a, b int) bool {
+			return bytes.Compare(chainOps[a].win, chainOps[b].win) < 0
+		})
+		had := false
+		for _, op := range chainOps {
+			if op.kind == journal.KindDelete {
+				if op.path == p {
 					had = false
 				}
 				continue
 			}
-			if kind != journal.KindPut || link != "" || sz <= 0 || !isBlobSHA(blob) || !vis.canRead(opPath) {
+			if op.kind != journal.KindPut || op.link != "" || op.size <= 0 || !isBlobSHA(op.blob) {
 				continue
 			}
-			ts, _ := time.Parse(time.RFC3339Nano, opTime)
-			if inSegments(chain, opPath, ts.UTC()) {
+			if inSegments(chain, op.path, op.opTime) {
 				had = true
 			}
-		}
-		opRows.Close()
-		if err := opRows.Err(); err != nil {
-			return nil, err
 		}
 		if had {
 			paths = append(paths, p)
@@ -4378,6 +4746,86 @@ func (s *OpStore) deviceSeqCoverageWith(ctx context.Context, q opQuerier, projec
 		out[dev] = seq
 	}
 	return out, rows.Err()
+}
+
+// ProjectStateAndCoversReceipts reads (seq, rev) and checks whether all causal
+// receipts in rcs are already committed in a single snapshot-isolated transaction.
+func (s *OpStore) ProjectStateAndCoversReceipts(ctx context.Context, project string, rcs []journalReceipt) (seq, rev int64, covered bool, err error) {
+	if len(rcs) == 0 {
+		seq, rev, err = s.ProjectState(ctx, project)
+		return seq, rev, err == nil, err
+	}
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer tx.Rollback()
+
+	err = tx.QueryRowContext(ctx, s.q(`SELECT seq, rev FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		seq, rev = 0, 0
+	} else if err != nil {
+		return 0, 0, false, err
+	}
+
+	needDevs := map[string]int64{}
+	for _, rc := range rcs {
+		if rc.dev == "" || rc.seq <= 0 {
+			continue
+		}
+		if rc.seq > needDevs[rc.dev] {
+			needDevs[rc.dev] = rc.seq
+		}
+	}
+	if len(needDevs) == 0 {
+		_ = tx.Commit()
+		return seq, rev, true, nil
+	}
+
+	var b strings.Builder
+	args := make([]any, 0, 1+len(needDevs))
+	args = append(args, project)
+	b.WriteString(`SELECT journal_dev, max_dev_seq FROM journal_dev_heads WHERE project = ? AND journal_dev IN (`)
+	devs := make([]string, 0, len(needDevs))
+	for d := range needDevs {
+		devs = append(devs, d)
+	}
+	sort.Strings(devs)
+	for i, d := range devs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		args = append(args, d)
+	}
+	b.WriteByte(')')
+	rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	have := make(map[string]int64, len(devs))
+	for rows.Next() {
+		var dev string
+		var maxSeq int64
+		if err := rows.Scan(&dev, &maxSeq); err != nil {
+			rows.Close()
+			return 0, 0, false, err
+		}
+		have[dev] = maxSeq
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, false, err
+	}
+	rows.Close()
+	_ = tx.Commit()
+
+	for d, want := range needDevs {
+		if have[d] < want {
+			return seq, rev, false, nil
+		}
+	}
+	return seq, rev, true, nil
 }
 
 // HasReceipt checks whether (dev, >=seq) has already committed to OpStore.

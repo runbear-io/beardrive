@@ -663,15 +663,16 @@ func sortThreads(out []*CommentThread) {
 	})
 }
 
-func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilter) []*CommentThread {
+func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *snapshot, f pathFilter) []*CommentThread {
 	out := make([]*CommentThread, 0, len(threads))
+	moves := snap.moveIndex(ctx)
 	for _, t := range threads {
 		// Always followed, never "the old path still has a file": a file that
 		// moved or was deleted after the comment is not the one now sitting
 		// at its address. And EVERY path the file has held must be readable,
 		// gone or not — a reply written while it sat in a restricted folder
 		// does not become public because the file was then deleted there.
-		last, chain, live := followFile(snap.moves, snap.files, t.origPath, t.Created)
+		last, chain, live := followFile(moves, snap.files, t.origPath, t.Created)
 		liveBlob := ""
 		if live {
 			liveBlob = snap.files[last].Blob
@@ -1032,7 +1033,7 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		return
 	}
 	out := []*CommentThread{}
-	for _, t := range placeThreads(threads, snap, s.visibility(r)) {
+	for _, t := range placeThreads(r.Context(), threads, snap, s.visibility(r)) {
 		if !matchesPathPrefix(t.Path) {
 			continue
 		}
@@ -1341,7 +1342,7 @@ func (s *Server) visibleThread(v *volume, w http.ResponseWriter, r *http.Request
 		snapshotErr(w, err)
 		return nil, false
 	}
-	placed := placeThreads(map[string]*CommentThread{id: t}, snap, s.visibility(r))
+	placed := placeThreads(r.Context(), map[string]*CommentThread{id: t}, snap, s.visibility(r))
 	if len(placed) == 0 {
 		http.Error(w, "no such comment", http.StatusNotFound)
 		return nil, false
