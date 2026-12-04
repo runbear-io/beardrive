@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 )
@@ -65,4 +66,51 @@ func TestDataQuerySQLAPassOlderThanAWriteDoesNotReportComplete(t *testing.T) {
 	if d.query("alice", map[string]any{"pattern": "slow/*.json", "count": true}).Complete {
 		t.Fatal("a pass that began before a change reported the index complete")
 	}
+}
+
+func TestDataApplyAsyncLowersSynchronouslyBeforeReturn(t *testing.T) {
+	h, srv, cookies, p, _ := permHubAt(t)
+	x, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	srv.Data = x
+	d := &dataHub{t: t, h: h, srv: srv, cookies: cookies, p: p}
+	d.enable()
+
+	// Seed a clean complete index via direct upload.
+	if rec := d.send("PUT", "/api/p/"+p.ID+"/upload/content?path=items/a.json", `{"v":1}`, "alice", nil, 0); rec.Code != 200 {
+		t.Fatalf("seed put: %d %s", rec.Code, rec.Body)
+	}
+	if !d.query("alice", map[string]any{"pattern": "items/*.json", "count": true}).Complete {
+		t.Fatal("seeded index should start complete=true")
+	}
+	genBefore, epochBefore, exists, err := x.passFence(context.Background(), p.ID)
+	if err != nil || !exists {
+		t.Fatalf("passFence before: exists=%v err=%v", exists, err)
+	}
+
+	// Block the background worker on st.mu so enqueueDataPass cannot do work yet.
+	st := srv.dataProjectState(p.ID)
+	st.mu.Lock()
+	srv.dataApplyAsync(p.ID)
+
+	// Immediately after dataApplyAsync returns, complete must already be 0 and gen bumped,
+	// so sibling pods / queries do not see stale complete=true and old-gen finish fails.
+	if ans := d.query("alice", map[string]any{"pattern": "items/*.json", "count": true}); ans.Complete {
+		st.mu.Unlock()
+		t.Fatal("dataApplyAsync left complete=true until background pass ran")
+	}
+	ok, err := x.finish(context.Background(), p.ID, genBefore, epochBefore, time.Now().UTC())
+	if err != nil {
+		st.mu.Unlock()
+		t.Fatalf("stale finish error: %v", err)
+	}
+	if ok {
+		st.mu.Unlock()
+		t.Fatal("stale-generation finish succeeded after dataApplyAsync returned")
+	}
+	st.mu.Unlock()
+	srv.bgWG.Wait()
 }

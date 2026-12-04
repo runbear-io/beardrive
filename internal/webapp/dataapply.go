@@ -41,7 +41,6 @@ type dataProject struct {
 	knownEpoch     int64                // build epoch under which known was loaded
 	qmu            sync.Mutex
 	queued         bool
-	behind         bool
 	retryScheduled bool
 }
 
@@ -67,18 +66,14 @@ func (s *Server) dataProjectState(id string) *dataProject {
 	return v.(*dataProject)
 }
 
-// dataApplyAsync runs a pass in the background. Triggers that arrive while one
-// is waiting are already covered by it: it reads the fold when it starts.
-// dataBehind is deferred to the background worker so HTTP sync pushes never
-// block on concurrent DataIndex write transactions holding data_projects FOR SHARE.
+// dataApplyAsync lowers complete=0 / increments gen synchronously so any
+// concurrent GET /data/query or in-flight pass sees the new change before the
+// triggering write returns, then schedules the background pass.
 func (s *Server) dataApplyAsync(id string) {
 	if s.Data == nil {
 		return
 	}
-	st := s.dataProjectState(id)
-	st.qmu.Lock()
-	st.behind = true
-	st.qmu.Unlock()
+	s.dataBehind(id)
 	s.enqueueDataPass(id)
 }
 
@@ -94,23 +89,11 @@ func (s *Server) enqueueDataPass(id string) {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		st.qmu.Lock()
-		needBehind := st.behind
-		st.behind = false
-		st.qmu.Unlock()
-		if needBehind {
-			s.dataBehind(id)
-		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		st.qmu.Lock()
 		st.queued = false
-		needBehind = st.behind
-		st.behind = false
 		st.qmu.Unlock()
-		if needBehind {
-			s.dataBehind(id)
-		}
 		ctx, cancel := context.WithTimeout(s.collabContext(), 10*time.Minute)
 		defer cancel()
 		if err := s.dataApplyLocked(ctx, id, st); err != nil {
