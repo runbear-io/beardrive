@@ -270,18 +270,23 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 			kpReq.Header.Set("User-Agent", "kube-probe/1.28")
 			hb.ServeHTTP(httptest.NewRecorder(), kpReq)
 
-			// YCollab path prefix without /sync must also be excluded.
-			if isRealRolloutTraffic(httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/ycollab/room1", nil)) {
+			// YCollab path prefix without /sync and unauthenticated/public routes must be excluded.
+			if isRealRolloutTraffic(httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/ycollab/room1", nil), false) {
 				t.Fatal("/ycollab/{room} unexpectedly classified as real traffic")
 			}
-			if isRealRolloutTraffic(httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/events", nil)) {
+			if isRealRolloutTraffic(httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/events", nil), false) {
 				t.Fatal("/events unexpectedly classified as real traffic")
+			}
+			for _, pub := range []string{"/auth/login", "/api/auth/login", "/assets/app.js", "/style.css", "/robots.txt", "/s/tok"} {
+				if isRealRolloutTraffic(httptest.NewRequest(http.MethodGet, pub, nil), false) {
+					t.Fatalf("public/static route %s unexpectedly classified as real traffic", pub)
+				}
 			}
 			time.Sleep(35 * time.Millisecond)
 		}
 
 		// Sync over HTTP (/ycollab/sync) IS real non-stream traffic.
-		if !isRealRolloutTraffic(httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync", nil)) {
+		if !isRealRolloutTraffic(httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/ycollab/sync", nil), false) {
 			t.Fatal("/ycollab/sync should count as real traffic")
 		}
 
@@ -367,6 +372,74 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 			t.Fatal("expected rev-b hash entry to still be within DrainActiveTTL during recovery check")
 		}
 	})
+
+	t.Run("unauthenticated and static requests never beat when auth is enabled", func(t *testing.T) {
+		a, b, p, mr := newRolloutTestPair(t, true)
+		authA := &secprovAuth{user: User{Email: "alice@example.com", Name: "Alice"}}
+		authB := &secprovAuth{} // rejects / returns unauthenticated
+		a.Auth = authA
+		b.Auth = authB
+		ha, hb := a.Handler(), b.Handler()
+
+		// Seed authenticated real traffic on rev-a.
+		if rec := get(t, ha, "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
+			t.Fatalf("authenticated seed traffic rev-a: %d", rec.Code)
+		}
+
+		// Flood rev-b with unauthenticated login, auth API, static asset, and config hits.
+		for i := 0; i < 6; i++ {
+			for _, u := range []string{"/auth/login", "/api/auth/login", "/assets/app.js", "/robots.txt", "/api/config", "/s/sharetok"} {
+				hb.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, u, nil))
+			}
+			// Even an unauthenticated request hitting an API route gets 401 before mux.
+			hb.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree", nil))
+			time.Sleep(35 * time.Millisecond)
+		}
+		if val := mr.HGet(revActiveHashKey, "rev-b"); val != "" {
+			t.Fatalf("unauthenticated/static hits caused rev-b heartbeat=%q", val)
+		}
+		if _, d := a.drainState(); d {
+			t.Fatal("rev-a drained from unauthenticated/static requests on rev-b")
+		}
+	})
+
+	t.Run("store outage clears draining after recency window", func(t *testing.T) {
+		a, b, p, mr := newRolloutTestPair(t, true)
+		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+
+		stopB := make(chan struct{})
+		hb := b.Handler()
+		go func() {
+			tk := time.NewTicker(25 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopB:
+					return
+				case <-tk.C:
+					_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+				}
+			}
+		}()
+		waitCond(t, 3*time.Second, "rev-a draining=true", func() bool {
+			_, d := a.drainState()
+			return d
+		})
+		close(stopB)
+		_ = b.Close(context.Background())
+
+		// Drop Redis while rev-a is draining and stalled rev-b is gone.
+		mr.Close()
+
+		waitCond(t, 3*time.Second, "rev-a draining=false on store outage past recency window", func() bool {
+			_, d := a.drainState()
+			return !d
+		})
+	})
+
+	if defaultDrainActiveTTL != 90*time.Second {
+		t.Fatalf("defaultDrainActiveTTL = %v, want 90s", defaultDrainActiveTTL)
+	}
 }
 
 func TestRolloutDrain_YCollabWebSocketPreservesEdits(t *testing.T) {

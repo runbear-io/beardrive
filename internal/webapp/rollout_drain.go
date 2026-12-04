@@ -15,7 +15,7 @@ const (
 	defaultDrainPollInterval = 15 * time.Second
 	defaultDrainConfirmDelay = 45 * time.Second
 	defaultDrainQuietWindow  = 60 * time.Second
-	defaultDrainActiveTTL    = 10 * time.Minute
+	defaultDrainActiveTTL    = 90 * time.Second
 	defaultDrainGrace        = 30 * time.Second
 
 	revActiveHashKey = "bdrive:hub:rev_active"
@@ -101,7 +101,7 @@ func (s *Server) setDraining(on bool) {
 	s.rolloutDrainCh = make(chan struct{})
 }
 
-func isRealRolloutTraffic(r *http.Request) bool {
+func isRealRolloutTraffic(r *http.Request, requireAuth bool) bool {
 	if r == nil || r.URL == nil {
 		return false
 	}
@@ -110,24 +110,30 @@ func isRealRolloutTraffic(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	switch p {
-	case "/healthz", "/readyz", "/favicon.ico", "/api/config", "/events", "/ycollab":
+	// Only count real authenticated API operations; exclude static frontend assets,
+	// login/auth pages, unauthenticated share pages, public /api/config, and
+	// long-lived /events or /ycollab streams.
+	if !strings.HasPrefix(p, "/api/") {
 		return false
-	case "/":
-		if r.Method == http.MethodGet {
-			return false
-		}
+	}
+	if p == "/api/config" || strings.HasPrefix(p, "/api/auth/") {
+		return false
 	}
 	if strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/ycollab") ||
 		(strings.Contains(p, "/ycollab/") && !strings.HasSuffix(p, "/ycollab/sync")) {
 		return false
+	}
+	if requireAuth {
+		if _, ok := userFrom(r.Context()); !ok {
+			return false
+		}
 	}
 	return true
 }
 
 func (s *Server) trackRolloutTraffic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Revision != "" && isRealRolloutTraffic(r) {
+		if s.Revision != "" && isRealRolloutTraffic(r, s.Auth != nil) {
 			s.recordRolloutTraffic()
 		}
 		next.ServeHTTP(w, r)
@@ -212,6 +218,7 @@ func (s *Server) runRolloutWatcher(watchCtx context.Context) {
 	var lastObservedSelfMS int64
 	var seenOtherRev string
 	var seenOtherFirstMS int64
+	var lastValidOtherAt time.Time
 
 	step := func() {
 		record := s.rolloutBeatPending.Swap(false)
@@ -219,12 +226,22 @@ func (s *Server) runRolloutWatcher(watchCtx context.Context) {
 			s.rolloutBeatLastNS.Store(time.Now().UnixNano())
 		}
 
-		qCtx, cancel := context.WithTimeout(watchCtx, 5*time.Second)
+		recentWindow := min(s.drainActiveTTL(), max(s.drainConfirmDelay(), 2*s.drainPollInterval()))
+		queryTimeout := min(5*time.Second, max(250*time.Millisecond, recentWindow))
+		qCtx, cancel := context.WithTimeout(watchCtx, queryTimeout)
 		selfMS, otherRev, otherMS, nowMS, err := s.heartbeatRolloutState(qCtx, record)
 		cancel()
 		if err != nil {
 			if record {
 				s.rolloutBeatPending.Store(true)
+			}
+			// Fail open when the state store is unreachable past the recency window
+			// so a stalled canary + store outage cannot trap a recovered revision in drain.
+			if lastValidOtherAt.IsZero() || time.Since(lastValidOtherAt) > recentWindow {
+				seenOtherRev = ""
+				seenOtherFirstMS = 0
+				lastValidOtherAt = time.Time{}
+				s.setDraining(false)
 			}
 			return
 		}
@@ -234,19 +251,22 @@ func (s *Server) runRolloutWatcher(watchCtx context.Context) {
 			lastObservedSelfMS = selfMS
 			seenOtherRev = ""
 			seenOtherFirstMS = 0
+			lastValidOtherAt = time.Time{}
 			s.setDraining(false)
 		}
 
 		everActive := selfMS > 0 || lastObservedSelfMS > 0 || s.rolloutLastTraffic.Load() > 0
-		recentWindow := min(s.drainActiveTTL(), max(s.drainQuietWindow(), 2*s.drainPollInterval()))
 		otherFresh := otherRev != "" && (nowMS-otherMS) <= recentWindow.Milliseconds()
 		newerActive := otherFresh && otherMS > selfMS
 		if !newerActive {
 			seenOtherRev = ""
 			seenOtherFirstMS = 0
+			lastValidOtherAt = time.Time{}
 			s.setDraining(false)
 			return
 		}
+		age := time.Duration(max(int64(0), nowMS-otherMS)) * time.Millisecond
+		lastValidOtherAt = time.Now().Add(-age)
 		if otherRev != seenOtherRev {
 			seenOtherRev = otherRev
 			seenOtherFirstMS = otherMS
