@@ -53,7 +53,7 @@ func TestHandleRenderAndVersionRejectOversizedFilesWith413(t *testing.T) {
 		t.Fatalf("unexpected 413 body: %v", errBody)
 	}
 
-	// Historical /render?sha=... must also reject with 413.
+	// Historical /render?sha=... must also reject with 413 and report the actual blob size.
 	vResp, err := http.Get(ts.URL + "/api/p/" + p.ID + "/render?path=huge.md&sha=" + sha)
 	if err != nil {
 		t.Fatal(err)
@@ -61,5 +61,18 @@ func TestHandleRenderAndVersionRejectOversizedFilesWith413(t *testing.T) {
 	defer vResp.Body.Close()
 	if vResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("GET /render?sha=... huge.md = %d, want 413", vResp.StatusCode)
+	}
+	var verBody map[string]any
+	if err := json.NewDecoder(vResp.Body).Decode(&verBody); err != nil {
+		t.Fatalf("decode version 413 json: %v", err)
+	}
+	if errMsg, _ := verBody["error"].(string); !strings.Contains(errMsg, "too large") {
+		t.Fatalf("unexpected version 413 body: %v", verBody)
+	}
+	if verBody["size"] != float64(len(big)) {
+		t.Fatalf("version 413 size = %v, want %d", verBody["size"], len(big))
+	}
+	if verBody["limit"] != float64(maxRenderBytes) {
+		t.Fatalf("version 413 limit = %v, want %d", verBody["limit"], maxRenderBytes)
 	}
 }

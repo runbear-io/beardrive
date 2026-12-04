@@ -3450,7 +3450,11 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 		return
 	}
 	if tooLarge {
-		writeRenderTooLarge(w, int64(len(src)))
+		sz, ok, _ := rs.BlobSize(r.Context(), sha)
+		if !ok || sz <= maxRenderBytes {
+			sz = maxRenderBytes + 1
+		}
+		writeRenderTooLarge(w, sz)
 		return
 	}
 	pairs, html, err := RenderMarkdownPairs(src)
