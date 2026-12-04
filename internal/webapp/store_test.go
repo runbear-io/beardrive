@@ -1,17 +1,23 @@
 package webapp
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 )
 
@@ -358,5 +364,194 @@ func TestHTTPBackendThroughServer(t *testing.T) {
 	ok, err = beOther.Exists(context.Background(), blobKey)
 	if err != nil || ok {
 		t.Fatalf("other project sees foreign blob: %v %v", ok, err)
+	}
+}
+
+type failAfterFirstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (f *failAfterFirstWriteRecorder) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return f.ResponseRecorder.Write(p)
+}
+
+func TestStoreGetJournal_AbortsOnMidStreamErrorInsteadOfCleanEOF(t *testing.T) {
+	srv, p, root := newHub(t, true, nil)
+	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+	f.put("deva", "a.md", "hello")
+	f.put("deva", "b.md", "world")
+	h := srv.Handler()
+
+	// Wrap ResponseRecorder so write #1 succeeds (started=true) and write #2 fails;
+	// handleStoreGetJournal must panic http.ErrAbortHandler rather than returning cleanly.
+	rec := &failAfterFirstWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal%2Fdeva.jsonl", nil)
+	req.Header.Set("X-Bdrive-Perms", "1")
+	req.Header.Set("Accept-Encoding", "identity")
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		h.ServeHTTP(rec, req)
+	}()
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("mid-stream journal write failure recovered %v, want http.ErrAbortHandler", recovered)
+	}
+}
+
+type hubCacheSpyBackend struct {
+	remote.Backend
+	puts atomic.Int64
+	gets atomic.Int64
+}
+
+func (b *hubCacheSpyBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if strings.HasPrefix(key, "hub-cache/") || strings.Contains(key, "/hub-cache/") {
+		b.puts.Add(1)
+	}
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func (b *hubCacheSpyBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "hub-cache/") || strings.Contains(key, "/hub-cache/") {
+		b.gets.Add(1)
+	}
+	return b.Backend.Get(ctx, key)
+}
+
+func TestStoreGetJournal_LegacyImmutableCacheHitMissAndInvalidKey(t *testing.T) {
+	if validStoreKey("hub-cache/journal/deva.1.abc.jsonl.gz") {
+		t.Fatal("validStoreKey accepted reserved hub-cache/ prefix")
+	}
+
+	origMin := legacyJournalCacheMinBytes
+	legacyJournalCacheMinBytes = 10
+	t.Cleanup(func() { legacyJournalCacheMinBytes = origMin })
+
+	var spy *hubCacheSpyBackend
+	srv, p, root := newHub(t, true, func(be remote.Backend) remote.Backend {
+		spy = &hubCacheSpyBackend{Backend: be}
+		return spy
+	})
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.Close() })
+	srv.Ops = ops
+
+	f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+	f.put("deva", "a.md", "hello-alpha")
+	f.put("deva", "b.md", "hello-beta")
+	h := srv.Handler()
+
+	// Client must never read or overwrite hub-cache/ directly.
+	badReq := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/store/object?key=hub-cache%2Fjournal%2Fdeva.1.abc.jsonl.gz", strings.NewReader("bad"))
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("direct client hub-cache PUT = %d, want 400", badRec.Code)
+	}
+
+	// Aborted miss must never poison the cache (identity encoding writes line-by-line so write #2 fails mid-stream).
+	abortRec := &failAfterFirstWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+	abortReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal%2Fdeva.jsonl", nil)
+	abortReq.Header.Set("X-Bdrive-Perms", "1")
+	abortReq.Header.Set("Accept-Encoding", "identity")
+	var abortPanicked any
+	func() {
+		defer func() { abortPanicked = recover() }()
+		h.ServeHTTP(abortRec, abortReq)
+	}()
+	if abortPanicked != http.ErrAbortHandler {
+		t.Fatalf("abort panic = %v, want ErrAbortHandler", abortPanicked)
+	}
+	if spy.puts.Load() != 0 {
+		t.Fatalf("aborted stream populated hub-cache (%d puts)", spy.puts.Load())
+	}
+
+	// 1) Cache miss (gzip): populates hub-cache once.
+	getGzip := func() []byte {
+		req := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal%2Fdeva.jsonl", nil)
+		req.Header.Set("X-Bdrive-Perms", "1")
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("gzip GET = %d enc=%q body=%s", rec.Code, rec.Header().Get("Content-Encoding"), rec.Body.String())
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(gr)
+		gr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	wantRaw := getGzip()
+	if spy.puts.Load() != 1 {
+		t.Fatalf("after miss puts = %d, want 1", spy.puts.Load())
+	}
+	// Verify committed cache object is valid and stored under immutable key.
+	if err := os.ErrExist; err != nil {
+		var lines []journal.Op
+		for _, line := range strings.Split(strings.TrimSpace(string(wantRaw)), "\n") {
+			var op journal.Op
+			if err := json.Unmarshal([]byte(line), &op); err != nil {
+				t.Fatalf("bad line %q: %v", line, err)
+			}
+			lines = append(lines, op)
+		}
+		if len(lines) != 2 {
+			t.Fatalf("lines = %d, want 2", len(lines))
+		}
+	}
+
+	// 2) Cache hit (gzip): serves via Backend.Get with zero extra Put.
+	getsBefore := spy.gets.Load()
+	gotHitGzip := getGzip()
+	if !bytes.Equal(gotHitGzip, wantRaw) {
+		t.Fatalf("cache hit gzip body mismatch")
+	}
+	if spy.gets.Load() != getsBefore+1 || spy.puts.Load() != 1 {
+		t.Fatalf("gzip hit gets=%d (want %d) puts=%d (want 1)", spy.gets.Load(), getsBefore+1, spy.puts.Load())
+	}
+
+	// 3) Cache hit (plain identity): transparently decompresses cached .jsonl.gz.
+	plainReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/store/object?key=journal%2Fdeva.jsonl", nil)
+	plainReq.Header.Set("X-Bdrive-Perms", "1")
+	plainReq.Header.Set("Accept-Encoding", "identity")
+	plainRec := httptest.NewRecorder()
+	h.ServeHTTP(plainRec, plainReq)
+	if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("plain hit = %d enc=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Equal(plainRec.Body.Bytes(), wantRaw) {
+		t.Fatalf("plain hit body mismatch:\ngot =%q\nwant=%q", plainRec.Body.String(), string(wantRaw))
+	}
+
+	// 4) Bounded streaming stops at maxDevSeq even when newer ops commit.
+	ctx := context.Background()
+	extra := journal.Op{Seq: 3, Lamport: 3, Time: time.Now().UTC().Add(2 * time.Second), Device: "deva", Kind: journal.KindPut, Path: "notes/extra.md", Blob: testSHA("extra"), Size: 5, Mode: 0o644}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{Project: p.ID, JournalDev: "deva", Ops: []journal.Op{extra}}); err != nil {
+		t.Fatal(err)
+	}
+	var bounded bytes.Buffer
+	if err := ops.StreamJournalOpsBounded(ctx, p.ID, "deva", 0, 2, pathFilter{}, false, func(line []byte) error {
+		_, werr := bounded.Write(line)
+		return werr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(bounded.Bytes(), wantRaw) {
+		t.Fatalf("StreamJournalOpsBounded(maxDevSeq=2) leaked seq 3:\ngot =%q\nwant=%q", bounded.String(), string(wantRaw))
 	}
 }

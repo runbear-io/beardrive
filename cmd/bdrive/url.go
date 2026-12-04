@@ -93,7 +93,7 @@ Computed locally from the folder's config; no network unless --sync.`,
 				// goes to stderr, where a `bdrive url --sync > link.txt` still
 				// shows it. Same silent-failure class as `bdrive sync` exiting
 				// 0 on a refusal (BEA-183), one file over.
-				if res.ReadOnly || res.NoAccess {
+				if res.ReadOnly || res.NoAccess || res.PushConflict {
 					fmt.Fprintf(cmd.ErrOrStderr(),
 						"warning: the hub refused this device's changes, so this link will not resolve yet\n")
 					if reason := res.Reason(); reason != "" {

@@ -663,7 +663,11 @@ func sortThreads(out []*CommentThread) {
 	})
 }
 
-func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilter) []*CommentThread {
+func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *snapshot, f pathFilter) ([]*CommentThread, error) {
+	moves, err := snap.moveIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]*CommentThread, 0, len(threads))
 	for _, t := range threads {
 		// Always followed, never "the old path still has a file": a file that
@@ -671,7 +675,7 @@ func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilte
 		// at its address. And EVERY path the file has held must be readable,
 		// gone or not — a reply written while it sat in a restricted folder
 		// does not become public because the file was then deleted there.
-		last, chain, live := followFile(snap.moves, snap.files, t.origPath, t.Created)
+		last, chain, live := followFile(moves, snap.files, t.origPath, t.Created)
 		liveBlob := ""
 		if live {
 			liveBlob = snap.files[last].Blob
@@ -682,7 +686,7 @@ func placeThreads(threads map[string]*CommentThread, snap *snapshot, f pathFilte
 		out = append(out, t)
 	}
 	sortThreads(out)
-	return out
+	return out, nil
 }
 
 // errCommentLimit is a write refused by a cap or by the plan; the message is
@@ -1031,8 +1035,13 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		snapshotErr(w, err)
 		return
 	}
+	placed, err := placeThreads(r.Context(), threads, snap, s.visibility(r))
+	if err != nil {
+		snapshotErr(w, err)
+		return
+	}
 	out := []*CommentThread{}
-	for _, t := range placeThreads(threads, snap, s.visibility(r)) {
+	for _, t := range placed {
 		if !matchesPathPrefix(t.Path) {
 			continue
 		}
@@ -1341,7 +1350,11 @@ func (s *Server) visibleThread(v *volume, w http.ResponseWriter, r *http.Request
 		snapshotErr(w, err)
 		return nil, false
 	}
-	placed := placeThreads(map[string]*CommentThread{id: t}, snap, s.visibility(r))
+	placed, err := placeThreads(r.Context(), map[string]*CommentThread{id: t}, snap, s.visibility(r))
+	if err != nil {
+		snapshotErr(w, err)
+		return nil, false
+	}
 	if len(placed) == 0 {
 		http.Error(w, "no such comment", http.StatusNotFound)
 		return nil, false

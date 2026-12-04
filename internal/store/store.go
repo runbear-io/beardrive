@@ -565,6 +565,7 @@ func cleanRel(rel string) bool {
 const (
 	AccessOK       = ""          // normal read+write sync
 	AccessReadOnly = "read-only" // pushes refused: pull-only
+	AccessConflict = "conflict"  // pushes conflicted (409): pull-only with push backoff
 	AccessNone     = "no-access" // pulls refused too: sync paused
 )
 

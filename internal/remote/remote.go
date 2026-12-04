@@ -33,6 +33,38 @@ import (
 // (keep pulling), a refused pull means access is gone (pause, touch nothing).
 var ErrForbidden = errors.New("forbidden")
 
+// ErrConflict marks a hub state/append-only conflict (HTTP 409) on write/push.
+var ErrConflict = errors.New("conflict")
+
+// ConflictError wraps a 409 Conflict response with a server-advised retry delay.
+type ConflictError struct {
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *ConflictError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s", ErrConflict, e.Err)
+	}
+	return ErrConflict.Error()
+}
+
+func (e *ConflictError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrConflict, e.Err}
+	}
+	return []error{ErrConflict}
+}
+
+// ConflictRetryAfter extracts any Retry-After delay attached to an ErrConflict error.
+func ConflictRetryAfter(err error) (time.Duration, bool) {
+	var ce *ConflictError
+	if errors.As(err, &ce) && ce.RetryAfter > 0 {
+		return ce.RetryAfter, true
+	}
+	return 0, false
+}
+
 type Object struct {
 	Key  string
 	Size int64

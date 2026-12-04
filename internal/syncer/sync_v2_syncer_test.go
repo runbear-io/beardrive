@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -604,4 +605,79 @@ func TestSyncV2_ShrinkDuringPullRefreshesScopeAndNeverReassertsRevokedPath(t *te
 			t.Fatalf("SyncState mutated on post-loop flap abort: %+v", stFlap)
 		}
 	})
+}
+
+func TestSyncV2_PushConflictStaysOnlineAndSupportsSkipPush(t *testing.T) {
+	base, err := remote.Open(context.Background(), "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+
+	var pullSeq atomic.Int64
+	var pushCalls atomic.Int64
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	peerOp := journal.Op{
+		Seq: 1, Lamport: 1, Time: now, Device: "peer-1",
+		Kind: journal.KindPut, Path: "peer.md", Blob: shaHex([]byte("from peer")), Size: 9, Mode: 0o644,
+	}
+	_ = base.Put(context.Background(), "blobs/"+peerOp.Blob, strings.NewReader("from peer"), 9)
+
+	mb := &mockOpSyncBackend{
+		Backend: base,
+		pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+			if afterSeq == 0 {
+				pullSeq.Store(1)
+				return remote.PullOpsPage{Ops: []journal.Op{peerOp}, NextSeq: 1}, nil
+			}
+			return remote.PullOpsPage{NextSeq: afterSeq}, nil
+		},
+		pushFn: func(device string, batch []journal.Op) (remote.PushOpsResult, error) {
+			pushCalls.Add(1)
+			return remote.PushOpsResult{}, &remote.ConflictError{
+				RetryAfter: 90 * time.Second,
+				Err:        errors.New("server: 409 Conflict: a journal is append-only; dropped ops"),
+			}
+		},
+	}
+
+	sess := newDevice(t, "dev-conflict", mb)
+	write(t, sess.Folder, "local.md", "local work")
+
+	res1, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 1 err = %v", err)
+	}
+	if res1.Offline || !res1.PushConflict || res1.PushRetryAfter != 90*time.Second || res1.PulledOps != 1 {
+		t.Fatalf("cycle 1 res = %+v, want PushConflict=true RetryAfter=90s PulledOps=1 Offline=false", res1)
+	}
+	st1, err := sess.Store.LoadSync()
+	if err != nil || st1.Access != store.AccessConflict {
+		t.Fatalf("sync state after 409 = %+v (err=%v), want AccessConflict", st1, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(sess.Folder, "peer.md")); err != nil || string(got) != "from peer" {
+		t.Fatalf("peer file not materialized during push conflict: %q %v", got, err)
+	}
+
+	// Cycle 2 with SkipPush must keep pulling cleanly without calling PushOps or clearing AccessConflict.
+	res2, err := sess.CycleWithScanHint(context.Background(), &ScanHint{SkipPush: true})
+	if err != nil {
+		t.Fatalf("cycle 2 err = %v", err)
+	}
+	if res2.PushConflict || res2.Offline || pushCalls.Load() != 1 {
+		t.Fatalf("cycle 2 res=%+v pushCalls=%d, want skipped push", res2, pushCalls.Load())
+	}
+	st2, err := sess.Store.LoadSync()
+	if err != nil || st2.Access != store.AccessConflict {
+		t.Fatalf("sync state after SkipPush = %+v (err=%v), want AccessConflict preserved", st2, err)
+	}
+
+	// Cycle 3 with Full: true and SkipPush: true must preserve SkipPush across full-scan normalization.
+	res3, err := sess.CycleWithScanHint(context.Background(), &ScanHint{Full: true, SkipPush: true})
+	if err != nil {
+		t.Fatalf("cycle 3 err = %v", err)
+	}
+	if res3.PushConflict || res3.Offline || !res3.ScanFull || pushCalls.Load() != 1 {
+		t.Fatalf("cycle 3 res=%+v pushCalls=%d, want Full scan with skipped push", res3, pushCalls.Load())
+	}
 }

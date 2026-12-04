@@ -58,7 +58,7 @@ const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await impo
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
 const { ackEditedSpan, unackedExitPatches, applyRenderPatches, buildExitSaveRequest } = await import("./editbeacon.ts");
 const { coversProjectReceipts, latestProjectReceipt, recordProjectReceipt, getConditionalResponse } = await import("../api/http.ts");
-const { reconcileRestoreHead } = await import("./restoreHead.ts");
+const { reconcileRestoreHead, isCurrentFileVersion } = await import("./restoreHead.ts");
 const { sniffBytes } = await import("./sniff.ts");
 
 /* toEqual's semantics: a property that is undefined is a property that is
@@ -3419,4 +3419,72 @@ test("reconcileRestoreHead: cancels delayed in-flight read and revalidates inlin
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("flushLive 503 failure transitions state to error and notifies onSaveError", async () => {
+  const realFetch = globalThis.fetch;
+  const connect = mock.method(CollabDoc.prototype, "connect", () => {});
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "the edit is not written yet", retry: true }), {
+        status: 503,
+      })) as typeof fetch;
+
+    const states: string[] = [];
+    const errors: unknown[] = [];
+    const file = openSharedFile({
+      apiBase: "/api/p/proj/",
+      path: "notes.md",
+      seed: "A\n",
+      baseSha: "sha-a",
+      me: { name: "t", colour: "oklch(0.7 0.1 200)" },
+      onReady: () => {},
+      onSolo: () => {},
+      onState: (s) => states.push(s),
+      onSaveError: (e) => errors.push(e),
+    });
+    assert.ok(connect.mock.callCount() > 0);
+
+    const sock = { destroy() {} };
+    const c = file.collab as unknown as { ws: unknown; onStatus: (s: string) => void; onReady: () => void };
+    c.ws = sock;
+    file.collab.doc.transact(() => file.collab.text.insert(0, "A\n"), sock);
+    c.onStatus("live");
+    c.onReady();
+
+    // Local edit while live so flushLive runs ycollab/sync and receives 503.
+    file.collab.doc.transact(() => file.collab.text.insert(2, "B\n"));
+    assert.equal(await file.saveNow(), false);
+    assert.equal(states.at(-1), "error");
+    assert.equal(errors.length, 1);
+
+    // If SSE confirms the saved sha while an in-flight ycollab/sync fails with 503,
+    // state recovers to clean and saveNow resolves true without sticking on error.
+    const gate = Promise.withResolvers<void>();
+    globalThis.fetch = (async () => {
+      await gate.promise;
+      return new Response("busy", { status: 503 });
+    }) as typeof fetch;
+    const inflight = file.saveNow();
+    assert.equal(file.merge("A\nB\n", "sha-b"), "same");
+    gate.resolve();
+    assert.equal(await inflight, true);
+    assert.equal(states.at(-1), "clean");
+    assert.equal(errors.length, 1);
+    file.destroy();
+  } finally {
+    connect.mock.restore();
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("isCurrentFileVersion trusts Lamport current_blob over skewed chronological history", () => {
+  const winSha = "a".repeat(64);
+  const skewedNewerHistorySha = "b".repeat(64);
+  // Even when entries[0] has skewedNewerHistorySha, current_blob=winSha must not treat it as current.
+  assert.equal(isCurrentFileVersion(skewedNewerHistorySha, winSha), false);
+  assert.equal(isCurrentFileVersion(winSha, winSha), true);
+  // Deleted file or symlink (empty current_blob) or absent current_blob must never hide Restore.
+  assert.equal(isCurrentFileVersion(winSha, ""), false);
+  assert.equal(isCurrentFileVersion(winSha, undefined), false);
 });

@@ -2,7 +2,9 @@ package webapp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -314,12 +316,18 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			}
 			haveCur = true
 		}
-		qres, err := rs.ops.QueryHistory(r.Context(), project, path, prefix, n, f, cur, haveCur, s.visibility(r), s.deviceVisibleIn(project), s.Devices)
+		vis := s.visibility(r)
+		qres, err := rs.ops.QueryHistory(r.Context(), project, path, prefix, n, f, cur, haveCur, vis, s.deviceVisibleIn(project), s.Devices)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
 			return
 		}
 		out := map[string]any{"entries": qres.Entries}
+		if path != "" {
+			if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
+				out["current_blob"] = blob
+			}
+		}
 		if qres.NextCursor != "" {
 			out["next_cursor"] = qres.NextCursor
 		}
@@ -429,10 +437,29 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		}
 	}
 	out := map[string]any{"entries": entries}
+	if path != "" {
+		if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
+			out["current_blob"] = blob
+		}
+	}
 	if next != "" {
 		out["next_cursor"] = next
 	}
 	writeJSON(w, out)
+}
+
+func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hdr http.Header, vis pathFilter) (string, bool) {
+	if path == "" || !vis.canRead(path) {
+		return "", path != ""
+	}
+	snap, err := v.snapshotWithReceipts(ctx, hdr)
+	if err != nil {
+		return "", false
+	}
+	if fi, ok := snap.files[path]; ok {
+		return fi.Blob, true
+	}
+	return "", true
 }
 
 // histFilter is the reader-side narrowing shared by the feed and its
@@ -652,9 +679,36 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 	// references them. Answered before the fetch, and answered as a 404: a
 	// past version of a hidden file is exactly as absent as one that never
 	// existed.
-	if !s.visibility(r).visibleSHA(r.Context(), rs, sha) {
+	vis := s.visibility(r)
+	if !vis.visibleSHA(r.Context(), rs, sha) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
+	}
+	name := r.URL.Query().Get("name")
+	download := r.URL.Query().Get("download") == "1"
+	etag := `"` + sha + `"`
+	var ct string
+	var pvWanted bool
+	if name != "" {
+		ct = contentType(name)
+		pvWanted = !download && isPrintView(r, ct, true)
+		nsum := sha256.Sum256([]byte(sanitizeFilename(name)))
+		suffix := hex.EncodeToString(nsum[:6])
+		switch {
+		case download:
+			etag = `"` + sha + `-dl-` + suffix + `"`
+		case pvWanted:
+			etag = `"` + sha + `-print-` + suffix + `"`
+		default:
+			etag = `"` + sha + `-` + suffix + `"`
+		}
+	}
+	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		if vis.hides() || vis.shaExists(r.Context(), rs, sha) {
+			setConditionalCacheHeaders(w, etag, "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
@@ -662,16 +716,14 @@ func (s *Server) handleBlob(v *volume, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	name := r.URL.Query().Get("name")
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	pv := false
 	if name != "" {
-		ct := contentType(name)
 		// Same wall and the same inert declaration as the live-file door: a
 		// past version is the same bytes, so the two must never differ.
 		w.Header().Set("Content-Type", inlineType(ct))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		sandboxInline(w, ct)
-		download := r.URL.Query().Get("download") == "1"
 		if download {
 			w.Header().Set("Content-Type", ct)
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(name)))

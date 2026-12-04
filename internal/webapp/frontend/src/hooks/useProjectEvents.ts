@@ -4,6 +4,10 @@ import { coversProjectReceipts, recordProjectReceipt } from "../api/http";
 import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
 import { applyTreeDeltas } from "./useBrowse";
 import { confirmActiveSharedFile, hasActiveSharedFile } from "../lib/sharedfile";
+import {
+  createEventStreamController,
+  createLeaderStreamCoordinator,
+} from "../lib/sseReconnect";
 import { commentFileKey, commentOpenKey } from "./useComments";
 import type { ChangeFileDelta, HistoryEntry, Node, RenderDoc } from "../api/types";
 /* Live change notification.
@@ -393,83 +397,73 @@ export function useProjectEvents(
 
     // Scoped to the project: tabs on different projects share nothing, and
     // two hubs open in one browser never cross.
-    const key = `bdrive:events:${apiBase}`;
-    let es: EventSource | null = null;
-    let chan: BroadcastChannel | null = null;
-    // Resolving this frees the Web Lock, which is what hands leadership on.
-    let release: (() => void) | null = null;
-    const giveUp = new AbortController();
     let done = false;
-    let opened = false;
-    let serverSupportsCursor = false;
+    const key = `bdrive:events:${apiBase}`;
+    const hasBC = typeof BroadcastChannel !== "undefined";
+    const chan: BroadcastChannel | null =
+      hasBC && navigator.locks ? new BroadcastChannel(key) : null;
+    if (chan) {
+      chan.onmessage = (e: MessageEvent<string>) => handle(e.data);
+    }
 
-    const connect = (resyncOnOpen = false) => {
-      serverSupportsCursor = false;
-      es = new EventSource(apiBase + "events?cursor=1");
-      es.addEventListener("cursor", () => {
-        serverSupportsCursor = true;
-      });
-      es.onopen = () => {
-        if ((opened && !serverSupportsCursor) || resyncOnOpen) {
-          const frame = JSON.stringify({ type: "resync" });
-          chan?.postMessage(frame);
-          handle(frame);
-        }
-        opened = true;
-      };
-      es.onmessage = (e) => {
+    const controller = createEventStreamController({
+      create: () => new EventSource(apiBase + "events?cursor=1"),
+      closedState: typeof EventSource !== "undefined" ? EventSource.CLOSED : 2,
+      onResync: () => {
+        const frame = JSON.stringify({ type: "resync" });
+        chan?.postMessage(frame);
+        handle(frame);
+      },
+      onFrame: (raw) => {
         // Followers first: a tab that is mid-render should not delay the
         // others. BroadcastChannel never echoes to its own sender, so the
         // leader still has to handle the frame itself.
-        chan?.postMessage(e.data);
-        handle(e.data);
-      };
-      // Errors are expected and self-healing: EventSource retries on its own,
-      // and the poll covers the gap. Logging here would mean a line per hub
-      // restart, per sleeping laptop, forever.
-      es.onerror = () => {};
-    };
+        chan?.postMessage(raw);
+        handle(raw);
+      },
+    });
 
-    const cleanup = () => {
-      done = true;
+    const coordinator = createLeaderStreamCoordinator({
+      key,
+      controller,
+      onLocalResync: () => handle(JSON.stringify({ type: "resync" })),
+      locks: navigator.locks,
+      hasBroadcastChannel: hasBC,
+    });
+
+    const clearTimers = () => {
       if (coalesce) window.clearTimeout(coalesce);
       if (historyCoalesce) window.clearTimeout(historyCoalesce);
       if (unfencedTreeTimer) window.clearTimeout(unfencedTreeTimer);
       coalesce = historyCoalesce = unfencedTreeTimer = null;
-      giveUp.abort(); // drop a still-pending request to lead
-      release?.(); // or, if we are leading, pass it to the next tab
-      es?.close();
+    };
+    const cleanup = () => {
+      done = true;
+      clearTimers();
+      coordinator.stop();
       chan?.close();
     };
-    window.addEventListener("pagehide", cleanup);
-
-    if (typeof BroadcastChannel === "undefined" || !navigator.locks) {
-      connect(); // no way to share; behave exactly as this hook always did
-    } else {
-      chan = new BroadcastChannel(key);
-      chan.onmessage = (e: MessageEvent<string>) => handle(e.data);
-      const holdLeadership = (promoted: boolean) =>
-        new Promise<void>((resolve) => {
-          if (done) return resolve(); // unmounted while the lock was pending
-          release = resolve;
-          connect(promoted);
-        });
-      navigator.locks
-        .request(`${key}:leader`, { ifAvailable: true }, (lock) => {
-          if (lock) return holdLeadership(false);
-          return navigator.locks.request(
-            `${key}:leader`,
-            { signal: giveUp.signal },
-            () => holdLeadership(true),
-          );
-        })
-        // AbortError is the ordinary path for a follower that closes before
-        // ever leading. Nothing here is load-bearing enough to report.
-        .catch(() => {});
-    }
+    const onPageHide = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        clearTimers();
+        coordinator.onPageHide(true);
+      } else {
+        cleanup();
+      }
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) coordinator.onPageShow(true);
+    };
+    const onOnline = () => coordinator.onOnline();
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
+    coordinator.start();
 
     return () => {
-      window.removeEventListener("pagehide", cleanup);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
       cleanup();
     };
   }, [apiBase, enabled, qc]);

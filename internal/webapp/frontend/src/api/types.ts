@@ -164,12 +164,10 @@ export interface PendingList {
 }
 
 // GET .../tree (handleTree → Node, server.go)
-export interface Node {
+interface NodeBase {
   name: string;
   path: string;
-  dir?: boolean;
   size?: number;
-  time?: string;
   user?: string;
   user_name?: string;
   author?: string;
@@ -179,6 +177,19 @@ export interface Node {
   link?: string;
   children?: Node[];
 }
+
+export interface DirNode extends NodeBase {
+  dir: true;
+  // Directories never carry mtime in /api/tree; ban assigning time on DirNode.
+  time?: never;
+}
+
+export interface FileNode extends NodeBase {
+  dir?: false;
+  time?: string;
+}
+
+export type Node = DirNode | FileNode;
 
 // One path's current state carried by a complete, small SSE change frame.
 export interface ChangeFileDelta {

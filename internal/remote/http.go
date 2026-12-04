@@ -369,6 +369,18 @@ func httpError(resp *http.Response) error {
 	switch resp.StatusCode {
 	case http.StatusForbidden:
 		return fmt.Errorf("%w: %w", ErrForbidden, err)
+	case http.StatusConflict:
+		ra := 60 * time.Second
+		if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+			if secs, perr := strconv.Atoi(raw); perr == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > time.Hour {
+					d = time.Hour
+				}
+				ra = d
+			}
+		}
+		return &ConflictError{RetryAfter: ra, Err: err}
 	case http.StatusUpgradeRequired:
 		return fmt.Errorf("%w: %w", ErrUpgradeRequired, err)
 	}

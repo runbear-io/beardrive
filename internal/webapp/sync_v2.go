@@ -145,7 +145,13 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 	} else {
 		org = s.orgOf(project)
 	}
-	s.reconcileGrants(r.Context(), project, rs.Backend)
+	wantGrantKeys := make(map[string]struct{}, len(ops))
+	for _, op := range ops {
+		if isBlobSHA(op.Blob) {
+			wantGrantKeys["blobs/"+op.Blob] = struct{}{}
+		}
+	}
+	s.reconcileGrantsForKeys(r.Context(), project, rs.Backend, wantGrantKeys)
 
 	reserved := s.reservedBytes(org)
 	var billed int64
@@ -239,8 +245,10 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 		case errors.As(err, &sfe):
 			http.Error(w, sfe.Error(), http.StatusForbidden)
 		case errors.Is(err, errTruncatesOps):
+			w.Header().Set("Retry-After", "60")
 			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
 		case errors.Is(err, errRedefinesOp):
+			w.Header().Set("Retry-After", "60")
 			http.Error(w, "a journal is append-only; this push redefines committed ops", http.StatusConflict)
 		case errors.Is(err, errInvalidOp):
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -291,7 +299,12 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 			s.events().publish(project, ev)
 		}
 		s.captureChange(r, "sync", puts, deletes)
-		s.dataApplyAsync(project)
+		for _, p := range paths {
+			if dataExt(p) {
+				s.dataApplyAsync(project)
+				break
+			}
+		}
 		s.notifyRoomExternalWrite(project, paths)
 		s.scheduleArchive(project, rs.Backend)
 	}

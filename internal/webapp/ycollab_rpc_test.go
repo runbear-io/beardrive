@@ -1043,3 +1043,55 @@ func TestYCollabStaleConflictDoesNotOverwriteExistingHistory(t *testing.T) {
 		t.Fatalf("existing ydoc/%s was modified: got %q, want %q", targetSha, gotSentinel, sentinel)
 	}
 }
+
+func TestYCollabKeepLeaseWakesImmediatelyOnWriterUpgrade(t *testing.T) {
+	_, a, b, p := connectTestRedisPair(t)
+	prevTTL := leaseTTL
+	leaseTTL = 30 * time.Second
+	t.Cleanup(func() { leaseTTL = prevTTL })
+
+	const mdPath = "notes/ro-to-rw.md"
+	rec := putContent(t, a.Handler(), "/api/p/"+p.ID+"/upload/content?path="+mdPath, "initial\n", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed putContent: %d %s", rec.Code, rec.Body)
+	}
+	room := p.ID + "/" + mdPath
+	// Open the room with a read-only viewer (no writer Email).
+	a.rooms().writer(room, User{})
+	if err := openVia(a, room); err != nil {
+		t.Fatalf("openVia: %v", err)
+	}
+	leaveA := a.rooms().enter(room)
+	defer leaveA()
+
+	time.Sleep(80 * time.Millisecond)
+	if a.holdsLease(room) {
+		t.Fatal("read-only viewer must not claim lease")
+	}
+
+	// Upgrading the room to a writable editor must wake keepLease immediately (far below 10s ticker).
+	a.rooms().writer(room, coEditor)
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.holdsLease(room) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !a.holdsLease(room) {
+		t.Fatal("keepLease did not wake immediately when writable editor joined")
+	}
+
+	// Simulate dangling lease after doc unload, then Close() must still release it so B can acquire immediately.
+	a.rooms().drop(room)
+	if !a.holdsLease(room) {
+		t.Fatal("expected dangling lease before Close")
+	}
+	if err := a.Close(context.Background()); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
+	if a.holdsLease(room) {
+		t.Fatal("Server.Close left dangling lease behind")
+	}
+	b.rooms().writer(room, coEditor)
+	if !b.holdLease(context.Background(), room) {
+		t.Fatal("server B could not acquire lease released by server A Close")
+	}
+}

@@ -177,7 +177,12 @@ func (s *Server) keepLease(room string) {
 		return
 	}
 	stop := make(chan struct{})
+	wake := make(chan struct{}, 1)
+	if r.leaseWake == nil {
+		r.leaseWake = map[string]chan struct{}{}
+	}
 	r.renewals[room] = stop
+	r.leaseWake[room] = wake
 	every := leaseTTL / 3
 	r.renewing++
 	r.mu.Unlock()
@@ -187,18 +192,26 @@ func (s *Server) keepLease(room string) {
 			r.renewing--
 			r.mu.Unlock()
 		}()
+		tryAcquireOrRenew := func() bool {
+			_, who, ok := r.get(room)
+			if !ok || (who.Email == "" && !s.holdsLease(room)) {
+				return true
+			}
+			if s.holdLease(bg, room) {
+				if _, _, stillOpen := r.get(room); !stillOpen {
+					s.releaseLease(s.collabHookContext(), room)
+					return false
+				}
+			}
+			return true
+		}
 		// Eagerly take the lease on connect when a relay is attached so this
 		// instance subscribes to bdrive:collab:flush:<room> immediately instead
 		// of waiting the first leaseTTL/3 ticker interval (10s). Read-only
 		// viewers (who.Email == "") never claim the lease.
 		if s.collabRelay != nil && !s.holdsLease(room) {
-			if _, who, ok := r.get(room); ok && who.Email != "" {
-				if s.holdLease(bg, room) {
-					if _, _, stillOpen := r.get(room); !stillOpen {
-						s.releaseLease(bg, room)
-						return
-					}
-				}
+			if !tryAcquireOrRenew() {
+				return
 			}
 		}
 		t := time.NewTicker(every)
@@ -209,10 +222,13 @@ func (s *Server) keepLease(room string) {
 				return
 			case <-stop:
 				return
+			case <-wake:
+				if !tryAcquireOrRenew() {
+					return
+				}
 			case <-t.C:
-				_, who, ok := r.get(room)
-				if ok && (who.Email != "" || s.holdsLease(room)) {
-					s.holdLease(bg, room)
+				if !tryAcquireOrRenew() {
+					return
 				}
 			}
 		}

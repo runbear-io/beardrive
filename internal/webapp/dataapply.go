@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -65,8 +66,9 @@ func (s *Server) dataProjectState(id string) *dataProject {
 	return v.(*dataProject)
 }
 
-// dataApplyAsync runs a pass in the background. Triggers that arrive while one
-// is waiting are already covered by it: it reads the fold when it starts.
+// dataApplyAsync lowers complete=0 / increments gen synchronously so any
+// concurrent GET /data/query or in-flight pass sees the new change before the
+// triggering write returns, then schedules the background pass.
 func (s *Server) dataApplyAsync(id string) {
 	if s.Data == nil {
 		return
@@ -292,6 +294,7 @@ func (s *Server) dataWrotePathsWithContent(ctx context.Context, id string, local
 		}
 	}
 	if len(done) > 0 {
+		slices.Sort(done)
 		if cerr := ops.ClearDirtyDataPaths(ctx, id, done, maxGen, epoch); cerr != nil {
 			allBuilt = false
 		}
@@ -377,25 +380,9 @@ func (s *Server) dataBoot() {
 			if !p.Data {
 				continue
 			}
-			if ops := s.opStore(); ops != nil {
-				ctx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
-				complete := false
-				if tx, err := s.Data.readTx(ctx); err == nil {
-					complete, _, _ = s.Data.state(ctx, tx, p.ID)
-					_ = tx.Rollback()
-				}
-				if !complete {
-					if rs := s.projectRemote(p.ID); rs != nil {
-						_ = ops.EnsureBackfilled(ctx, p.ID, rs.Backend)
-					}
-					if _, epoch, exists, _ := s.Data.passFence(ctx, p.ID); exists {
-						if merr := ops.MarkAllDataFilesDirty(ctx, p.ID, epoch); merr == nil {
-							s.dataBehind(p.ID)
-						}
-					}
-				}
-				cancel()
-			}
+			// dataApplyLocked -> dataPassOpStore reconciles project_files against data_items
+			// under the shared dirty:<project> lease, so cold pods must not blindly queue all
+			// 50k paths unleased in data_dirty here.
 			st := s.dataProjectState(p.ID)
 			st.mu.Lock()
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
@@ -496,11 +483,14 @@ func (s *Server) dataPassOpStore(ctx context.Context, id string, rs *RemoteSourc
 		return err
 	}
 	if missing || st.knownEpoch == 0 || st.knownEpoch != epoch {
-		known, err := s.Data.known(ctx, id)
+		err := ops.ReconcileDataDirtyLeased(ctx, id, func() (map[string]dataKnown, error) {
+			return s.Data.known(ctx, id)
+		}, epoch)
 		if err != nil {
-			return err
-		}
-		if err := ops.ReconcileDataDirty(ctx, id, known, epoch); err != nil {
+			if errors.Is(err, errDirtyLeaseBusy) {
+				s.scheduleDataRetry(id, dataLeaseRetryDelay)
+				return nil
+			}
 			return err
 		}
 		st.knownEpoch = epoch

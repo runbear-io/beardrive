@@ -1038,3 +1038,145 @@ func TestEventStreamResyncPreservesScopeAndEmitsTrailingComments(t *testing.T) {
 		t.Fatalf("step 3 (comments) = %+v, want (%d,%d,%d,%q)", got[3], newSeq, newRev, newCRev, got[0].scopeKey)
 	}
 }
+
+func TestEvents_StreamMaxAgeBoundedBelowCloudRunLimit(t *testing.T) {
+	if streamMaxAge >= 55*time.Minute {
+		t.Fatalf("streamMaxAge = %v, want < 55m (safety margin below Cloud Run 3600s)", streamMaxAge)
+	}
+	const cloudRunTimeout = time.Hour
+	for i := 0; i < 1000; i++ {
+		d := jitteredStreamMaxAge(streamMaxAge)
+		if d >= cloudRunTimeout-5*time.Minute {
+			t.Fatalf("jitteredStreamMaxAge(%v) = %v, leaves <5m margin below Cloud Run 1h limit", streamMaxAge, d)
+		}
+		if d < 35*time.Minute {
+			t.Fatalf("jitteredStreamMaxAge(%v) = %v unexpectedly short", streamMaxAge, d)
+		}
+	}
+}
+
+func TestEvents_PerActorCapEvictsOldestWithoutStarvingOtherActor(t *testing.T) {
+	h, srv, cookies, p := permHub(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// Open more than maxSubsPerActorPerProject streams as alice.
+	totalAlice := maxSubsPerActorPerProject + 6
+	resps := make([]*http.Response, 0, totalAlice)
+	eofs := make([]chan struct{}, 0, totalAlice)
+	defer func() {
+		for _, r := range resps {
+			r.Body.Close()
+		}
+	}()
+	for i := 0; i < totalAlice; i++ {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+		req.AddCookie(cookies["alice"])
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("alice stream %d: %v", i, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("alice stream %d status = %d, want 200", i, resp.StatusCode)
+		}
+		resps = append(resps, resp)
+		ch := make(chan struct{})
+		eofs = append(eofs, ch)
+		go func(r *http.Response, done chan struct{}) {
+			defer close(done)
+			buf := make([]byte, 256)
+			for {
+				if _, err := r.Body.Read(buf); err != nil {
+					return
+				}
+			}
+		}(resp, ch)
+	}
+
+	// Oldest streams (0..5) must be evicted promptly, while alice holds <= maxSubsPerActorPerProject.
+	for i := 0; i < totalAlice-maxSubsPerActorPerProject; i++ {
+		select {
+		case <-eofs[i]:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("oldest stream %d for alice was not evicted", i)
+		}
+	}
+	srv.events().mu.Lock()
+	aliceCount := 0
+	for sub := range srv.events().subs[p.ID] {
+		if sub.actor == "alice@x.io" {
+			aliceCount++
+		}
+	}
+	srv.events().mu.Unlock()
+	if aliceCount != maxSubsPerActorPerProject {
+		t.Fatalf("alice active streams = %d, want %d", aliceCount, maxSubsPerActorPerProject)
+	}
+
+	// Bob must still connect cleanly with 200 and receive retry: 5000.
+	reqB, _ := http.NewRequest("GET", ts.URL+"/api/p/"+p.ID+"/events?cursor=1", nil)
+	reqB.AddCookie(cookies["bob"])
+	respB, err := http.DefaultClient.Do(reqB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respB.Body.Close()
+	if respB.StatusCode != http.StatusOK {
+		t.Fatalf("bob status = %d, want 200", respB.StatusCode)
+	}
+	buf := make([]byte, 512)
+	n, _ := respB.Body.Read(buf)
+	if !strings.Contains(string(buf[:n]), "retry: 5000\n\n") {
+		t.Fatalf("initial SSE chunk = %q, want retry: 5000", string(buf[:n]))
+	}
+}
+
+func TestEvents_ServerCloseEndsActiveStreamsPromptly(t *testing.T) {
+	h, srv, cookies, p := permHub(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/p/"+p.ID+"/events", nil)
+	req.AddCookie(cookies["alice"])
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 256)
+		for {
+			if _, rerr := resp.Body.Read(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Wait for stream registration, then close server and confirm prompt exit.
+	deadline := time.After(3 * time.Second)
+	for {
+		srv.events().mu.Lock()
+		n := len(srv.events().subs[p.ID])
+		srv.events().mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for stream registration")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t0 := time.Now()
+	if err := srv.Close(context.Background()); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("active /events stream did not close cleanly after srv.Close (waited %v)", time.Since(t0))
+	}
+}

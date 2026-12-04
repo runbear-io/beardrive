@@ -59,3 +59,43 @@ test("applyTreeDeltas shares untouched subtrees and skips empty/missing deletes"
     ["b.md"],
   );
 });
+
+test("applyTreeDeltas never assigns or retains time on directory nodes", () => {
+  const dirtyDir = {
+    name: "notes",
+    path: "notes",
+    dir: true as const,
+    time: "2026-11-12T09:00:00Z",
+    children: [{ name: "a.md", path: "notes/a.md", size: 5, time: "2026-11-12T09:00:00Z" }],
+  } as unknown as Node;
+  const root = {
+    name: "",
+    path: "",
+    dir: true as const,
+    time: "2026-11-12T09:00:00Z",
+    children: [dirtyDir],
+  } as unknown as Node;
+
+  const updated = applyTreeDeltas(root, [
+    { path: "notes/sub/new.md", op: "put", size: 12, time: "2026-11-12T10:00:00Z" },
+  ]);
+  const assertNoDirTime = (node: Node) => {
+    if (node.dir) {
+      assert.equal("time" in node ? node.time : undefined, undefined, `dir ${node.path} must not carry time`);
+    }
+    for (const c of node.children ?? []) assertNoDirTime(c);
+  };
+  assertNoDirTime(updated);
+});
+
+test("applyTreeDeltas orders case-insensitive ties consistently by raw name", () => {
+  const root: Node = { name: "", path: "", dir: true, children: [] };
+  const updated = applyTreeDeltas(root, [
+    { path: "readme.md", op: "put", size: 1 },
+    { path: "README.md", op: "put", size: 2 },
+  ]);
+  assert.deepEqual(
+    updated.children?.map((c) => c.name),
+    ["README.md", "readme.md"],
+  );
+});

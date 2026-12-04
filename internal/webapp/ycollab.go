@@ -2822,9 +2822,10 @@ type roomRegistry struct {
 	closing map[string]chan struct{}
 	// leases is what this process holds for each room, under its own lock
 	// because taking one is a storage round-trip (lease.go).
-	leaseMu  sync.Mutex
-	leases   map[string]*roomLease
-	renewals map[string]chan struct{}
+	leaseMu   sync.Mutex
+	leases    map[string]*roomLease
+	leaseWake map[string]chan struct{}
+	renewals  map[string]chan struct{}
 	// waits counts how many times a room on a process that does not write
 	// it has looked for the writer's write since the last edit.
 	waits map[string]int
@@ -2884,7 +2885,7 @@ func (s *Server) rooms() *roomRegistry {
 		s.roomReg = &roomRegistry{
 			docs: map[string]*crdt.Doc{}, gens: map[string]uint64{}, users: map[string]User{},
 			bases: map[string]string{}, pending: map[string]*roomFlush{}, unsubs: map[string]func(){},
-			parked: map[string]string{}, stored: map[string]string{}, yielded: map[string]string{}, leases: map[string]*roomLease{}, renewals: map[string]chan struct{}{},
+			parked: map[string]string{}, stored: map[string]string{}, yielded: map[string]string{}, leases: map[string]*roomLease{}, leaseWake: map[string]chan struct{}{}, renewals: map[string]chan struct{}{},
 			waits: map[string]int{}, retries: map[string]int{}, shrinkOK: map[string]string{},
 		}
 	})
@@ -3291,8 +3292,18 @@ func (r *roomRegistry) settle() {
 
 func (r *roomRegistry) writer(room string, u User) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.users[room] = u
+	var ch chan struct{}
+	if u.Email != "" {
+		ch = r.leaseWake[room]
+	}
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (r *roomRegistry) get(room string) (*crdt.Doc, User, bool) {
@@ -3335,6 +3346,7 @@ func (r *roomRegistry) dropLocked(room string) {
 		close(stop)
 		delete(r.renewals, room)
 	}
+	delete(r.leaseWake, room)
 	delete(r.waits, room)
 	delete(r.retries, room)
 	delete(r.shrinkOK, room)
@@ -3426,6 +3438,31 @@ func (s *Server) Close(ctx context.Context) error {
 	r.mu.Unlock()
 	for _, room := range rooms {
 		r.drop(room)
+		s.releaseLease(ctx, room)
+	}
+	// Wait for in-flight keepLease goroutines (bounded by ctx) before sweeping
+	// dangling leases and closing Redis/relay so none populate r.leases afterward.
+	for {
+		r.mu.Lock()
+		renewing := r.renewing
+		r.mu.Unlock()
+		if renewing == 0 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	// Release any lease that remained in r.leases even if its doc was already
+	// unloaded (for example on a race between unload and Server.Close).
+	r.leaseMu.Lock()
+	dangling := make([]string, 0, len(r.leases))
+	for room := range r.leases {
+		dangling = append(dangling, room)
+	}
+	r.leaseMu.Unlock()
+	for _, room := range dangling {
 		s.releaseLease(ctx, room)
 	}
 	if s.collabFlushStop != nil {

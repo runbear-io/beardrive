@@ -1258,8 +1258,10 @@ type fakeHub struct {
 
 	mu                    sync.Mutex
 	lists, scopes, events int
+	puts                  int
 	streams               []chan struct{}
 	dead                  bool
+	conflictPushes        bool
 
 	// objects are peer journals and blobs the hub serves; failBlobs refuses
 	// that many blob GETs before serving any.
@@ -1314,6 +1316,19 @@ func newFakeHub(t *testing.T) *fakeHub {
 				http.NotFound(w, r)
 			}
 			return
+		}
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Query().Get("key"), "journal/") {
+			h.mu.Lock()
+			conflict := h.conflictPushes
+			if conflict {
+				h.puts++
+			}
+			h.mu.Unlock()
+			if conflict {
+				w.Header().Set("Retry-After", "60")
+				http.Error(w, "a journal is append-only; dropped ops", http.StatusConflict)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	})
@@ -1444,5 +1459,46 @@ func watchStop(t *testing.T, m watchFixture, done chan error) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Log("daemon did not exit within 5s")
+	}
+}
+
+func TestDaemon_PushConflictBacksOffWithoutKillingSSE(t *testing.T) {
+	hub := newFakeHub(t)
+	hub.mu.Lock()
+	hub.conflictPushes = true
+	hub.mu.Unlock()
+	m := watchMount(t, hub)
+	done := watchRun(t, m)
+	defer watchStop(t, m, done)
+
+	// Wait for the initial journal push 409 and open SSE stream.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		hub.mu.Lock()
+		puts, evs := hub.puts, hub.events
+		hub.mu.Unlock()
+		if puts >= 1 && evs >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	hub.mu.Lock()
+	puts1, evs1 := hub.puts, hub.events
+	hub.mu.Unlock()
+	if puts1 != 1 || evs1 != 1 {
+		t.Fatalf("after 409: puts=%d events=%d, want 1 and 1", puts1, evs1)
+	}
+
+	// Across multiple 300ms ticks, backoff must suppress repeat 409 pushes AND
+	// never tear down and re-dial the SSE stream.
+	time.Sleep(900 * time.Millisecond)
+	hub.mu.Lock()
+	puts2, evs2 := hub.puts, hub.events
+	hub.mu.Unlock()
+	if puts2 != 1 {
+		t.Fatalf("daemon retried 409 push during Retry-After backoff: puts=%d, want 1", puts2)
+	}
+	if evs2 != 1 {
+		t.Fatalf("daemon closed/re-dialed SSE stream on 409: events=%d, want 1", evs2)
 	}
 }

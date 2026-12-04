@@ -79,9 +79,11 @@ func gzipResponses(h http.Handler) http.Handler {
 		// the only way to say "sometimes" about a Go interface.
 		if _, ok := w.(http.Flusher); ok {
 			h.ServeHTTP(&flushingGzipWriter{gw}, r)
+			gw.completed = true
 			return
 		}
 		h.ServeHTTP(gw, r)
+		gw.completed = true
 	})
 }
 
@@ -153,7 +155,8 @@ type gzipWriter struct {
 	// decided is set the first time headers are committed — by WriteHeader, or
 	// by the implicit 200 the first Write produces. Everything about whether
 	// this response is compressed is settled there and never revisited.
-	decided bool
+	decided   bool
+	completed bool
 }
 
 func (g *gzipWriter) WriteHeader(code int) {
@@ -234,7 +237,12 @@ func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 func (g *gzipWriter) close() {
 	if g.gz != nil {
-		_ = g.gz.Close() // writes the trailer; without it the body is invalid
+		// Only emit the gzip EOF trailer when the downstream handler returned
+		// cleanly; abort panics (ErrAbortHandler) must leave the stream
+		// unsealed so clients detect a truncated download instead of partial data.
+		if g.completed {
+			_ = g.gz.Close()
+		}
 		g.gz.Reset(io.Discard)
 		gzipWriterPool.Put(g.gz)
 		g.gz = nil

@@ -242,7 +242,7 @@ func dataTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.0
 
 // known is what the index holds for a project: path → (win, deleted).
 func (x *DataIndex) known(ctx context.Context, project string) (map[string]dataKnown, error) {
-	rows, err := x.w.QueryContext(ctx, x.q(`SELECT path, win, deleted FROM data_items WHERE project = ?`), project)
+	rows, err := x.r.QueryContext(ctx, x.q(`SELECT path, win, deleted FROM data_items WHERE project = ?`), project)
 	if err != nil {
 		return nil, err
 	}
@@ -300,16 +300,32 @@ func (x *DataIndex) writeRows(ctx context.Context, project string, rows []dataRo
 		epochQ += ` FOR SHARE`
 	}
 	epochQ = x.q(epochQ)
-	stmt := x.q(`INSERT INTO data_items (project, path, win, sha, changed_at, changed_by, doc, error, deleted)
-		VALUES (?, ?, ?, ?, ?, ?, ` + docParam + `, ?, ?)
+	tuple := `(?, ?, ?, ?, ?, ?, ` + docParam + `, ?, ?)`
+	stmtPrefix := `INSERT INTO data_items (project, path, win, sha, changed_at, changed_by, doc, error, deleted) VALUES `
+	stmtSuffix := `
 		ON CONFLICT (project, path) DO UPDATE SET
 			win = excluded.win, sha = excluded.sha, changed_at = excluded.changed_at,
 			changed_by = excluded.changed_by, doc = excluded.doc, error = excluded.error,
 			deleted = excluded.deleted
-		WHERE data_items.win < excluded.win`)
-	const chunk = 500
+		WHERE data_items.win < excluded.win`
+	buildBatchSQL := func(n int) string {
+		var b strings.Builder
+		b.Grow(len(stmtPrefix) + n*(len(tuple)+1) + len(stmtSuffix))
+		b.WriteString(stmtPrefix)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(tuple)
+		}
+		b.WriteString(stmtSuffix)
+		return x.q(b.String())
+	}
+	const txChunk = 500
+	const subChunk = 50 // 50 * 9 = 450 args (< SQLite 32766 / PG 65535)
 	for len(rows) > 0 {
-		n := min(chunk, len(rows))
+		n := min(txChunk, len(rows))
+		txRows := rows[:n]
 		tx, err := x.w.BeginTx(ctx, nil)
 		if err != nil {
 			return refused, err
@@ -324,21 +340,39 @@ func (x *DataIndex) writeRows(ctx context.Context, project string, rows []dataRo
 				return refused, qerr
 			}
 		}
-		for _, r := range rows[:n] {
-			var doc any
-			if r.doc != nil {
-				doc = string(r.doc)
+		for i := 0; i < len(txRows); {
+			// Postgres rejects ON CONFLICT DO UPDATE when two rows in the same
+			// statement target the same (project, path). Emit maximal distinct-path
+			// sub-batches so valid writes batch cleanly while duplicate-path batches
+			// preserve exact sequential refusal semantics.
+			seen := make(map[string]struct{}, subChunk)
+			end := i
+			for end < len(txRows) && end-i < subChunk {
+				if _, dup := seen[txRows[end].path]; dup {
+					break
+				}
+				seen[txRows[end].path] = struct{}{}
+				end++
 			}
-			res, err := tx.ExecContext(ctx, stmt, project, r.path, r.win, r.sha, dataTime(r.changedAt),
-				r.changedBy, doc, r.err, boolInt(r.deleted))
+			sub := txRows[i:end]
+			args := make([]any, 0, len(sub)*9)
+			for _, r := range sub {
+				var doc any
+				if r.doc != nil {
+					doc = string(r.doc)
+				}
+				args = append(args, project, r.path, r.win, r.sha, dataTime(r.changedAt),
+					r.changedBy, doc, r.err, boolInt(r.deleted))
+			}
+			res, err := tx.ExecContext(ctx, buildBatchSQL(len(sub)), args...)
 			if err != nil {
 				tx.Rollback()
-				return refused, fmt.Errorf("index %s: %w", r.path, err)
+				return refused, fmt.Errorf("index batch from %s: %w", sub[0].path, err)
 			}
-			// An upsert whose WHERE refused it changes no row.
-			if n, err := res.RowsAffected(); err == nil && n == 0 {
-				refused++
+			if aff, aerr := res.RowsAffected(); aerr == nil && aff < int64(len(sub)) {
+				refused += len(sub) - int(aff)
 			}
+			i = end
 		}
 		if err := tx.Commit(); err != nil {
 			return refused, err

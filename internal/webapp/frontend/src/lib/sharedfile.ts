@@ -204,6 +204,9 @@ export type SharedFileOptions = {
   onCollab?: (s: CollabStatus) => void;
   onPeers?: (n: number) => void;
   onSaved?: (text: string) => void;
+  /** Called when an explicit flush/save fails with an error other than an
+      interactive shrink confirmation or post-destroy cancellation. */
+  onSaveError?: (err: unknown) => void;
   /** Called immediately BEFORE a write goes out, not after it lands.
       The change stream announces a write as soon as the hub journals it,
       which can be before the PUT's own response gets back here — so a caller
@@ -1413,6 +1416,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       return true;
     } catch (e) {
       if (gone) return false;
+      if (!localDirtyInRoom) {
+        setState("clean");
+        return true;
+      }
       /* The hub refused to write a document this much smaller than the
          file without a word from the user: ask now (the caller stays put
          until it is answered), rather than wait for the idle check. */
@@ -1422,8 +1429,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
         askShrink(current());
         if (asking) return false;
       }
-      // The room still holds every edit and the hub still snapshots it.
-      setState(localDirtyInRoom ? "dirty" : "clean");
+      // Signal explicit error state rather than dirty/clean so the status badge
+      // shows "Not saved — still trying" and callers can notify the user.
+      setState("error");
+      opts.onSaveError?.(e);
       return false;
     }
   };

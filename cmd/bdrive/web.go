@@ -44,7 +44,8 @@ type webConfig struct {
 	// directly-reachable hub the header is client-supplied, and trusting it
 	// lets one connection get a fresh bucket per request, which disables the
 	// share limiter and the login brute-force limiter alike.
-	TrustProxy bool `json:"trust_proxy,omitempty"`
+	TrustProxy     bool     `json:"trust_proxy,omitempty"`
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
 	// Auth tunes the hub's (always-on) authentication; hubs require
 	// sign-in unconditionally, only these knobs are optional.
 	Auth *struct {
@@ -210,11 +211,16 @@ credentials); otherwise it is relayed through this server.`,
 					"(use `remote:` to run a hub)")
 			}
 
+			trustedProxies, err := webapp.ParseTrustedProxies(strings.Join(cfg.TrustedProxies, ","))
+			if err != nil {
+				return fmt.Errorf("trusted_proxies: %w", err)
+			}
 			srv := &webapp.Server{
-				Refresh:    refresh,
-				Upload:     webapp.UploadConfig{Enabled: upload, TTL: uploadTTL},
-				ShareRPM:   cfg.ShareRPM,
-				TrustProxy: cfg.TrustProxy,
+				Refresh:        refresh,
+				Upload:         webapp.UploadConfig{Enabled: upload, TTL: uploadTTL},
+				ShareRPM:       cfg.ShareRPM,
+				TrustProxy:     cfg.TrustProxy,
+				TrustedProxies: trustedProxies,
 			}
 			if cfg.Collab != nil {
 				srv.Collab = webapp.CollabConfig{Redis: cfg.Collab.Redis}

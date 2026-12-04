@@ -38,13 +38,13 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,6 +217,12 @@ type Server struct {
 	// reachable hub lets any client pick its own rate-limit bucket.
 	TrustProxy bool
 
+	// TrustedProxies holds CIDR ranges (or /32 /128 proxy IPs) for edge proxies
+	// such as Cloudflare whose hop precedes localPeer (e.g. Cloud Run GFE).
+	// Hops matching TrustedProxies are accepted peers and skipped right-to-left
+	// when reading X-Forwarded-For so the real client IP is recovered.
+	TrustedProxies []netip.Prefix
+
 	xffWarnOnce sync.Once
 	// unboundOnce logs, at most once, that this hub refused a journal write
 	// while holding no device binding at all — the signature of a provider that
@@ -233,8 +239,11 @@ type Server struct {
 	volsMu sync.Mutex
 	vols   map[string]*volume // hub mode: per-project, keyed by project id
 
-	evOnce sync.Once
-	ev     *eventHub // live change fan-out (events.go)
+	// evStop / StreamMaxAge: StreamMaxAge overrides the default 45m SSE stream
+	// lifetime when positive (always kept strictly below Cloud Run's 3600s limit).
+	StreamMaxAge time.Duration
+	evOnce       sync.Once
+	ev           *eventHub // live change fan-out (events.go)
 
 	presOnce sync.Once
 	pres     *presenceHub // who is looking at what (presence.go)
@@ -242,6 +251,7 @@ type Server struct {
 	resMu          sync.Mutex
 	resGen         uint64
 	grants         []grant // outstanding presigned upload reservations (reserve.go)
+	resFlight      singleflight.Group
 	grantSweepOnce sync.Once
 
 	// Ops persists the authoritative per-project op log and materialized tables.
@@ -550,10 +560,12 @@ type snapshot struct {
 	hasOpsState bool
 	files       map[string]FileInfo
 	// moves is the derived rename index (see moves.go), cached with the
-	// listing it was replayed alongside. Nil for a source that has no
-	// journals to derive it from — every resolver then answers "not found",
-	// so the DirSource exclusion falls out instead of needing a rule.
-	moves moveIndex
+	// listing it was replayed alongside, or loaded lazily via movesLoader on
+	// S2 hubs so cold /tree reads never scan project_move_halves unless needed.
+	moves       moveIndex
+	movesMu     sync.Mutex
+	movesLoaded bool
+	movesLoader func(context.Context) (moveIndex, error)
 	// cov reports which journal ops this listing folded in, per device, so a
 	// causal receipt (see snapshotWithReceipts) can be checked without storage. Nil for a
 	// source with no journals: every receipt then counts as covered.
@@ -565,6 +577,24 @@ type snapshot struct {
 	// was nearly all of what the endpoint cost a large project per request.
 	treeMu sync.Mutex
 	tree   map[bool]*encodedJSON
+}
+
+func (s *snapshot) moveIndex(ctx context.Context) (moveIndex, error) {
+	if s.movesLoader == nil {
+		return s.moves, nil
+	}
+	s.movesMu.Lock()
+	defer s.movesMu.Unlock()
+	if s.movesLoaded {
+		return s.moves, nil
+	}
+	m, err := s.movesLoader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.moves = m
+	s.movesLoaded = true
+	return m, nil
 }
 
 // encodedJSON is a response body encoded once: plain, gzipped, and its ETag.
@@ -579,8 +609,13 @@ func encodeJSON(v any) (*encodedJSON, error) {
 		return nil, err
 	}
 	var gz bytes.Buffer
-	zw := gzip.NewWriter(&gz)
-	zw.Write(body)
+	zw, err := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
+	if err != nil {
+		zw = gzip.NewWriter(&gz)
+	}
+	if _, err := zw.Write(body); err != nil {
+		return nil, err
+	}
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
@@ -595,10 +630,7 @@ func (s *snapshot) fullTree(slim bool) (*encodedJSON, error) {
 	if enc := s.tree[slim]; enc != nil {
 		return enc, nil
 	}
-	tree := buildTree(s.files)
-	if slim {
-		stripPaths(tree)
-	}
+	tree := buildTree(s.files, slim)
 	enc, err := encodeJSON(tree)
 	if err != nil {
 		return nil, err
@@ -682,9 +714,19 @@ func (v *volume) load(ctx context.Context) (map[string]FileInfo, moveIndex, *seq
 	return files, moves, cov, err
 }
 
+func (v *volume) newMoveLoader() func(context.Context) (moveIndex, error) {
+	rs, ok := v.source.(*RemoteSource)
+	if !ok || rs.ops == nil {
+		return nil
+	}
+	return func(ctx context.Context) (moveIndex, error) {
+		return rs.ops.MoveIndex(ctx, rs.project)
+	}
+}
+
 func (v *volume) loadState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if rs, ok := v.source.(*RemoteSource); ok {
-		return rs.filesMovesCoverageState(ctx)
+		return rs.filesMovesCoverageState(ctx, false)
 	}
 	if ms, ok := v.source.(MoveSource); ok {
 		files, moves, err := ms.FilesWithMoves(ctx)
@@ -711,6 +753,10 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 	if gen <= v.staleThrough {
 		at = time.Time{}
 	}
+	var loader func(context.Context) (moveIndex, error)
+	if moves == nil {
+		loader = v.newMoveLoader()
+	}
 	// The same fold as last time (see FilesWithMoves) keeps the same snapshot,
 	// and with it everything already encoded from it.
 	if v.snap != nil && sameMap(v.snap.files, files) {
@@ -722,18 +768,25 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 		if nextCov != v.snap.cov || v.snap.hasOpsState != hasOps || v.snap.seq != opsSeq || v.snap.rev != opsRev {
 			// Same listing, updated coverage or S2 seq/rev: clone container so
 			// previously published *snapshot pointers stay immutable for readers.
+			// Never copy old.moves: ops that leave the live file map intact
+			// (historical delete+recreate or move chains) still alter moveIndex.
 			old := v.snap
 			old.treeMu.Lock()
 			tree := maps.Clone(old.tree)
 			old.treeMu.Unlock()
 			v.snap = &snapshot{
 				gen: old.gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
-				files: old.files, moves: old.moves, cov: nextCov, tree: tree,
+				files: old.files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
+				cov: nextCov, tree: tree,
 			}
 		}
 		return
 	}
-	v.snap, v.at = &snapshot{gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps, files: files, moves: moves, cov: cov}, at
+	v.snap, v.at = &snapshot{
+		gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
+		files: files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
+		cov: cov,
+	}, at
 }
 
 // backgroundRebuildTimeout bounds one rebuild that no request is waiting on.
@@ -1837,11 +1890,11 @@ func (r *RemoteSource) FilesWithMoves(ctx context.Context) (map[string]FileInfo,
 // fold (see snapshotWithReceipts), so a snapshot always carries the coverage of the very
 // listing it was built from.
 func (r *RemoteSource) filesMovesCoverage(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
-	files, moves, cov, _, _, _, err := r.filesMovesCoverageState(ctx)
+	files, moves, cov, _, _, _, err := r.filesMovesCoverageState(ctx, true)
 	return files, moves, cov, err
 }
 
-func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
+func (r *RemoteSource) filesMovesCoverageState(ctx context.Context, includeMoves bool) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if r.ops != nil {
 		if err := r.ops.EnsureBackfilled(ctx, r.project, r.Backend); err != nil {
 			return nil, nil, nil, 0, 0, false, err
@@ -1851,7 +1904,7 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			return nil, nil, nil, 0, 0, false, err
 		}
 		fp := fmt.Sprintf("ops:%d:%d", seq, rev)
-		if files, moves, cov, ok := r.cachedFold(fp); ok {
+		if files, moves, cov, ok := r.cachedFold(fp); ok && (!includeMoves || moves != nil) {
 			return files, moves, cov, seq, rev, true, nil
 		}
 		type opFold struct {
@@ -1861,8 +1914,12 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			seq   int64
 			rev   int64
 		}
-		res, err, _ := r.flight.Do("fold\x00"+fp, func() (any, error) {
-			if files, moves, cov, ok := r.cachedFold(fp); ok {
+		flightKey := "fold\x00" + fp
+		if includeMoves {
+			flightKey = "foldm\x00" + fp
+		}
+		res, err, _ := r.flight.Do(flightKey, func() (any, error) {
+			if files, moves, cov, ok := r.cachedFold(fp); ok && (!includeMoves || moves != nil) {
 				return opFold{files, moves, cov, seq, rev}, nil
 			}
 			r.foldMu.Lock()
@@ -1870,15 +1927,24 @@ func (r *RemoteSource) filesMovesCoverageState(ctx context.Context) (map[string]
 			prevFiles, prevMoves, prevCov := r.foldFiles, r.foldMoves, r.foldCov
 			r.foldMu.Unlock()
 
-			delta, err := r.ops.LoadSnapshotDelta(ctx, r.project, prevSeq, prevRev, prevFiles, prevMoves, prevCov)
+			delta, err := r.ops.LoadSnapshotDeltaWithMoves(ctx, r.project, prevSeq, prevRev, prevFiles, prevMoves, prevCov, includeMoves)
 			if err != nil {
 				return nil, err
 			}
 			r.foldMu.Lock()
-			if r.foldFiles == nil || delta.Seq > r.foldSeq || (delta.Seq == r.foldSeq && delta.Rev > r.foldRev) {
+			if r.foldFiles == nil || delta.Seq > r.foldSeq || (delta.Seq == r.foldSeq && delta.Rev > r.foldRev) || (includeMoves && r.foldMoves == nil && delta.Seq == r.foldSeq && delta.Rev == r.foldRev) {
+				sameState := delta.Seq == r.foldSeq && delta.Rev == r.foldRev
 				r.foldSeq, r.foldRev = delta.Seq, delta.Rev
 				r.foldFP = fmt.Sprintf("ops:%d:%d", delta.Seq, delta.Rev)
-				r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = delta.Files, nil, delta.Moves, delta.Cov
+				nextMoves := delta.Moves
+				if !includeMoves {
+					if sameState && r.foldMoves != nil {
+						nextMoves = r.foldMoves
+					} else {
+						nextMoves = nil
+					}
+				}
+				r.foldFiles, r.foldTombstones, r.foldMoves, r.foldCov = delta.Files, nil, nextMoves, delta.Cov
 			}
 			r.foldMu.Unlock()
 			return opFold{delta.Files, delta.Moves, delta.Cov, delta.Seq, delta.Rev}, nil
@@ -2321,6 +2387,11 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /", s.frontend(static))
 	if s.Auth != nil {
+		// Wire clientIP before Register so CLIAuth device-flow IP resolution
+		// honors TrustProxy, TrustedProxies, and local/link-local proxies.
+		if ci, ok := s.Auth.(interface{ UseClientIP(func(*http.Request) string) }); ok {
+			ci.UseClientIP(s.clientIP)
+		}
 		// The provider registers /auth/* on the concrete mux: those routes are
 		// not per-project, so recording them would only add noise to the one
 		// consumer of the list.
@@ -2769,9 +2840,10 @@ func (s *Server) handleTree(v *volume, w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", receiptHeader)
 	vis := s.visibility(r)
 	slim := r.URL.Query().Get("slim") == "1"
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" && len(parseReceipts(r)) == 0 {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" {
 		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err == nil {
-			if seq, rev, err := rs.ops.ProjectState(r.Context(), rs.project); err == nil {
+			rcs := parseReceipts(r)
+			if seq, rev, covered, err := rs.ops.ProjectStateAndCoversReceipts(r.Context(), rs.project, rcs); err == nil && covered {
 				etag := treeStateETag(seq, rev, vis.tag, slim)
 				if etagMatches(r.Header.Get("If-None-Match"), etag) {
 					h := w.Header()
@@ -2820,10 +2892,7 @@ func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encod
 		return enc, nil
 	}
 	v.treeMu.Unlock()
-	tree := buildTree(visibleFiles(snap.files, vis))
-	if slim {
-		stripPaths(tree)
-	}
+	tree := buildTree(visibleFiles(snap.files, vis), slim)
 	enc, err := encodeJSON(tree)
 	if err != nil {
 		return nil, err
@@ -2851,14 +2920,6 @@ func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encod
 	return enc, nil
 }
 
-// stripPaths removes what the children chain already says.
-func stripPaths(n *Node) {
-	n.Path = ""
-	for _, c := range n.Children {
-		stripPaths(c)
-	}
-}
-
 // visibleFiles drops the entries this account may not read. It returns the
 // original map untouched when the filter hides nothing, which is every project
 // on a hub that has never used a folder rule — so the tree of a project with
@@ -2876,25 +2937,37 @@ func visibleFiles(files map[string]FileInfo, f pathFilter) map[string]FileInfo {
 	return out
 }
 
-func buildTree(files map[string]FileInfo) *Node {
+func buildTree(files map[string]FileInfo, slim bool) *Node {
 	root := &Node{Name: "/", Dir: true}
 	dirs := map[string]*Node{"": root}
-	for _, p := range slices.Sorted(maps.Keys(files)) {
-		fi := files[p]
+	for p, fi := range files {
 		parent := root
-		segs := strings.Split(p, "/")
-		for i := 0; i < len(segs)-1; i++ {
-			dp := strings.Join(segs[:i+1], "/")
+		off := 0
+		for {
+			slash := strings.IndexByte(p[off:], '/')
+			if slash < 0 {
+				break
+			}
+			dp := p[:off+slash]
 			n, ok := dirs[dp]
 			if !ok {
-				n = &Node{Name: segs[i], Path: dp, Dir: true}
+				var nodePath string
+				if !slim {
+					nodePath = dp
+				}
+				n = &Node{Name: p[off : off+slash], Path: nodePath, Dir: true}
 				dirs[dp] = n
 				parent.Children = append(parent.Children, n)
 			}
 			parent = n
+			off += slash + 1
+		}
+		var nodePath string
+		if !slim {
+			nodePath = p
 		}
 		parent.Children = append(parent.Children, &Node{
-			Name: segs[len(segs)-1], Path: p,
+			Name: p[off:], Path: nodePath,
 			Size: fi.Size, Time: fi.Time, Link: fi.Link,
 			User: fi.User, UserName: fi.UserName, Author: fi.Author, Device: fi.Device,
 		})
@@ -2903,14 +2976,66 @@ func buildTree(files map[string]FileInfo) *Node {
 	return root
 }
 
-func sortTree(n *Node) {
-	sort.SliceStable(n.Children, func(i, j int) bool {
-		a, b := n.Children[i], n.Children[j]
-		if a.Dir != b.Dir {
-			return a.Dir // folders first, like Obsidian
+func asciiLowerCmp(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			la, lb := strings.ToLower(a), strings.ToLower(b)
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
 		}
-		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
-	})
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func sortTree(n *Node) {
+	if len(n.Children) > 1 {
+		slices.SortFunc(n.Children, func(a, b *Node) int {
+			if a.Dir != b.Dir {
+				if a.Dir {
+					return -1 // folders first, like Obsidian
+				}
+				return 1
+			}
+			return asciiLowerCmp(a.Name, b.Name)
+		})
+	}
 	for _, c := range n.Children {
 		if c.Dir {
 			sortTree(c)
@@ -2946,7 +3071,12 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 				log.Printf("beardrive: read project snapshot: %v", err)
 				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 			}
-			to, moved := resolveForward(snap.moves, snap.files, p)
+			moves, err := snap.moveIndex(r.Context())
+			if err != nil {
+				log.Printf("beardrive: read move index: %v", err)
+				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+			}
+			to, moved := resolveForward(moves, snap.files, p)
 			if !moved {
 				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 			}
@@ -2982,7 +3112,12 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 		// LIVE path always wins, which falls out of the ordering: the
 		// snapshot hit above returns first, so nothing redirects while
 		// something still answers at the old address.
-		to, moved := resolveForward(snap.moves, snap.files, p)
+		moves, err := snap.moveIndex(r.Context())
+		if err != nil {
+			log.Printf("beardrive: read move index: %v", err)
+			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+		}
+		to, moved := resolveForward(moves, snap.files, p)
 		if !moved {
 			return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 		}
@@ -3021,14 +3156,18 @@ func (s *Server) serveBlob(v *volume, w http.ResponseWriter, r *http.Request, at
 	// 304 for ?edit=1 and shows a page with nothing to click, which looks
 	// exactly like the feature being broken.
 	edit := !attach && editView(r, ct, true) && s.mayWritePath(r, p)
-	comment := !attach && !edit && commentView(r, ct) && s.commentsAvailable()
+	pvWanted := !attach && !edit && isPrintView(r, ct, true)
+	comment := !attach && !edit && !pvWanted && commentView(r, ct) && s.commentsAvailable()
 	etag := `"` + fi.Blob + `"`
 	if edit {
 		etag = `"` + fi.Blob + `-edit"`
+	} else if pvWanted {
+		etag = `"` + fi.Blob + `-print"`
 	} else if comment {
 		etag = `"` + fi.Blob + `-comment"`
 	}
-	if r.Header.Get("If-None-Match") == etag {
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		setConditionalCacheHeaders(w, etag, "private, no-cache")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -3042,7 +3181,7 @@ func (s *Server) serveBlob(v *volume, w http.ResponseWriter, r *http.Request, at
 	// read ahead — only the editable view does — after which it is rc with the
 	// read-ahead spliced back on the front.
 	var body io.Reader = rc
-	w.Header().Set("ETag", etag)
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	w.Header().Set("Content-Type", ct)
 	// nosniff on both branches, the sandbox CSP only on the inline one: an
 	// attachment is not rendered, and TestInlineHTMLIsSandboxed pins that
@@ -3292,9 +3431,20 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	// Same gate as /blob: this door serves a past version by content address,
 	// so it must answer the same question about the same bytes.
-	if !s.visibility(r).visibleSHA(r.Context(), rs, sha) {
+	vis := s.visibility(r)
+	if !vis.visibleSHA(r.Context(), rs, sha) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return
+	}
+	reqPath := r.URL.Query().Get("path")
+	psum := sha256.Sum256([]byte(reqPath))
+	etag := `"` + sha + `-render-` + hex.EncodeToString(psum[:6]) + `"`
+	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		if vis.hides() || vis.shaExists(r.Context(), rs, sha) {
+			setConditionalCacheHeaders(w, etag, "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
 	if err != nil {
@@ -3327,6 +3477,7 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if f := renderFindings(src); len(f) > 0 {
 		doc["findings"] = f
 	}
+	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	writeJSON(w, doc)
 }
 
@@ -3426,11 +3577,15 @@ const printSuffix = "<script>addEventListener('load',function(){print()})</scrip
 // hub serves inline is either not a document or not one a script belongs in.
 // Callers pass false for `inline` on the download doors: an attachment is
 // saved, not rendered, and appending to it would corrupt the file on disk.
-func printView(w http.ResponseWriter, r *http.Request, ct string, inline bool) bool {
+func isPrintView(r *http.Request, ct string, inline bool) bool {
 	if !inline || r.URL.Query().Get("print") != "1" {
 		return false
 	}
-	if !strings.HasPrefix(strings.ToLower(ct), "text/html") {
+	return strings.HasPrefix(strings.ToLower(ct), "text/html")
+}
+
+func printView(w http.ResponseWriter, r *http.Request, ct string, inline bool) bool {
+	if !isPrintView(r, ct, inline) {
 		return false
 	}
 	w.Header().Set("Content-Security-Policy", inlineSandbox+" allow-modals")
@@ -3523,6 +3678,13 @@ func writeEncodedJSONWithETag(w http.ResponseWriter, r *http.Request, enc *encod
 		return
 	}
 	w.Write(enc.body)
+}
+
+func setConditionalCacheHeaders(w http.ResponseWriter, etag, cacheControl string) {
+	h := w.Header()
+	h.Set("ETag", etag)
+	h.Set("Cache-Control", cacheControl)
+	addVary(h, "Accept-Encoding")
 }
 
 // etagMatches handles the header as sent: a comma-separated list, entries

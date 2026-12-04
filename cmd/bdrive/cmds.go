@@ -150,7 +150,7 @@ list in .bdrive/config.json is never pruned against either.`,
 				daemon.EnsureRunningBestEffort(sess.Store.Dir(), 3*time.Second, 10*time.Second)
 				fmt.Printf("synced %s (project %q)\n", target, proj.Volume)
 				printCycle(res)
-				if res.ReadOnly || res.NoAccess {
+				if res.ReadOnly || res.NoAccess || res.PushConflict {
 					refused = append(refused, target)
 				}
 				return nil
@@ -384,6 +384,8 @@ func statusCmd() *cobra.Command {
 					switch st.Access {
 					case store.AccessReadOnly:
 						fmt.Printf("  access:   read-only (pull only) — %d local change(s) stay on this device\n", pending)
+					case store.AccessConflict:
+						fmt.Printf("  access:   push conflict (pull only, retrying push) — %d local change(s) stay on this device\n", pending)
 					case store.AccessNone:
 						fmt.Printf("  access:   no access to this project — sync paused\n")
 					}

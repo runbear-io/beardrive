@@ -2161,3 +2161,362 @@ func TestSyncPushConcurrentAndABAQuotaEnforcement(t *testing.T) {
 		t.Fatalf("/sync/push exceeded quota cap: used=%d > cap=%d", used, q.cap)
 	}
 }
+
+func TestSyncV2_409FastFailBypassesLockedProjectSeqAndSetsRetryAfter(t *testing.T) {
+	srv, p, _ := newHub(t, true, nil)
+	h := srv.Handler()
+	ops := srv.opStore()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	blob := secfx4Sha("aa")
+
+	// Commit seq 1..10 so journal_dev_heads has max_dev_seq=10.
+	var seedLines strings.Builder
+	for s := int64(1); s <= 10; s++ {
+		line, _ := json.Marshal(journal.Op{
+			Seq: s, Lamport: s, Time: now, Device: "dev-stuck",
+			Kind: journal.KindPut, Path: fmt.Sprintf("f-%d.md", s), Blob: blob, Size: 2, Mode: 0o644,
+		})
+		seedLines.Write(line)
+		seedLines.WriteByte('\n')
+	}
+	reqSeed := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/store/object?key=journal%2Fdev-stuck.jsonl", strings.NewReader(seedLines.String()))
+	reqSeed.Header.Set("X-Bdrive-Perms", "1")
+	reqSeed.Header.Set("X-Bdrive-Device", "dev-stuck")
+	recSeed := httptest.NewRecorder()
+	h.ServeHTTP(recSeed, reqSeed)
+	if recSeed.Code != http.StatusOK {
+		t.Fatalf("seed PUT = %d %s", recSeed.Code, recSeed.Body.String())
+	}
+
+	// Pin writer pool/transaction on project_seq while stale 5-op PUT arrives.
+	holdTx, err := ops.w.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := ops.lockProjectSeqTx(ctx, holdTx, p.ID); err != nil {
+		_ = holdTx.Rollback()
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		_ = holdTx.Rollback()
+		close(released)
+	}()
+
+	var staleLines strings.Builder
+	for s := int64(1); s <= 5; s++ {
+		line, _ := json.Marshal(journal.Op{
+			Seq: s, Lamport: s, Time: now, Device: "dev-stuck",
+			Kind: journal.KindPut, Path: fmt.Sprintf("f-%d.md", s), Blob: blob, Size: 2, Mode: 0o644,
+		})
+		staleLines.Write(line)
+		staleLines.WriteByte('\n')
+	}
+	reqStale := httptest.NewRequest(http.MethodPut, "/api/p/"+p.ID+"/store/object?key=journal%2Fdev-stuck.jsonl", strings.NewReader(staleLines.String()))
+	reqStale.Header.Set("X-Bdrive-Perms", "1")
+	reqStale.Header.Set("X-Bdrive-Device", "dev-stuck")
+	recStale := httptest.NewRecorder()
+	t0 := time.Now()
+	h.ServeHTTP(recStale, reqStale)
+	dt := time.Since(t0)
+	<-released
+
+	if recStale.Code != http.StatusConflict {
+		t.Fatalf("stale PUT = %d %s, want 409", recStale.Code, recStale.Body.String())
+	}
+	if got := recStale.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60", got)
+	}
+	if dt >= 250*time.Millisecond {
+		t.Fatalf("stale 409 blocked behind write tx/lock for %v (want <250ms)", dt)
+	}
+}
+
+func TestOpStore_IncrementalRefoldPreservesHistoryAndRebuildBatch(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+	ctx := context.Background()
+	const proj = "p-inc-refold"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	b1, b2, b3 := secfx4Sha("11"), secfx4Sha("22"), secfx4Sha("33")
+
+	// 1) Fast path: add + same-batch edit on live.md, plus symlink.md fallback.
+	res1, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "d1", MarkBackfil: true,
+		Ops: []journal.Op{
+			{Seq: 1, Lamport: 1, Time: now, Device: "d1", Kind: journal.KindPut, Path: "live.md", Blob: b1, Size: 2, Mode: 0o644},
+			{Seq: 2, Lamport: 2, Time: now.Add(time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "live.md", Blob: b2, Size: 2, Mode: 0o644},
+			{Seq: 3, Lamport: 3, Time: now.Add(2 * time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "sym.md", Link: "live.md", Mode: 0o777},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CommitOps 1: %v", err)
+	}
+	if res1.Touched["live.md"].Blob != b2 || res1.Touched["sym.md"].Link != "live.md" {
+		t.Fatalf("unexpected touched: %+v", res1.Touched)
+	}
+
+	// 2) Delete then re-add live.md across fallback path: must preserve pre-delete hist_prev = b2!
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "d1",
+		Ops: []journal.Op{
+			{Seq: 4, Lamport: 4, Time: now.Add(3 * time.Millisecond), Device: "d1", Kind: journal.KindDelete, Path: "live.md"},
+			{Seq: 5, Lamport: 5, Time: now.Add(4 * time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "live.md", Blob: b3, Size: 2, Mode: 0o644},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps 2: %v", err)
+	}
+	var hk int
+	var hp string
+	if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT hist_kind, hist_prev FROM journal_ops WHERE project = ? AND journal_dev = ? AND dev_seq = 5`),
+		proj, "d1").Scan(&hk, &hp); err != nil {
+		t.Fatal(err)
+	}
+	if hk != int(histKindAdd) || hp != b2 {
+		t.Fatalf("re-add after delete got hist_kind=%d hist_prev=%q, want %d/%q", hk, hp, histKindAdd, b2)
+	}
+
+	// 3) Out-of-order / non-monotonic seq gap fill triggers batched rebuildDevHeadTx.
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "d1",
+		Ops: []journal.Op{
+			{Seq: 7, Lamport: 7, Time: now.Add(6 * time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "gap.md", Blob: b1, Size: 2, Mode: 0o644},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps seq 7: %v", err)
+	}
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project: proj, JournalDev: "d1",
+		Ops: []journal.Op{
+			{Seq: 6, Lamport: 6, Time: now.Add(5 * time.Millisecond), Device: "d1", Kind: journal.KindPut, Path: "gap0.md", Blob: b1, Size: 2, Mode: 0o644},
+		},
+	}); err != nil {
+		t.Fatalf("CommitOps seq 6 gap-fill: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := ops.StreamJournalOps(ctx, proj, "d1", 0, pathFilter{}, func(line []byte) error {
+		buf.Write(line)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	prefixSum := sha256.Sum256(raw)
+	prefixHex := fmt.Sprintf("%x", prefixSum[:])
+	afterSeq, maxSeq, headBytes, headSHA, exists, hit, err := ops.FindJournalTail(ctx, proj, "d1", int64(len(raw)), prefixHex)
+	if err != nil || !exists || !hit || afterSeq != 7 || maxSeq != 7 || headBytes != int64(len(raw)) || headSHA != prefixHex {
+		t.Fatalf("FindJournalTail after batched rebuild: exists=%v hit=%v afterSeq=%d maxSeq=%d bytes=%d wantBytes=%d sha=%s err=%v",
+			exists, hit, afterSeq, maxSeq, headBytes, len(raw), headSHA, err)
+	}
+}
+
+type slowExistsBackend struct {
+	remote.Backend
+	existsCalls atomic.Int64
+	gate        chan struct{}
+}
+
+func (b *slowExistsBackend) Exists(ctx context.Context, key string) (bool, error) {
+	b.existsCalls.Add(1)
+	if b.gate != nil {
+		select {
+		case <-b.gate:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	return b.Backend.Exists(ctx, key)
+}
+
+func TestReserve_ReconcileGrantsDeduplicatesConcurrentExists(t *testing.T) {
+	var seb *slowExistsBackend
+	srv, p, _ := newHub(t, true, func(be remote.Backend) remote.Backend {
+		seb = &slowExistsBackend{Backend: be, gate: make(chan struct{})}
+		return seb
+	})
+	q := &secsignQuota{}
+	srv.Quota = q
+	ctx := context.Background()
+	content := strings.Repeat("Q", 4096)
+	sha := secfx4Sha(content)
+	key := "blobs/" + sha
+	if err := seb.Backend.Put(ctx, key, strings.NewReader(content), int64(len(content))); err != nil {
+		t.Fatal(err)
+	}
+	srv.reserve(p.ID, p.Org, key, int64(len(content)), time.Minute)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.reconcileGrants(ctx, p.ID, seb)
+		}()
+	}
+	time.Sleep(40 * time.Millisecond)
+	close(seb.gate)
+	wg.Wait()
+
+	if calls := seb.existsCalls.Load(); calls != 1 {
+		t.Fatalf("Exists called %d times under concurrent reconcileGrants, want 1", calls)
+	}
+	if _, booked := q.totals(); booked != int64(len(content)) {
+		t.Fatalf("booked = %d, want %d", booked, len(content))
+	}
+}
+
+func TestDataIndex_BatchedWriteRowsDuplicatePathRefusedExactness(t *testing.T) {
+	dx, err := OpenDataIndex("sqlite", filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dx.Close()
+	ctx := context.Background()
+	if err := dx.start(ctx, "p-batch"); err != nil {
+		t.Fatal(err)
+	}
+	_, epoch, ok, err := dx.passFence(ctx, "p-batch")
+	if err != nil || !ok {
+		t.Fatalf("passFence ok=%v err=%v", ok, err)
+	}
+	now := time.Now().UTC()
+	sha := secfx4Sha("doc")
+	rows := make([]dataRow, 0, 115)
+	for i := 0; i < 110; i++ {
+		rows = append(rows, dataRow{
+			path: fmt.Sprintf("notes/d-%03d.json", i), win: []byte{0, 0, 0, 5}, sha: sha,
+			changedAt: now, changedBy: "a@b", doc: []byte(`{"n":1}`),
+		})
+	}
+	// Repeat path notes/d-000.json with smaller win -> must be refused cleanly without ON CONFLICT error.
+	rows = append(rows, dataRow{
+		path: "notes/d-000.json", win: []byte{0, 0, 0, 2}, sha: sha,
+		changedAt: now, changedBy: "a@b", doc: []byte(`{"n":0}`),
+	})
+	refused, err := dx.writeForEpoch(ctx, "p-batch", epoch, rows)
+	if err != nil {
+		t.Fatalf("writeForEpoch batched: %v", err)
+	}
+	if refused != 1 {
+		t.Fatalf("refused = %d, want 1", refused)
+	}
+}
+
+func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+	srv, p, _ := newHub(t, true, nil)
+	srv.Ops = ops
+	h := srv.Handler()
+
+	// Push 1 op via /sync/push and capture receipt + slim tree ETag.
+	blob := secfx4Sha("tree304")
+	if err := srv.Root.Put(context.Background(), p.ID+"/blobs/"+blob, strings.NewReader("hi"), 2); err != nil {
+		t.Fatal(err)
+	}
+	op := journal.Op{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-tree",
+		Kind: journal.KindPut, Path: "dir/Sub.md", Blob: blob, Size: 2, Mode: 0o644,
+	}
+	line, _ := json.Marshal(op)
+	pushReq := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/sync/push", strings.NewReader(`{"ops":[`+string(line)+`]}`))
+	pushReq.Header.Set("Content-Type", "application/json")
+	pushReq.Header.Set("X-Bdrive-Device", "dev-tree")
+	pushRec := httptest.NewRecorder()
+	h.ServeHTTP(pushRec, pushReq)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("push = %d %s", pushRec.Code, pushRec.Body.String())
+	}
+
+	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cold tree = %d %s", rec1.Code, rec1.Body.String())
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing tree ETag")
+	}
+
+	// Simulate a second pod whose in-memory volume snapshot is stale/cold (nil v.snap),
+	// receiving If-None-Match + X-Bdrive-Receipt for dev-tree:1. Must answer 304 without full fold!
+	srv2, _, _ := newHub(t, true, nil)
+	srv2.Projects = srv.Projects
+	srv2.Root = srv.Root
+	srv2.Ops = ops
+	h2 := srv2.Handler()
+
+	req304 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	req304.Header.Set("If-None-Match", etag)
+	req304.Header.Set(receiptHeader, "dev-tree:1")
+	rec304 := httptest.NewRecorder()
+	h2.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("stale-pod tree with covered receipt = %d, want 304", rec304.Code)
+	}
+	if rec304.Header().Get("ETag") != etag {
+		t.Fatalf("304 ETag = %q, want %q", rec304.Header().Get("ETag"), etag)
+	}
+	srv2.volsMu.Lock()
+	vol2 := srv2.vols[p.ID]
+	srv2.volsMu.Unlock()
+	vol2.mu.Lock()
+	snapAfter304 := vol2.snap
+	vol2.mu.Unlock()
+	if snapAfter304 != nil {
+		t.Fatalf("stale-pod 304 fast path loaded snapshot unnecessarily: %+v", snapAfter304)
+	}
+
+	// Uncovered future receipt must bypass the 304 fast path and fall back to snapshotForRequest
+	// (populating vol2.snap to verify receipt coverage against storage).
+	reqFut := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	reqFut.Header.Set("If-None-Match", etag)
+	reqFut.Header.Set(receiptHeader, "dev-tree:99")
+	recFut := httptest.NewRecorder()
+	h2.ServeHTTP(recFut, reqFut)
+	if recFut.Code != http.StatusNotModified {
+		t.Fatalf("uncovered future receipt fallback status = %d, want 304 for unchanged seq", recFut.Code)
+	}
+	vol2.mu.Lock()
+	snapAfterFut := vol2.snap
+	vol2.mu.Unlock()
+	if snapAfterFut == nil {
+		t.Fatal("uncovered future receipt stayed on 304 fast path instead of consulting snapshotForRequest")
+	}
+}
+
+func TestTree_BuildTreeZeroAllocOrderParity(t *testing.T) {
+	files := map[string]FileInfo{
+		"readme.md":        {Size: 1},
+		"README.md":        {Size: 2},
+		"b/file.md":        {Size: 3},
+		"A/nested/z.md":    {Size: 4},
+		"A/nested/a.md":    {Size: 5},
+		"A/top.md":         {Size: 6},
+		"a-file.md":        {Size: 7},
+		"docs/한글-가.md":    {Size: 8},
+		"docs/한글-나.md":    {Size: 9},
+		"docs/Ascii.md":    {Size: 10},
+	}
+	slim := buildTree(files, true)
+	if slim.Children[0].Name != "A" || !slim.Children[0].Dir || slim.Children[0].Path != "" {
+		t.Fatalf("slim dir sorting/path unexpected: %+v", slim.Children[0])
+	}
+	if slim.Children[1].Name != "b" || slim.Children[2].Name != "docs" {
+		t.Fatalf("dir order = %s, %s, want b, docs", slim.Children[1].Name, slim.Children[2].Name)
+	}
+	full := buildTree(files, false)
+	if full.Children[0].Path != "A" || full.Children[0].Children[0].Path != "A/nested" {
+		t.Fatalf("full paths missing: %+v", full.Children[0])
+	}
+}
