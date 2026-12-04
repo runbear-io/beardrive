@@ -2100,7 +2100,7 @@ body.full-view .cm-panel { top: 0; }
 @media print {
   /* The rail hangs outside the column; on paper it would be cut off. */
   .fv-rail { display: none !important; }
-  :root, :root[data-theme="light"] {
+  :root, :root[data-theme="light"], :root[data-theme="dark"] {
     /* !important: theme.ts and the index.html bootstrap write color-scheme
        inline on <html>, which outranks any stylesheet rule — without it a
        dark-themed page prints its UA canvas dark under black ink. */

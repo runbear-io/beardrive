@@ -13,6 +13,7 @@ test("a run card shows what the session read as well as what it changed", async 
 
   const card = page.locator(".hrun").first();
   await expect(card).toBeVisible();
+  await card.scrollIntoViewIfNeeded();
   // The header counts both halves now.
   await expect(card.locator(".hrun-meta")).toContainText("read 4");
   await expect(card.locator(".hrun-meta")).toContainText("changed 2");
@@ -45,6 +46,7 @@ test("a read-only row opens the file it names", async ({ page }) => {
   await login(page);
   const pid = await wikiId(page);
   await page.goto(`/${pid}/activity`);
+  await page.locator(".hrun").first().scrollIntoViewIfNeeded();
   await page.locator(".hrun-read", { hasText: "index.md" }).click();
   await expect(page).toHaveURL(new RegExp(`/${pid}/index.md`));
 });
@@ -126,5 +128,6 @@ test("a read-only member sees no undo button on a run card", async ({ page }) =>
   await page.goto(`/${pid}/activity`);
   const card = page.locator(".hrun").first();
   await expect(card).toBeVisible();
+  await card.scrollIntoViewIfNeeded();
   await expect(card.locator(".hrun-undo")).toHaveCount(0);
 });
