@@ -242,6 +242,7 @@ type Server struct {
 	resMu          sync.Mutex
 	resGen         uint64
 	grants         []grant // outstanding presigned upload reservations (reserve.go)
+	resFlight      singleflight.Group
 	grantSweepOnce sync.Once
 
 	// Ops persists the authoritative per-project op log and materialized tables.

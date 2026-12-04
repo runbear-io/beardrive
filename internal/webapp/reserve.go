@@ -3,6 +3,7 @@ package webapp
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/runbear-io/beardrive/internal/remote"
@@ -127,23 +128,71 @@ func (s *Server) claimGrant(project, key string) bool {
 // the hub already has this project's storage in hand; with nothing
 // outstanding — the ordinary case — it costs nothing at all.
 func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.Backend) {
+	s.reconcileGrantsMatching(ctx, project, be, nil)
+}
+
+// reconcileGrantsForKeys reconciles outstanding grants matching wantKeys (plus
+// any chunked upload grants when non-empty) while leaving unrelated in-flight
+// grants for background sweepers or quota-pressure reconciliation.
+func (s *Server) reconcileGrantsForKeys(ctx context.Context, project string, be remote.Backend, wantKeys map[string]struct{}) {
+	if len(wantKeys) == 0 {
+		return
+	}
+	s.reconcileGrantsMatching(ctx, project, be, func(g grant) bool {
+		if _, ok := wantKeys[g.key]; ok {
+			return true
+		}
+		return strings.HasPrefix(g.key, "chunks/")
+	})
+}
+
+func (s *Server) reconcileGrantsMatching(ctx context.Context, project string, be remote.Backend, pred func(grant) bool) {
 	s.resMu.Lock()
 	s.dropStaleLocked()
 	now := time.Now()
 	var mine []grant
 	for _, g := range s.grants {
 		if !g.settling && g.project == project && (!strings.HasPrefix(g.key, "sync-push/") || now.After(g.expires)) {
-			mine = append(mine, g)
+			if pred == nil || pred(g) {
+				mine = append(mine, g)
+			}
 		}
 	}
 	s.resMu.Unlock()
+	if len(mine) == 0 {
+		return
+	}
+	// Bounded concurrency + per-(project, key) singleflight deduplication so
+	// concurrent requests never stampede duplicate Exists() RPCs for the same grant.
+	const maxWorkers = 8
+	sem := make(chan struct{}, min(maxWorkers, len(mine)))
+	var wg sync.WaitGroup
 	for _, g := range mine {
-		exists, err := be.Exists(ctx, g.key)
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(g grant) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.reconcileOneGrant(ctx, project, be, g)
+		}(g)
+	}
+	wg.Wait()
+}
+
+func (s *Server) reconcileOneGrant(ctx context.Context, project string, be remote.Backend, g grant) {
+	flightKey := project + "\x00" + g.key
+	_, _, _ = s.resFlight.Do(flightKey, func() (any, error) {
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		exists, err := be.Exists(probeCtx, g.key)
 		if err != nil {
-			continue // storage is unhappy: ask again later
+			return nil, nil // storage is unhappy: ask again later
 		}
 		if !exists && !time.Now().After(g.expires) {
-			continue // still in flight
+			return nil, nil // still in flight
 		}
 		if !exists {
 			s.resMu.Lock()
@@ -153,7 +202,7 @@ func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.
 				s.resGen++
 			}
 			s.resMu.Unlock()
-			continue
+			return nil, nil
 		}
 		// Keep the grant in s.grants (marked settling=true) while RecordUsage
 		// executes outside resMu, so concurrent reserveIfFits calls continue
@@ -178,7 +227,8 @@ func (s *Server) reconcileGrants(ctx context.Context, project string, be remote.
 			}
 			s.resMu.Unlock()
 		}
-	}
+		return nil, nil
+	})
 }
 
 // dropStaleLocked forgets grants nothing will ever reconcile. Expiry alone is

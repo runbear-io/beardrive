@@ -997,7 +997,19 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 			uniqueOps = append(uniqueOps, op)
 		}
 		intraSkipped = len(ops) - len(uniqueOps)
-		if req.Base == nil && len(uniqueOps) > 16 {
+		if req.Base == nil && req.RequireKeepExisting && jdev != "" {
+			var headMaxSeq int64
+			herr := s.r.QueryRowContext(ctx, s.q(`SELECT max_dev_seq FROM journal_dev_heads WHERE project = ? AND journal_dev = ?`), req.Project, jdev).Scan(&headMaxSeq)
+			if herr != nil && !errors.Is(herr, sql.ErrNoRows) {
+				return CommitOpsResult{}, herr
+			}
+			if headMaxSeq > 0 {
+				if _, ok := batchSeen[headMaxSeq]; !ok {
+					return CommitOpsResult{}, errTruncatesOps
+				}
+			}
+		}
+		if req.Base == nil && (req.RequireKeepExisting || len(uniqueOps) > 16) {
 			var preTruncated bool
 			var perr error
 			preMatched, preTruncated, perr = s.precheckCommitSlots(ctx, req.Project, jdev, uniqueOps, batchSeen, req.RequireKeepExisting)
@@ -1148,19 +1160,20 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 
 	nextSeq := curSeq
 	nextRev := curRev + 1
-	stmtIns, err := tx.PrepareContext(ctx, s.q(`INSERT INTO journal_ops (
-		project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
-		kind, path, blob, base, size, mode, link, user_email, user_name, author,
-		note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev,
-		end_offset, prefix_sha
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`))
+
+	touchedPaths := make(map[string]struct{}, len(committed))
+	opsByPath := make(map[string][]journal.Op, len(committed))
+	for _, op := range committed {
+		touchedPaths[op.Path] = struct{}{}
+		opsByPath[op.Path] = append(opsByPath[op.Path], op)
+	}
+	plan, err := s.planIncrementalRefoldTx(ctx, tx, req.Project, touchedPaths, opsByPath)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
-	defer stmtIns.Close()
 
-	touchedPaths := make(map[string]struct{})
-	for _, op := range committed {
+	opRows := make([][]any, len(committed))
+	for i, op := range committed {
 		nextSeq++
 		t := op.Time.UTC()
 		win := winKey(op)
@@ -1177,18 +1190,29 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 			}
 			headSeq = op.Seq
 		}
+		hk := histKindAdd
+		hp := ""
+		if pre, ok := plan.preHist[op.Seq]; ok {
+			hk = pre.kind
+			hp = pre.prev
+		}
 		pathUTF8, pathRaw := encodeOpPath(op.Path)
-		if _, err := stmtIns.ExecContext(ctx,
+		opRows[i] = []any{
 			req.Project, nextSeq, jdev, op.Device, op.Seq, op.Lamport,
 			t.Format(time.RFC3339Nano), t.Unix(), int32(t.Nanosecond()),
 			op.Kind, pathUTF8, op.Blob, op.Base, op.Size, int64(op.Mode), op.Link,
 			op.User, op.UserName, op.Author, op.Note, op.Session, op.DeviceName,
-			mtime, pathRaw, win, int(histKindAdd), "",
+			mtime, pathRaw, win, int(hk), hp,
 			endOff, prefixHex,
-		); err != nil {
-			return CommitOpsResult{}, fmt.Errorf("insert op: %w", err)
 		}
-		touchedPaths[op.Path] = struct{}{}
+	}
+	if err := s.execBatchInsert(ctx, tx, `INSERT INTO journal_ops (
+		project, server_seq, journal_dev, device, dev_seq, lamport, op_time, op_unix, op_nsec,
+		kind, path, blob, base, size, mode, link, user_email, user_name, author,
+		note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev,
+		end_offset, prefix_sha
+	) VALUES `, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "", 250, opRows); err != nil {
+		return CommitOpsResult{}, fmt.Errorf("insert ops: %w", err)
 	}
 
 	if monotonic {
@@ -1220,7 +1244,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		return CommitOpsResult{}, fmt.Errorf("advance project_seq: %w", err)
 	}
 
-	touchedInfo, err := s.refoldPathsTx(ctx, tx, req.Project, touchedPaths, nextRev)
+	touchedInfo, err := s.finishRefoldPathsTx(ctx, tx, req.Project, plan, nextRev)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
@@ -1312,21 +1336,69 @@ func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jde
 
 	h := sha256.New()
 	var off, maxSeq int64
-	stmtUpd, err := tx.PrepareContext(ctx, s.q(`UPDATE journal_ops SET end_offset = ?, prefix_sha = ? WHERE project = ? AND journal_dev = ? AND dev_seq = ?`))
-	if err != nil {
-		return err
+	type devHeadUpd struct {
+		seq int64
+		off int64
+		sha string
 	}
-	defer stmtUpd.Close()
+	upds := make([]devHeadUpd, 0, len(ops))
 	for _, op := range ops {
 		endOff, phex, err := advanceDevHash(h, &off, op)
 		if err != nil {
 			return err
 		}
-		if _, err := stmtUpd.ExecContext(ctx, endOff, phex, project, jdev, op.Seq); err != nil {
-			return err
-		}
+		upds = append(upds, devHeadUpd{seq: op.Seq, off: endOff, sha: phex})
 		if op.Seq > maxSeq {
 			maxSeq = op.Seq
+		}
+	}
+	const devHeadBatch = 500
+	for start := 0; start < len(upds); start += devHeadBatch {
+		end := min(start+devHeadBatch, len(upds))
+		chunk := upds[start:end]
+		if s.d == dialectPostgres {
+			var b strings.Builder
+			b.WriteString(`UPDATE journal_ops AS j SET end_offset = v.o, prefix_sha = v.s FROM (VALUES `)
+			args := make([]any, 0, 2+3*len(chunk))
+			args = append(args, project, jdev)
+			for i, u := range chunk {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				base := 3 + i*3
+				fmt.Fprintf(&b, `($%d::bigint,$%d::bigint,$%d::text)`, base, base+1, base+2)
+				args = append(args, u.seq, u.off, u.sha)
+			}
+			b.WriteString(`) AS v(seq, o, s) WHERE j.project = $1 AND j.journal_dev = $2 AND j.dev_seq = v.seq`)
+			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+				return err
+			}
+		} else {
+			var b strings.Builder
+			args := make([]any, 0, 2+5*len(chunk))
+			b.WriteString(`UPDATE journal_ops SET end_offset = CASE dev_seq`)
+			for _, u := range chunk {
+				b.WriteString(` WHEN ? THEN ?`)
+				args = append(args, u.seq, u.off)
+			}
+			b.WriteString(` END, prefix_sha = CASE dev_seq`)
+			for _, u := range chunk {
+				b.WriteString(` WHEN ? THEN ?`)
+				args = append(args, u.seq, u.sha)
+			}
+			b.WriteString(` END WHERE project = ? AND journal_dev = ? AND dev_seq IN (`)
+			args = append(args, project, jdev)
+			for i, u := range chunk {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, u.seq)
+			}
+			b.WriteByte(')')
+			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+				return err
+			}
 		}
 	}
 	stBytes, hexSum, err := saveDevHashState(h)
@@ -1666,17 +1738,214 @@ func (st *opPathAccum) projectFileRow() (FileInfo, int) {
 // Every path's ops are ordered by `win ASC` (exact journal.Less total order),
 // guaranteeing bit-for-bit parity with journal.Replay and foldParsedJournals even
 // under out-of-order offline pushes.
-func (s *OpStore) refoldPathsTx(ctx context.Context, tx *sql.Tx, project string, paths map[string]struct{}, rev int64) (map[string]FileInfo, error) {
-	out := make(map[string]FileInfo, len(paths))
+type preHistEntry struct {
+	kind uint8
+	prev string
+}
+
+type existingPFMeta struct {
+	win      []byte
+	blob     string
+	link     string
+	deleted  int
+	everBlob bool
+}
+
+type refoldPlan struct {
+	pathList       []string
+	preHist        map[int64]preHistEntry
+	fastFileInfo   map[string]FileInfo
+	fastWin        map[string][]byte
+	fastMoveHalves []moveHalfRow
+	fallbackPaths  []string
+}
+
+func (s *OpStore) loadProjectFilesMetaTx(ctx context.Context, tx *sql.Tx, project string, pathList []string) (map[string]existingPFMeta, error) {
+	out := make(map[string]existingPFMeta, len(pathList))
+	const batchSize = 250
+	for start := 0; start < len(pathList); start += batchSize {
+		end := min(start+batchSize, len(pathList))
+		chunk := pathList[start:end]
+		var b strings.Builder
+		b.WriteString(`SELECT path, win, blob, link, deleted, ever_blob FROM project_files WHERE project = ? AND path IN (`)
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, project)
+		for i, p := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, sqlPathKey(p))
+		}
+		b.WriteByte(')')
+		rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var pKey, blob, link string
+			var win []byte
+			var deleted, everBlob int
+			if err := rows.Scan(&pKey, &win, &blob, &link, &deleted, &everBlob); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[decodeSQLPathKey(pKey)] = existingPFMeta{
+				win:      append([]byte(nil), win...),
+				blob:     blob,
+				link:     link,
+				deleted:  deleted,
+				everBlob: everBlob != 0,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// planIncrementalRefoldTx determines which touched paths can fold strictly from their
+// current project_files snapshot (new regular-blob puts or strictly monotonic win
+// overwrites of an existing live regular file) vs paths that require a full
+// journal_ops replay (deletes, re-adds after delete, symlinks, out-of-order ops).
+func (s *OpStore) planIncrementalRefoldTx(ctx context.Context, tx *sql.Tx, project string, paths map[string]struct{}, opsByPath map[string][]journal.Op) (refoldPlan, error) {
 	pathList := make([]string, 0, len(paths))
 	for p := range paths {
 		pathList = append(pathList, p)
 	}
 	sort.Strings(pathList)
 
-	nowStr := dataTime(time.Now())
+	plan := refoldPlan{
+		pathList:     pathList,
+		preHist:      make(map[int64]preHistEntry),
+		fastFileInfo: make(map[string]FileInfo),
+		fastWin:      make(map[string][]byte),
+	}
+	if len(pathList) == 0 {
+		return plan, nil
+	}
+
+	existingMap, err := s.loadProjectFilesMetaTx(ctx, tx, project, pathList)
+	if err != nil {
+		return plan, err
+	}
 
 	for _, p := range pathList {
+		pOps := opsByPath[p]
+		if len(pOps) == 0 {
+			plan.fallbackPaths = append(plan.fallbackPaths, p)
+			continue
+		}
+		type winOpEntry struct {
+			op  journal.Op
+			win []byte
+		}
+		wrapped := make([]winOpEntry, len(pOps))
+		allRegularPut := true
+		for i, op := range pOps {
+			if op.Kind != journal.KindPut || !isBlobSHA(op.Blob) {
+				allRegularPut = false
+				break
+			}
+			wrapped[i] = winOpEntry{op: op, win: winKey(op)}
+		}
+		if !allRegularPut {
+			plan.fallbackPaths = append(plan.fallbackPaths, p)
+			continue
+		}
+		if len(wrapped) > 1 {
+			sort.Slice(wrapped, func(i, j int) bool {
+				return bytes.Compare(wrapped[i].win, wrapped[j].win) < 0
+			})
+		}
+
+		ex, hasEx := existingMap[p]
+		if hasEx {
+			// Must match opPathAccum invariant: existing must be a live regular blob
+			// (deleted == 0, link == "", isBlobSHA(blob), everBlob == true) and every new
+			// op must sort strictly after existing.win. Deletes or re-adds after delete
+			// fall back to full replay so hist_prev preserves pre-delete blob lineage.
+			if ex.deleted != 0 || ex.link != "" || !isBlobSHA(ex.blob) || !ex.everBlob || bytes.Compare(wrapped[0].win, ex.win) <= 0 {
+				plan.fallbackPaths = append(plan.fallbackPaths, p)
+				continue
+			}
+			prev := ex.blob
+			for _, wop := range wrapped {
+				plan.preHist[wop.op.Seq] = preHistEntry{kind: histKindEdit, prev: prev}
+				prev = wop.op.Blob
+			}
+			last := wrapped[len(wrapped)-1]
+			plan.fastFileInfo[p] = opStoreFileInfoFromOp(last.op)
+			plan.fastWin[p] = last.win
+			continue
+		}
+
+		// Brand-new path with only live regular puts.
+		prev := ""
+		for i, wop := range wrapped {
+			hk := histKindEdit
+			if i == 0 {
+				hk = histKindAdd
+				plan.fastMoveHalves = append(plan.fastMoveHalves, moveHalfRow{
+					kind: "C", path: p, blob: wop.op.Blob, dev: wop.op.Device, ts: wop.op.Time.UTC(),
+				})
+			}
+			plan.preHist[wop.op.Seq] = preHistEntry{kind: hk, prev: prev}
+			prev = wop.op.Blob
+		}
+		last := wrapped[len(wrapped)-1]
+		plan.fastFileInfo[p] = opStoreFileInfoFromOp(last.op)
+		plan.fastWin[p] = last.win
+	}
+	return plan, nil
+}
+
+// finishRefoldPathsTx runs full history replay only for fallbackPaths, then persists
+// project_files, project_move_halves, hist_kind/hist_prev updates, and data_dirty
+// in batched SQL statements.
+func (s *OpStore) finishRefoldPathsTx(ctx context.Context, tx *sql.Tx, project string, plan refoldPlan, rev int64) (map[string]FileInfo, error) {
+	out := make(map[string]FileInfo, len(plan.pathList))
+	nowStr := dataTime(time.Now())
+
+	var pfRows [][]any
+	var moveDeleteKeys []string
+	var moveInsertRows [][]any
+	var dirtyRows [][]any
+	type histUpd struct {
+		seq  int64
+		kind uint8
+		prev string
+	}
+	var histUpds []histUpd
+
+	for p, info := range plan.fastFileInfo {
+		out[p] = info
+		pKey := sqlPathKey(p)
+		opTimeStr := ""
+		if !info.Time.IsZero() {
+			opTimeStr = info.Time.UTC().Format(time.RFC3339Nano)
+		}
+		pfRows = append(pfRows, []any{
+			project, pKey, plan.fastWin[p], info.Blob, info.Size, int64(info.Mode), info.Link,
+			opTimeStr, info.User, info.UserName, info.Author, info.Device, info.DeviceID,
+			info.Lamport, info.Seq, 0, 1, pathFold(p),
+		})
+	}
+	for _, h := range plan.fastMoveHalves {
+		moveInsertRows = append(moveInsertRows, []any{
+			project, h.kind, sqlPathKey(h.path), h.blob, h.dev, h.ts.Unix(), int32(h.ts.Nanosecond()), h.ts.Format(time.RFC3339Nano),
+		})
+	}
+	for _, p := range plan.pathList {
+		if dataExt(p) {
+			dirtyRows = append(dirtyRows, []any{project, sqlPathKey(p), rev, nowStr})
+		}
+	}
+
+	for _, p := range plan.fallbackPaths {
 		pUTF8, _ := encodeOpPath(p)
 		rows, err := tx.QueryContext(ctx, s.q(`SELECT server_seq, journal_dev, device, dev_seq, lamport, op_time, kind, path, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, mtime, path_raw, win, hist_kind, hist_prev
 			FROM journal_ops WHERE project = ? AND path = ? ORDER BY win ASC`), project, pUTF8)
@@ -1716,22 +1985,20 @@ func (s *OpStore) refoldPathsTx(ctx context.Context, tx *sql.Tx, project string,
 		rows.Close()
 
 		var st opPathAccum
-		var halves []moveHalfRow
 		for i := range all {
 			r := &all[i]
 			newKind, newPrev, half := st.step(r.op, r.win)
 			if half != nil {
-				halves = append(halves, *half)
+				moveInsertRows = append(moveInsertRows, []any{
+					project, half.kind, sqlPathKey(half.path), half.blob, half.dev,
+					half.ts.Unix(), int32(half.ts.Nanosecond()), half.ts.Format(time.RFC3339Nano),
+				})
 			}
 			if newKind != r.histKind || newPrev != r.histPrev {
-				if _, err := tx.ExecContext(ctx, s.q(`UPDATE journal_ops SET hist_kind = ?, hist_prev = ? WHERE project = ? AND server_seq = ?`),
-					int(newKind), newPrev, project, r.serverSeq); err != nil {
-					return nil, err
-				}
+				histUpds = append(histUpds, histUpd{seq: r.serverSeq, kind: newKind, prev: newPrev})
 			}
 		}
 
-		// Update materialized project_files row for p.
 		pKey := sqlPathKey(p)
 		useInfo, deletedFlag := st.projectFileRow()
 		if st.hasFile {
@@ -1742,47 +2009,118 @@ func (s *OpStore) refoldPathsTx(ctx context.Context, tx *sql.Tx, project string,
 			if !useInfo.Time.IsZero() {
 				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
 			}
-			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_files (
-				project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
-				device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT (project, path) DO UPDATE SET
-				win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
-				op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
-				author=excluded.author, device=excluded.device, device_id=excluded.device_id,
-				lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
-				path_fold=excluded.path_fold`),
+			pfRows = append(pfRows, []any{
 				project, pKey, st.win, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
 				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob), pathFold(p),
-			); err != nil {
-				return nil, fmt.Errorf("upsert project_files: %w", err)
-			}
+			})
 		}
+		moveDeleteKeys = append(moveDeleteKeys, pKey)
+	}
 
-		// Replace project_move_halves rows for p.
-		if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_move_halves WHERE project = ? AND path = ?`), project, pKey); err != nil {
-			return nil, err
-		}
-		for _, h := range halves {
-			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_move_halves (
-				project, half_kind, path, blob, dev, op_unix, op_nsec, op_time
-			) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`),
-				project, h.kind, pKey, h.blob, h.dev, h.ts.Unix(), int32(h.ts.Nanosecond()), h.ts.Format(time.RFC3339Nano),
-			); err != nil {
-				return nil, fmt.Errorf("insert move half: %w", err)
+	// Batch hist_kind/hist_prev corrections from fallback paths.
+	const histBatch = 500
+	for start := 0; start < len(histUpds); start += histBatch {
+		end := min(start+histBatch, len(histUpds))
+		chunk := histUpds[start:end]
+		if s.d == dialectPostgres {
+			var b strings.Builder
+			b.WriteString(`UPDATE journal_ops AS j SET hist_kind = v.k, hist_prev = v.p FROM (VALUES `)
+			args := make([]any, 0, 1+3*len(chunk))
+			args = append(args, project)
+			for i, u := range chunk {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				base := 2 + i*3
+				fmt.Fprintf(&b, `($%d::bigint,$%d::integer,$%d::text)`, base, base+1, base+2)
+				args = append(args, u.seq, int(u.kind), u.prev)
 			}
-		}
-
-		// Queue dirty data path when the path itself looks like JSON/Markdown.
-		if dataExt(p) {
-			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES (?,?,?,?)
-				ON CONFLICT (project, path) DO UPDATE SET gen=excluded.gen, queued_at=excluded.queued_at`),
-				project, pKey, rev, nowStr); err != nil {
+			b.WriteString(`) AS v(seq, k, p) WHERE j.project = $1 AND j.server_seq = v.seq`)
+			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+				return nil, err
+			}
+		} else {
+			var b strings.Builder
+			args := make([]any, 0, 1+5*len(chunk))
+			b.WriteString(`UPDATE journal_ops SET hist_kind = CASE server_seq`)
+			for _, u := range chunk {
+				b.WriteString(` WHEN ? THEN ?`)
+				args = append(args, u.seq, int(u.kind))
+			}
+			b.WriteString(` END, hist_prev = CASE server_seq`)
+			for _, u := range chunk {
+				b.WriteString(` WHEN ? THEN ?`)
+				args = append(args, u.seq, u.prev)
+			}
+			b.WriteString(` END WHERE project = ? AND server_seq IN (`)
+			args = append(args, project)
+			for i, u := range chunk {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, u.seq)
+			}
+			b.WriteByte(')')
+			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 				return nil, err
 			}
 		}
 	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO project_files (project, path, win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold) VALUES `,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		` ON CONFLICT (project, path) DO UPDATE SET
+			win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
+			op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
+			author=excluded.author, device=excluded.device, device_id=excluded.device_id,
+			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
+			path_fold=excluded.path_fold`,
+		250, pfRows,
+	); err != nil {
+		return nil, fmt.Errorf("upsert project_files: %w", err)
+	}
+
+	for start := 0; start < len(moveDeleteKeys); start += 500 {
+		end := min(start+500, len(moveDeleteKeys))
+		chunk := moveDeleteKeys[start:end]
+		var b strings.Builder
+		b.WriteString(`DELETE FROM project_move_halves WHERE project = ? AND path IN (`)
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, project)
+		for i, k := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, k)
+		}
+		b.WriteByte(')')
+		if _, err := tx.ExecContext(ctx, s.q(b.String()), args...); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO project_move_halves (project, half_kind, path, blob, dev, op_unix, op_nsec, op_time) VALUES `,
+		`(?,?,?,?,?,?,?,?)`,
+		` ON CONFLICT DO NOTHING`,
+		500, moveInsertRows,
+	); err != nil {
+		return nil, fmt.Errorf("insert move halves: %w", err)
+	}
+
+	if err := s.execBatchInsert(ctx, tx,
+		`INSERT INTO data_dirty (project, path, gen, queued_at) VALUES `,
+		`(?,?,?,?)`,
+		` ON CONFLICT (project, path) DO UPDATE SET gen=excluded.gen, queued_at=excluded.queued_at`,
+		250, dirtyRows,
+	); err != nil {
+		return nil, err
+	}
+
 	return out, nil
 }
 
@@ -3684,22 +4022,45 @@ func (s *OpStore) clearDirtyDataPaths(ctx context.Context, project string, paths
 	if len(paths) == 0 {
 		return nil
 	}
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, s.q(`DELETE FROM data_dirty WHERE project = ? AND path = ? AND gen <= ? AND epoch <= ?`))
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+	sorted := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
-		if _, err := stmt.ExecContext(ctx, project, sqlPathKey(p), maxGen[p], maxEpoch(p)); err != nil {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		sorted = append(sorted, p)
+	}
+	sort.Strings(sorted)
+	const chunkSize = 100
+	for start := 0; start < len(sorted); start += chunkSize {
+		end := min(start+chunkSize, len(sorted))
+		chunk := sorted[start:end]
+		tx, err := s.w.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		var b strings.Builder
+		b.WriteString(`DELETE FROM data_dirty WHERE project = ? AND (`)
+		args := make([]any, 0, 1+3*len(chunk))
+		args = append(args, project)
+		for i, p := range chunk {
+			if i > 0 {
+				b.WriteString(` OR `)
+			}
+			b.WriteString(`(path = ? AND gen <= ? AND epoch <= ?)`)
+			args = append(args, sqlPathKey(p), maxGen[p], maxEpoch(p))
+		}
+		b.WriteByte(')')
+		if _, err := tx.ExecContext(ctx, s.q(b.String()), args...); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // HasDirtyData reports whether any paths remain queued in data_dirty for project.
@@ -3716,26 +4077,42 @@ func (s *OpStore) queueDirtyPathsChunked(ctx context.Context, project string, pa
 	if len(paths) == 0 {
 		return nil
 	}
-	sort.Strings(paths)
+	sorted := append([]string(nil), paths...)
+	sort.Strings(sorted)
 	nowStr := dataTime(time.Now())
-	rows := make([][]any, len(paths))
-	for i, p := range paths {
-		rows[i] = []any{project, sqlPathKey(p), int64(0), epoch, nowStr}
+	rows := make([][]any, 0, len(sorted))
+	seen := make(map[string]struct{}, len(sorted))
+	for _, p := range sorted {
+		k := sqlPathKey(p)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		rows = append(rows, []any{project, k, int64(0), epoch, nowStr})
 	}
 	suffix := ` ON CONFLICT (project, path) DO UPDATE SET epoch = CASE WHEN excluded.epoch > data_dirty.epoch THEN excluded.epoch ELSE data_dirty.epoch END, queued_at = excluded.queued_at`
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	// Commit in small 200-row transactions so queueing 50k paths on cold pods never
+	// pins data_dirty row locks across an entire multi-second transaction.
+	const chunkSize = 200
+	for start := 0; start < len(rows); start += chunkSize {
+		end := min(start+chunkSize, len(rows))
+		tx, err := s.w.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if err := s.execBatchInsert(ctx, tx,
+			`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
+			`(?,?,?,?,?)`,
+			suffix, chunkSize, rows[start:end],
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
-	defer tx.Rollback()
-	if err := s.execBatchInsert(ctx, tx,
-		`INSERT INTO data_dirty (project, path, gen, epoch, queued_at) VALUES `,
-		`(?,?,?,?,?)`,
-		suffix, 500, rows,
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 // RunDirtyDataPass acquires a short-TTL lease without holding any SQL write
@@ -3827,6 +4204,26 @@ func (s *OpStore) MarkAllDataFilesDirty(ctx context.Context, project string, epo
 		return err
 	}
 	return s.queueDirtyPathsChunked(ctx, project, paths, epoch)
+}
+
+// ReconcileDataDirtyLeased acquires the shared dirty:<project> lease before
+// reading existing data_items winners and queueing mismatched data_dirty paths.
+func (s *OpStore) ReconcileDataDirtyLeased(ctx context.Context, project string, loadKnown func() (map[string]dataKnown, error), epoch int64) error {
+	leaseName := "dirty:" + project
+	leaseOwner := s.nextLeaseOwner()
+	gotLease, err := s.tryAcquireOpLease(ctx, leaseName, leaseOwner, 5*time.Minute)
+	if err != nil {
+		return err
+	}
+	if !gotLease {
+		return errDirtyLeaseBusy
+	}
+	defer s.releaseOpLease(leaseName, leaseOwner)
+	known, err := loadKnown()
+	if err != nil {
+		return err
+	}
+	return s.ReconcileDataDirty(ctx, project, known, epoch)
 }
 
 // ReconcileDataDirty diffs materialized project_files against the existing SQL
