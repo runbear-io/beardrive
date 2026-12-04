@@ -804,8 +804,7 @@ classDiagram
     }
     class OpStore {
         <<opstore.go>>
-        -w sql.DB
-        -r sql.DB
+        -w, -r *sql.DB SQLite 1-conn writer + 4-conn query_only reader, Postgres shared caller-owned pool when !ownsDB
         -ownsDB bool
         +OpenOpStore(driver, dsn)
         +OpenOpStoreWithDB(db, driver) ownsDB=false
@@ -815,10 +814,9 @@ classDiagram
     }
     class DataIndex {
         <<dataindex.go>>
-        -w sql.DB the applier
-        -r sql.DB queries: 2s statement timeout
+        -w, -r *sql.DB SQLite separate applier 2-conn and query_only 4-conn pools, Postgres shared caller-owned pool when !ownsDB, 2s statement timeout
         -ownsDB bool
-        -querySem chan struct{} cap 4 (dataQueryConns)
+        -querySem chan struct{} cap 4 dataQueryConns
         +OpenDataIndex(driver, dsn)
         +OpenDataIndexWithDB(db, driver) ownsDB=false
         +write(project, rows) only over an OLDER win
