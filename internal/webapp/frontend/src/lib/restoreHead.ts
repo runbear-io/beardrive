@@ -47,3 +47,9 @@ export async function reconcileRestoreHead(
   }
   return false;
 }
+
+// Checks against the live snapshot's Lamport-winning blob rather than chronological
+// history[0]: skewed clocks can leave a non-winning edit first in history order.
+export function isCurrentFileVersion(version: string, currentBlob?: string | null): boolean {
+  return !!version && typeof currentBlob === "string" && currentBlob !== "" && currentBlob === version;
+}

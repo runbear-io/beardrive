@@ -880,3 +880,66 @@ func TestHistoryEntryCarriesSeq(t *testing.T) {
 		seen[k] = true
 	}
 }
+
+func TestHistoryCurrentBlobFollowsLamportWinnerUnderClockSkew(t *testing.T) {
+	shaHex := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	for _, s2 := range []bool{false, true} {
+		name := "legacy"
+		if s2 {
+			name = "s2"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv, p, root := newHub(t, s2, nil)
+			f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+			tOlder := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+			tNewer := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+			winBlob := shaHex("lamport-winner")
+			loserBlob := shaHex("wallclock-newer-loser")
+
+			// Append skewed-future-clock write first (Lamport=1), then earlier-clock
+			// write second (Lamport=2): Lamport winner beats skewed wall clock while
+			// chronological history keeps the future-timestamped loser first.
+			f.append("dev2", journal.Op{Kind: journal.KindPut, Path: "note.md", Blob: loserBlob, Size: 21, Time: tNewer})
+			f.append("dev1", journal.Op{Kind: journal.KindPut, Path: "note.md", Blob: winBlob, Size: 14, Time: tOlder})
+
+			rec := do(t, srv.Handler(), "GET", "/api/p/"+p.ID+"/history?path=note.md&n=200", nil)
+			var out struct {
+				Entries     []HistoryEntry `json:"entries"`
+				CurrentBlob *string        `json:"current_blob"`
+			}
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+				t.Fatalf("history: %d %s", rec.Code, rec.Body)
+			}
+			if len(out.Entries) < 2 || out.Entries[0].Blob != loserBlob {
+				t.Fatalf("expected chronological entry[0] to be skewed newer loser %s, got %+v", loserBlob, out.Entries)
+			}
+			if out.CurrentBlob == nil || *out.CurrentBlob != winBlob {
+				got := "<nil>"
+				if out.CurrentBlob != nil {
+					got = *out.CurrentBlob
+				}
+				t.Fatalf("current_blob = %q, want Lamport winner %s", got, winBlob)
+			}
+
+			// Deleting with higher Lamport must yield current_blob == "" (not nil).
+			f.append("dev1", journal.Op{Time: tNewer.Add(time.Minute), Kind: journal.KindDelete, Path: "note.md"})
+			recDel := do(t, srv.Handler(), "GET", "/api/p/"+p.ID+"/history?path=note.md&n=200", nil)
+			var outDel struct {
+				CurrentBlob *string `json:"current_blob"`
+			}
+			if recDel.Code != 200 || json.Unmarshal(recDel.Body.Bytes(), &outDel) != nil {
+				t.Fatalf("history after delete: %d %s", recDel.Code, recDel.Body)
+			}
+			if outDel.CurrentBlob == nil || *outDel.CurrentBlob != "" {
+				got := "<nil>"
+				if outDel.CurrentBlob != nil {
+					got = *outDel.CurrentBlob
+				}
+				t.Fatalf("current_blob after delete = %q, want empty string", got)
+			}
+		})
+	}
+}

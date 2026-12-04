@@ -58,7 +58,7 @@ const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await impo
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
 const { ackEditedSpan, unackedExitPatches, applyRenderPatches, buildExitSaveRequest } = await import("./editbeacon.ts");
 const { coversProjectReceipts, latestProjectReceipt, recordProjectReceipt, getConditionalResponse } = await import("../api/http.ts");
-const { reconcileRestoreHead } = await import("./restoreHead.ts");
+const { reconcileRestoreHead, isCurrentFileVersion } = await import("./restoreHead.ts");
 const { sniffBytes } = await import("./sniff.ts");
 
 /* toEqual's semantics: a property that is undefined is a property that is
@@ -3476,4 +3476,15 @@ test("flushLive 503 failure transitions state to error and notifies onSaveError"
     connect.mock.restore();
     globalThis.fetch = realFetch;
   }
+});
+
+test("isCurrentFileVersion trusts Lamport current_blob over skewed chronological history", () => {
+  const winSha = "a".repeat(64);
+  const skewedNewerHistorySha = "b".repeat(64);
+  // Even when entries[0] has skewedNewerHistorySha, current_blob=winSha must not treat it as current.
+  assert.equal(isCurrentFileVersion(skewedNewerHistorySha, winSha), false);
+  assert.equal(isCurrentFileVersion(winSha, winSha), true);
+  // Deleted file or symlink (empty current_blob) or absent current_blob must never hide Restore.
+  assert.equal(isCurrentFileVersion(winSha, ""), false);
+  assert.equal(isCurrentFileVersion(winSha, undefined), false);
 });

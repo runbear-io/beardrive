@@ -316,12 +316,18 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			}
 			haveCur = true
 		}
-		qres, err := rs.ops.QueryHistory(r.Context(), project, path, prefix, n, f, cur, haveCur, s.visibility(r), s.deviceVisibleIn(project), s.Devices)
+		vis := s.visibility(r)
+		qres, err := rs.ops.QueryHistory(r.Context(), project, path, prefix, n, f, cur, haveCur, vis, s.deviceVisibleIn(project), s.Devices)
 		if err != nil {
 			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
 			return
 		}
 		out := map[string]any{"entries": qres.Entries}
+		if path != "" {
+			if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
+				out["current_blob"] = blob
+			}
+		}
 		if qres.NextCursor != "" {
 			out["next_cursor"] = qres.NextCursor
 		}
@@ -431,10 +437,29 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		}
 	}
 	out := map[string]any{"entries": entries}
+	if path != "" {
+		if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
+			out["current_blob"] = blob
+		}
+	}
 	if next != "" {
 		out["next_cursor"] = next
 	}
 	writeJSON(w, out)
+}
+
+func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hdr http.Header, vis pathFilter) (string, bool) {
+	if path == "" || !vis.canRead(path) {
+		return "", path != ""
+	}
+	snap, err := v.snapshotWithReceipts(ctx, hdr)
+	if err != nil {
+		return "", false
+	}
+	if fi, ok := snap.files[path]; ok {
+		return fi.Blob, true
+	}
+	return "", true
 }
 
 // histFilter is the reader-side narrowing shared by the feed and its
