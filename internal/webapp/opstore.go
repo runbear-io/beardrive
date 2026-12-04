@@ -197,7 +197,16 @@ func (s *OpStore) migrate() error {
 			rev BIGINT NOT NULL DEFAULT 0,
 			backfilled INTEGER NOT NULL DEFAULT 0,
 			max_lamport BIGINT NOT NULL DEFAULT 0,
-			comment_rev BIGINT NOT NULL DEFAULT 0
+			comment_rev BIGINT NOT NULL DEFAULT 0,
+			history_buckets_ready INTEGER NOT NULL DEFAULT 0
+		)`},
+		{"table", "project_history_buckets", `CREATE TABLE IF NOT EXISTS project_history_buckets (
+			project TEXT NOT NULL,
+			bucket_unix BIGINT NOT NULL,
+			journal_dev TEXT NOT NULL,
+			total_cnt BIGINT NOT NULL DEFAULT 0,
+			agent_cnt BIGINT NOT NULL DEFAULT 0,
+			PRIMARY KEY (project, bucket_unix, journal_dev)
 		)`},
 		{"table", "comment_intents", `CREATE TABLE IF NOT EXISTS comment_intents (
 			project TEXT NOT NULL,
@@ -381,9 +390,6 @@ func (s *OpStore) migrate() error {
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
 			return fmt.Errorf("migrate opstore fold index: %w", err)
 		}
-		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_jops_summary ON journal_ops (project, op_unix, journal_dev, session)`); err != nil {
-			return fmt.Errorf("migrate opstore summary index: %w", err)
-		}
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
 			return fmt.Errorf("migrate opstore empty index: %w", err)
 		}
@@ -394,6 +400,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+			{"history_buckets_ready", "INTEGER NOT NULL DEFAULT 0"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -403,6 +410,7 @@ func (s *OpStore) migrate() error {
 		}
 		if err := s.ensureTableColumns("project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
+			{"history_buckets_ready", "INTEGER NOT NULL DEFAULT 0"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -420,9 +428,6 @@ func (s *OpStore) migrate() error {
 			migrateLockHeld = false
 		}
 		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_fold", 0x6264726976653032, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
-			return err
-		}
-		if err := s.ensureConcurrentIndexPG(pgConn, "idx_jops_summary", 0x6264726976653033, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jops_summary ON journal_ops (project, op_unix, journal_dev, session)`); err != nil {
 			return err
 		}
 		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_empty", 0x6264726976653034, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
@@ -1039,7 +1044,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, _, err := s.lockProjectSeqTx(ctx, tx, req.Project)
+	curSeq, curRev, curMaxLam, _, bucketsReady, err := s.lockProjectSeqTx(ctx, tx, req.Project)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
@@ -1184,9 +1189,22 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	}
 
 	opRows := make([][]any, len(committed))
+	var bucketAcc map[historyBucketKey][2]int64
+	if bucketsReady && len(committed) > 0 {
+		bucketAcc = make(map[historyBucketKey][2]int64, min(len(committed), 16))
+	}
 	for i, op := range committed {
 		nextSeq++
 		t := op.Time.UTC()
+		if bucketAcc != nil {
+			k := historyBucketKey{bucket: floorBucket900(t.Unix()), dev: jdev}
+			c := bucketAcc[k]
+			c[0]++
+			if op.Session != "" {
+				c[1]++
+			}
+			bucketAcc[k] = c
+		}
 		win := winKey(op)
 		mtime := ""
 		if !op.Mtime.IsZero() {
@@ -1224,6 +1242,11 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		end_offset, prefix_sha
 	) VALUES `, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "", 250, opRows); err != nil {
 		return CommitOpsResult{}, fmt.Errorf("insert ops: %w", err)
+	}
+	if len(bucketAcc) > 0 {
+		if err := s.upsertHistoryBucketsTx(ctx, tx, req.Project, bucketAcc); err != nil {
+			return CommitOpsResult{}, fmt.Errorf("upsert history buckets: %w", err)
+		}
 	}
 
 	if monotonic {
@@ -1419,24 +1442,24 @@ func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jde
 	return s.saveDevHeadTx(ctx, tx, project, jdev, maxSeq, off, stBytes, hexSum)
 }
 
-func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled bool, err error) {
-	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport) VALUES (?, 0, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
-		return 0, 0, 0, false, err
+func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled, historyBucketsReady bool, err error) {
+	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport, history_buckets_ready) VALUES (?, 0, 0, 0, 0, 1) ON CONFLICT (project) DO NOTHING`), project); err != nil {
+		return 0, 0, 0, false, false, err
 	}
-	q := `SELECT seq, rev, max_lamport, backfilled FROM project_seq WHERE project = ?`
+	q := `SELECT seq, rev, max_lamport, backfilled, history_buckets_ready FROM project_seq WHERE project = ?`
 	if s.d == dialectPostgres {
 		q += ` FOR UPDATE`
 	}
-	var bf int
-	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf); err != nil {
-		return 0, 0, 0, false, err
+	var bf, hbr int
+	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf, &hbr); err != nil {
+		return 0, 0, 0, false, false, err
 	}
 	if maxLamport < 0 {
 		if err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport); err != nil {
-			return 0, 0, 0, false, err
+			return 0, 0, 0, false, false, err
 		}
 	}
-	return seq, rev, maxLamport, bf != 0, nil
+	return seq, rev, maxLamport, bf != 0, hbr != 0, nil
 }
 
 type opQuerier interface {
@@ -2290,7 +2313,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, already, err := s.lockProjectSeqTx(ctx, tx, project)
+	curSeq, curRev, curMaxLam, already, bucketsReady, err := s.lockProjectSeqTx(ctx, tx, project)
 	if err != nil {
 		return stats, err
 	}
@@ -2407,6 +2430,10 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	opRows := make([][]any, 0, len(flat))
 
 	nextSeq := curSeq
+	var bucketAcc map[historyBucketKey][2]int64
+	if bucketsReady && len(flat) > 0 {
+		bucketAcc = make(map[historyBucketKey][2]int64, min(len(flat), 32))
+	}
 	nextMaxLam := curMaxLam
 	for i := range flat {
 		it := &flat[i]
@@ -2426,6 +2453,15 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 
 		nextSeq++
 		t := op.Time.UTC()
+		if bucketAcc != nil {
+			k := historyBucketKey{bucket: floorBucket900(t.Unix()), dev: it.jdev}
+			c := bucketAcc[k]
+			c[0]++
+			if op.Session != "" {
+				c[1]++
+			}
+			bucketAcc[k] = c
+		}
 		mtime := ""
 		if !op.Mtime.IsZero() {
 			mtime = op.Mtime.UTC().Format(time.RFC3339Nano)
@@ -2453,6 +2489,11 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 		500, opRows,
 	); err != nil {
 		return stats, fmt.Errorf("backfill insert ops: %w", err)
+	}
+	if len(bucketAcc) > 0 {
+		if err := s.upsertHistoryBucketsTx(ctx, tx, project, bucketAcc); err != nil {
+			return stats, fmt.Errorf("backfill insert history buckets: %w", err)
+		}
 	}
 
 	if err := s.execBatchInsert(ctx, tx,
@@ -2639,7 +2680,7 @@ func (s *OpStore) CompleteCommentWrite(ctx context.Context, project, writeID str
 		return 0, false, err
 	}
 	if n > 0 {
-		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_ready) VALUES (?, 1, 1)
 			ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 			return 0, false, err
 		}
@@ -2664,7 +2705,7 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev) VALUES (?, 1)
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_ready) VALUES (?, 1, 1)
 		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 		return 0, err
 	}
@@ -3841,7 +3882,89 @@ func (s *OpStore) formatHistoryResult(project string, matched []histOpItem, hasM
 	return HistoryQueryResult{Entries: entries, NextCursor: next}
 }
 
-// HistorySummary aggregates history counts/bars directly from journal_ops.
+type historyBucketKey struct {
+	bucket int64
+	dev    string
+}
+
+func floorBucket900(u int64) int64 {
+	r := u % 900
+	if r < 0 {
+		r += 900
+	}
+	return u - r
+}
+
+func (s *OpStore) upsertHistoryBucketsTx(ctx context.Context, tx *sql.Tx, project string, acc map[historyBucketKey][2]int64) error {
+	if len(acc) == 0 {
+		return nil
+	}
+	keys := make([]historyBucketKey, 0, len(acc))
+	for k := range acc {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].bucket != keys[j].bucket {
+			return keys[i].bucket < keys[j].bucket
+		}
+		return keys[i].dev < keys[j].dev
+	})
+	rows := make([][]any, 0, len(keys))
+	for _, k := range keys {
+		c := acc[k]
+		rows = append(rows, []any{project, k.bucket, k.dev, c[0], c[1]})
+	}
+	return s.execBatchInsert(ctx, tx,
+		`INSERT INTO project_history_buckets (project, bucket_unix, journal_dev, total_cnt, agent_cnt) VALUES `,
+		`(?,?,?,?,?)`,
+		` ON CONFLICT (project, bucket_unix, journal_dev) DO UPDATE SET
+			total_cnt = project_history_buckets.total_cnt + excluded.total_cnt,
+			agent_cnt = project_history_buckets.agent_cnt + excluded.agent_cnt`,
+		500, rows,
+	)
+}
+
+func (s *OpStore) ensureHistoryBucketsReady(ctx context.Context, project string) error {
+	var ready int
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT history_buckets_ready FROM project_seq WHERE project = ?`), project).Scan(&ready)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if ready != 0 {
+		return nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, _, _, _, alreadyReady, err := s.lockProjectSeqTx(ctx, tx, project)
+	if err != nil {
+		return err
+	}
+	if alreadyReady {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM project_history_buckets WHERE project = ?`), project); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_history_buckets (project, bucket_unix, journal_dev, total_cnt, agent_cnt)
+		SELECT project, (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev, COUNT(*), COALESCE(SUM(CASE WHEN session <> '' THEN 1 ELSE 0 END), 0)
+		FROM journal_ops WHERE project = ?
+		GROUP BY project, (op_unix - (((op_unix % 900) + 900) % 900)), journal_dev`), project); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET history_buckets_ready = 1 WHERE project = ?`), project); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// HistorySummary aggregates history counts/bars from 15-minute buckets when
+// eligible, falling back to filtered SQL pushdown or Go row scans otherwise.
 func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f histFilter, allTime bool, start time.Time, days int, y int, m time.Month, d int, loc *time.Location, vis pathFilter) (struct {
 	Total   int       `json:"total"`
 	Agent   int       `json:"agent"`
@@ -3859,18 +3982,109 @@ func (s *OpStore) HistorySummary(ctx context.Context, project, prefix string, f 
 	index := make(map[string]int, days)
 	dayBounds := make([]time.Time, days+1)
 	tzHasSubsecond := false
+	allDayBounds900 := true
 	for i := 0; i <= days; i++ {
 		tLoc := time.Date(y, m, d-days+1+i, 0, 0, 0, 0, loc)
 		tUTC := tLoc.UTC()
 		dayBounds[i] = tUTC
 		if tUTC.Nanosecond() != 0 {
 			tzHasSubsecond = true
+			allDayBounds900 = false
+		} else if tUTC.Unix()%900 != 0 {
+			allDayBounds900 = false
 		}
 		if i < days {
 			day := tLoc.Format("2006-01-02")
 			out.Days[i].Date = day
 			index[day] = i
 		}
+	}
+
+	canRollup := !vis.hides() && f.needle == "" && prefix == "" && f.user == "" && f.since.IsZero() && f.until.IsZero() && allDayBounds900 && start.Equal(dayBounds[0])
+	if canRollup {
+		if !allTime && days == 0 {
+			return out, nil
+		}
+		if err := s.ensureHistoryBucketsReady(ctx, project); err != nil {
+			return out, err
+		}
+		windowEnd := dayBounds[days]
+		var b strings.Builder
+		args := make([]any, 0, days+4)
+		b.WriteString(`SELECT `)
+		if days == 0 {
+			b.WriteString(`-1 AS day_idx`)
+		} else {
+			b.WriteString(`CASE`)
+			for i := days - 1; i >= 0; i-- {
+				b.WriteString(` WHEN bucket_unix >= ? THEN `)
+				b.WriteString(fmt.Sprintf("%d", i))
+				args = append(args, dayBounds[i].Unix())
+			}
+			b.WriteString(` ELSE -1 END AS day_idx`)
+		}
+		b.WriteString(`, journal_dev, CAST(COALESCE(SUM(total_cnt), 0) AS BIGINT), CAST(COALESCE(SUM(agent_cnt), 0) AS BIGINT) FROM project_history_buckets WHERE project = ? AND bucket_unix < ?`)
+		args = append(args, project, windowEnd.Unix())
+		if !allTime {
+			b.WriteString(` AND bucket_unix >= ?`)
+			args = append(args, dayBounds[0].Unix())
+		}
+		if f.device != "" {
+			b.WriteString(` AND journal_dev = ?`)
+			args = append(args, f.device)
+		}
+		b.WriteString(` GROUP BY day_idx, journal_dev`)
+
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return out, err
+		}
+		defer rows.Close()
+		devs := map[string]bool{}
+		for rows.Next() {
+			var dayIdx, totalCnt, agentCnt int
+			var from string
+			if err := rows.Scan(&dayIdx, &from, &totalCnt, &agentCnt); err != nil {
+				return out, err
+			}
+			humanCnt := totalCnt - agentCnt
+			switch f.actor {
+			case "agent":
+				if agentCnt == 0 {
+					continue
+				}
+				out.Total += agentCnt
+				out.Agent += agentCnt
+				devs[from] = true
+				if dayIdx >= 0 && dayIdx < days {
+					out.Days[dayIdx].Agent += agentCnt
+				}
+			case "human":
+				if humanCnt == 0 {
+					continue
+				}
+				out.Total += humanCnt
+				out.Human += humanCnt
+				devs[from] = true
+				if dayIdx >= 0 && dayIdx < days {
+					out.Days[dayIdx].Human += humanCnt
+				}
+			default:
+				if totalCnt == 0 {
+					continue
+				}
+				out.Total += totalCnt
+				out.Agent += agentCnt
+				out.Human += humanCnt
+				devs[from] = true
+				if dayIdx >= 0 && dayIdx < days {
+					out.Days[dayIdx].Agent += agentCnt
+					out.Days[dayIdx].Human += humanCnt
+				}
+			}
+		}
+		out.Devices = len(devs)
+		return out, rows.Err()
 	}
 
 	loPfx, hiPfx, okPfx := slashPrefixRange(prefix)

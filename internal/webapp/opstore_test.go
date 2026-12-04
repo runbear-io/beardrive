@@ -1791,23 +1791,37 @@ func TestOpStore_HistorySummaryPushdownMatchesGoScan(t *testing.T) {
 			{"ny_dst_all", "", histFilter{}, true, 7, locNY},
 			{"seoul_prefix_docs", "docs", histFilter{}, true, 7, locSeoul},
 			{"actor_agent", "", histFilter{actor: "agent"}, true, 7, locNY},
+			{"actor_human_dev", "", histFilter{actor: "human", device: "dev-a"}, true, 7, time.UTC},
 			{"user_bob_since_until", "", histFilter{user: "bob@x.io", since: time.Date(2026, 3, 7, 0, 0, 0, 0, time.UTC), until: time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC)}, false, 6, time.UTC},
 			{"zero_days_all", "", histFilter{}, true, 0, time.UTC},
 		}
-		for _, tc := range cases {
-			start := time.Date(y, m, d-tc.days+1, 0, 0, 0, 0, tc.loc)
-			gotPush, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, pathFilter{})
-			if err != nil {
-				t.Fatalf("%s pushdown: %v", tc.name, err)
-			}
-			gotGo, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, forceGoVis)
-			if err != nil {
-				t.Fatalf("%s go scan: %v", tc.name, err)
-			}
-			if fmt.Sprintf("%+v", gotPush) != fmt.Sprintf("%+v", gotGo) {
-				t.Fatalf("%s mismatch:\npush=%+v\ngo  =%+v", tc.name, gotPush, gotGo)
+		checkCases := func(phase string) {
+			for _, tc := range cases {
+				start := time.Date(y, m, d-tc.days+1, 0, 0, 0, 0, tc.loc)
+				gotPush, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, pathFilter{})
+				if err != nil {
+					t.Fatalf("%s/%s pushdown: %v", phase, tc.name, err)
+				}
+				gotGo, err := ops.HistorySummary(ctx, proj, tc.prefix, tc.f, tc.allTime, start, tc.days, y, m, d, tc.loc, forceGoVis)
+				if err != nil {
+					t.Fatalf("%s/%s go scan: %v", phase, tc.name, err)
+				}
+				if fmt.Sprintf("%+v", gotPush) != fmt.Sprintf("%+v", gotGo) {
+					t.Fatalf("%s/%s mismatch:\npush=%+v\ngo  =%+v", phase, tc.name, gotPush, gotGo)
+				}
 			}
 		}
+		checkCases("incremental")
+
+		// Simulate pre-existing project before rollup migration (history_buckets_ready=0),
+		// verify lazy rebuild restores exact rollup results cleanly.
+		if _, err := ops.w.ExecContext(ctx, ops.q(`DELETE FROM project_history_buckets WHERE project = ?`), proj); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_seq SET history_buckets_ready = 0 WHERE project = ?`), proj); err != nil {
+			t.Fatal(err)
+		}
+		checkCases("lazy_rebuild")
 	})
 }
 

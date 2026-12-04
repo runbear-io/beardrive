@@ -2194,7 +2194,7 @@ func TestSyncV2_409FastFailBypassesLockedProjectSeqAndSetsRetryAfter(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := ops.lockProjectSeqTx(ctx, holdTx, p.ID); err != nil {
+	if _, _, _, _, _, err := ops.lockProjectSeqTx(ctx, holdTx, p.ID); err != nil {
 		_ = holdTx.Rollback()
 		t.Fatal(err)
 	}
