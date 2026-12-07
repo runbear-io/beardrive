@@ -15,6 +15,7 @@ import {
   TEXT_EXT,
   humanSize,
   joinPath,
+  resolveWikilinkPath,
   splitWikiTarget,
 } from "../util";
 import { urlForPath, urlForView } from "../router";
@@ -1391,7 +1392,7 @@ export function transformHTML(
         // [[#Heading]]: a heading of this document, an ordinary in-page link.
         a.setAttribute("href", fragment);
       } else {
-        const resolved = filePart ? wikilinks?.[filePart] : undefined;
+        const resolved = resolveWikilinkPath(wikilinks, filePart);
         if (resolved) {
           a.setAttribute("href", urlForPath(resolved, projectId) + fragment);
           a.setAttribute("data-wiki", resolved);

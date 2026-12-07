@@ -131,3 +131,11 @@ test("a URL that does not name a project starts nothing", () => {
     assert.deepEqual(urls(u), [], u);
   }
 });
+
+test("summary includes combined recents and pins sorted canonically", () => {
+  const got = reqs(`/${ID}`, { pins: ["z.md"], recents: ["a.md", "z.md"] });
+  assert.deepEqual(got[2], {
+    queryKey: ["summary", base, "", "a.md\0z.md"],
+    url: `${base}summary?paths=a.md%2Cz.md`,
+  });
+});

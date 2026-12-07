@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { getJSON } from "../api/http";
 import type { DirListDir, DirListFile, DirPage, SearchResult, SummaryResult } from "../api/types";
@@ -21,7 +21,7 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { buildDirRows, parentOf, systemKey, type TreeOrder } from "../lib/treeview";
-import { registerFilterResults, setFilterSel, useSidebarSearch } from "../lib/sidebarSearch";
+import { registerFilterResults, resetFilterResults, setFilterSel, useSidebarSearch } from "../lib/sidebarSearch";
 import { requestSearch } from "../search";
 import { Marked } from "./Marked";
 import { isMac } from "../util";
@@ -182,7 +182,7 @@ export function FileTree(props: {
   order?: TreeOrder;
   keepEntry?: DirListFile | DirListDir;
   keepIsDir?: boolean;
-  onLoadMore: (prefix: string) => void;
+  onLoadMore: (prefix: string, includeSystem?: boolean) => void;
   loadingMore?: ReadonlySet<string>;
   actions: TreeActions;
 }) {
@@ -285,9 +285,10 @@ export function FileTree(props: {
         {virtualizer.getVirtualItems().map((vi) => {
           const r = rows[vi.index];
           if (r.kind === "more") {
-            const loading = !!loadingMore?.has(r.prefix);
+            const loadKey = (r.includeSystem ? "sys:" : "") + r.prefix;
+            const loading = !!loadingMore?.has(loadKey);
             const more = () => {
-              if (!loading) onLoadMore(r.prefix);
+              if (!loading) onLoadMore(r.prefix, !!r.includeSystem);
             };
             return (
               <div
@@ -297,6 +298,7 @@ export function FileTree(props: {
                 tabIndex={0}
                 data-more={r.parent}
                 data-prefix={r.prefix}
+                data-system={r.includeSystem ? "1" : undefined}
                 aria-busy={loading || undefined}
                 style={place(vi.start, r.depth)}
                 onClick={more}
@@ -506,55 +508,55 @@ export function TreeFilter(props: {
   const { sel } = useSidebarSearch();
   const [moreFiles, setMoreFiles] = useState(false);
   const q = query.trim();
-  const [debouncedQ, setDebouncedQ] = useState(q);
   useEffect(() => {
     setMoreFiles(false);
   }, [query]);
-  useEffect(() => {
-    if (!q) {
-      setDebouncedQ("");
-      return;
-    }
-    const id = setTimeout(() => setDebouncedQ(q), 80);
-    return () => clearTimeout(id);
-  }, [q]);
+  useEffect(() => resetFilterResults, []);
 
   const searchQ = useQuery({
-    queryKey: ["search", "sidebar", apiBase, debouncedQ],
+    queryKey: ["search", "sidebar", apiBase, q],
     queryFn: ({ signal }) =>
       getJSON<SearchResult>(
         apiBase +
           "search?q=" +
-          encodeURIComponent(debouncedQ) +
+          encodeURIComponent(q) +
           "&kind=all&name_only=1&limit_dirs=5&limit_files=100",
         signal,
       ),
-    enabled: !!apiBase && !!debouncedQ,
-    placeholderData: keepPreviousData,
+    enabled: !!apiBase && !!q,
     staleTime: 10_000,
   });
 
+  const ready = !!searchQ.data && searchQ.data.query === q;
   const folders: TreeFilterHit[] = useMemo(
-    () => (searchQ.data?.dirs ?? []).map((d) => ({ dir: true, name: d.name, path: d.path, ranges: d.ranges })),
-    [searchQ.data],
+    () => (ready ? (searchQ.data?.dirs ?? []).map((d) => ({ dir: true, name: d.name, path: d.path, ranges: d.ranges })) : []),
+    [ready, searchQ.data],
   );
   const files: TreeFilterHit[] = useMemo(
-    () => (searchQ.data?.files ?? []).map((f) => ({ dir: false, name: f.name, path: f.path, ranges: f.ranges })),
-    [searchQ.data],
+    () => (ready ? (searchQ.data?.files ?? []).map((f) => ({ dir: false, name: f.name, path: f.path, ranges: f.ranges })) : []),
+    [ready, searchQ.data],
   );
-  const folderCount = searchQ.data?.dir_count ?? folders.length;
-  const fileCount = searchQ.data?.file_count ?? files.length;
+  const folderCount = ready ? (searchQ.data?.dir_count ?? folders.length) : 0;
+  const fileCount = ready ? (searchQ.data?.file_count ?? files.length) : 0;
   const shownFolders = folders.slice(0, FOLDER_LIMIT);
   const shownFiles = moreFiles ? files : files.slice(0, FILE_LIMIT);
   const flat = [...shownFolders, ...shownFiles];
 
   useEffect(() => {
-    registerFilterResults(flat.length + 1, (i) => {
-      if (i < flat.length) {
-        onOpen(flat[i].path);
-        if (!flat[i].dir) closeSidebarOnMobile();
-      } else requestSearch(q);
-    });
+    if (!ready) {
+      registerFilterResults(0, null, false);
+      return;
+    }
+    registerFilterResults(
+      flat.length + 1,
+      (i) => {
+        if (i < flat.length) {
+          onOpen(flat[i].path);
+          if (!flat[i].dir) closeSidebarOnMobile();
+        } else requestSearch(q);
+      },
+      true,
+    );
   });
   const listRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -599,7 +601,7 @@ export function TreeFilter(props: {
           Show {files.length - FILE_LIMIT} more files
         </button>
       )}
-      {flat.length === 0 && !searchQ.isFetching && <div className="fempty">No file or folder names match</div>}
+      {ready && flat.length === 0 && !searchQ.isFetching && <div className="fempty">No file or folder names match</div>}
       <div
         className={"fhit fcontents" + (sel === flat.length ? " sel" : "")}
         role="option"

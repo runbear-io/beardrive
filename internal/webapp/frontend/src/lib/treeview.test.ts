@@ -253,3 +253,37 @@ test("applySummaryDeltasChecked keeps root puts patch-only while revalidating fo
   );
   assert.equal(folderPut.needsInvalidate, true);
 });
+
+test("buildDirRows emits includeSystem more row when sysDirPage has_more", () => {
+  const root = {
+    prefix: "",
+    dir_count: 0,
+    file_count: 1,
+    has_system: true,
+    dirs: [],
+    files: [file("readme.md")],
+    has_more: false,
+  };
+  const sysRoot = {
+    prefix: "",
+    dir_count: 1,
+    file_count: 3,
+    has_system: true,
+    dirs: [dir(".obsidian", 1)],
+    files: [file(".gitignore"), file("readme.md")],
+    has_more: true,
+    next_cursor: "c2",
+  };
+  const rows = buildDirRows({
+    dirPages: new Map([["", root]]),
+    sysDirPages: new Map([["", sysRoot]]),
+    expanded: new Set(["\u0000sys:"]),
+  });
+  assert.deepEqual(rows.map((r) => (r.kind === "more" ? { kind: r.kind, sys: !!r.includeSystem, depth: r.depth, rem: r.remaining } : r.kind)), [
+    "node",
+    "system",
+    "node",
+    "node",
+    { kind: "more", sys: true, depth: 1, rem: 1 },
+  ]);
+});

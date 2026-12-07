@@ -99,7 +99,7 @@ export function Home(props: {
   const jump = useMemo(
     () =>
       recents
-        .filter((r) => !projectSummary?.files || !Object.hasOwn(projectSummary.files, r.path) || projectSummary.files[r.path].live)
+        .filter((r) => !!projectSummary?.files && Object.hasOwn(projectSummary.files, r.path) && projectSummary.files[r.path].live === true)
         .slice(0, 4),
     [recents, projectSummary],
   );

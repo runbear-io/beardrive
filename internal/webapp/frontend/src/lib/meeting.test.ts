@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   actionItems,
+  collectCarryOverFiles,
   isMeetingNote,
   offlineEditable,
   itemsMarkdown,
@@ -83,6 +84,50 @@ test("previousNote: latest earlier date across month folders", () => {
   assert.equal(previousNote(root + "2026-10/2026-10-01.md", files), root + "2026-09/2026-09-30.md");
   assert.equal(previousNote(root + "2026-09/2026-09-30.md", files), null);
   assert.equal(previousNote("notes/2026-10-03.md", files), null);
+});
+
+test("collectCarryOverFiles traverses all subdirs and cursor pages without early stop", async () => {
+  const root = "areas/team/daily-meetings/";
+  const fake = async (prefix: string, cursor?: string) => {
+    if (prefix === root && !cursor) {
+      return {
+        files: [{ path: root + "2026-10-01.md" }],
+        dirs: [{ path: "areas/team/daily-meetings/2026-11" }, { path: "areas/team/daily-meetings/2026-12" }],
+        has_more: true,
+        next_cursor: "p2",
+      };
+    }
+    if (prefix === root && cursor === "p2") {
+      return {
+        files: [{ path: root + "2026-10-05.md" }],
+        dirs: [{ path: "areas/team/daily-meetings/2026-12/nested" }],
+      };
+    }
+    if (prefix === root + "2026-11/") {
+      return {
+        files: [{ path: root + "2026-11/2026-11-30.md" }],
+        dirs: [],
+      };
+    }
+    if (prefix === root + "2026-12/") {
+      return {
+        files: [
+          { path: root + "2026-12/2026-12-01.md" },
+          { path: root + "2026-12/2026-12-07.md" },
+        ],
+        dirs: [],
+      };
+    }
+    if (prefix === root + "2026-12/nested/") {
+      return {
+        files: [{ path: root + "2026-12/nested/2026-12-06.md" }],
+        dirs: [],
+      };
+    }
+    return null;
+  };
+  const all = await collectCarryOverFiles(root, fake);
+  assert.equal(previousNote(root + "2026-12/2026-12-07.md", all), root + "2026-12/nested/2026-12-06.md");
 });
 
 test("sharpShrink mirrors the hub", () => {

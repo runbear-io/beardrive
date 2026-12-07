@@ -89,8 +89,13 @@ export default function Browser(props: {
   const pid = hub ? project?.id : undefined;
   const since = useVisitBaseline(pid);
   const pins = usePins(pid);
+  const recents = useRecents(pid);
   const treeOrder = useTreeOrder();
-  const summary = useSummary(apiBase, since, pins, live);
+  const summaryPaths = useMemo(
+    () => [...recents.map((r) => r.path), ...pins],
+    [recents, pins],
+  );
+  const summary = useSummary(apiBase, since, summaryPaths, live);
 
   // Live updates on top of the queries above: a teammate's change updates
   // what it touched as it happens.
@@ -209,15 +214,16 @@ export default function Browser(props: {
   const rootListingPage = useDirPage(apiBase, "", "name", false, live && isHome);
   const [loadingMore, setLoadingMore] = useState<Set<string>>(() => new Set());
   const onLoadMore = useCallback(
-    async (prefix: string, orderOverride?: TreeOrder) => {
+    async (prefix: string, orderOverride?: TreeOrder, includeSystem = false) => {
       const ord = orderOverride ?? treeOrder;
-      setLoadingMore((s) => new Set(s).add(prefix));
+      const key = (includeSystem ? "sys:" : "") + prefix;
+      setLoadingMore((s) => new Set(s).add(key));
       try {
-        await loadMoreDirPage(qc, apiBase, prefix, ord, false);
+        await loadMoreDirPage(qc, apiBase, prefix, ord, includeSystem);
       } finally {
         setLoadingMore((s) => {
           const next = new Set(s);
-          next.delete(prefix);
+          next.delete(key);
           return next;
         });
       }
@@ -930,7 +936,6 @@ export default function Browser(props: {
     }
     return items;
   }, [hub, project, path, isFile, canShare, canCopy, canPrint, config.auth?.enabled, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow]);
-  const recents = useRecents(hub ? project?.id : undefined);
   const paletteRecent = useMemo(() => recents.map((r) => r.path).filter((p) => p !== path), [recents, path]);
 
   /* ---- sidebar: last visit, pins, filter mode, row actions ---- */
@@ -1660,7 +1665,7 @@ export default function Browser(props: {
                   order={treeOrder}
                   keepEntry={stat?.entry}
                   keepIsDir={isDir}
-                  onLoadMore={(prefix) => void onLoadMore(prefix)}
+                  onLoadMore={(prefix, includeSystem) => void onLoadMore(prefix, undefined, includeSystem)}
                   loadingMore={loadingMore}
                   actions={treeActions}
                 />

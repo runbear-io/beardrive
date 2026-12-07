@@ -4,6 +4,7 @@ import { HTML_EXT, MD_EXT } from "../util";
 import { fetchBlobText } from "../hooks/useBlob";
 import { preloadTextEditor, preloadVisualEditor } from "../components/FileView";
 import { pinsOf, readTreeOrder, visitBaseline } from "../lib/visits";
+import { recentsOf } from "../lib/recents";
 import { bootRequests, buildDirRequest } from "./bootRequests";
 import type { ResolveStatResult } from "./types";
 
@@ -33,11 +34,12 @@ export function prefetchForURL(qc: QueryClient, url: string) {
   const sort = readTreeOrder();
   const since = route.project ? visitBaseline(route.project) : 0;
   const pins = route.project ? pinsOf(route.project) : [];
+  const recents = route.project ? recentsOf(route.project).map((r) => r.path) : [];
   const qi = url.indexOf("?");
   const drill = route.view === "dashboard" && qi >= 0 ? new URLSearchParams(url.slice(qi)).get("prefix") : null;
   const apiBase = route.project ? "/api/p/" + route.project + "/" : "";
 
-  for (const { queryKey, url: u, kind } of bootRequests(route, (p) => MD_EXT.test(p), { sort, since, pins, drill })) {
+  for (const { queryKey, url: u, kind } of bootRequests(route, (p) => MD_EXT.test(p), { sort, since, pins, recents, drill })) {
     void qc.prefetchQuery({
       queryKey,
       queryFn:

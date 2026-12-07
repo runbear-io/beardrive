@@ -33,7 +33,7 @@ import { parentOf } from "../lib/treeview";
 import { type CollabDoc, type CollabStatus } from "../lib/collab";
 import { meetingSections } from "../lib/cm-meeting";
 import { slashMenu } from "../lib/cm-slash";
-import { openItems, previousNote, sections } from "../lib/meeting";
+import { collectCarryOverFiles, openItems, previousNote, sections } from "../lib/meeting";
 import { fetchBlobText, fileURLFor } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { askShrink, withdrawShrink } from "./ShrinkDialog";
@@ -361,39 +361,16 @@ export function Editor({
                   const dmIdx = segs.lastIndexOf("daily-meetings");
                   if (dmIdx < 0) return null;
                   const meetingRoot = segs.slice(0, dmIdx + 1).join("/") + "/";
-                  const folder = parentOf(path);
-                  let prev: string | null = null;
-                  const folderPage = await getJSON<DirPage>(
-                    apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=name&limit=500",
-                  ).catch(() => null);
-                  if (folderPage) {
-                    prev = previousNote(path, folderPage.files.map((f) => f.path));
-                  }
-                  if (!prev) {
-                    const rootPage =
-                      folder === meetingRoot
-                        ? folderPage
-                        : await getJSON<DirPage>(
-                            apiBase + "dir?prefix=" + encodeURIComponent(meetingRoot) + "&sort=name&limit=500",
-                          ).catch(() => null);
-                    if (rootPage) {
-                      const candidates = rootPage.files.map((f) => f.path);
-                      prev = previousNote(path, candidates);
-                      if (!prev) {
-                        const subdirs = rootPage.dirs
-                          .filter((d) => d.path + "/" !== folder)
-                          .sort((a, b) => (a.path > b.path ? -1 : a.path < b.path ? 1 : 0));
-                        for (const d of subdirs) {
-                          const sub = await getJSON<DirPage>(
-                            apiBase + "dir?prefix=" + encodeURIComponent(d.path + "/") + "&sort=name&limit=500",
-                          ).catch(() => null);
-                          if (!sub) continue;
-                          prev = previousNote(path, sub.files.map((f) => f.path));
-                          if (prev) break;
-                        }
-                      }
-                    }
-                  }
+                  const allFiles = await collectCarryOverFiles(meetingRoot, (prefix, cursor) =>
+                    getJSON<DirPage>(
+                      apiBase +
+                        "dir?prefix=" +
+                        encodeURIComponent(prefix) +
+                        "&sort=name&limit=500" +
+                        (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
+                    ).catch(() => null),
+                  );
+                  const prev = previousNote(path, allFiles);
                   if (!prev) return null;
                   const got = await fetchBlobText(fileURLFor(apiBase, prev));
                   return { from: prev, items: got.kind === "text" ? openItems(got.text) : [] };

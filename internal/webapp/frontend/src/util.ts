@@ -71,6 +71,15 @@ export function splitWikiTarget(target: string): { file: string; fragment: strin
   return { file, fragment: "#" + (block ? rest : headingSlug(rest)) };
 }
 
+export function resolveWikilinkPath(
+  wikilinks: Readonly<Record<string, string>> | undefined,
+  filePart: string,
+): string | undefined {
+  if (!filePart || !wikilinks || !Object.hasOwn(wikilinks, filePart)) return undefined;
+  const resolved = wikilinks[filePart];
+  return typeof resolved === "string" && resolved ? resolved : undefined;
+}
+
 /* clipboard copy that never throws on a non-HTTPS origin (where
    navigator.clipboard is undefined). Returns true on success. */
 export async function copyText(text: string): Promise<boolean> {

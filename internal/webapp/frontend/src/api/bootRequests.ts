@@ -18,6 +18,7 @@ export interface BootOptions {
   sort?: "name" | "recent";
   since?: number;
   pins?: string[];
+  recents?: string[];
   drill?: string | null;
 }
 
@@ -133,7 +134,7 @@ export function bootRequests(
   if (!route.project || !PROJECT_ID.test(route.project)) return [];
   const apiBase = "/api/p/" + route.project + "/";
   const sort = opts.sort === "recent" ? "recent" : "name";
-  const summary = buildSummaryRequest(apiBase, opts.since ?? 0, opts.pins ?? []);
+  const summary = buildSummaryRequest(apiBase, opts.since ?? 0, [...(opts.recents ?? []), ...(opts.pins ?? [])]);
   const out: BootRequest[] = [
     { queryKey: ["projects"], url: "/api/projects" },
     { queryKey: ["orgs"], url: "/api/orgs" },

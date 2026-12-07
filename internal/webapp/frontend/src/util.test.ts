@@ -9,6 +9,7 @@ import {
   headingSlug,
   lastProject,
   rememberProject,
+  resolveWikilinkPath,
   splitWikiTarget,
 } from "./util.ts";
 
@@ -55,6 +56,16 @@ test("a #heading or ^block suffix names the fragment, not the file", () => {
   assert.deepEqual(splitWikiTarget("doc^abc123"), { file: "doc", fragment: "#abc123" });
   assert.deepEqual(splitWikiTarget("#Only Here"), { file: "", fragment: "#only-here" });
   assert.deepEqual(splitWikiTarget("doc#"), { file: "doc", fragment: "" });
+});
+
+test("resolveWikilinkPath reads only own string entries", () => {
+  const map = { guide: "docs/guide.md" } as unknown as Record<string, string>;
+  assert.equal(resolveWikilinkPath(map, "guide"), "docs/guide.md");
+  assert.equal(resolveWikilinkPath(map, "constructor"), undefined);
+  assert.equal(resolveWikilinkPath(map, "toString"), undefined);
+  assert.equal(resolveWikilinkPath(map, "__proto__"), undefined);
+  assert.equal(resolveWikilinkPath(map, "missing"), undefined);
+  assert.equal(resolveWikilinkPath(undefined, "guide"), undefined);
 });
 
 test("heading slugs match the hub's ids, Unicode kept", () => {

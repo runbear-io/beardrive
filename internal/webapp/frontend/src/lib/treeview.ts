@@ -36,7 +36,7 @@ export type TreeRow =
       itemCount?: number;
     }
   | { kind: "system"; parent: string; prefix: string; depth: number; count?: number; open: boolean }
-  | { kind: "more"; parent: string; prefix: string; depth: number; remaining: number };
+  | { kind: "more"; parent: string; prefix: string; depth: number; remaining: number; includeSystem?: boolean };
 
 const tsOf = (s?: string) => (s ? Date.parse(s) || 0 : 0);
 
@@ -184,6 +184,18 @@ export function buildDirRows(opts: {
       if (open && sysPage) {
         for (const d of sysDirs) emitNode({ ...d, dir: true }, depth + 1);
         for (const f of sysFiles) emitNode({ ...f, dir: false }, depth + 1);
+        if (sysPage.has_more) {
+          const shown = sysPage.dirs.length + sysPage.files.length;
+          const total = sysPage.dir_count + sysPage.file_count;
+          out.push({
+            kind: "more",
+            parent: parentNoSlash,
+            prefix,
+            depth: depth + 1,
+            remaining: Math.max(0, total - shown),
+            includeSystem: true,
+          });
+        }
       }
     }
   };

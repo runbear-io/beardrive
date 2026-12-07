@@ -429,6 +429,17 @@ export function useProjectEvents(
           }
         }
       }
+      const changedSet = new Set(ev.paths);
+      qc.invalidateQueries({
+        predicate: (q) => {
+          if (q.queryKey[0] !== "render" || q.queryKey[1] !== apiBase) return false;
+          const docPath = typeof q.queryKey[2] === "string" ? q.queryKey[2] : "";
+          if (!docPath || changedSet.has(docPath)) return false;
+          const doc = q.state.data as RenderDoc | undefined;
+          if (!doc) return false;
+          return Object.keys(doc.wikilinks ?? {}).length > 0 || (doc.html ?? "").includes('href="wiki:');
+        },
+      });
     };
 
     // Scoped to the project: tabs on different projects share nothing, and
