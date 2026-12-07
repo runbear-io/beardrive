@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import type { SearchResult } from "../api/types";
 import { Icon } from "./shell";
@@ -66,39 +66,31 @@ export function Palette({
   initialQuery?: string; // what the sidebar's filter already had typed
 }) {
   const [query, setQuery] = useState("");
+  const pendingEnterRef = useRef<string | null>(null);
   useEffect(() => {
     if (open) setQuery(initialQuery);
+    else pendingEnterRef.current = null;
   }, [open, initialQuery]);
 
   // Static items (pages, projects, actions); files and folders come from /search.
   const items = useMemo(() => (open ? candidates() : []), [open, candidates]);
   const q = query.trim();
   const typing = q !== "";
-  const [debouncedQ, setDebouncedQ] = useState(q);
-  useEffect(() => {
-    if (!q) {
-      setDebouncedQ("");
-      return;
-    }
-    const id = setTimeout(() => setDebouncedQ(q), 80);
-    return () => clearTimeout(id);
-  }, [q]);
 
   const prepared = useMemo(() => (typing ? items.map((i) => prepare(i.label)) : []), [items, typing]);
   const localHits = useMemo(() => search(query, prepared, { limit: LIMIT }).hits, [query, prepared]);
 
   const remoteQ = useQuery({
-    queryKey: ["search", "palette", apiBase, debouncedQ],
+    queryKey: ["search", "palette", apiBase, q],
     queryFn: ({ signal }) =>
       getJSON<SearchResult>(
         apiBase +
           "search?q=" +
-          encodeURIComponent(debouncedQ) +
+          encodeURIComponent(q) +
           "&kind=all&limit_dirs=20&limit_files=40",
         signal,
       ),
-    enabled: open && !!apiBase && !!debouncedQ,
-    placeholderData: keepPreviousData,
+    enabled: open && !!apiBase && typing,
     staleTime: 10_000,
   });
 
@@ -114,7 +106,7 @@ export function Palette({
         ranges: h.ranges,
       });
     }
-    if (onOpenPath && remoteQ.data) {
+    if (onOpenPath && remoteQ.data && remoteQ.data.query === q) {
       for (const d of remoteQ.data.dirs) {
         out.push({
           key: "dir:" + d.path,
@@ -139,7 +131,7 @@ export function Palette({
     }
     out.sort((a, b) => b.score - a.score || a.item.label.length - b.item.label.length);
     return out.slice(0, LIMIT);
-  }, [typing, localHits, items, remoteQ.data, onOpenPath]);
+  }, [typing, q, localHits, items, remoteQ.data, onOpenPath]);
 
   const sections = useMemo(() => {
     const out = new Map<string, PaletteItem[]>();
@@ -159,9 +151,20 @@ export function Palette({
   }, [items, recent, onOpenPath]);
 
   const run = (item: PaletteItem) => {
+    pendingEnterRef.current = null;
     onClose();
     item.run();
   };
+
+  useEffect(() => {
+    if (!open || !typing || pendingEnterRef.current !== q) return;
+    if (remoteQ.isFetching) return;
+    pendingEnterRef.current = null;
+    if (mergedHits.length > 0) {
+      onClose();
+      mergedHits[0].item.run();
+    }
+  }, [open, typing, q, remoteQ.isFetching, mergedHits, onClose]);
 
   // cmdk owns keyboard nav/selection/aria; our matcher owns matching and
   // order (shouldFilter=false).
@@ -180,7 +183,18 @@ export function Palette({
               autoComplete="off"
               spellCheck={false}
               value={query}
-              onValueChange={setQuery}
+              onValueChange={(v) => {
+                pendingEnterRef.current = null;
+                setQuery(v);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && typing && apiBase && remoteQ.isFetching) {
+                  e.preventDefault();
+                  pendingEnterRef.current = q;
+                } else if (e.key !== "Enter") {
+                  pendingEnterRef.current = null;
+                }
+              }}
             />
           </div>
           <CommandList>

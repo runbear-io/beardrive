@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import {
@@ -132,6 +132,15 @@ export function useDirTreeQueries(
     })),
   });
 
+  const prevRef = useRef<{ apiBase: string; dir: Map<string, DirPage>; sys: Map<string, DirPage> }>({
+    apiBase,
+    dir: new Map(),
+    sys: new Map(),
+  });
+  if (prevRef.current.apiBase !== apiBase) {
+    prevRef.current = { apiBase, dir: new Map(), sys: new Map() };
+  }
+
   return useMemo(() => {
     const dirPages = new Map<string, DirPage>();
     const sysDirPages = new Map<string, DirPage>();
@@ -143,10 +152,20 @@ export function useDirTreeQueries(
       if (r?.data) {
         if (s.includeSystem) sysDirPages.set(s.prefix, r.data);
         else dirPages.set(s.prefix, r.data);
+      } else if (!r?.isError) {
+        // Keep previous sort order's cached DirPage while the new order loads so
+        // toggling name <-> recent does not briefly empty the sidebar tree.
+        const prevMap = s.includeSystem ? prevRef.current.sys : prevRef.current.dir;
+        const prev = prevMap.get(s.prefix);
+        if (prev) {
+          if (s.includeSystem) sysDirPages.set(s.prefix, prev);
+          else dirPages.set(s.prefix, prev);
+        }
       }
     }
+    prevRef.current = { apiBase, dir: dirPages, sys: sysDirPages };
     return { dirPages, sysDirPages, loading };
-  }, [specs, results]);
+  }, [apiBase, specs, results]);
 }
 
 // Fetch the next cursor page for a directory and merge it into the cached DirPage.
