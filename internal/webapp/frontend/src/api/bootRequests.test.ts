@@ -147,3 +147,21 @@ test("summary preserves commas and leading/trailing whitespace via repeated path
     url: `${base}summary?path=+notes%2C+v2.md+&path=a%2Cb.md`,
   });
 });
+
+test("summary splits >50 combined recents and pins into full batches without dropping pins", () => {
+  const recents = Array.from({ length: 12 }, (_, i) => `r-${String(i).padStart(2, "0")}.md`);
+  const pins = Array.from({ length: 55 }, (_, i) => `p-${String(i).padStart(2, "0")}.md`);
+  const since = Date.parse("2026-12-01T00:00:00Z");
+  const got = reqs(`/${ID}`, { since, recents, pins });
+  const summaries = got.filter((r) => r.queryKey[0] === "summary");
+  assert.equal(summaries.length, 2);
+  assert.match(summaries[0].url, /\?since=2026-12-01T00%3A00%3A00\.000Z&/);
+  assert.doesNotMatch(summaries[1].url, /since=/);
+  const u0 = new URL(summaries[0].url, "http://local").searchParams.getAll("path");
+  const u1 = new URL(summaries[1].url, "http://local").searchParams.getAll("path");
+  assert.equal(u0.length, 50);
+  assert.equal(u1.length, 17);
+  const covered = new Set([...u0, ...u1]);
+  for (const p of pins) assert.equal(covered.has(p), true, `missing pin ${p}`);
+  for (const r of recents) assert.equal(covered.has(r), true, `missing recent ${r}`);
+});

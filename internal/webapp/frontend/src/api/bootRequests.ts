@@ -36,6 +36,8 @@ const NOT_TEXT = /\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|pdf)$/i;
 // An HTML file's read view is its framed page, not its source.
 const HTML = /\.html?$/i;
 
+export const SUMMARY_BATCH_SIZE = 50;
+
 export function normalizeSummaryPaths(paths: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -43,26 +45,54 @@ export function normalizeSummaryPaths(paths: readonly string[]): string[] {
     if (!raw || seen.has(raw)) continue;
     seen.add(raw);
     out.push(raw);
-    if (out.length >= 50) break;
   }
   return out.sort();
+}
+
+function buildSummaryChunkRequest(
+  apiBase: string,
+  sinceIso: string,
+  chunk: readonly string[],
+): { queryKey: unknown[]; url: string } {
+  const pathsKey = chunk.join("\0");
+  const qs = new URLSearchParams();
+  if (sinceIso) qs.set("since", sinceIso);
+  for (const p of chunk) qs.append("path", p);
+  const qstr = qs.toString();
+  return {
+    queryKey: ["summary", apiBase, sinceIso, pathsKey],
+    url: apiBase + "summary" + (qstr ? "?" + qstr : ""),
+  };
+}
+
+export function buildSummaryBatchRequests(
+  apiBase: string,
+  sinceMs = 0,
+  paths: readonly string[] = [],
+): { queryKey: unknown[]; url: string }[] {
+  const sinceIso = sinceMs > 0 ? new Date(sinceMs).toISOString() : "";
+  const norm = normalizeSummaryPaths(paths);
+  if (norm.length <= SUMMARY_BATCH_SIZE) {
+    return [buildSummaryChunkRequest(apiBase, sinceIso, norm)];
+  }
+  const out: { queryKey: unknown[]; url: string }[] = [];
+  for (let i = 0; i < norm.length; i += SUMMARY_BATCH_SIZE) {
+    out.push(
+      buildSummaryChunkRequest(
+        apiBase,
+        i === 0 ? sinceIso : "",
+        norm.slice(i, i + SUMMARY_BATCH_SIZE),
+      ),
+    );
+  }
+  return out;
 }
 
 export function buildSummaryRequest(apiBase: string, sinceMs = 0, paths: readonly string[] = []): {
   queryKey: unknown[];
   url: string;
 } {
-  const sinceIso = sinceMs > 0 ? new Date(sinceMs).toISOString() : "";
-  const norm = normalizeSummaryPaths(paths);
-  const pathsKey = norm.join("\0");
-  const qs = new URLSearchParams();
-  if (sinceIso) qs.set("since", sinceIso);
-  for (const p of norm) qs.append("path", p);
-  const qstr = qs.toString();
-  return {
-    queryKey: ["summary", apiBase, sinceIso, pathsKey],
-    url: apiBase + "summary" + (qstr ? "?" + qstr : ""),
-  };
+  return buildSummaryBatchRequests(apiBase, sinceMs, paths)[0];
 }
 
 export function buildDirRequest(
@@ -133,11 +163,11 @@ export function bootRequests(
   if (!route.project || !PROJECT_ID.test(route.project)) return [];
   const apiBase = "/api/p/" + route.project + "/";
   const sort = opts.sort === "recent" ? "recent" : "name";
-  const summary = buildSummaryRequest(apiBase, opts.since ?? 0, [...(opts.recents ?? []), ...(opts.pins ?? [])]);
+  const summaryReqs = buildSummaryBatchRequests(apiBase, opts.since ?? 0, [...(opts.recents ?? []), ...(opts.pins ?? [])]);
   const out: BootRequest[] = [
     { queryKey: ["projects"], url: "/api/projects" },
     { queryKey: ["orgs"], url: "/api/orgs" },
-    summary,
+    ...summaryReqs,
   ];
   const heat: BootRequest = { queryKey: ["heat", apiBase], url: apiBase + "heat?days=30" };
 

@@ -137,7 +137,7 @@ function useEmptied(apiBase: string | undefined, enabled: boolean): Set<string> 
     enabled: !!apiBase && enabled,
     staleTime: 60_000,
   });
-  return useMemo(() => new Set(data?.paths ?? []), [data?.paths]);
+  return useMemo(() => new Set(enabled ? data?.paths ?? [] : []), [enabled, data?.paths]);
 }
 
 function toPt(
@@ -147,7 +147,7 @@ function toPt(
   th: Thresholds,
 ): Pt {
   const reads = lens === "all" ? f.total : f[lens] || 0;
-  const empty = emptied.has(f.path) && reads > 0;
+  const empty = !f.size && emptied.has(f.path) && reads > 0;
   return {
     path: f.path,
     reads,
@@ -187,7 +187,9 @@ export function Insights(props: {
 
   const { data, isLoading } = useInsights(apiBase, scope || "", 30, requestedDrill);
   const hasZeroByte = useMemo(
-    () => (data?.read_files ?? []).some((f) => !f.size),
+    () =>
+      (data?.read_files ?? []).some((f) => !f.size) ||
+      (data?.drill_files ?? []).some((f) => !f.size),
     [data],
   );
   const emptied = useEmptied(apiBase, hasZeroByte);

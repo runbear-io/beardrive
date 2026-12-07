@@ -5,6 +5,7 @@ import {
   buildDirRequest,
   buildInsightsRequest,
   buildResolveStatRequest,
+  buildSummaryBatchRequests,
   buildSummaryRequest,
 } from "../api/bootRequests";
 import type {
@@ -181,7 +182,7 @@ export async function loadMoreDirPage(
 
 /* Lightweight project summary (/summary): total file count, latest edit time,
    active conflicts, fresh directory counts since `sinceMs`, and live status
-   for up to 50 requested paths (pins / recent items).
+   for all requested paths (pins / recent items, split into batches of 50).
 
    5-minute refetchInterval is insurance against a quietly dead SSE stream. */
 export function useSummary(
@@ -190,14 +191,29 @@ export function useSummary(
   paths: readonly string[] = [],
   enabled = true,
 ): SummaryResult | undefined {
-  const req = buildSummaryRequest(apiBase, sinceMs, paths);
-  const q = useQuery({
-    queryKey: req.queryKey,
-    queryFn: ({ signal }) => getJSON<SummaryResult>(req.url, signal),
-    enabled: enabled && !!apiBase,
-    refetchInterval: 300_000,
+  const reqs = useMemo(
+    () => buildSummaryBatchRequests(apiBase, sinceMs, paths),
+    [apiBase, sinceMs, paths],
+  );
+  const results = useQueries({
+    queries: reqs.map((req) => ({
+      queryKey: req.queryKey,
+      queryFn: ({ signal }: { signal: AbortSignal }) => getJSON<SummaryResult>(req.url, signal),
+      enabled: enabled && !!apiBase,
+      refetchInterval: 300_000,
+    })),
   });
-  return q.data;
+  return useMemo(() => {
+    const first = results[0]?.data;
+    if (!first) return undefined;
+    if (results.length === 1) return first;
+    const files: SummaryResult["files"] = { ...first.files };
+    for (let i = 1; i < results.length; i++) {
+      const extra = results[i]?.data?.files;
+      if (extra) Object.assign(files, extra);
+    }
+    return { ...first, files };
+  }, [results]);
 }
 
 // Resolve path status + optional sidebar ancestor DirPages in 1 round trip.
