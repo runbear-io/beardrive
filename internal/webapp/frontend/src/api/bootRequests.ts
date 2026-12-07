@@ -40,10 +40,9 @@ export function normalizeSummaryPaths(paths: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of paths) {
-    const p = raw.trim();
-    if (!p || seen.has(p)) continue;
-    seen.add(p);
-    out.push(p);
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
     if (out.length >= 50) break;
   }
   return out.sort();
@@ -58,7 +57,7 @@ export function buildSummaryRequest(apiBase: string, sinceMs = 0, paths: readonl
   const pathsKey = norm.join("\0");
   const qs = new URLSearchParams();
   if (sinceIso) qs.set("since", sinceIso);
-  if (norm.length) qs.set("paths", norm.join(","));
+  for (const p of norm) qs.append("path", p);
   const qstr = qs.toString();
   return {
     queryKey: ["summary", apiBase, sinceIso, pathsKey],

@@ -308,3 +308,22 @@ test("applyDirPageDeltasChecked invalidates folder when deleted original had fol
   assert.equal(res.needsInvalidate, true);
   assert.deepEqual(res.page.files.map((f) => f.path), ["other.md"]);
 });
+
+test("buildDirRows interleaves dirs and files in recent order even while has_more is true", () => {
+  const pagedRecent = page(
+    "",
+    [
+      dir("old-dir", 5, "2026-01-01T00:00:00Z"),
+      dir("tie", 2, "2026-03-01T00:00:00Z"),
+    ],
+    [
+      file("newest.md", { time: "2026-04-01T00:00:00Z" }),
+      file("tie.md", { time: "2026-03-01T00:00:00Z" }),
+    ],
+    { dir_count: 4, file_count: 3, has_more: true, next_cursor: "c1" },
+  );
+  assert.deepEqual(
+    labels(buildDirRows({ dirPages: new Map([["", pagedRecent]]), expanded: new Set(), order: "recent" })),
+    ["newest.md", "tie", "tie.md", "old-dir", "[more 3]"],
+  );
+});

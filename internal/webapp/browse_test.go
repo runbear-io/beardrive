@@ -1367,3 +1367,166 @@ func TestBrowse_BackfillDoesNotClobberConcurrentUpdate(t *testing.T) {
 		}
 	})
 }
+
+func TestBrowse_SummaryPreservesCommasAndSpaces(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		_, h, p, _ := seedBrowseOpStoreHub(t, ops)
+		base := "/api/p/" + p.ID + "/"
+		t0 := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    p.ID,
+			JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0, Device: "d1", User: "alice@x.io", Kind: journal.KindPut, Path: "notes, v2.md", Blob: testSHA("c1"), Size: 2, Mode: 0o644},
+				{Seq: 2, Lamport: 2, Time: t0.Add(time.Minute), Device: "d1", User: "alice@x.io", Kind: journal.KindPut, Path: " spaced.md ", Blob: testSHA("c2"), Size: 2, Mode: 0o644},
+				{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Minute), Device: "d1", User: "alice@x.io", Kind: journal.KindPut, Path: "plain.md", Blob: testSHA("c3"), Size: 2, Mode: 0o644},
+			},
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		q := url.Values{}
+		q.Add("path", "notes, v2.md")
+		q.Add("path", " spaced.md ")
+		q.Add("paths", " plain.md , missing.md ")
+		rec := get(t, h, base+"summary?"+q.Encode())
+		if rec.Code != 200 {
+			t.Fatalf("summary (%s): status=%d body=%s", driver, rec.Code, rec.Body)
+		}
+		var res SummaryResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		for _, wantLive := range []string{"notes, v2.md", " spaced.md ", "plain.md"} {
+			if !res.Files[wantLive].Live {
+				t.Fatalf("summary (%s) expected %q live, got %+v", driver, wantLive, res.Files)
+			}
+		}
+		if res.Files["missing.md"].Live {
+			t.Fatalf("summary (%s) missing.md unexpectedly live: %+v", driver, res.Files["missing.md"])
+		}
+	})
+}
+
+func TestBrowse_DirRecentInterleavesAcrossPages(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seedOps := []journal.Op{
+		{Seq: 1, Lamport: 1, Time: t0.Add(1 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "dir-a/old.md", Blob: testSHA("da"), Size: 1, Mode: 0o644},
+		{Seq: 2, Lamport: 2, Time: t0.Add(2 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "dir-b/old.md", Blob: testSHA("db"), Size: 1, Mode: 0o644},
+		{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "dir-b-sub/old.md", Blob: testSHA("dbs"), Size: 1, Mode: 0o644},
+		{Seq: 4, Lamport: 4, Time: t0.Add(3 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "dir-c/old.md", Blob: testSHA("dc"), Size: 1, Mode: 0o644},
+		{Seq: 5, Lamport: 5, Time: t0.Add(5 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "tie-dir/x.md", Blob: testSHA("td"), Size: 1, Mode: 0o644},
+		{Seq: 6, Lamport: 6, Time: t0.Add(5 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "tie-file.md", Blob: testSHA("tf"), Size: 1, Mode: 0o644},
+		{Seq: 7, Lamport: 7, Time: t0.Add(10 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "new1.md", Blob: testSHA("n1"), Size: 1, Mode: 0o644},
+		{Seq: 8, Lamport: 8, Time: t0.Add(11 * time.Minute), Device: "d1", Kind: journal.KindPut, Path: "new2.md", Blob: testSHA("n2"), Size: 1, Mode: 0o644},
+	}
+
+	collectOrder := func(p DirPage) []string {
+		type item struct {
+			key string
+			ts  time.Time
+			dir bool
+		}
+		var all []item
+		for _, d := range p.Dirs {
+			all = append(all, item{key: "d:" + d.Path, ts: d.Time, dir: true})
+		}
+		for _, f := range p.Files {
+			all = append(all, item{key: "f:" + f.Path, ts: f.Time, dir: false})
+		}
+		slices.SortFunc(all, func(a, b item) int {
+			if !a.ts.Equal(b.ts) {
+				if a.ts.After(b.ts) {
+					return -1
+				}
+				return 1
+			}
+			if a.dir != b.dir {
+				if a.dir {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		out := make([]string, len(all))
+		for i, it := range all {
+			out[i] = it.key
+		}
+		return out
+	}
+
+	// Expected interleaved order across all pages (equal ts: dir-b-sub/ < dir-b/ in ASCII path key because '-' < '/'; dirs before files on equal ts).
+	wantAll := []string{"f:new2.md", "f:new1.md", "d:tie-dir", "f:tie-file.md", "d:dir-c", "d:dir-b-sub", "d:dir-b", "d:dir-a"}
+
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := uniqueProject("recent-interleave-" + driver)
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			JournalDev:  "d1",
+			Ops:         seedOps,
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, limit := range []int{1, 2, 3} {
+			var got []string
+			cur := ""
+			for pageIdx := 0; pageIdx < 16; pageIdx++ {
+				p, err := ops.ListDirPage(ctx, proj, "", limit, cur, "recent", false, pathFilter{})
+				if err != nil {
+					t.Fatalf("%s limit=%d page=%d: %v", driver, limit, pageIdx, err)
+				}
+				items := collectOrder(p)
+				if pageIdx == 0 && limit == 2 {
+					if !slices.Equal(items, []string{"f:new2.md", "f:new1.md"}) {
+						t.Fatalf("%s page 1 with limit=2 got %v, want newer files before older dirs", driver, items)
+					}
+				}
+				got = append(got, items...)
+				if !p.HasMore {
+					break
+				}
+				if p.NextCursor == "" {
+					t.Fatalf("%s limit=%d page=%d has_more without cursor", driver, limit, pageIdx)
+				}
+				cur = p.NextCursor
+			}
+			if !slices.Equal(got, wantAll) {
+				t.Fatalf("%s limit=%d interleaved order = %v, want %v", driver, limit, got, wantAll)
+			}
+		}
+	})
+
+	// Also verify buildDirPageFromFiles (visibility-filtered / DirSource fallback) produces the identical pagination.
+	memFiles := make(map[string]FileInfo, len(seedOps))
+	for _, op := range seedOps {
+		memFiles[op.Path] = FileInfo{Blob: op.Blob, Size: op.Size, Mode: op.Mode, Time: op.Time}
+	}
+	for _, limit := range []int{1, 2, 3} {
+		var got []string
+		var cur dirCursor
+		hasCur := false
+		for pageIdx := 0; pageIdx < 16; pageIdx++ {
+			p := buildDirPageFromFiles("", memFiles, limit, cur, hasCur, "recent", false)
+			got = append(got, collectOrder(p)...)
+			if !p.HasMore {
+				break
+			}
+			var err error
+			cur, err = decodeDirCursor(p.NextCursor)
+			if err != nil {
+				t.Fatalf("buildDirPageFromFiles decode cursor: %v", err)
+			}
+			hasCur = true
+		}
+		if !slices.Equal(got, wantAll) {
+			t.Fatalf("buildDirPageFromFiles limit=%d interleaved order = %v, want %v", limit, got, wantAll)
+		}
+	}
+}

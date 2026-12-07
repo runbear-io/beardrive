@@ -1484,42 +1484,64 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 	hasMore := false
 	var lastCur dirCursor
 
-	// 3. Fetch dirs page (unless cursor already moved to files phase).
-	if !hasCur || cur.Phase == "d" {
-		dirs, moreDirs, err := s.queryDirsPage(ctx, project, prefix, parentKey, rem, cur, hasCur, sortOrder, includeSystem)
-		if err != nil {
-			return DirPage{}, err
+	if sortOrder == "recent" {
+		var dirs []DirListDir
+		var moreDirs bool
+		if dirCount > 0 {
+			var err error
+			dirs, moreDirs, err = s.queryDirsPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, includeSystem)
+			if err != nil {
+				return DirPage{}, err
+			}
 		}
-		out.Dirs = dirs
-		rem -= len(dirs)
-		if len(dirs) > 0 {
-			last := dirs[len(dirs)-1]
-			lu, lns := opUnixNsec(last.Time)
-			lastCur = dirCursor{Phase: "d", Path: last.Path + "/", Unix: lu, Nsec: lns}
+		var files []DirListFile
+		var moreFiles bool
+		if fileCount > 0 {
+			var err error
+			files, moreFiles, err = s.queryFilesPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, includeSystem, foldedCopies, conflictCounts)
+			if err != nil {
+				return DirPage{}, err
+			}
 		}
-		if moreDirs && rem == 0 {
+		out.Dirs, out.Files, lastCur, hasMore = mergeRecentDirAndFiles(dirs, moreDirs, files, moreFiles, limit)
+	} else {
+		// 3. Fetch dirs page (unless cursor already moved to files phase).
+		if !hasCur || cur.Phase == "d" {
+			dirs, moreDirs, err := s.queryDirsPage(ctx, project, prefix, parentKey, rem, cur, hasCur, sortOrder, includeSystem)
+			if err != nil {
+				return DirPage{}, err
+			}
+			out.Dirs = dirs
+			rem -= len(dirs)
+			if len(dirs) > 0 {
+				last := dirs[len(dirs)-1]
+				lu, lns := opUnixNsec(last.Time)
+				lastCur = dirCursor{Phase: "d", Path: last.Path + "/", Unix: lu, Nsec: lns}
+			}
+			if moreDirs && rem == 0 {
+				hasMore = true
+			}
+		}
+
+		// 4. Fetch files page if budget remains and direct files exist.
+		if rem > 0 && totalFiles > 0 {
+			fCur := cur
+			hasFCur := hasCur && cur.Phase == "f"
+			files, moreFiles, err := s.queryFilesPage(ctx, project, prefix, parentKey, rem, fCur, hasFCur, sortOrder, includeSystem, foldedCopies, conflictCounts)
+			if err != nil {
+				return DirPage{}, err
+			}
+			out.Files = files
+			if len(files) > 0 {
+				last := files[len(files)-1]
+				lu, lns := opUnixNsec(last.Time)
+				lastCur = dirCursor{Phase: "f", Path: last.Path, Unix: lu, Nsec: lns}
+			}
+			hasMore = moreFiles
+		} else if !hasMore && fileCount > 0 {
+			// Exactly hit limit on the last dir, and files still remain.
 			hasMore = true
 		}
-	}
-
-	// 4. Fetch files page if budget remains and direct files exist.
-	if rem > 0 && totalFiles > 0 {
-		fCur := cur
-		hasFCur := hasCur && cur.Phase == "f"
-		files, moreFiles, err := s.queryFilesPage(ctx, project, prefix, parentKey, rem, fCur, hasFCur, sortOrder, includeSystem, foldedCopies, conflictCounts)
-		if err != nil {
-			return DirPage{}, err
-		}
-		out.Files = files
-		if len(files) > 0 {
-			last := files[len(files)-1]
-			lu, lns := opUnixNsec(last.Time)
-			lastCur = dirCursor{Phase: "f", Path: last.Path, Unix: lu, Nsec: lns}
-		}
-		hasMore = moreFiles
-	} else if !hasMore && fileCount > 0 {
-		// Exactly hit limit on the last dir, and files still remain.
-		hasMore = true
 	}
 
 	out.HasMore = hasMore
@@ -1527,6 +1549,44 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		out.NextCursor = encodeDirCursor(lastCur)
 	}
 	return out, nil
+}
+
+func mergeRecentDirAndFiles(dirs []DirListDir, moreDirs bool, files []DirListFile, moreFiles bool, limit int) ([]DirListDir, []DirListFile, dirCursor, bool) {
+	outDirs := make([]DirListDir, 0, min(len(dirs), limit))
+	outFiles := make([]DirListFile, 0, min(len(files), limit))
+	di, fi, picked := 0, 0, 0
+	var lastCur dirCursor
+	for picked < limit && (di < len(dirs) || fi < len(files)) {
+		var pickDir bool
+		if di < len(dirs) && fi < len(files) {
+			du, dns := opUnixNsec(dirs[di].Time)
+			fu, fns := opUnixNsec(files[fi].Time)
+			if du != fu {
+				pickDir = du > fu
+			} else {
+				// Equal timestamp sorts directories before files.
+				pickDir = dns >= fns
+			}
+		} else {
+			pickDir = di < len(dirs)
+		}
+		if pickDir {
+			d := dirs[di]
+			di++
+			outDirs = append(outDirs, d)
+			du, dns := opUnixNsec(d.Time)
+			lastCur = dirCursor{Phase: "d", Path: d.Path + "/", Unix: du, Nsec: dns}
+		} else {
+			f := files[fi]
+			fi++
+			outFiles = append(outFiles, f)
+			fu, fns := opUnixNsec(f.Time)
+			lastCur = dirCursor{Phase: "f", Path: f.Path, Unix: fu, Nsec: fns}
+		}
+		picked++
+	}
+	hasMore := (di < len(dirs)) || moreDirs || (fi < len(files)) || moreFiles
+	return outDirs, outFiles, lastCur, hasMore
 }
 
 func (s *OpStore) dirConflictSummary(ctx context.Context, project, prefix, parentKey string) (folded map[string]bool, counts map[string]int, foldedPlain, foldedSys int, err error) {
@@ -1608,8 +1668,14 @@ func (s *OpStore) queryDirsPage(ctx context.Context, project, prefix, parentKey 
 	if hasCur {
 		curKey := sqlPathKey(cur.Path)
 		if sortOrder == "recent" {
-			b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND (latest_nsec < ? OR (latest_nsec = ? AND dir_path > ?))))`)
-			args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec), int(cur.Nsec), curKey)
+			if cur.Phase == "f" {
+				// Equal-timestamp dirs were emitted before equal-timestamp files.
+				b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND latest_nsec < ?))`)
+				args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec))
+			} else {
+				b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND (latest_nsec < ? OR (latest_nsec = ? AND dir_path > ?))))`)
+				args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec), int(cur.Nsec), curKey)
+			}
 		} else {
 			b.WriteString(` AND dir_path > ?`)
 			args = append(args, curKey)
@@ -1676,8 +1742,14 @@ func (s *OpStore) queryFilesPage(ctx context.Context, project, prefix, parentKey
 		if hasState {
 			curKey := sqlPathKey(curState.Path)
 			if sortOrder == "recent" {
-				b.WriteString(` AND COALESCE(op_unix, 0) <= ? AND (COALESCE(op_unix, 0) < ? OR (COALESCE(op_unix, 0) = ? AND (COALESCE(op_nsec, 0) < ? OR (COALESCE(op_nsec, 0) = ? AND path > ?))))`)
-				args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec), int(curState.Nsec), curKey)
+				if curState.Phase == "d" {
+					// Equal-timestamp files follow equal-timestamp dirs.
+					b.WriteString(` AND COALESCE(op_unix, 0) <= ? AND (COALESCE(op_unix, 0) < ? OR (COALESCE(op_unix, 0) = ? AND COALESCE(op_nsec, 0) <= ?))`)
+					args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec))
+				} else {
+					b.WriteString(` AND COALESCE(op_unix, 0) <= ? AND (COALESCE(op_unix, 0) < ? OR (COALESCE(op_unix, 0) = ? AND (COALESCE(op_nsec, 0) < ? OR (COALESCE(op_nsec, 0) = ? AND path > ?))))`)
+					args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec), int(curState.Nsec), curKey)
+				}
 			} else {
 				b.WriteString(` AND path > ?`)
 				args = append(args, curKey)
@@ -1890,7 +1962,7 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 			if nsi != nsj {
 				return nsi > nsj
 			}
-			return allDirs[i].Path < allDirs[j].Path
+			return allDirs[i].Path+"/" < allDirs[j].Path+"/"
 		})
 		sort.Slice(allFiles, func(i, j int) bool {
 			ui, nsi := opUnixNsec(allFiles[i].Time)
@@ -1918,8 +1990,8 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 	}
 
 	dirAfterCur := func(d DirListDir) bool {
-		if !hasCur || cur.Phase != "d" {
-			return false
+		if !hasCur {
+			return true
 		}
 		dp := d.Path + "/"
 		if sortOrder == "recent" {
@@ -1930,12 +2002,18 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 			if dns != cur.Nsec {
 				return dns < cur.Nsec
 			}
+			if cur.Phase == "f" {
+				return false
+			}
 			return dp > cur.Path
+		}
+		if cur.Phase != "d" {
+			return false
 		}
 		return dp > cur.Path
 	}
 	fileAfterCur := func(f DirListFile) bool {
-		if !hasCur || cur.Phase != "f" {
+		if !hasCur {
 			return true
 		}
 		if sortOrder == "recent" {
@@ -1946,9 +2024,48 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 			if fns != cur.Nsec {
 				return fns < cur.Nsec
 			}
+			if cur.Phase == "d" {
+				return true
+			}
 			return f.Path > cur.Path
 		}
+		if cur.Phase != "f" {
+			return true
+		}
 		return f.Path > cur.Path
+	}
+
+	if sortOrder == "recent" {
+		candDirs := make([]DirListDir, 0, min(len(allDirs), limit))
+		moreDirs := false
+		for _, d := range allDirs {
+			if !dirAfterCur(d) {
+				continue
+			}
+			if len(candDirs) == limit {
+				moreDirs = true
+				break
+			}
+			candDirs = append(candDirs, d)
+		}
+		candFiles := make([]DirListFile, 0, min(len(allFiles), limit))
+		moreFiles := false
+		for _, f := range allFiles {
+			if !fileAfterCur(f) {
+				continue
+			}
+			if len(candFiles) == limit {
+				moreFiles = true
+				break
+			}
+			candFiles = append(candFiles, f)
+		}
+		var lastCur dirCursor
+		out.Dirs, out.Files, lastCur, out.HasMore = mergeRecentDirAndFiles(candDirs, moreDirs, candFiles, moreFiles, limit)
+		if out.HasMore && lastCur.Phase != "" {
+			out.NextCursor = encodeDirCursor(lastCur)
+		}
+		return out
 	}
 
 	rem := limit

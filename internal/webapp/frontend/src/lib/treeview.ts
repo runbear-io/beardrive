@@ -156,11 +156,15 @@ export function buildDirRows(opts: {
       }
     }
 
-    if (order === "recent" && !page.has_more) {
+    if (order === "recent") {
       const mixed = [
         ...dirs.map((d) => ({ ...d, dir: true as const })),
         ...files.map((f) => ({ ...f, dir: false as const })),
-      ].sort((a, b) => tsOf(b.time) - tsOf(a.time) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      ].sort(
+        (a, b) =>
+          tsOf(b.time) - tsOf(a.time) ||
+          (a.dir === b.dir ? (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) : a.dir ? -1 : 1),
+      );
       for (const item of mixed) emitNode(item, depth);
     } else {
       for (const d of dirs) emitNode({ ...d, dir: true }, depth);

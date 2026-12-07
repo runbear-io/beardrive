@@ -136,6 +136,14 @@ test("summary includes combined recents and pins sorted canonically", () => {
   const got = reqs(`/${ID}`, { pins: ["z.md"], recents: ["a.md", "z.md"] });
   assert.deepEqual(got[2], {
     queryKey: ["summary", base, "", "a.md\0z.md"],
-    url: `${base}summary?paths=a.md%2Cz.md`,
+    url: `${base}summary?path=a.md&path=z.md`,
+  });
+});
+
+test("summary preserves commas and leading/trailing whitespace via repeated path params", () => {
+  const got = reqs(`/${ID}`, { pins: [" notes, v2.md "], recents: ["a,b.md"] });
+  assert.deepEqual(got[2], {
+    queryKey: ["summary", base, "", " notes, v2.md \0a,b.md"],
+    url: `${base}summary?path=+notes%2C+v2.md+&path=a%2Cb.md`,
   });
 });
