@@ -1,59 +1,248 @@
 import { useMemo } from "react";
-import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
-import type { ChangeFileDelta, HeatMap, HistoryEntry, Node } from "../api/types";
-import { applyTreeDeltas } from "../lib/treedelta";
-/* The volume's file tree.
+import {
+  buildDirRequest,
+  buildInsightsRequest,
+  buildResolveStatRequest,
+  buildSummaryRequest,
+} from "../api/bootRequests";
+import type {
+  ChangeFileDelta,
+  DirPage,
+  HeatMap,
+  HistoryEntry,
+  InsightsResponse,
+  ResolveStatResult,
+  SummaryResult,
+} from "../api/types";
+import {
+  applyDirPageDeltas,
+  applySummaryDeltas,
+  mergeDirPages,
+  type TreeOrder,
+} from "../lib/treeview";
 
-   NOT polled for freshness: useProjectEvents holds an SSE stream that names
-   every changed path, and this query is invalidated from it. The 15s poll
-   this used to carry predates that stream and was never retired — on a real
-   project the tree is 1.65 MB, so it was re-sending the whole project four
-   times a minute to a client that already knew nothing had changed
-   (docs/network-efficiency-prd.md).
+export function dirQueryKey(
+  apiBase: string,
+  prefix: string,
+  sort: TreeOrder,
+  includeSystem = false,
+) {
+  return buildDirRequest(apiBase, prefix, sort, includeSystem).queryKey;
+}
 
-   The 5 minute interval that remains is not freshness, it is insurance: a
-   stream that dies quietly on a tab nobody touches would otherwise leave the
-   tree wrong until navigation. Long enough to be a rounding error, short
-   enough that nobody stares at a stale listing. */
-export function useTree(apiBase: string, enabled = true) {
+export function summaryQueryKey(
+  apiBase: string,
+  sinceMs = 0,
+  paths: readonly string[] = [],
+) {
+  return buildSummaryRequest(apiBase, sinceMs, paths).queryKey;
+}
+
+export function resolveStatQueryKey(
+  apiBase: string,
+  path: string,
+  sort: TreeOrder,
+  ancestors = true,
+) {
+  return buildResolveStatRequest(apiBase, path, sort, ancestors).queryKey;
+}
+
+export function insightsQueryKey(
+  apiBase: string,
+  mode: "home" | "full",
+  scope = "",
+  days = 30,
+  drill: string | null = null,
+) {
+  return buildInsightsRequest(apiBase, mode, scope, days, drill).queryKey;
+}
+
+// Single paginated directory slice from SQL (/api/p/{id}/dir).
+export function useDirPage(
+  apiBase: string,
+  prefix: string,
+  sort: TreeOrder,
+  includeSystem = false,
+  enabled = true,
+): DirPage | undefined {
+  const req = buildDirRequest(apiBase, prefix, sort, includeSystem);
   const q = useQuery({
-    queryKey: ["tree", apiBase],
-    // ?slim=1: every node's path is its ancestors' names plus its own, and
-    // the walk below has to visit every node anyway — so asking the hub to
-    // re-send 480 KB of derivable strings (22% of this response even after
-    // gzip) was paying for the same information twice. An older hub ignores
-    // the parameter and sends them, which costs nothing but the bytes.
-    queryFn: ({ signal }) => getJSON<Node>(apiBase + "tree?slim=1", signal),
-    enabled,
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<DirPage>(req.url, signal),
+    enabled: enabled && !!apiBase,
+    staleTime: 60_000,
+  });
+  return q.data;
+}
+
+// Parallel per-directory queries for the expanded sidebar tree and any active
+// System files subgroups.
+export function useDirTreeQueries(
+  apiBase: string,
+  prefixes: readonly string[],
+  sysPrefixes: readonly string[],
+  sort: TreeOrder,
+  enabled = true,
+) {
+  const uniquePrefixes = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const p of prefixes) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push(p);
+    }
+    return out;
+  }, [prefixes]);
+
+  const uniqueSysPrefixes = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const p of sysPrefixes) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push(p);
+    }
+    return out;
+  }, [sysPrefixes]);
+
+  const specs = useMemo(() => {
+    const list: { prefix: string; includeSystem: boolean; queryKey: unknown[]; url: string }[] = [];
+    for (const p of uniquePrefixes) {
+      const req = buildDirRequest(apiBase, p, sort, false);
+      list.push({ prefix: p, includeSystem: false, ...req });
+    }
+    for (const p of uniqueSysPrefixes) {
+      const req = buildDirRequest(apiBase, p, sort, true);
+      list.push({ prefix: p, includeSystem: true, ...req });
+    }
+    return list;
+  }, [apiBase, uniquePrefixes, uniqueSysPrefixes, sort]);
+
+  const results = useQueries({
+    queries: specs.map((s) => ({
+      queryKey: s.queryKey,
+      queryFn: ({ signal }: { signal: AbortSignal }) => getJSON<DirPage>(s.url, signal),
+      enabled: enabled && !!apiBase,
+      staleTime: 60_000,
+    })),
+  });
+
+  return useMemo(() => {
+    const dirPages = new Map<string, DirPage>();
+    const sysDirPages = new Map<string, DirPage>();
+    let loading = false;
+    for (let i = 0; i < specs.length; i++) {
+      const s = specs[i];
+      const r = results[i];
+      if (r?.isLoading) loading = true;
+      if (r?.data) {
+        if (s.includeSystem) sysDirPages.set(s.prefix, r.data);
+        else dirPages.set(s.prefix, r.data);
+      }
+    }
+    return { dirPages, sysDirPages, loading };
+  }, [specs, results]);
+}
+
+// Fetch the next cursor page for a directory and merge it into the cached DirPage.
+export async function loadMoreDirPage(
+  qc: QueryClient,
+  apiBase: string,
+  prefix: string,
+  sort: TreeOrder,
+  includeSystem = false,
+): Promise<boolean> {
+  const key = dirQueryKey(apiBase, prefix, sort, includeSystem);
+  const current = qc.getQueryData<DirPage>(key);
+  if (!current?.has_more || !current.next_cursor) return false;
+  const req = buildDirRequest(apiBase, prefix, sort, includeSystem);
+  const next = await getJSON<DirPage>(
+    req.url + "&cursor=" + encodeURIComponent(current.next_cursor),
+  );
+  qc.setQueryData<DirPage>(key, (prev) => mergeDirPages(prev, next));
+  return next.has_more;
+}
+
+/* Lightweight project summary (/summary): total file count, latest edit time,
+   active conflicts, fresh directory counts since `sinceMs`, and live status
+   for up to 50 requested paths (pins / recent items).
+
+   5-minute refetchInterval is insurance against a quietly dead SSE stream. */
+export function useSummary(
+  apiBase: string,
+  sinceMs = 0,
+  paths: readonly string[] = [],
+  enabled = true,
+): SummaryResult | undefined {
+  const req = buildSummaryRequest(apiBase, sinceMs, paths);
+  const q = useQuery({
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<SummaryResult>(req.url, signal),
+    enabled: enabled && !!apiBase,
     refetchInterval: 300_000,
   });
-  // Flattened lookups: every file (wikilink resolution, palette) and every
-  // directory (folder listings, path-kind dispatch).
-  const index = useMemo(() => {
-    const flatFiles: Node[] = [];
-    const dirIndex = new Map<string, Node>();
-    /* Rebuilds `path` on the way down, where it is a string concat rather
-       than a payload. Written back onto the node so every consumer — file
-       tree, folder listing, palette, wikilink resolution — keeps reading
-       `c.path` exactly as before; only the wire changed. A hub that still
-       sends paths simply gets the same value assigned over itself. */
-    const walk = (n: Node, prefix: string) => {
-      for (const c of n.children || []) {
-        c.path = prefix ? prefix + "/" + c.name : c.name;
-        if (c.dir) {
-          dirIndex.set(c.path, c);
-          walk(c, c.path);
-        } else {
-          flatFiles.push(c);
+  return q.data;
+}
+
+// Resolve path status + optional sidebar ancestor DirPages in 1 round trip.
+export function useResolveStat(
+  apiBase: string,
+  path: string,
+  sort: TreeOrder,
+  ancestors = true,
+  enabled = true,
+) {
+  const qc = useQueryClient();
+  const req = buildResolveStatRequest(apiBase, path, sort, ancestors);
+  return useQuery({
+    queryKey: req.queryKey,
+    queryFn: async ({ signal }) => {
+      const res = await getJSON<ResolveStatResult>(req.url, signal);
+      for (const p of res.ancestors ?? []) {
+        const dirKey = dirQueryKey(apiBase, p.prefix, sort, false);
+        if (!qc.getQueryData(dirKey)) {
+          qc.setQueryData(dirKey, p);
         }
       }
-    };
-    if (q.data) walk(q.data, "");
-    return { flatFiles, dirIndex };
-  }, [q.data]);
-  return { tree: q.data, ...index, loaded: !!q.data };
+      return res;
+    },
+    enabled: enabled && !!apiBase && !!path,
+    staleTime: 60_000,
+  });
 }
+
+// Server-computed Insights metrics (/api/p/{id}/insights).
+export function useInsights(
+  apiBase: string,
+  scope = "",
+  days = 30,
+  drill: string | null = null,
+  enabled = true,
+) {
+  const req = buildInsightsRequest(apiBase, "full", scope, days, drill);
+  return useQuery({
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<InsightsResponse>(req.url, signal),
+    enabled: enabled && !!apiBase,
+    staleTime: 60_000,
+  });
+}
+
+// Compact Home summary slice from /insights?mode=home (stale_hot, reads_by_folder).
+export function useHomeInsights(apiBase: string, enabled = true): InsightsResponse | undefined {
+  const req = buildInsightsRequest(apiBase, "home");
+  const q = useQuery({
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<InsightsResponse>(req.url, signal),
+    enabled: enabled && !!apiBase,
+    staleTime: 60_000,
+  });
+  return q.data;
+}
+
 /* ---- read heat ----
    30-day read counts per path from the heat API (hub only). Counts only —
    the server never says who read what. */
@@ -62,9 +251,6 @@ export function useHeat(apiBase: string, enabled: boolean) {
     queryKey: ["heat", apiBase],
     queryFn: () => getJSON<{ entries: HeatMap }>(apiBase + "heat?days=30"),
     enabled,
-    // Read counts move when somebody READS, which nothing here can observe —
-    // so this is refreshed when a surface that shows it opens (Browser.tsx),
-    // not on a timer that re-sent 133 KB every minute forever.
     staleTime: 60_000,
   });
   return q.data?.entries ?? null;
@@ -84,22 +270,50 @@ export function useFolderHistory(apiBase: string, prefix: string, enabled: boole
   return q.data?.entries ?? null;
 }
 
-/* Cancel any in-flight /tree read that predates a mutation, apply optimistic
-   deltas immediately when cached, and revalidate in the background with the
-   mutation's recorded receipt so full server metadata is restored. */
-export async function patchTreeAndRevalidate(
+export function applyDeltasToCachedBrowse(
+  qc: QueryClient,
+  apiBase: string,
+  deltas: ChangeFileDelta[],
+) {
+  if (!deltas.length) return;
+  for (const entry of qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] })) {
+    const key = entry.queryKey;
+    const sortOrder: TreeOrder = key[3] === "recent" ? "recent" : "name";
+    const includeSystem = Boolean(key[4]);
+    qc.setQueryData<DirPage>(key, (old) =>
+      old ? applyDirPageDeltas(old, deltas, sortOrder, includeSystem) : old,
+    );
+  }
+  for (const entry of qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] })) {
+    const key = entry.queryKey;
+    const sinceIso = typeof key[2] === "string" ? key[2] : "";
+    const sinceMs = sinceIso ? Date.parse(sinceIso) || 0 : 0;
+    qc.setQueryData<SummaryResult>(key, (old) =>
+      old ? applySummaryDeltas(old, deltas, sinceMs) : old,
+    );
+  }
+}
+
+/* Cancel any in-flight /dir or /summary reads that predate a mutation, apply
+   optimistic deltas immediately when cached, and revalidate in the background
+   with the mutation's recorded receipt so full server metadata is restored. */
+export async function patchBrowseAndRevalidate(
   qc: QueryClient,
   apiBase: string,
   deltas: ChangeFileDelta[] = [],
 ): Promise<void> {
-  await qc.cancelQueries({ queryKey: ["tree", apiBase] });
-  if (deltas.length && qc.getQueryData<Node>(["tree", apiBase])) {
-    qc.setQueryData<Node>(["tree", apiBase], (t) => (t ? applyTreeDeltas(t, deltas) : t));
-  }
-  void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+  await Promise.all([
+    qc.cancelQueries({ queryKey: ["dir", apiBase] }),
+    qc.cancelQueries({ queryKey: ["summary", apiBase] }),
+  ]);
+  applyDeltasToCachedBrowse(qc, apiBase, deltas);
+  void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+  void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
+  void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase] });
+  void qc.invalidateQueries({ queryKey: ["insights", apiBase] });
 }
 
 /* The heat arithmetic itself is pure and lives in lib/heat.ts (unit-tested
    without React); re-exported here so import sites don't care. */
-export { applyTreeDeltas };
+export { applyDirPageDeltas, applySummaryDeltas };
 export { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "../lib/heat";

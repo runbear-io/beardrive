@@ -3,8 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import type { CommentThread, HistoryEntry } from "../api/types";
 import type { DeviceHeat } from "../components/Insights";
-import { useVisitBaseline } from "../lib/visits";
-import { useTree } from "./useBrowse";
+import { usePins, useVisitBaseline } from "../lib/visits";
+import { useSummary } from "./useBrowse";
 
 // The sidebar's ambient numbers, all derived from routes the hub already
 // serves. Each one is optional: a hub that cannot answer (reads off, an older
@@ -48,12 +48,10 @@ export function useSyncLine(pid: string | undefined, readsEnabled: boolean) {
     retry: false,
     staleTime: 60_000,
   });
-  const { flatFiles } = useTree(apiBase, !!pid);
-  const synced = useMemo(() => {
-    let max = 0;
-    for (const f of flatFiles) max = Math.max(max, (f.time && Date.parse(f.time)) || 0);
-    return max || undefined;
-  }, [flatFiles]);
+  const since = useVisitBaseline(pid);
+  const pins = usePins(pid);
+  const summary = useSummary(apiBase, since, pins, !!pid);
+  const synced = summary?.latest_time ? Date.parse(summary.latest_time) || undefined : undefined;
   const n = devices.data?.devices?.length;
   return { devices: n || undefined, synced };
 }

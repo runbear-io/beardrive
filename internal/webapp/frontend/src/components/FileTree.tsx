@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { Node } from "../api/types";
+import { getJSON } from "../api/http";
+import type { DirListDir, DirListFile, DirPage, SearchResult, SummaryResult } from "../api/types";
 import { Icon, closeSidebarOnMobile } from "./shell";
 import {
   DropdownMenu,
@@ -18,7 +20,7 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { buildRows, filterTree, parentOf, systemKey, type FilterHit, type TreeOrder, type TreeStats } from "../lib/treeview";
+import { buildDirRows, parentOf, systemKey, type TreeOrder } from "../lib/treeview";
 import { registerFilterResults, setFilterSel, useSidebarSearch } from "../lib/sidebarSearch";
 import { requestSearch } from "../search";
 import { Marked } from "./Marked";
@@ -163,7 +165,9 @@ export function useHoverPrefetch(prefetch?: (path: string, press: boolean) => vo
 }
 
 export function FileTree(props: {
-  root: Node | undefined;
+  dirPages: Map<string, DirPage>;
+  sysDirPages?: Map<string, DirPage>;
+  summary?: SummaryResult;
   expanded: Set<string>;
   onToggle: (path: string) => void;
   currentPath: string;
@@ -175,13 +179,30 @@ export function FileTree(props: {
      text pill: these rows are 28px and already carry chevron, guides, icon and
      label. */
   restricted: Set<string>;
-  stats: TreeStats;
   order?: TreeOrder;
+  keepEntry?: DirListFile | DirListDir;
+  keepIsDir?: boolean;
+  onLoadMore: (prefix: string) => void;
+  loadingMore?: ReadonlySet<string>;
   actions: TreeActions;
 }) {
-  const { root, expanded, onToggle, currentPath, listingShowing, restricted, stats, order, actions } = props;
+  const {
+    dirPages,
+    sysDirPages,
+    summary,
+    expanded,
+    onToggle,
+    currentPath,
+    listingShowing,
+    restricted,
+    order,
+    keepEntry,
+    keepIsDir,
+    onLoadMore,
+    loadingMore,
+    actions,
+  } = props;
   const scrollRef = useRef<HTMLElement>(null);
-  const [showAll, setShowAll] = useState<Set<string>>(() => new Set());
   // The row whose ⋯ menu / right-click menu is open, for the row highlight.
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [contextFor, setContextFor] = useState<string | null>(null);
@@ -197,8 +218,18 @@ export function FileTree(props: {
   const hover = useHoverPrefetch(actions.prefetch);
 
   const rows = useMemo(
-    () => buildRows(root, { expanded, showAll, stats, keep: currentPath, order }),
-    [root, expanded, showAll, stats, currentPath, order],
+    () =>
+      buildDirRows({
+        dirPages,
+        sysDirPages,
+        summary,
+        expanded,
+        order,
+        keep: currentPath,
+        keepEntry,
+        keepIsDir,
+      }),
+    [dirPages, sysDirPages, summary, expanded, order, currentPath, keepEntry, keepIsDir],
   );
 
   const virtualizer = useVirtualizer({
@@ -208,7 +239,7 @@ export function FileTree(props: {
     overscan: 12,
     getItemKey: (i) => {
       const r = rows[i];
-      return r.kind === "node" ? r.node.path : r.kind + ":" + r.parent;
+      return r.kind === "node" ? r.path : r.kind + ":" + r.prefix;
     },
   });
 
@@ -216,7 +247,7 @@ export function FileTree(props: {
   // link, scoped view), scroll its row into the window.
   useEffect(() => {
     if (!currentPath) return;
-    const i = rows.findIndex((r) => r.kind === "node" && r.node.path === currentPath);
+    const i = rows.findIndex((r) => r.kind === "node" && r.path === currentPath);
     if (i >= 0) virtualizer.scrollToIndex(i, { align: "auto" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPath, rows]);
@@ -254,7 +285,10 @@ export function FileTree(props: {
         {virtualizer.getVirtualItems().map((vi) => {
           const r = rows[vi.index];
           if (r.kind === "more") {
-            const more = () => setShowAll((s) => new Set(s).add(r.parent));
+            const loading = !!loadingMore?.has(r.prefix);
+            const more = () => {
+              if (!loading) onLoadMore(r.prefix);
+            };
             return (
               <div
                 key={vi.key}
@@ -262,12 +296,16 @@ export function FileTree(props: {
                 role="button"
                 tabIndex={0}
                 data-more={r.parent}
+                data-prefix={r.prefix}
+                aria-busy={loading || undefined}
                 style={place(vi.start, r.depth)}
                 onClick={more}
                 onKeyDown={activateOnKey(more)}
               >
                 {guides(r.depth)}
-                <span className="label">Show {r.hidden} more</span>
+                <span className="label">
+                  {loading ? "Loading…" : r.remaining > 0 ? "Show " + r.remaining + " more" : "Show more"}
+                </span>
               </div>
             );
           }
@@ -293,11 +331,12 @@ export function FileTree(props: {
                   <Icon name="system" />
                 </span>
                 <span className="label">System files</span>
-                <span className="tmeta">{r.count}</span>
+                {r.count !== undefined && <span className="tmeta">{r.count}</span>}
               </div>
             );
           }
-          const { node: n, depth, conflicts, fresh } = r;
+          const n = r;
+          const { depth, conflicts, fresh } = r;
           const open = n.dir ? expanded.has(n.path) : false;
           const click = () => {
             if (pressOpenedMenu.current === n.path) {
@@ -444,32 +483,70 @@ export function FileTree(props: {
 }
 
 /* ---- filter mode ----
-   Typing in the sidebar search replaces the tree with matches: folders, then
-   files, each with the folder it lives in underneath so two folders with one
-   name are told apart. Matching is the palette's own, held to names (see
-   filterTree). The last row hands the query to the palette, which also
-   matches the folders in a path and finds projects and actions. */
+   Typing in the sidebar search queries /api/p/{id}/search?kind=all&name_only=1:
+   folders, then files, each with the folder it lives in underneath so two
+   folders with one name are told apart. The last row hands the query to the
+   palette, which searches full paths as well as projects and actions. */
 const FOLDER_LIMIT = 5;
 const FILE_LIMIT = 8;
 
+type TreeFilterHit = {
+  dir: boolean;
+  name: string;
+  path: string;
+  ranges: readonly (readonly [number, number])[];
+};
+
 export function TreeFilter(props: {
+  apiBase: string;
   query: string;
-  dirs: Iterable<string>;
-  files: Node[];
   onOpen: (path: string) => void;
 }) {
-  const { query, onOpen } = props;
+  const { apiBase, query, onOpen } = props;
   const { sel } = useSidebarSearch();
   const [moreFiles, setMoreFiles] = useState(false);
-  useEffect(() => setMoreFiles(false), [query]);
-  const { folders, files, folderCount, fileCount } = useMemo(
-    () => filterTree(query, props.dirs, props.files),
-    [query, props.dirs, props.files],
+  const q = query.trim();
+  const [debouncedQ, setDebouncedQ] = useState(q);
+  useEffect(() => {
+    setMoreFiles(false);
+  }, [query]);
+  useEffect(() => {
+    if (!q) {
+      setDebouncedQ("");
+      return;
+    }
+    const id = setTimeout(() => setDebouncedQ(q), 80);
+    return () => clearTimeout(id);
+  }, [q]);
+
+  const searchQ = useQuery({
+    queryKey: ["search", "sidebar", apiBase, debouncedQ],
+    queryFn: ({ signal }) =>
+      getJSON<SearchResult>(
+        apiBase +
+          "search?q=" +
+          encodeURIComponent(debouncedQ) +
+          "&kind=all&name_only=1&limit_dirs=5&limit_files=100",
+        signal,
+      ),
+    enabled: !!apiBase && !!debouncedQ,
+    placeholderData: keepPreviousData,
+    staleTime: 10_000,
+  });
+
+  const folders: TreeFilterHit[] = useMemo(
+    () => (searchQ.data?.dirs ?? []).map((d) => ({ dir: true, name: d.name, path: d.path, ranges: d.ranges })),
+    [searchQ.data],
   );
+  const files: TreeFilterHit[] = useMemo(
+    () => (searchQ.data?.files ?? []).map((f) => ({ dir: false, name: f.name, path: f.path, ranges: f.ranges })),
+    [searchQ.data],
+  );
+  const folderCount = searchQ.data?.dir_count ?? folders.length;
+  const fileCount = searchQ.data?.file_count ?? files.length;
   const shownFolders = folders.slice(0, FOLDER_LIMIT);
   const shownFiles = moreFiles ? files : files.slice(0, FILE_LIMIT);
   const flat = [...shownFolders, ...shownFiles];
-  const q = query.trim();
 
   useEffect(() => {
     registerFilterResults(flat.length + 1, (i) => {
@@ -484,29 +561,32 @@ export function TreeFilter(props: {
     listRef.current?.querySelector(".fhit.sel")?.scrollIntoView({ block: "nearest" });
   }, [sel]);
 
-  const row = (h: FilterHit, i: number) => (
-    <div
-      key={(h.dir ? "d:" : "f:") + h.path}
-      className={"fhit" + (i === sel ? " sel" : "")}
-      role="option"
-      aria-selected={i === sel}
-      data-path={h.path}
-      onMouseEnter={() => setFilterSel(i)}
-      onClick={() => {
-        onOpen(h.path);
-        if (!h.dir) closeSidebarOnMobile();
-      }}
-    >
-      <span className="ticon">
-        <Icon name={h.dir ? "folder" : "doc"} />
-      </span>
-      <span className="fhit-text">
-        <Marked className="fhit-name" text={h.name} ranges={h.ranges} tag="mark" />
-        <span className="fhit-path">{parentOf(h.path) || "/"}</span>
-      </span>
-      {i === sel && <span className="fhit-enter" aria-hidden="true">↵</span>}
-    </div>
-  );
+  const row = (h: TreeFilterHit, i: number) => {
+    const parent = parentOf(h.path);
+    return (
+      <div
+        key={(h.dir ? "d:" : "f:") + h.path}
+        className={"fhit" + (i === sel ? " sel" : "")}
+        role="option"
+        aria-selected={i === sel}
+        data-path={h.path}
+        onMouseEnter={() => setFilterSel(i)}
+        onClick={() => {
+          onOpen(h.path);
+          if (!h.dir) closeSidebarOnMobile();
+        }}
+      >
+        <span className="ticon">
+          <Icon name={h.dir ? "folder" : "doc"} />
+        </span>
+        <span className="fhit-text">
+          <Marked className="fhit-name" text={h.name} ranges={h.ranges} offset={parent.length} tag="mark" />
+          <span className="fhit-path">{parent || "/"}</span>
+        </span>
+        {i === sel && <span className="fhit-enter" aria-hidden="true">↵</span>}
+      </div>
+    );
+  };
 
   return (
     <nav id="tree-filter" aria-label="Matching files" ref={listRef} role="listbox">
@@ -519,7 +599,7 @@ export function TreeFilter(props: {
           Show {files.length - FILE_LIMIT} more files
         </button>
       )}
-      {flat.length === 0 && <div className="fempty">No file or folder names match</div>}
+      {flat.length === 0 && !searchQ.isFetching && <div className="fempty">No file or folder names match</div>}
       <div
         className={"fhit fcontents" + (sel === flat.length ? " sel" : "")}
         role="option"

@@ -163,11 +163,19 @@ export interface PendingList {
   pending: Array<{ id: string; email: string; name: string }>;
 }
 
-// GET .../tree (handleTree → Node, server.go)
-interface NodeBase {
+// GET .../dir (handleDir → DirPage, browse.go / opstore_browse.go)
+export interface DirListDir {
+  name: string;
+  path: string;
+  item_count: number;
+  time?: string;
+}
+
+export interface DirListFile {
   name: string;
   path: string;
   size?: number;
+  time?: string;
   user?: string;
   user_name?: string;
   author?: string;
@@ -175,21 +183,175 @@ interface NodeBase {
   // Symlink target, verbatim. Present only on symlink entries; the viewer
   // shows it and never follows it.
   link?: string;
-  children?: Node[];
+  conflict_count?: number;
 }
 
-export interface DirNode extends NodeBase {
-  dir: true;
-  // Directories never carry mtime in /api/tree; ban assigning time on DirNode.
-  time?: never;
+export interface DirPage {
+  prefix: string;
+  dir_count: number;
+  file_count: number;
+  has_system: boolean;
+  dirs: DirListDir[];
+  files: DirListFile[];
+  has_more: boolean;
+  next_cursor?: string;
 }
 
-export interface FileNode extends NodeBase {
-  dir?: false;
+// GET .../resolve?stat=1 (handleResolveStat, browse.go / opstore_browse.go)
+export interface ResolveTwin {
+  path: string;
+  kind: "file" | "dir";
+}
+
+export interface ResolveStatResult {
+  kind: "file" | "dir" | "symlink" | "nfc_redirect" | "nfc_ambiguous" | "moved" | "missing";
+  entry?: DirListFile | DirListDir;
+  canonical_path?: string;
+  target_kind?: "file" | "dir";
+  nfc_twins?: ResolveTwin[];
+  case_twins?: ResolveTwin[];
+  moved_to?: string;
+  moved_kind?: "file" | "folder";
+  link_in_project?: boolean;
+  conflict_copies?: string[];
+  original_exists?: boolean;
+  ancestors?: DirPage[];
+}
+
+// GET .../search (handleSearch, browse.go / opstore_browse.go)
+export type SearchRange = readonly [start: number, end: number];
+
+export interface SearchDirHit {
+  name: string;
+  path: string;
+  score: number;
+  ranges: SearchRange[];
+}
+
+export interface SearchFileHit {
+  name: string;
+  path: string;
+  score: number;
+  ranges: SearchRange[];
+  size?: number;
+  time?: string;
+  user?: string;
+  author?: string;
+  device?: string;
+  link?: string;
+}
+
+export interface SearchResult {
+  query: string;
+  dirs: SearchDirHit[];
+  files: SearchFileHit[];
+  dir_count: number;
+  file_count: number;
+}
+
+// GET .../summary (handleSummary, browse.go / opstore_browse.go)
+export interface SummaryConflict {
+  path: string;
+  original: string;
+  device: string;
   time?: string;
 }
 
-export type Node = DirNode | FileNode;
+export interface SummaryFile {
+  live: boolean;
+  dir?: boolean;
+  user?: string;
+  user_name?: string;
+  author?: string;
+  time?: string;
+  size?: number;
+}
+
+export interface SummaryResult {
+  file_count: number;
+  latest_time?: string;
+  conflicts: SummaryConflict[];
+  files: Record<string, SummaryFile>;
+  fresh_dirs?: Record<string, number>;
+  fresh_truncated?: boolean;
+}
+
+// GET /api/p/{project}/insights (handleInsights, browse.go / opstore_browse.go)
+export interface InsightsStaleItem {
+  path: string;
+  reads: number;
+  human: number;
+  agent: number;
+  share: number;
+  days: number;
+  time?: string;
+  user?: string;
+  user_name?: string;
+  author?: string;
+}
+
+export interface InsightsFolderReads {
+  name: string;
+  reads: number;
+  fresh: "fresh" | "aging" | "stale";
+}
+
+export interface InsightsAgeRange {
+  min: number;
+  max: number;
+}
+
+export interface InsightsFilePoint {
+  path: string;
+  name?: string;
+  human: number;
+  agent: number;
+  share: number;
+  total: number;
+  days: number;
+  time?: string;
+  size?: number;
+  user?: string;
+  user_name?: string;
+  author?: string;
+  editor?: string;
+}
+
+export interface InsightsOrphanPoint {
+  path: string;
+  human: number;
+  agent: number;
+  share: number;
+  total: number;
+}
+
+export interface InsightsTreemapFolder {
+  key: string;
+  label: string;
+  file_count: number;
+  reads: number;
+  human: number;
+  agent: number;
+  share: number;
+  value: number;
+  days: number;
+  danger: boolean;
+  stale_count: number;
+}
+
+export interface InsightsResponse {
+  scope: string;
+  days: number;
+  stale_hot: InsightsStaleItem[];
+  reads_by_folder: InsightsFolderReads[];
+  scope_is_dir?: boolean;
+  total_files?: number;
+  age_range?: InsightsAgeRange;
+  read_files?: InsightsFilePoint[];
+  orphans?: InsightsOrphanPoint[];
+  treemap_folders?: InsightsTreemapFolder[];
+  drill_files?: InsightsFilePoint[];
+}
 
 // One path's current state carried by a complete, small SSE change frame.
 export interface ChangeFileDelta {
@@ -234,6 +396,8 @@ export interface RenderDoc {
   // Omitted by the server when the file is clean, so a truthiness test is
   // the whole check. Rule ids and line numbers only — never the matched text.
   findings?: SecretFinding[];
+  // Permission-filtered wikilink target -> resolved project path map.
+  wikilinks?: Record<string, string>;
 }
 
 // GET .../heat (handleHeat, reads.go) — counts only, never who.
@@ -272,6 +436,7 @@ export interface HistoryEntry {
   session?: string;
   // With device.id, names one op uniquely; time is only to the second.
   seq?: number;
+  live?: boolean;
 }
 
 // POST .../shares (handleShareCreate, shares.go)
@@ -389,4 +554,5 @@ export interface CommentThread {
   // The file changed since the comment was left / no longer exists.
   outdated?: boolean;
   missing?: boolean;
+  file_user?: string;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
-import type { HistoryEntry, Node } from "../api/types";
+import type { HistoryEntry } from "../api/types";
 import { HistoryRow, NoteText, type RemoveAction, type RestoreAction } from "./HistoryRow";
 import { Icon } from "./shell";
 import { copyText, displayName, whoChanged } from "../util";
@@ -50,9 +50,6 @@ export function HistoryView(props: {
   apiBase: string;
   target: string; // "" = whole project
   isFolder: (p: string) => boolean;
-  // Every file the project still has, so a run card can mark a path it read
-  // that has since been deleted — the same label the Dashboard uses.
-  flatFiles: Node[];
   projectId?: string;
   onOpen: (path: string, version?: string) => void;
   onMeta: (meta: string) => void;
@@ -68,9 +65,6 @@ export function HistoryView(props: {
   linkFor?: (path: string, version?: string) => string;
 }) {
   const { apiBase, target, isFolder, onMeta, onRendered, restore, remove, undoRun, filters } = props;
-  // One set for the whole feed, not one per card: every run card asks the
-  // same question of the same tree.
-  const known = useMemo(() => new Set(props.flatFiles.map((f) => f.path)), [props.flatFiles]);
   const folder = !target || isFolder(target);
   const scope = !target
     ? "prefix="
@@ -313,7 +307,7 @@ export function HistoryView(props: {
   // away — makes the removal destroy work that isn't the run's.
   const removable = (i: number) => {
     const e = entries[i];
-    return e.kind === "add" && !e.prev && !!e.blob && known.has(e.path) && headOf(e.path) === e.blob;
+    return e.kind === "add" && !e.prev && !!e.blob && (e.live ?? true) && headOf(e.path) === e.blob;
   };
   const chips = filterChips(filters, devices);
   // Day headers sit between rows as siblings, never wrappers, so every row
@@ -394,7 +388,6 @@ export function HistoryView(props: {
               <RunGroup
                 key={"g" + runKey(item.run)}
                 run={item.run}
-                known={known}
                 onOpen={props.onOpen}
                 apiBase={apiBase}
                 prevBlob={prevBlob}
@@ -458,7 +451,6 @@ export function HistoryView(props: {
           recreates={recreates(sel)}
           restore={restore}
           linkFor={props.linkFor}
-          flatFiles={props.flatFiles}
           projectId={props.projectId}
           onOpen={props.onOpen}
           onClose={() => setSel(null)}
@@ -654,7 +646,6 @@ function ActivityPanel(props: {
   recreates: boolean;
   restore?: RestoreAction;
   linkFor?: (path: string, version?: string) => string;
-  flatFiles: Node[];
   projectId?: string;
   onOpen: (path: string, version?: string) => void;
   onClose: () => void;
@@ -728,7 +719,6 @@ function ActivityPanel(props: {
         kind={e.kind}
         prev={props.prev}
         cur={deleted ? undefined : e.blob}
-        flatFiles={props.flatFiles}
         projectId={props.projectId}
         onOpenFile={(p) => props.onOpen(p)}
       />
@@ -739,7 +729,6 @@ function ActivityPanel(props: {
 
 function RunGroup({
   run,
-  known,
   onOpen,
   apiBase,
   prevBlob,
@@ -755,7 +744,6 @@ function RunGroup({
   defaultOpen = true,
 }: {
   run: Run;
-  known: Set<string>;
   onOpen: (path: string, version?: string) => void;
   apiBase: string;
   prevBlob: (i: number) => string | undefined;
@@ -807,13 +795,14 @@ function RunGroup({
   const { data: reads } = useQuery({
     queryKey: ["session-reads", apiBase, sid, did],
     queryFn: ({ signal }) =>
-      getJSON<{ paths: string[] }>(
+      getJSON<{ paths: string[]; deleted?: string[] }>(
         apiBase + "heat?session=" + encodeURIComponent(sid!) + "&device=" + encodeURIComponent(did!),
         signal,
       ),
     enabled: needReads && visible,
     staleTime: 30_000,
   });
+  const deletedSet = useMemo(() => new Set(reads?.deleted ?? []), [reads?.deleted]);
   const readPaths = new Set(reads?.paths ?? []);
   const written = new Set(run.entries.map((e) => e.path));
   // Read but never written: the half of the run that History could not show
@@ -913,7 +902,7 @@ function RunGroup({
                   {/* Word for word what the Dashboard says about the same
                       file (Insights.tsx) — two surfaces reading one ledger
                       must not each invent their own vocabulary for it. */}
-                  {!known.has(p) && <span className="in-hp-gone">· no longer in the project</span>}
+                  {deletedSet.has(p) && <span className="in-hp-gone">· no longer in the project</span>}
                 </button>
               ))}
             </div>

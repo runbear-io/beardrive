@@ -27,6 +27,9 @@ import { completionKeymap } from "@codemirror/autocomplete";
 import { foldKeymap } from "@codemirror/language";
 import { yCollab, yUndoManagerKeymap } from "y-codemirror.next";
 import * as Y from "yjs";
+import { getJSON } from "../api/http";
+import type { DirPage, SearchResult } from "../api/types";
+import { parentOf } from "../lib/treeview";
 import { type CollabDoc, type CollabStatus } from "../lib/collab";
 import { meetingSections } from "../lib/cm-meeting";
 import { slashMenu } from "../lib/cm-slash";
@@ -110,7 +113,6 @@ export function Editor({
   me,
   mode = "markdown",
   meeting = false,
-  files,
   onInfo,
   onPending,
   handle,
@@ -140,8 +142,6 @@ export function Editor({
   // A meeting note (lib/meeting.ts isMeetingNote): per-person sections and
   // the meeting commands in the / menu.
   meeting?: boolean;
-  // Project file paths, for [[ links and finding the previous meeting.
-  files?: string[];
   onInfo?: (i: EditorInfo) => void;
   onPending?: (n: number) => void;
   // The open file, for a caller that writes it from outside the editor and
@@ -164,8 +164,6 @@ export function Editor({
   //    typist's cursor, which is the one thing this component must never do.
   const cb = useRef({ onSaved, onWriting, onStateChange, onCollab, onPeers, onExternal, onConflictCopy, onInfo, onPending });
   cb.current = { onSaved, onWriting, onStateChange, onCollab, onPeers, onExternal, onConflictCopy, onInfo, onPending };
-  const filesRef = useRef(files ?? []);
-  filesRef.current = files ?? [];
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const meetingRef = useRef(meeting);
@@ -325,7 +323,30 @@ export function Editor({
           syntaxHighlighting(editorHighlightStyle),
           slashMenu({
             me: who,
-            files: () => filesRef.current,
+            files: async (query: string) => {
+              const q = query.trim();
+              if (!q) {
+                const folder = parentOf(path);
+                const dp = await getJSON<DirPage>(
+                  apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=recent&limit=30",
+                ).catch(() => null);
+                const local = (dp?.files ?? []).map((f) => f.path);
+                if (local.length >= 10 || !folder) return local;
+                const rootDp = await getJSON<DirPage>(apiBase + "dir?sort=recent&limit=30").catch(() => null);
+                const seen = new Set(local);
+                for (const f of rootDp?.files ?? []) {
+                  if (!seen.has(f.path)) {
+                    seen.add(f.path);
+                    local.push(f.path);
+                  }
+                }
+                return local;
+              }
+              const res = await getJSON<SearchResult>(
+                apiBase + "search?q=" + encodeURIComponent(q) + "&kind=file&limit=30",
+              ).catch(() => null);
+              return (res?.files ?? []).map((f) => f.path);
+            },
             people: () => {
               const names = sections(view?.state.doc.toString() ?? "").map((x) => x.name);
               file.collab.awareness.getStates().forEach((st) => {
@@ -336,7 +357,43 @@ export function Editor({
             },
             carryOver: meetingRef.current
               ? async () => {
-                  const prev = previousNote(path, filesRef.current);
+                  const segs = path.split("/");
+                  const dmIdx = segs.lastIndexOf("daily-meetings");
+                  if (dmIdx < 0) return null;
+                  const meetingRoot = segs.slice(0, dmIdx + 1).join("/") + "/";
+                  const folder = parentOf(path);
+                  let prev: string | null = null;
+                  const folderPage = await getJSON<DirPage>(
+                    apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=name&limit=500",
+                  ).catch(() => null);
+                  if (folderPage) {
+                    prev = previousNote(path, folderPage.files.map((f) => f.path));
+                  }
+                  if (!prev) {
+                    const rootPage =
+                      folder === meetingRoot
+                        ? folderPage
+                        : await getJSON<DirPage>(
+                            apiBase + "dir?prefix=" + encodeURIComponent(meetingRoot) + "&sort=name&limit=500",
+                          ).catch(() => null);
+                    if (rootPage) {
+                      const candidates = rootPage.files.map((f) => f.path);
+                      prev = previousNote(path, candidates);
+                      if (!prev) {
+                        const subdirs = rootPage.dirs
+                          .filter((d) => d.path + "/" !== folder)
+                          .sort((a, b) => (a.path > b.path ? -1 : a.path < b.path ? 1 : 0));
+                        for (const d of subdirs) {
+                          const sub = await getJSON<DirPage>(
+                            apiBase + "dir?prefix=" + encodeURIComponent(d.path + "/") + "&sort=name&limit=500",
+                          ).catch(() => null);
+                          if (!sub) continue;
+                          prev = previousNote(path, sub.files.map((f) => f.path));
+                          if (prev) break;
+                        }
+                      }
+                    }
+                  }
                   if (!prev) return null;
                   const got = await fetchBlobText(fileURLFor(apiBase, prev));
                   return { from: prev, items: got.kind === "text" ? openItems(got.text) : [] };

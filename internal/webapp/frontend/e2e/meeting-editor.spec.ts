@@ -133,8 +133,8 @@ test("Save anyway in a live room, then typing, writes both — no conflict copy"
   await page.keyboard.press("End");
   await page.keyboard.type(" and more");
   await expect.poll(() => read(page, file), { timeout: 15_000 }).toBe("short and more");
-  const tree = await (await page.request.get(`/api/p/${projectId}/tree?slim=1`)).text();
-  expect(tree).not.toContain(file + ".bdrive-conflict-");
+  const stat = await (await page.request.get(`/api/p/${projectId}/resolve?stat=1&path=${encodeURIComponent(file)}`)).json();
+  expect(stat.conflict_copies ?? []).toEqual([]);
 });
 
 test("edits made while the socket is down are marked pending, then land", async ({ page }) => {

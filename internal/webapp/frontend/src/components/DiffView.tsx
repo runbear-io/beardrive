@@ -4,7 +4,7 @@ import { getJSON, HttpError } from "../api/http";
 import { diffBase } from "../lib/activity";
 import { diffText, type DiffLine } from "../lib/diff";
 import { blobURL, fetchBlobText, useBlobText, type BlobText } from "../hooks/useBlob";
-import type { Node } from "../api/types";
+import type { RenderDoc } from "../api/types";
 import { handleLinkClick, transformHTML } from "./FileView";
 import { navigate } from "../nav";
 import { urlForPath } from "../router";
@@ -233,7 +233,6 @@ export function DiffTabs({
   kind,
   prev,
   cur,
-  flatFiles,
   projectId,
   onOpenFile,
 }: {
@@ -242,7 +241,6 @@ export function DiffTabs({
   kind: string;
   prev?: string;
   cur?: string; // absent for a delete: the panel then shows what was removed
-  flatFiles: Node[];
   projectId?: string;
   onOpenFile: (path: string) => void;
 }) {
@@ -271,7 +269,7 @@ export function DiffTabs({
             </div>
           ))}
         {tab === "rendered" && shown && (
-          <Rendered apiBase={apiBase} path={path} sha={shown} flatFiles={flatFiles} projectId={projectId} onOpenFile={onOpenFile} />
+          <Rendered apiBase={apiBase} path={path} sha={shown} projectId={projectId} onOpenFile={onOpenFile} />
         )}
         {tab === "full" && shown && <FullFile apiBase={apiBase} sha={shown} />}
       </div>
@@ -287,14 +285,12 @@ function Rendered({
   apiBase,
   path,
   sha,
-  flatFiles,
   projectId,
   onOpenFile,
 }: {
   apiBase: string;
   path: string;
   sha: string;
-  flatFiles: Node[];
   projectId?: string;
   onOpenFile: (path: string) => void;
 }) {
@@ -302,13 +298,13 @@ function Rendered({
   const img = /\.(png|jpe?g|gif|webp|svg)$/i.test(path);
   const { data, error } = useQuery({
     queryKey: ["render", apiBase, path, sha],
-    queryFn: () => getJSON<{ html: string }>(apiBase + "render?path=" + encodeURIComponent(path) + "&sha=" + sha),
+    queryFn: () => getJSON<RenderDoc>(apiBase + "render?path=" + encodeURIComponent(path) + "&sha=" + sha),
     enabled: md,
     retry: false,
   });
   const html = useMemo(
-    () => (data ? transformHTML(data.html, path, apiBase, flatFiles, projectId) : ""),
-    [data, path, apiBase, flatFiles, projectId],
+    () => (data ? transformHTML(data.html, path, apiBase, data.wikilinks, projectId) : ""),
+    [data, path, apiBase, projectId],
   );
   if (img) return <img className="dtabs-img" alt={basename(path)} src={blobURL(apiBase, sha, basename(path))} />;
   if (!md) return <div className="dv dv-msg">No rendered view for this file type — see Full file.</div>;

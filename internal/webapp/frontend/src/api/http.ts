@@ -189,7 +189,15 @@ const MAX_COMMENT_RECEIPTS = 8;
 const JOURNAL_RECEIPT = /^[A-Za-z0-9._-]+:[1-9][0-9]*$/;
 const COMMENT_RECEIPT = /^comments\/[0-9a-f]{12}\/([0-9]{19}-[0-9a-f]{8}|deleted)\.json$/;
 // The reads a journal receipt can change the answer of.
-const JOURNAL_READS: Record<string, true> = { tree: true, file: true, render: true, resolve: true, frame: true };
+const JOURNAL_READS: Record<string, true> = {
+  dir: true,
+  search: true,
+  summary: true,
+  file: true,
+  render: true,
+  resolve: true,
+  frame: true,
+};
 
 type Held = { token: string; at: number };
 const journalReceipts = new Map<string, Held[]>();

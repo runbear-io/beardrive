@@ -3,8 +3,17 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
 import { getJSON, postJSON, putText } from "../api/http";
-import type { ChangeFileDelta, Project, ServerConfig, UndoPlan } from "../api/types";
-import { patchTreeAndRevalidate, useHeat, useTree } from "../hooks/useBrowse";
+import type { ChangeFileDelta, DirListFile, Project, ResolveStatResult, ServerConfig, UndoPlan } from "../api/types";
+import {
+  loadMoreDirPage,
+  patchBrowseAndRevalidate,
+  useDirPage,
+  useDirTreeQueries,
+  useHeat,
+  useHomeInsights,
+  useResolveStat,
+  useSummary,
+} from "../hooks/useBrowse";
 import { useProjectEvents } from "../hooks/useProjectEvents";
 import { usePresence } from "../hooks/usePresence";
 import { PresenceBar } from "../components/PresenceBar";
@@ -18,13 +27,13 @@ import { toast } from "../toast";
 import { modalConfirm, modalPrompt } from "../modal";
 import { onSearchRequest } from "../search";
 import { AppShell, Icon, Page, RailBase, Topbar, closeSidebarOnMobile, syncSidebarInert, type PageWidth } from "../components/shell";
-import { FileTree, TreeFilter, ancestorsOf, type TreeActions } from "../components/FileTree";
+import { FileTree, TreeFilter, type TreeActions } from "../components/FileTree";
 import { Pinned, PinnedRail } from "../components/Pinned";
 import { SidebarSearch } from "../components/ProjectNav";
 import { useOpenCommentCounts } from "../hooks/useSidebar";
 import { markAllSeen, noteLeaving, pinsOf, setTreeOrder, togglePin, usePins, useTreeOrder, useVisitBaseline } from "../lib/visits";
 import { clearFilter, useSidebarSearch } from "../lib/sidebarSearch";
-import { treeStats } from "../lib/treeview";
+import { ancestorPrefixesOf, type TreeOrder } from "../lib/treeview";
 import { Breadcrumbs } from "../components/Breadcrumbs";
 import { FolderListing } from "../components/FolderListing";
 import { FileSkeleton, FileView, prefetchEditText, prefetchFile, preloadEditorForPath, preloadTextEditor, preloadVisualEditor, renderQuery } from "../components/FileView";
@@ -76,11 +85,15 @@ export default function Browser(props: {
   const routeKey = withoutFull(useLocationPath());
   const qc = useQueryClient();
 
-  const { tree, flatFiles, dirIndex, loaded } = useTree(apiBase, !hub || !!project);
-  // Live updates on top of the polls above: a teammate's change invalidates
-  // what it touched as it happens. Same gate as the tree — in hub mode there
-  // is nothing to stream until a project is chosen.
   const live = !hub || !!project;
+  const pid = hub ? project?.id : undefined;
+  const since = useVisitBaseline(pid);
+  const pins = usePins(pid);
+  const treeOrder = useTreeOrder();
+  const summary = useSummary(apiBase, since, pins, live);
+
+  // Live updates on top of the queries above: a teammate's change updates
+  // what it touched as it happens.
   const { people, setPeople } = usePresence(apiBase, route.path ?? "", live);
   useProjectEvents(apiBase, live, setPeople);
   const heatMap = useHeat(apiBase, hub && !!project && !!config.reads?.enabled);
@@ -99,57 +112,50 @@ export default function Browser(props: {
   const isHome = hub && !!project && !route.path && !route.view;
   const insightsOpen = route.view === "dashboard";
   const devices = useInsightsDevices(apiBase, insightsOpen);
+  const homeInsights = useHomeInsights(apiBase, isHome && live);
   useEffect(() => {
     if (insightsOpen || isHome) qc.invalidateQueries({ queryKey: ["heat", apiBase] });
   }, [insightsOpen, isHome, apiBase, qc]);
 
   const path = route.path;
-  const conflictCopies = useMemo(
-    () => flatFiles.filter((f) => parseConflict(f.path)?.original === path),
-    [flatFiles, path],
-  );
   // ?v= belongs to the file page; a view route or folder ignores it.
   const version = !route.view ? route.version : undefined;
   // On scoped view routes (/dashboard/<p>, /history/<p>) the subject of the
   // page is the target — the tree highlights it, not a menu item.
   const treePath = path || (route.view === "dashboard" || route.view === "history" ? route.viewTarget || "" : "");
-  const isDir = !!path && dirIndex.has(path);
-  // A file only counts as one when the tree actually contains it — a
-  // missing path gets the not-found view, not a broken file view. A pinned
-  // version (?v=) is the exception: it names exact bytes, which outlive the
-  // file, so a deleted file's past versions stay openable.
-  const isFile = !!path && loaded && !isDir && flatFiles.some((f) => f.path === path);
+  const statQ = useResolveStat(apiBase, treePath, treeOrder, true, live && !!treePath);
+  const stat = path ? statQ.data : undefined;
+  const statLoaded = !path || stat !== undefined;
+
+  const isDir = !!path && stat?.kind === "dir";
+  // A file only counts as one when /resolve?stat=1 confirms it — a missing
+  // path gets the not-found view, not a broken file view. A pinned version
+  // (?v=) is the exception: it names exact bytes, which outlive the file.
+  const isFile =
+    !!path &&
+    (stat?.kind === "file" ||
+      stat?.kind === "symlink" ||
+      (!!version && !isDir && stat?.kind !== "nfc_redirect" && stat?.kind !== "nfc_ambiguous"));
   // Allow cold file routes (Markdown, text, CSV, or pinned ?v=) to paint
-  // immediately without blocking on /tree?slim=1; corrected smoothly once /tree lands.
+  // immediately without blocking on /resolve?stat=1; corrected smoothly once stat lands.
   const speculativeFile =
-    !loaded && !!path && !route.view && !route.editing && (!!version || MD_EXT.test(path) || TEXT_EXT.test(path) || CSV_EXT.test(path));
-  /* The same name in another Unicode form. A Mac writes names decomposed
-     (NFD), a typed or pasted URL is composed (NFC): /notes/한글.md and the
-     synced file look identical and compare unequal. The tree's own spelling
-     wins — it is what the hub stores — so the address is rewritten to it. */
-  const nfcCandidates = useMemo(() => {
-    if (!path || !loaded || isDir || isFile) return [];
-    const want = path.normalize("NFC");
-    if (want === path && !/[^\x00-\x7f]/.test(path)) return [];
-    const seen = new Set<string>();
-    const out: Array<{ path: string; kind: "dir" | "file" }> = [];
-    for (const d of dirIndex.keys()) {
-      if (d.normalize("NFC") === want && !seen.has(d)) {
-        seen.add(d);
-        out.push({ path: d, kind: "dir" });
-      }
-    }
-    for (const f of flatFiles) {
-      if (f.path.normalize("NFC") === want && !seen.has(f.path)) {
-        seen.add(f.path);
-        out.push({ path: f.path, kind: "file" });
-      }
-    }
-    return out;
-  }, [path, loaded, isDir, isFile, dirIndex, flatFiles]);
-  const nfcTwin = nfcCandidates.length === 1 ? nfcCandidates[0] : undefined;
-  const ambiguousNfcTwins = nfcCandidates.length > 1 ? nfcCandidates : undefined;
-  const isMissing = !!path && loaded && !isDir && !isFile && !version && !nfcTwin && !ambiguousNfcTwins;
+    !statLoaded && !!path && !route.view && !route.editing && (!!version || MD_EXT.test(path) || TEXT_EXT.test(path) || CSV_EXT.test(path));
+
+  const nfcTwin =
+    stat?.kind === "nfc_redirect" && stat.canonical_path
+      ? { path: stat.canonical_path, kind: stat.target_kind ?? ("file" as const) }
+      : undefined;
+  const ambiguousNfcTwins = stat?.kind === "nfc_ambiguous" ? stat.nfc_twins : undefined;
+  const isMissing = !!path && stat?.kind === "missing" && !version;
+  const conflictCopies = stat?.conflict_copies ?? [];
+  const originalExists = !!stat?.original_exists;
+  const statFileEntry = stat && !isDir ? (stat.entry as DirListFile | undefined) : undefined;
+  const fileSymlink =
+    stat?.kind === "symlink" && statFileEntry?.link
+      ? { target: statFileEntry.link, inProject: !!stat.link_in_project }
+      : undefined;
+  const fileSize = statFileEntry?.size;
+
   useEffect(() => {
     if (!nfcTwin) return;
     navigate(
@@ -162,59 +168,84 @@ export default function Browser(props: {
   useEffect(() => {
     if (hub && project && isFile && !version) noteOpened(project.id, path);
   }, [hub, project, isFile, path, version]);
-  // A markdown address does not need the tree to start fetching its content.
+  // A markdown address does not need /resolve?stat=1 to start fetching its content.
   useEffect(() => {
-    if ((!hub || project) && !loaded && path && !route.view && MD_EXT.test(path)) qc.prefetchQuery(renderQuery(apiBase, path, version));
-  }, [hub, project, loaded, path, route.view, version, apiBase, qc]);
+    if ((!hub || project) && !statLoaded && path && !route.view && MD_EXT.test(path)) qc.prefetchQuery(renderQuery(apiBase, path, version));
+  }, [hub, project, statLoaded, path, route.view, version, apiBase, qc]);
 
-  /* ---- an address whose file moved ----
-     Files get renamed and dragged into folders, and the old URL is already
-     in someone's notes. The server can pair the delete with the put that
-     carried the same blob, so ask it — but only once the tree says the path
-     is gone, so the happy path costs nothing. It is a separate call rather
-     than the X-Bdrive-Canonical-Path header /file answers with, because we
-     never fetch a missing file at all, and a moved FOLDER has no content
-     fetch to hang a header on. */
-  const { data: moved } = useQuery({
-    queryKey: ["resolve", apiBase, path],
-    queryFn: () =>
-      getJSON<{ to: string; kind: string }>(apiBase + "resolve?path=" + encodeURIComponent(path)),
-    enabled: isMissing,
-    retry: false, // a 404 here is the normal answer, not a flake
-    staleTime: 60_000,
-  });
+  /* ---- an address whose file moved ---- */
   const [movedFrom, setMovedFrom] = useState<{ from: string; to: string } | null>(null);
   useEffect(() => {
-    if (!isMissing || !moved?.to) return;
-    setMovedFrom({ from: path, to: moved.to });
-    navigate(urlForPath(moved.to, project?.id, undefined, route.full, route.editing), {
+    if (!path || stat?.kind !== "moved" || !stat.moved_to) return;
+    setMovedFrom({ from: path, to: stat.moved_to });
+    navigate(urlForPath(stat.moved_to, project?.id, undefined, route.full, route.editing), {
       replace: true,
     });
-  }, [isMissing, moved, path, project?.id, route.full, route.editing]);
+  }, [path, stat?.kind, stat?.moved_to, project?.id, route.full, route.editing]);
 
   /* ---- tree expansion ---- */
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const dirPrefixes = useMemo(() => {
+    const out = [""];
+    for (const k of expanded) {
+      if (!k.startsWith("\u0000sys:")) out.push(k + "/");
+    }
+    return out;
+  }, [expanded]);
+  const sysPrefixes = useMemo(() => {
+    const out: string[] = [];
+    for (const k of expanded) {
+      if (k.startsWith("\u0000sys:")) {
+        const parent = k.slice(5);
+        out.push(parent ? parent + "/" : "");
+      }
+    }
+    return out;
+  }, [expanded]);
+  const { dirPages, sysDirPages } = useDirTreeQueries(apiBase, dirPrefixes, sysPrefixes, treeOrder, live);
+  const rootDir = dirPages.get("");
+  const listingPrefix = isDir ? path + "/" : "";
+  const folderListingPage = useDirPage(apiBase, listingPrefix, "name", false, live && isDir);
+  const rootListingPage = useDirPage(apiBase, "", "name", false, live && isHome);
+  const [loadingMore, setLoadingMore] = useState<Set<string>>(() => new Set());
+  const onLoadMore = useCallback(
+    async (prefix: string, orderOverride?: TreeOrder) => {
+      const ord = orderOverride ?? treeOrder;
+      setLoadingMore((s) => new Set(s).add(prefix));
+      try {
+        await loadMoreDirPage(qc, apiBase, prefix, ord, false);
+      } finally {
+        setLoadingMore((s) => {
+          const next = new Set(s);
+          next.delete(prefix);
+          return next;
+        });
+      }
+    },
+    [qc, apiBase, treeOrder],
+  );
   const firstLoad = useRef(true);
   useEffect(() => {
     // First render of the tree: every folder starts closed, except a lone
     // root folder — opening it spares the user a single shut folder.
-    if (!tree || !firstLoad.current) return;
+    if (!rootDir || !firstLoad.current) return;
     firstLoad.current = false;
-    const rootDirs = (tree.children || []).filter((c) => c.dir);
-    if (rootDirs.length === 1) setExpanded((s) => new Set(s).add(rootDirs[0].path));
-  }, [tree]);
+    if (rootDir.dir_count === 1 && rootDir.dirs.length === 1) {
+      setExpanded((s) => new Set(s).add(rootDir.dirs[0].path));
+    }
+  }, [rootDir]);
   useEffect(() => {
     // Opening any path (tree click, palette, wikilink, deep link — or a
     // scoped dashboard/history view of it) unfolds the way to it; a selected
     // folder itself opens too.
-    if (!treePath || !loaded) return;
+    if (!treePath) return;
     setExpanded((s) => {
       const next = new Set(s);
-      for (const a of ancestorsOf(treePath)) next.add(a);
-      if (dirIndex.has(treePath)) next.add(treePath);
+      for (const a of ancestorPrefixesOf(treePath)) next.add(a.slice(0, -1));
+      if (statQ.data?.kind === "dir") next.add(treePath);
       return next;
     });
-  }, [treePath, loaded, dirIndex]);
+  }, [treePath, statQ.data?.kind]);
   const onToggle = useCallback((p: string) => {
     setExpanded((s) => {
       const next = new Set(s);
@@ -673,7 +704,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "put", sha, time: new Date().toISOString() }]);
+        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "put", sha, time: new Date().toISOString() }]);
         // Reset, not just invalidated: an invalidated query keeps painting
         // its old data while it refetches, which showed the overwritten
         // version for a moment on opening the file after a restore.
@@ -713,7 +744,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "delete" }]);
+        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "delete" }]);
         qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
         qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
         toast("Removed " + p + " — it syncs to every device like any other change.");
@@ -813,7 +844,7 @@ export default function Browser(props: {
                 a.action === "remove" ? { path: a.path, op: "delete" } : { path: a.path, op: "put", time: nowIso },
               )
             : [];
-        await patchTreeAndRevalidate(qc, apiBase, deltas);
+        await patchBrowseAndRevalidate(qc, apiBase, deltas);
         for (const a of done.undone) {
           qc.invalidateQueries({ queryKey: ["render", apiBase, a.path] });
           qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, a.path)] });
@@ -897,19 +928,12 @@ export default function Browser(props: {
     if (config.auth?.enabled) {
       add({ icon: "power", label: "Sign out", kind: "action", group: "Account", run: () => (window.location.href = "/auth/logout") });
     }
-    for (const d of dirIndex.keys()) add({ icon: "folder", label: d, kind: "folder", run: () => openPath(d) });
-    // A conflict copy is a badge on its original in the tree, not a row of
-    // its own; the same here.
-    for (const f of flatFiles) {
-      if (!parseConflict(f.path)) add({ icon: "doc", label: f.path, kind: "file", run: () => openPath(f.path) });
-    }
     return items;
-  }, [hub, project, path, isFile, canShare, canCopy, canPrint, config.auth?.enabled, dirIndex, flatFiles, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow, openPath]);
+  }, [hub, project, path, isFile, canShare, canCopy, canPrint, config.auth?.enabled, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow]);
   const recents = useRecents(hub ? project?.id : undefined);
   const paletteRecent = useMemo(() => recents.map((r) => r.path).filter((p) => p !== path), [recents, path]);
 
   /* ---- sidebar: last visit, pins, filter mode, row actions ---- */
-  const pid = hub ? project?.id : undefined;
   useEffect(() => {
     if (!pid) return;
     const leave = () => noteLeaving(pid);
@@ -923,19 +947,26 @@ export default function Browser(props: {
   useEffect(() => {
     if (pid && activityOpen) markAllSeen(pid);
   }, [pid, activityOpen]);
-  const since = useVisitBaseline(pid);
-  const stats = useMemo(() => treeStats(tree, since), [tree, since]);
-  const pins = usePins(pid);
   const commentCounts = useOpenCommentCounts(apiBase, !!pid && !!config.comments && pins.length > 0);
+  const conflictsByPath = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of summary?.conflicts ?? []) {
+      m.set(c.original, (m.get(c.original) ?? 0) + 1);
+    }
+    return m;
+  }, [summary?.conflicts]);
   const pinBadges = useMemo(
-    () => ({ comments: commentCounts, conflicts: stats.conflicts }),
-    [commentCounts, stats.conflicts],
+    () => ({ comments: commentCounts, conflicts: conflictsByPath }),
+    [commentCounts, conflictsByPath],
   );
-  const filePaths = useMemo(() => new Set(flatFiles.map((f) => f.path)), [flatFiles]);
-  const pinExists = useCallback((p: string) => filePaths.has(p) || dirIndex.has(p), [filePaths, dirIndex]);
-  const dirPaths = useMemo(() => [...dirIndex.keys()], [dirIndex]);
+  const pinExists = useCallback(
+    (p: string) => {
+      if (!summary?.files || !Object.hasOwn(summary.files, p)) return true;
+      return summary.files[p].live;
+    },
+    [summary],
+  );
   const { query: filterQuery } = useSidebarSearch();
-  const treeOrder = useTreeOrder();
   useEffect(() => clearFilter, []);
 
   // New files go through upload/content, so they need uploads enabled on the
@@ -951,46 +982,45 @@ export default function Browser(props: {
       const name = (await modalPrompt("New file", "File name", "untitled.md", "Create"))?.trim().replace(/^\/+/, "");
       if (!name) return;
       const p = (folder ? folder + "/" : "") + name;
-      if (dirIndex.has(p)) {
-        toast(p + " already exists", true);
-        return;
-      }
-      if (flatFiles.some((f) => f.path === p)) {
-        navigate(urlForPath(p, project?.id, undefined, route.full, true));
-        closeSidebarOnMobile();
-        return;
-      }
-      const normalized = p.normalize("NFC");
-      for (const d of dirIndex.keys()) {
-        if (d.normalize("NFC") === normalized) {
-          toast(d + " already exists", true);
+      try {
+        const existing = await getJSON<ResolveStatResult>(
+          apiBase + "resolve?stat=1&path=" + encodeURIComponent(p),
+        );
+        if (existing.kind === "dir") {
+          toast(p + " already exists", true);
           return;
         }
-      }
-      const nfcMatches = flatFiles.filter((f) => f.path.normalize("NFC") === normalized);
-      if (nfcMatches.length > 1) {
-        toast(`Multiple files already match "${p}" in different Unicode forms — choose one from the file tree`, true);
-        return;
-      }
-      if (nfcMatches.length === 1) {
-        navigate(urlForPath(nfcMatches[0].path, project?.id, undefined, route.full, true));
-        closeSidebarOnMobile();
-        return;
-      }
-      const caseTwin = flatFiles.find((f) => f.path.normalize("NFC").toLowerCase() === normalized.toLowerCase());
-      if (caseTwin) {
-        toast(`A file named "${caseTwin.path}" already exists — macOS and Windows treat uppercase/lowercase names as the same file`, true);
-        return;
+        if (existing.kind === "file" || existing.kind === "symlink") {
+          navigate(urlForPath(p, project?.id, undefined, route.full, true));
+          closeSidebarOnMobile();
+          return;
+        }
+        if (existing.kind === "nfc_ambiguous") {
+          toast(`Multiple files already match "${p}" in different Unicode forms — choose one from the file tree`, true);
+          return;
+        }
+        if (existing.kind === "nfc_redirect" && existing.canonical_path) {
+          if (existing.target_kind === "dir") {
+            toast(existing.canonical_path + " already exists", true);
+            return;
+          }
+          navigate(urlForPath(existing.canonical_path, project?.id, undefined, route.full, true));
+          closeSidebarOnMobile();
+          return;
+        }
+        if (existing.case_twins?.length) {
+          toast(
+            `A file named "${existing.case_twins[0].path}" already exists — macOS and Windows treat uppercase/lowercase names as the same file`,
+            true,
+          );
+          return;
+        }
+      } catch {
+        // Proceed to create if resolve fails transiently; upload/content will still validate.
       }
       try {
         const res = await putText(apiBase + "upload/content?path=" + encodeURIComponent(p), "");
-        /* The new file is on screen at once: in the tree, and as the empty
-           buffer the editor opens on, so the edit page neither waits for a
-           tree refetch nor shows a skeleton for bytes we already know. A tree
-           read already in flight predates the create and would drop the row,
-           so it is cancelled first; the refetch after carries this write's
-           receipt, so whichever hub process answers includes the file. */
-        await patchTreeAndRevalidate(qc, apiBase, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]);
+        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]);
         const seeded: BlobText = res.sha ? { kind: "text", text: "", sha: res.sha } : { kind: "text", text: "" };
         qc.setQueryData(textQueryOptions(fileURLFor(apiBase, p)).queryKey, seeded);
         navigate(urlForPath(p, project?.id, undefined, false, true));
@@ -999,7 +1029,7 @@ export default function Browser(props: {
         toast("Could not create " + p + ": " + (err as Error).message, true);
       }
     },
-    [apiBase, flatFiles, dirIndex, project?.id, qc, route.full],
+    [apiBase, project?.id, qc, route.full],
   );
   // A file row the pointer rests on is likely the next page: start its reads,
   // and on a press the editor chunk too for someone who could edit it.
@@ -1057,7 +1087,14 @@ export default function Browser(props: {
   }, [moreOpen]);
 
   /* ---- content view ---- */
-  const isFolderFn = useCallback((p: string) => dirIndex.has(p), [dirIndex]);
+  const isFolderFn = useCallback(
+    (p: string) => {
+      if (!p) return true;
+      if (p === treePath && statQ.data) return statQ.data.kind === "dir";
+      return dirPages.has(p + "/");
+    },
+    [treePath, statQ.data, dirPages],
+  );
   // One column decision per route (see <Page> in shell.tsx). File views also
   // carry the markdown typography class, which used to sit on #content itself
   // — putting the width there made the gutter eat into the reading column, so
@@ -1072,17 +1109,13 @@ export default function Browser(props: {
     pageWidth = "wide";
     view = (
       <Insights
-        apiBase={hub ? apiBase : undefined}
-        flatFiles={flatFiles}
-        heatMap={heatMap}
+        apiBase={apiBase}
         devices={devices}
         scope={route.viewTarget || ""}
-        loading={!loaded}
         installHref={project ? urlForView("install", project.id) : undefined}
         onOpenFile={openPath}
         onOpenFolder={openPath}
         onOpenHistory={openHistory}
-        isFolder={isFolderFn}
       />
     );
   } else if (route.view === "history") {
@@ -1094,7 +1127,6 @@ export default function Browser(props: {
         apiBase={apiBase}
         target={route.viewTarget || ""}
         isFolder={isFolderFn}
-        flatFiles={flatFiles}
         projectId={project?.id}
         onOpen={openPath}
         onMeta={setMeta}
@@ -1109,7 +1141,7 @@ export default function Browser(props: {
       />
     );
   } else if (path) {
-    if ((!loaded && !speculativeFile) || nfcTwin) {
+    if ((!statLoaded && !speculativeFile) || nfcTwin || stat?.kind === "moved") {
       view = MD_EXT.test(path) ? <FileSkeleton /> : <div className="empty">Loading…</div>;
     } else if (ambiguousNfcTwins) {
       const unicodeForm = (s: string) =>
@@ -1139,8 +1171,6 @@ export default function Browser(props: {
         </div>
       );
     } else if (isMissing) {
-      // The tree polls every few seconds, so a file that's mid-upload (or
-      // mid-sync from a teammate's device) appears here on its own.
       view = (
         <div className="notfound">
           <h1>Couldn't find that</h1>
@@ -1149,12 +1179,15 @@ export default function Browser(props: {
           </p>
           <p className="nf-sub">
             If it was just created, it may still be uploading or syncing
-            from a teammate's device — this page checks again automatically
-            every few seconds, so refresh or come back in a moment.
+            from a teammate's device — refresh or check again in a moment.
           </p>
           <button
             className="pbtn"
-            onClick={() => qc.invalidateQueries({ queryKey: ["tree", apiBase] })}
+            onClick={() => {
+              void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase, path] });
+              void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+              void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
+            }}
           >
             Check again
           </button>
@@ -1163,13 +1196,18 @@ export default function Browser(props: {
     } else if (isDir) {
       view = ( // structured view — default app column; read is for rendered files only
         <FolderListing
-          node={dirIndex.get(path)!}
+          title={path.split("/").pop() || path}
+          path={path}
+          dirPage={folderListingPage}
+          conflicts={summary?.conflicts}
           heatMap={heatMap}
           folders={folderRules}
           hub={hub && !!project}
           apiBase={apiBase}
           onOpen={openPath}
           onFullHistory={openHistory}
+          onLoadMore={() => void onLoadMore(listingPrefix, "name")}
+          loadingMore={loadingMore.has(listingPrefix)}
           onRendered={onRendered}
           onPrefetch={prefetchRow}
         />
@@ -1208,8 +1246,8 @@ export default function Browser(props: {
           {!version && !conflict && conflictCopies.length > 0 && (
             <div className="banner" role="status">
               Other edits to this file were preserved separately.{" "}
-              {conflictCopies.map((f) => (
-                <Button key={f.path} variant="link" onClick={() => openPath(f.path)}>
+              {conflictCopies.map((copyPath) => (
+                <Button key={copyPath} variant="link" onClick={() => openPath(copyPath)}>
                   Resolve conflict copy
                 </Button>
               ))}
@@ -1222,11 +1260,7 @@ export default function Browser(props: {
               conflictPath={path}
               canEdit={canEdit}
               onResolved={(target) => openPath(target)}
-              originalHref={
-                flatFiles.some((f) => f.path === conflict.original)
-                  ? () => openPath(conflict.original)
-                  : undefined
-              }
+              originalHref={originalExists ? () => openPath(conflict.original) : undefined}
             />
           )}
           {(() => {
@@ -1236,7 +1270,8 @@ export default function Browser(props: {
                 path={path}
                 version={version}
                 heatMap={heatMap}
-                flatFiles={flatFiles}
+                symlink={fileSymlink}
+                fileSize={fileSize}
                 projectId={project?.id}
                 onOpenFile={openLink}
                 onMeta={setMeta}
@@ -1246,7 +1281,7 @@ export default function Browser(props: {
                 me={editorIdentity}
                 commentable={commentsOn}
                 flushRef={editFlushRef}
-                treeLoaded={loaded}
+                statLoaded={statLoaded}
               />
             );
             if (!commentsOn) return file;
@@ -1273,13 +1308,13 @@ export default function Browser(props: {
   } else if (isHome) {
     // Two columns once there is something to summarise; the first-run guide
     // keeps the column /install renders it in.
-    if (flatFiles.length > 0) pageWidth = "wide";
+    if ((summary?.file_count ?? 0) > 0) pageWidth = "wide";
     view = (
       <Home
         project={project!}
-        tree={tree}
-        flatFiles={flatFiles}
-        loaded={loaded}
+        summary={summary}
+        rootDir={rootListingPage}
+        homeInsights={homeInsights}
         heatMap={heatMap}
         folders={folderRules}
         me={config.me}
@@ -1287,6 +1322,8 @@ export default function Browser(props: {
         existing={route.connect === "existing"}
         onOpen={openPath}
         onFullHistory={openHistory}
+        onLoadMoreRoot={() => void onLoadMore("", "name")}
+        loadingMoreRoot={loadingMore.has("")}
         onRendered={onRendered}
       />
     );
@@ -1572,7 +1609,7 @@ export default function Browser(props: {
           <>
             {!hub && <SidebarSearch />}
             {filterQuery.trim() ? (
-              <TreeFilter query={filterQuery} dirs={dirPaths} files={flatFiles} onOpen={treeActions.open} />
+              <TreeFilter apiBase={apiBase} query={filterQuery} onOpen={treeActions.open} />
             ) : (
               <>
                 {pid && (
@@ -1612,14 +1649,19 @@ export default function Browser(props: {
                   </div>
                 )}
                 <FileTree
-                  root={tree}
+                  dirPages={dirPages}
+                  sysDirPages={sysDirPages}
+                  summary={summary}
                   expanded={expanded}
                   onToggle={onToggle}
                   currentPath={treePath}
                   listingShowing={listingShowing}
                   restricted={restrictedDirs}
-                  stats={stats}
                   order={treeOrder}
+                  keepEntry={stat?.entry}
+                  keepIsDir={isDir}
+                  onLoadMore={(prefix) => void onLoadMore(prefix)}
+                  loadingMore={loadingMore}
                   actions={treeActions}
                 />
               </>
@@ -1694,6 +1736,8 @@ export default function Browser(props: {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         candidates={paletteCandidates}
+        apiBase={live ? apiBase : ""}
+        onOpenPath={openPath}
         recent={paletteRecent}
         initialQuery={paletteQuery}
       />

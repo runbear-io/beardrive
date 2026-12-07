@@ -37,6 +37,8 @@ test("an idle tab does not fetch the project down again", async ({ page }) => {
   // The three that used to run on timers. A live change stream already says
   // when any of them is wrong, so an idle tab must ask for none of them.
   expect(hits("/tree")).toHaveLength(0);
+  expect(hits("/dir")).toHaveLength(0);
+  expect(hits("/summary")).toHaveLength(0);
   expect(hits("/heat")).toHaveLength(0);
   expect(hits("/api/projects")).toHaveLength(0);
 
@@ -69,7 +71,7 @@ test("responses are compressed, and streams are left alone", async ({ page }) =>
   const enc = new Map<string, string | null>();
   page.on("response", async (r) => {
     const name = new URL(r.url()).pathname.split("/").pop() || "";
-    if (["tree", "events", "collab"].includes(name) && !enc.has(name)) {
+    if (["dir", "summary", "events", "collab"].includes(name) && !enc.has(name)) {
       enc.set(name, await r.headerValue("content-encoding").catch(() => null));
     }
   });
@@ -80,7 +82,7 @@ test("responses are compressed, and streams are left alone", async ({ page }) =>
   await page.waitForSelector("#sidebar");
   await page.waitForTimeout(2_000); // the SSE stream opens just after paint
 
-  expect(enc.get("tree"), "the biggest response on the wire").toBe("gzip");
+  expect(enc.get("summary") ?? enc.get("dir"), "JSON browse responses").toBe("gzip");
   // Buffering an event stream to save bytes trades away the whole point of
   // the stream — and once took live updates and co-editing down with it.
   expect(enc.get("events") ?? "").not.toBe("gzip");
@@ -212,8 +214,9 @@ test("a peer's write costs the rest of us almost nothing", async ({ page, browse
   const hits = (s: string) => seen.filter((u) => u.includes(s));
   // Heat is READ telemetry. A write cannot move it, so it must not be asked.
   expect(hits("/heat"), `heat refetched: ${hits("/heat").join(", ")}`).toHaveLength(0);
-  // The tree is the expensive one, and one write may refresh it at most once.
-  expect(hits("/tree").length).toBeLessThanOrEqual(1);
+  // /tree is retired; incremental SSE deltas patch /dir and /summary in place.
+  expect(hits("/tree")).toHaveLength(0);
+  expect(hits("/dir").length).toBeLessThanOrEqual(1);
   expect(seen.length, `a one-file write cost ${seen.length} requests: ${seen.join(", ")}`)
     .toBeLessThanOrEqual(2);
 });
