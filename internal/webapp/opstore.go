@@ -63,6 +63,7 @@ type OpStore struct {
 	largeStreamSem  chan struct{}
 	leaseSeq        atomic.Uint64
 	bucketFlight    singleflight.Group
+	dirsFlight      singleflight.Group
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy
@@ -211,9 +212,11 @@ func (s *OpStore) q(query string) string {
 func (s *OpStore) migrate() error {
 	pathCol := "TEXT NOT NULL"
 	pathFoldCol := "TEXT NOT NULL DEFAULT ''"
+	nullablePathCol := "TEXT"
 	if s.d == dialectPostgres {
 		pathCol = `TEXT COLLATE "C" NOT NULL`
 		pathFoldCol = `TEXT COLLATE "C" NOT NULL DEFAULT ''`
+		nullablePathCol = `TEXT COLLATE "C"`
 	}
 	type ddlStmt struct {
 		kind string // "table" or "index"
@@ -228,7 +231,8 @@ func (s *OpStore) migrate() error {
 			backfilled INTEGER NOT NULL DEFAULT 0,
 			max_lamport BIGINT NOT NULL DEFAULT 0,
 			comment_rev BIGINT NOT NULL DEFAULT 0,
-			history_buckets_seq BIGINT NOT NULL DEFAULT -1
+			history_buckets_seq BIGINT NOT NULL DEFAULT -1,
+			dirs_seq BIGINT NOT NULL DEFAULT -1
 		)`},
 		{"table", "project_history_buckets", `CREATE TABLE IF NOT EXISTS project_history_buckets (
 			project TEXT NOT NULL,
@@ -310,9 +314,24 @@ func (s *OpStore) migrate() error {
 			deleted INTEGER NOT NULL DEFAULT 0,
 			ever_blob INTEGER NOT NULL DEFAULT 0,
 			path_fold ` + pathFoldCol + `,
+			parent_dir ` + nullablePathCol + `,
+			base_fold ` + nullablePathCol + `,
+			op_unix BIGINT,
+			op_nsec INTEGER,
 			PRIMARY KEY (project, path)
 		)`},
 		{"index", "idx_pfiles_live", `CREATE INDEX IF NOT EXISTS idx_pfiles_live ON project_files (project, deleted, path)`},
+		{"table", "project_dirs", `CREATE TABLE IF NOT EXISTS project_dirs (
+			project TEXT NOT NULL,
+			dir_path ` + pathCol + `,
+			parent_dir ` + pathCol + `,
+			direct_items BIGINT NOT NULL DEFAULT 0,
+			latest_unix BIGINT NOT NULL DEFAULT 0,
+			latest_nsec INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (project, dir_path)
+		)`},
+		{"index", "idx_pdirs_parent", `CREATE INDEX IF NOT EXISTS idx_pdirs_parent ON project_dirs (project, parent_dir, dir_path)`},
+		{"index", "idx_pdirs_parent_mtime", `CREATE INDEX IF NOT EXISTS idx_pdirs_parent_mtime ON project_dirs (project, parent_dir, latest_unix DESC, latest_nsec DESC, dir_path)`},
 		{"table", "project_move_halves", `CREATE TABLE IF NOT EXISTS project_move_halves (
 			project TEXT NOT NULL,
 			half_kind TEXT NOT NULL,
@@ -420,12 +439,30 @@ func (s *OpStore) migrate() error {
 	if err := s.ensureProjectFilesFoldColumnWith(colExec, colQuery, pathFoldCol); err != nil {
 		return fmt.Errorf("migrate opstore project_files fold column: %w", err)
 	}
+	if err := s.ensureProjectFilesDirColumnsWith(colExec, colQuery, nullablePathCol); err != nil {
+		return fmt.Errorf("migrate opstore project_files dir columns: %w", err)
+	}
 	if s.d != dialectPostgres {
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_fold ON project_files (project, path_fold) WHERE deleted = 0`); err != nil {
 			return fmt.Errorf("migrate opstore fold index: %w", err)
 		}
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
 			return fmt.Errorf("migrate opstore empty index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_parent ON project_files (project, parent_dir, path) WHERE deleted = 0`); err != nil {
+			return fmt.Errorf("migrate opstore parent index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_parent_mtime ON project_files (project, parent_dir, op_unix DESC, op_nsec DESC, path) WHERE deleted = 0`); err != nil {
+			return fmt.Errorf("migrate opstore parent mtime index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_base_fold ON project_files (project, base_fold) WHERE deleted = 0`); err != nil {
+			return fmt.Errorf("migrate opstore base fold index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_conflicts ON project_files (project, path) WHERE deleted = 0 AND path LIKE '%.bdrive-conflict-%'`); err != nil {
+			return fmt.Errorf("migrate opstore conflicts index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_dir_nulls ON project_files (project) WHERE deleted = 0 AND (parent_dir IS NULL OR base_fold IS NULL OR op_unix IS NULL OR op_nsec IS NULL)`); err != nil {
+			return fmt.Errorf("migrate opstore dir nulls index: %w", err)
 		}
 	}
 	if s.d == dialectPostgres {
@@ -435,6 +472,7 @@ func (s *OpStore) migrate() error {
 		if err := s.ensureTableColumnsWith(colExec, colQuery, "project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
 			{"history_buckets_seq", "BIGINT NOT NULL DEFAULT -1"},
+			{"dirs_seq", "BIGINT NOT NULL DEFAULT -1"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -445,6 +483,7 @@ func (s *OpStore) migrate() error {
 		if err := s.ensureTableColumns("project_seq", []colDef{
 			{"comment_rev", "BIGINT NOT NULL DEFAULT 0"},
 			{"history_buckets_seq", "BIGINT NOT NULL DEFAULT -1"},
+			{"dirs_seq", "BIGINT NOT NULL DEFAULT -1"},
 		}); err != nil {
 			return fmt.Errorf("migrate opstore project_seq comment_rev: %w", err)
 		}
@@ -465,6 +504,21 @@ func (s *OpStore) migrate() error {
 			return err
 		}
 		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_empty", 0x6264726976653034, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_empty ON project_files (project, path) WHERE deleted = 0 AND size = 0 AND link = ''`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_parent", 0x6264726976653035, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_parent ON project_files (project, parent_dir, path) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_parent_mtime", 0x6264726976653036, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_parent_mtime ON project_files (project, parent_dir, op_unix DESC, op_nsec DESC, path) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_base_fold", 0x6264726976653037, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_base_fold ON project_files (project, base_fold) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_conflicts", 0x6264726976653038, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_conflicts ON project_files (project, path) WHERE deleted = 0 AND path LIKE '%.bdrive-conflict-%'`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_dir_nulls", 0x6264726976653039, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_dir_nulls ON project_files (project) WHERE deleted = 0 AND (parent_dir IS NULL OR base_fold IS NULL OR op_unix IS NULL OR op_nsec IS NULL)`); err != nil {
 			return err
 		}
 	}
@@ -640,6 +694,15 @@ func (s *OpStore) ensureDataDirtyEpochColumnWith(ex, qr sqlOpTarget) error {
 func (s *OpStore) ensureProjectFilesFoldColumnWith(ex, qr sqlOpTarget, decl string) error {
 	return s.ensureTableColumnsWith(ex, qr, "project_files", []colDef{
 		{"path_fold", decl},
+	})
+}
+
+func (s *OpStore) ensureProjectFilesDirColumnsWith(ex, qr sqlOpTarget, nullablePathDecl string) error {
+	return s.ensureTableColumnsWith(ex, qr, "project_files", []colDef{
+		{"parent_dir", nullablePathDecl},
+		{"base_fold", nullablePathDecl},
+		{"op_unix", "BIGINT"},
+		{"op_nsec", "INTEGER"},
 	})
 }
 
@@ -853,8 +916,49 @@ func (s *OpStore) ensureTableColumnsWith(ex, qr sqlOpTarget, table string, cols 
 			if haveCols[c.name] {
 				continue
 			}
-			if _, err := ex.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl); err != nil {
-				return err
+			ddl := "ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + c.name + " " + c.decl
+			if cq, ok := ex.(*connQuerier); ok {
+				const maxAttempts = 5
+				var lastErr error
+				for attempt := range maxAttempts {
+					tx, berr := cq.conn.BeginTx(context.Background(), nil)
+					if berr != nil {
+						return berr
+					}
+					if _, lerr := tx.ExecContext(context.Background(), `SET LOCAL lock_timeout = '3s'`); lerr != nil {
+						_ = tx.Rollback()
+						return lerr
+					}
+					if _, aerr := tx.ExecContext(context.Background(), ddl); aerr != nil {
+						_ = tx.Rollback()
+						lastErr = aerr
+						if isPGLockTimeoutErr(aerr) && attempt+1 < maxAttempts {
+							time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+							continue
+						}
+						return aerr
+					}
+					if cerr := tx.Commit(); cerr != nil {
+						lastErr = cerr
+						if isPGLockTimeoutErr(cerr) && attempt+1 < maxAttempts {
+							time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+							continue
+						}
+						return cerr
+					}
+					lastErr = nil
+					break
+				}
+				if lastErr != nil {
+					return lastErr
+				}
+			} else {
+				if _, ok := ex.(*txQuerier); ok {
+					_, _ = ex.Exec(`SET LOCAL lock_timeout = '3s'`)
+				}
+				if _, err := ex.Exec(ddl); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -984,7 +1088,7 @@ type CommitOpsRequest struct {
 	StampDevice         Identity     // non-empty ID stamps Seq/Lamport/Time inside the tx
 	Base                *commitBase  // optional atomic If-Match guard
 	MarkBackfil         bool
-	RequireKeepExisting bool                        // refuse full-journal PUTs that drop already-committed slots
+	RequireKeepExisting bool                            // refuse full-journal PUTs that drop already-committed slots
 	ScopeCheck          func(newOps []journal.Op) error // optional folder-permission guard on non-replayed ops
 }
 
@@ -1078,11 +1182,12 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, _, curBucketsSeq, err := s.lockProjectSeqTx(ctx, tx, req.Project)
+	curSeq, curRev, curMaxLam, _, curBucketsSeq, curDirsSeq, err := s.lockProjectSeqWithDirsTx(ctx, tx, req.Project)
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
 	bucketsInSync := curBucketsSeq == curSeq && curBucketsSeq >= 0
+	dirsInSync := curDirsSeq == curSeq && curDirsSeq >= 0
 
 	if req.Base != nil {
 		if err := s.checkBaseTx(ctx, tx, req.Project, req.Base); err != nil {
@@ -1308,14 +1413,19 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	if req.MarkBackfil {
 		backfilVal = 1
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END, history_buckets_seq = CASE WHEN history_buckets_seq = ? THEN ? ELSE history_buckets_seq END WHERE project = ?`),
-		nextSeq, nextRev, nextMaxLam, backfilVal, curSeq, nextSeq, req.Project); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = CASE WHEN backfilled = 1 THEN 1 ELSE ? END, history_buckets_seq = CASE WHEN history_buckets_seq = ? THEN ? ELSE history_buckets_seq END, dirs_seq = CASE WHEN dirs_seq = ? THEN ? ELSE dirs_seq END WHERE project = ?`),
+		nextSeq, nextRev, nextMaxLam, backfilVal, curSeq, nextSeq, curSeq, nextSeq, req.Project); err != nil {
 		return CommitOpsResult{}, fmt.Errorf("advance project_seq: %w", err)
 	}
 
 	touchedInfo, err := s.finishRefoldPathsTx(ctx, tx, req.Project, plan, nextRev)
 	if err != nil {
 		return CommitOpsResult{}, err
+	}
+	if dirsInSync {
+		if err := s.updateProjectDirsForCommitTx(ctx, tx, req.Project, plan.existing, plan.pathList, touchedInfo); err != nil {
+			return CommitOpsResult{}, fmt.Errorf("update project_dirs: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1478,23 +1588,28 @@ func (s *OpStore) rebuildDevHeadTx(ctx context.Context, tx *sql.Tx, project, jde
 }
 
 func (s *OpStore) lockProjectSeqTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled bool, historyBucketsSeq int64, err error) {
-	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport, history_buckets_seq) VALUES (?, 0, 0, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
-		return 0, 0, 0, false, -1, err
+	seq, rev, maxLamport, backfilled, historyBucketsSeq, _, err = s.lockProjectSeqWithDirsTx(ctx, tx, project)
+	return
+}
+
+func (s *OpStore) lockProjectSeqWithDirsTx(ctx context.Context, tx *sql.Tx, project string) (seq, rev, maxLamport int64, backfilled bool, historyBucketsSeq, dirsSeq int64, err error) {
+	if _, err = tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, seq, rev, backfilled, max_lamport, history_buckets_seq, dirs_seq) VALUES (?, 0, 0, 0, 0, 0, 0) ON CONFLICT (project) DO NOTHING`), project); err != nil {
+		return 0, 0, 0, false, -1, -1, err
 	}
-	q := `SELECT seq, rev, max_lamport, backfilled, history_buckets_seq FROM project_seq WHERE project = ?`
+	q := `SELECT seq, rev, max_lamport, backfilled, history_buckets_seq, dirs_seq FROM project_seq WHERE project = ?`
 	if s.d == dialectPostgres {
 		q += ` FOR UPDATE`
 	}
 	var bf int
-	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf, &historyBucketsSeq); err != nil {
-		return 0, 0, 0, false, -1, err
+	if err = tx.QueryRowContext(ctx, s.q(q), project).Scan(&seq, &rev, &maxLamport, &bf, &historyBucketsSeq, &dirsSeq); err != nil {
+		return 0, 0, 0, false, -1, -1, err
 	}
 	if maxLamport < 0 {
 		if err = tx.QueryRowContext(ctx, s.q(`SELECT COALESCE(MAX(lamport), 0) FROM journal_ops WHERE project = ?`), project).Scan(&maxLamport); err != nil {
-			return 0, 0, 0, false, -1, err
+			return 0, 0, 0, false, -1, -1, err
 		}
 	}
-	return seq, rev, maxLamport, bf != 0, historyBucketsSeq, nil
+	return seq, rev, maxLamport, bf != 0, historyBucketsSeq, dirsSeq, nil
 }
 
 type opQuerier interface {
@@ -1825,10 +1940,13 @@ type existingPFMeta struct {
 	link     string
 	deleted  int
 	everBlob bool
+	opUnix   int64
+	opNsec   int32
 }
 
 type refoldPlan struct {
 	pathList       []string
+	existing       map[string]existingPFMeta
 	preHist        map[int64]preHistEntry
 	fastFileInfo   map[string]FileInfo
 	fastWin        map[string][]byte
@@ -1843,7 +1961,7 @@ func (s *OpStore) loadProjectFilesMetaTx(ctx context.Context, tx *sql.Tx, projec
 		end := min(start+batchSize, len(pathList))
 		chunk := pathList[start:end]
 		var b strings.Builder
-		b.WriteString(`SELECT path, win, blob, link, deleted, ever_blob FROM project_files WHERE project = ? AND path IN (`)
+		b.WriteString(`SELECT path, win, blob, link, deleted, ever_blob, op_time FROM project_files WHERE project = ? AND path IN (`)
 		args := make([]any, 0, 1+len(chunk))
 		args = append(args, project)
 		for i, p := range chunk {
@@ -1859,12 +1977,19 @@ func (s *OpStore) loadProjectFilesMetaTx(ctx context.Context, tx *sql.Tx, projec
 			return nil, err
 		}
 		for rows.Next() {
-			var pKey, blob, link string
+			var pKey, blob, link, opTime string
 			var win []byte
 			var deleted, everBlob int
-			if err := rows.Scan(&pKey, &win, &blob, &link, &deleted, &everBlob); err != nil {
+			if err := rows.Scan(&pKey, &win, &blob, &link, &deleted, &everBlob, &opTime); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			var u int64
+			var ns int32
+			if opTime != "" {
+				if ts, perr := time.Parse(time.RFC3339Nano, opTime); perr == nil {
+					u, ns = opUnixNsec(ts)
+				}
 			}
 			out[decodeSQLPathKey(pKey)] = existingPFMeta{
 				win:      append([]byte(nil), win...),
@@ -1872,6 +1997,8 @@ func (s *OpStore) loadProjectFilesMetaTx(ctx context.Context, tx *sql.Tx, projec
 				link:     link,
 				deleted:  deleted,
 				everBlob: everBlob != 0,
+				opUnix:   u,
+				opNsec:   ns,
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -1908,6 +2035,7 @@ func (s *OpStore) planIncrementalRefoldTx(ctx context.Context, tx *sql.Tx, proje
 	if err != nil {
 		return plan, err
 	}
+	plan.existing = existingMap
 
 	for _, p := range pathList {
 		pOps := opsByPath[p]
@@ -2004,10 +2132,12 @@ func (s *OpStore) finishRefoldPathsTx(ctx context.Context, tx *sql.Tx, project s
 		if !info.Time.IsZero() {
 			opTimeStr = info.Time.UTC().Format(time.RFC3339Nano)
 		}
+		u, ns := opUnixNsec(info.Time)
 		pfRows = append(pfRows, []any{
 			project, pKey, plan.fastWin[p], info.Blob, info.Size, int64(info.Mode), info.Link,
 			opTimeStr, info.User, info.UserName, info.Author, info.Device, info.DeviceID,
 			info.Lamport, info.Seq, 0, 1, pathFold(p),
+			parentDir(p), baseFold(p), u, ns,
 		})
 	}
 	for _, h := range plan.fastMoveHalves {
@@ -2089,10 +2219,12 @@ func (s *OpStore) finishRefoldPathsTx(ctx context.Context, tx *sql.Tx, project s
 			if !useInfo.Time.IsZero() {
 				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
 			}
+			u, ns := opUnixNsec(useInfo.Time)
 			pfRows = append(pfRows, []any{
 				project, pKey, pfWin, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
 				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob && !st.hasNonMat), pathFold(p),
+				parentDir(p), baseFold(p), u, ns,
 			})
 		}
 		moveDeleteKeys = append(moveDeleteKeys, pKey)
@@ -2150,14 +2282,15 @@ func (s *OpStore) finishRefoldPathsTx(ctx context.Context, tx *sql.Tx, project s
 	}
 
 	if err := s.execBatchInsert(ctx, tx,
-		`INSERT INTO project_files (project, path, win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold) VALUES `,
-		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO project_files (project, path, win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold, parent_dir, base_fold, op_unix, op_nsec) VALUES `,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		` ON CONFLICT (project, path) DO UPDATE SET
 			win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
 			op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
 			author=excluded.author, device=excluded.device, device_id=excluded.device_id,
 			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
-			path_fold=excluded.path_fold`,
+			path_fold=excluded.path_fold, parent_dir=excluded.parent_dir, base_fold=excluded.base_fold,
+			op_unix=excluded.op_unix, op_nsec=excluded.op_nsec`,
 		250, pfRows,
 	); err != nil {
 		return nil, fmt.Errorf("upsert project_files: %w", err)
@@ -2359,7 +2492,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	}
 	defer tx.Rollback()
 
-	curSeq, curRev, curMaxLam, already, curBucketsSeq, err := s.lockProjectSeqTx(ctx, tx, project)
+	curSeq, curRev, curMaxLam, already, curBucketsSeq, curDirsSeq, err := s.lockProjectSeqWithDirsTx(ctx, tx, project)
 	if err != nil {
 		return stats, err
 	}
@@ -2367,6 +2500,7 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 		return stats, tx.Commit()
 	}
 	bucketsInSync := curSeq == 0 && curBucketsSeq == 0
+	dirsInSync := curSeq == 0 && curDirsSeq == 0
 
 	objs, err := be.List(ctx, "journal/")
 	if err != nil {
@@ -2585,10 +2719,12 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 			if !useInfo.Time.IsZero() {
 				opTimeStr = useInfo.Time.UTC().Format(time.RFC3339Nano)
 			}
+			u, ns := opUnixNsec(useInfo.Time)
 			fileRows = append(fileRows, []any{
 				project, pKey, pfWin, useInfo.Blob, useInfo.Size, int64(useInfo.Mode), useInfo.Link,
 				opTimeStr, useInfo.User, useInfo.UserName, useInfo.Author, useInfo.Device, useInfo.DeviceID,
 				useInfo.Lamport, useInfo.Seq, deletedFlag, b2i(st.everBlob && !st.hasNonMat), pathFold(p),
+				parentDir(p), baseFold(p), u, ns,
 			})
 		}
 		if dataExt(p) {
@@ -2599,15 +2735,17 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	if err := s.execBatchInsert(ctx, tx,
 		`INSERT INTO project_files (
 			project, path, win, blob, size, mode, link, op_time, user_email, user_name, author,
-			device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold
+			device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold,
+			parent_dir, base_fold, op_unix, op_nsec
 		) VALUES `,
-		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		` ON CONFLICT (project, path) DO UPDATE SET
 			win=excluded.win, blob=excluded.blob, size=excluded.size, mode=excluded.mode, link=excluded.link,
 			op_time=excluded.op_time, user_email=excluded.user_email, user_name=excluded.user_name,
 			author=excluded.author, device=excluded.device, device_id=excluded.device_id,
 			lamport=excluded.lamport, dev_seq=excluded.dev_seq, deleted=excluded.deleted, ever_blob=excluded.ever_blob,
-			path_fold=excluded.path_fold
+			path_fold=excluded.path_fold, parent_dir=excluded.parent_dir, base_fold=excluded.base_fold,
+			op_unix=excluded.op_unix, op_nsec=excluded.op_nsec
 		WHERE project_files.win < excluded.win`,
 		250, fileRows,
 	); err != nil {
@@ -2644,8 +2782,21 @@ func (s *OpStore) BackfillFromBackend(ctx context.Context, project string, be re
 	if bucketsInSync {
 		nextBucketsSeq = nextSeq
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = 1, history_buckets_seq = ? WHERE project = ?`),
-		nextSeq, curRev+1, nextMaxLam, nextBucketsSeq, project); err != nil {
+	nextDirsSeq := int64(-1)
+	if dirsInSync {
+		liveFiles := make(map[string]FileInfo, stats.Files)
+		for p, st := range acc {
+			if st.hasFile {
+				liveFiles[p] = st.fi
+			}
+		}
+		if err := s.replaceProjectDirsTx(ctx, tx, project, buildProjectDirRows(liveFiles)); err != nil {
+			return stats, fmt.Errorf("backfill insert dirs: %w", err)
+		}
+		nextDirsSeq = nextSeq
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE project_seq SET seq = ?, rev = ?, max_lamport = ?, backfilled = 1, history_buckets_seq = ?, dirs_seq = ? WHERE project = ?`),
+		nextSeq, curRev+1, nextMaxLam, nextBucketsSeq, nextDirsSeq, project); err != nil {
 		return stats, err
 	}
 	if nextSeq > 0 {
@@ -2735,7 +2886,7 @@ func (s *OpStore) CompleteCommentWrite(ctx context.Context, project, writeID str
 		return 0, false, err
 	}
 	if n > 0 {
-		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq) VALUES (?, 1, 0)
+		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq, dirs_seq) VALUES (?, 1, 0, 0)
 			ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 			return 0, false, err
 		}
@@ -2760,7 +2911,7 @@ func (s *OpStore) BumpCommentRev(ctx context.Context, project string) (int64, er
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq) VALUES (?, 1, 0)
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO project_seq (project, comment_rev, history_buckets_seq, dirs_seq) VALUES (?, 1, 0, 0)
 		ON CONFLICT(project) DO UPDATE SET comment_rev = project_seq.comment_rev + 1`), project); err != nil {
 		return 0, err
 	}
@@ -3744,7 +3895,7 @@ func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string
 		if err != nil {
 			return HistoryQueryResult{}, err
 		}
-		return s.formatHistoryResult(project, matched, hasMore, n, devVisible, devices), nil
+		return s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices), nil
 	}
 
 	// Build SQL filter clause with bound arguments for project-wide / prefix / multi-hop queries.
@@ -3752,7 +3903,7 @@ func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string
 	if err != nil {
 		return HistoryQueryResult{}, err
 	}
-	return s.formatHistoryResult(project, matched, hasMore, n, devVisible, devices), nil
+	return s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices), nil
 }
 
 func (s *OpStore) scanHistoryPath(ctx context.Context, project, path string, chain []segment, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
@@ -3893,13 +4044,27 @@ func (s *OpStore) execHistoryScan(ctx context.Context, query string, args []any,
 	return matched, false, rows.Err()
 }
 
-func (s *OpStore) formatHistoryResult(project string, matched []histOpItem, hasMore bool, n int, visible func(string) bool, devices *DeviceRegistry) HistoryQueryResult {
+func (s *OpStore) formatHistoryResult(ctx context.Context, project string, matched []histOpItem, hasMore bool, n int, visible func(string) bool, devices *DeviceRegistry) HistoryQueryResult {
 	if visible == nil {
 		visible = func(string) bool { return true }
 	}
 	var next string
 	if hasMore && len(matched) > 0 {
 		next = encodeCursor(matched[len(matched)-1].op)
+	}
+	var liveMap map[string]bool
+	if len(matched) > 0 {
+		seen := make(map[string]struct{}, len(matched))
+		uniquePaths := make([]string, 0, len(matched))
+		for _, it := range matched {
+			if _, ok := seen[it.op.Path]; !ok {
+				seen[it.op.Path] = struct{}{}
+				uniquePaths = append(uniquePaths, it.op.Path)
+			}
+		}
+		if lm, err := s.ExistingLivePaths(ctx, project, uniquePaths); err == nil {
+			liveMap = lm
+		}
 	}
 	type resolved struct {
 		dev        historyDevice
@@ -3932,6 +4097,7 @@ func (s *OpStore) formatHistoryResult(project string, matched []histOpItem, hasM
 			Path: it.op.Path, Size: it.op.Size, Blob: it.op.Blob, Prev: it.histPrev,
 			User: it.op.User, UserName: it.op.UserName, Author: it.op.Author,
 			Device: dev, Note: it.op.Note, Session: it.op.Session, Seq: it.op.Seq,
+			Live: liveMap[it.op.Path],
 		}
 	}
 	return HistoryQueryResult{Entries: entries, NextCursor: next}
@@ -5778,17 +5944,14 @@ func escapeLikeSQL(s string) string {
 	return r.Replace(s)
 }
 
-func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathFilter) {
-	if !vis.hides() {
-		return
-	}
+func appendVisiblePathPredicate(b *strings.Builder, args *[]any, col string, vis pathFilter) {
 	otherwise := 0
 	if atLeast(vis.base, PermRead) {
 		otherwise = 1
 	}
 	rules := append([]FolderRule(nil), vis.project.Folders...)
 	sort.SliceStable(rules, func(i, j int) bool { return len(rules[i].Prefix) > len(rules[j].Prefix) })
-	b.WriteString(` AND ((CASE`)
+	b.WriteString(`(CASE`)
 	for _, r := range rules {
 		v := 0
 		if atLeast(folderLevel(vis.project, vis.email, r.Prefix, vis.base), PermRead) {
@@ -5814,8 +5977,26 @@ func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathF
 			*args = append(*args, escapeLikeSQL(r.Prefix)+"%")
 		}
 	}
-	fmt.Fprintf(b, ` ELSE %d END) = 1 OR (%s >= ? AND %s < ?))`, otherwise, col, col)
+	fmt.Fprintf(b, ` ELSE %d END) = 1`, otherwise)
+}
+
+func appendVisiblePathSQL(b *strings.Builder, args *[]any, col string, vis pathFilter) {
+	if !vis.hides() {
+		return
+	}
+	b.WriteString(` AND (`)
+	appendVisiblePathPredicate(b, args, col, vis)
+	fmt.Fprintf(b, ` OR (%s >= ? AND %s < ?))`, col, col)
 	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
+}
+
+func appendVisibleJournalOpPathSQL(b *strings.Builder, args *[]any, vis pathFilter) {
+	if !vis.hides() {
+		return
+	}
+	b.WriteString(` AND ((path_raw = '' AND `)
+	appendVisiblePathPredicate(b, args, "path", vis)
+	b.WriteString(`) OR path_raw <> '')`)
 }
 
 const rawPathSQLUpper = "\x01b64;"

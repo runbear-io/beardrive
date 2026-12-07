@@ -103,6 +103,9 @@ var desktopRoutes = []struct {
 	// machine's working folder and volume store, and keep working offline.
 	{"GET /api/projects/{project}", routeLocal, "name and created come from mounts.json; the level is PermRead by design"},
 	{"GET /api/p/{project}/tree", routeLocal, "the local working folder"},
+	{"GET /api/p/{project}/dir", routeLocal, "paginated local directory listing over SQL/local store"},
+	{"GET /api/p/{project}/search", routeLocal, "local path search over SQL/local store"},
+	{"GET /api/p/{project}/summary", routeLocal, "local file counts and freshness summary"},
 	{"GET /api/p/{project}/resolve", routeLocal, "wikilink resolution over the local tree"},
 	{"GET /api/p/{project}/file", routeLocal, "local bytes"},
 	{"GET /api/p/{project}/download", routeLocal, "local bytes"},
@@ -140,6 +143,7 @@ var desktopRoutes = []struct {
 	// would answer as empty, which reads as "nothing to see" rather than as a
 	// failure — the exact shape of both misses so far.
 	{"GET /api/p/{project}/heat", routeProxy, ""},
+	{"GET /api/p/{project}/insights", routeProxy, ""},
 	{"GET /api/p/{project}/shares", routeProxy, ""},
 	{"POST /api/p/{project}/shares", routeProxy, ""},
 	{"GET /api/p/{project}/comments", routeProxy, ""},

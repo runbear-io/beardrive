@@ -161,8 +161,9 @@ type CommentThread struct {
 	ResolvedAt   *time.Time       `json:"resolved_at,omitempty"`
 	// Outdated: the file has changed since the comment was left, so the
 	// quote may already be gone. Missing: the file itself is gone.
-	Outdated bool `json:"outdated,omitempty"`
-	Missing  bool `json:"missing,omitempty"`
+	Outdated bool   `json:"outdated,omitempty"`
+	Missing  bool   `json:"missing,omitempty"`
+	FileUser string `json:"file_user,omitempty"`
 
 	origPath string
 }
@@ -641,10 +642,11 @@ func eventMessage(ev commentEvent) CommentMessage {
 // the comment must be readable. A comment quotes its file, and neither a move
 // out of a hidden folder nor a delete inside one makes what was said about it
 // there public.
-func applyFollowResult(t *CommentThread, last string, chain []string, live bool, liveBlob string, f pathFilter) bool {
+func applyFollowResult(t *CommentThread, last string, chain []string, live bool, liveBlob, fileUser string, f pathFilter) bool {
 	t.Path, t.Missing = last, !live
 	if live {
 		t.Outdated = t.Sha != "" && liveBlob != t.Sha
+		t.FileUser = fileUser
 	}
 	for _, p := range chain {
 		if !f.canRead(p) {
@@ -676,11 +678,12 @@ func placeThreads(ctx context.Context, threads map[string]*CommentThread, snap *
 		// gone or not — a reply written while it sat in a restricted folder
 		// does not become public because the file was then deleted there.
 		last, chain, live := followFile(moves, snap.files, t.origPath, t.Created)
-		liveBlob := ""
+		liveBlob, fileUser := "", ""
 		if live {
-			liveBlob = snap.files[last].Blob
+			fi := snap.files[last]
+			liveBlob, fileUser = fi.Blob, fi.User
 		}
-		if !applyFollowResult(t, last, chain, live, liveBlob, f) {
+		if !applyFollowResult(t, last, chain, live, liveBlob, fileUser, f) {
 			continue
 		}
 		out = append(out, t)
@@ -1018,7 +1021,7 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		out := make([]*CommentThread, 0, len(filtered))
 		for i, t := range filtered {
 			res := results[i]
-			if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, vis) {
+			if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, res.File.User, vis) {
 				continue
 			}
 			if !matchesPathPrefix(t.Path) {
@@ -1339,7 +1342,7 @@ func (s *Server) visibleThread(v *volume, w http.ResponseWriter, r *http.Request
 			return nil, false
 		}
 		res := results[0]
-		if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, s.visibility(r)) {
+		if !applyFollowResult(t, res.Last, res.Chain, res.Live, res.Blob, res.File.User, s.visibility(r)) {
 			http.Error(w, "no such comment", http.StatusNotFound)
 			return nil, false
 		}
