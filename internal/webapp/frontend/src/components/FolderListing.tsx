@@ -46,6 +46,10 @@ export function FolderListing(props: {
   const extraConflicts: DirListFile[] = [];
   for (const c of conflicts ?? []) {
     if (parentOf(c.path) !== prefix || fileSeen.has(c.path)) continue;
+    // On paginated directories, only inject conflict copies whose original is
+    // on a loaded page (proven folded by the server); orphaned copies on later
+    // pages are already counted in dirPage.file_count.
+    if (dirPage?.has_more && !fileSeen.has(c.original)) continue;
     fileSeen.add(c.path);
     extraConflicts.push({
       name: c.path.slice(prefix.length),

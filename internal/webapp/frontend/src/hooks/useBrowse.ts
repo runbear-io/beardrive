@@ -18,7 +18,9 @@ import type {
 } from "../api/types";
 import {
   applyDirPageDeltas,
+  applyDirPageDeltasChecked,
   applySummaryDeltas,
+  applySummaryDeltasChecked,
   mergeDirPages,
   type TreeOrder,
 } from "../lib/treeview";
@@ -274,24 +276,31 @@ export function applyDeltasToCachedBrowse(
   qc: QueryClient,
   apiBase: string,
   deltas: ChangeFileDelta[],
-) {
-  if (!deltas.length) return;
+): { staleDirKeys: (readonly unknown[])[]; staleSummaryKeys: (readonly unknown[])[] } {
+  const staleDirKeys: (readonly unknown[])[] = [];
+  const staleSummaryKeys: (readonly unknown[])[] = [];
+  if (!deltas.length) return { staleDirKeys, staleSummaryKeys };
   for (const entry of qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] })) {
     const key = entry.queryKey;
+    const old = qc.getQueryData<DirPage>(key);
+    if (!old) continue;
     const sortOrder: TreeOrder = key[3] === "recent" ? "recent" : "name";
     const includeSystem = Boolean(key[4]);
-    qc.setQueryData<DirPage>(key, (old) =>
-      old ? applyDirPageDeltas(old, deltas, sortOrder, includeSystem) : old,
-    );
+    const res = applyDirPageDeltasChecked(old, deltas, sortOrder, includeSystem);
+    if (res.page !== old) qc.setQueryData<DirPage>(key, res.page);
+    if (res.needsInvalidate) staleDirKeys.push(key);
   }
   for (const entry of qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] })) {
     const key = entry.queryKey;
+    const old = qc.getQueryData<SummaryResult>(key);
+    if (!old) continue;
     const sinceIso = typeof key[2] === "string" ? key[2] : "";
     const sinceMs = sinceIso ? Date.parse(sinceIso) || 0 : 0;
-    qc.setQueryData<SummaryResult>(key, (old) =>
-      old ? applySummaryDeltas(old, deltas, sinceMs) : old,
-    );
+    const res = applySummaryDeltasChecked(old, deltas, sinceMs);
+    if (res.summary !== old) qc.setQueryData<SummaryResult>(key, res.summary);
+    if (res.needsInvalidate) staleSummaryKeys.push(key);
   }
+  return { staleDirKeys, staleSummaryKeys };
 }
 
 /* Cancel any in-flight /dir or /summary reads that predate a mutation, apply
@@ -315,5 +324,5 @@ export async function patchBrowseAndRevalidate(
 
 /* The heat arithmetic itself is pure and lives in lib/heat.ts (unit-tested
    without React); re-exported here so import sites don't care. */
-export { applyDirPageDeltas, applySummaryDeltas };
+export { applyDirPageDeltas, applyDirPageDeltasChecked, applySummaryDeltas, applySummaryDeltasChecked };
 export { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "../lib/heat";

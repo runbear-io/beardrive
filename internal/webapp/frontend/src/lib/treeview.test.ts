@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import type { DirListDir, DirListFile, DirPage, SummaryResult } from "../api/types.ts";
 import {
   applyDirPageDeltas,
-  applySummaryDeltas,
+  applyDirPageDeltasChecked,
+  applySummaryDeltasChecked,
   buildDirRows,
   mergeDirPages,
   systemKey,
@@ -175,7 +176,7 @@ test("applySummaryDeltas updates fresh_dirs, latest_time, conflicts, and tracked
     fresh_dirs: {},
   };
   const since = Date.parse("2026-02-01T00:00:00Z");
-  const next = applySummaryDeltas(
+  const res = applySummaryDeltasChecked(
     start,
     [
       { path: "notes/deep/new.md", op: "put", time: "2026-02-05T00:00:00Z", size: 10 },
@@ -183,8 +184,72 @@ test("applySummaryDeltas updates fresh_dirs, latest_time, conflicts, and tracked
     ],
     since,
   );
-  assert.equal(next.latest_time, "2026-02-05T00:00:00Z");
-  assert.equal(next.fresh_dirs?.["notes/"], 1);
-  assert.equal(next.fresh_dirs?.["notes/deep/"], 1);
-  assert.equal(next.files["notes/a.md"].live, false);
+  assert.equal(res.needsInvalidate, true);
+  assert.equal(res.summary.latest_time, "2026-02-05T00:00:00Z");
+  assert.equal(res.summary.fresh_dirs?.["notes/"], 1);
+  assert.equal(res.summary.fresh_dirs?.["notes/deep/"], 1);
+  assert.equal(res.summary.files["notes/a.md"].live, false);
+});
+
+test("applyDirPageDeltasChecked avoids double-counting on paginated directories", () => {
+  const paginated = page("", [dir("notes", 2, "2026-01-01T00:00:00Z")], [file("a.md")], {
+    dir_count: 5,
+    file_count: 10,
+    has_more: true,
+    next_cursor: "c1",
+  });
+  // Unseen direct file, unseen subdir (even in recent sort), and conflict copy with unseen original:
+  const res = applyDirPageDeltasChecked(
+    paginated,
+    [
+      { path: "z-on-page2.md", op: "put", time: "2026-02-01T00:00:00Z" },
+      { path: "other-dir/sub.md", op: "put", time: "2026-02-01T00:00:00Z" },
+      { path: "z-on-page2.bdrive-conflict-mac-20260201T000000Z.md", op: "put", time: "2026-02-01T00:00:00Z" },
+    ],
+    "recent",
+    false,
+  );
+  assert.equal(res.needsInvalidate, true);
+  assert.equal(res.page.file_count, 10);
+  assert.equal(res.page.dir_count, 5);
+  assert.deepEqual(res.page.files.map((f) => f.path), ["a.md"]);
+  assert.deepEqual(res.page.dirs.map((d) => d.path), ["notes"]);
+});
+
+test("applyDirPageDeltasChecked flags subdir deletes so ghost folders cannot linger", () => {
+  const start = page("", [dir("notes", 1, "2026-01-01T00:00:00Z")], [file("a.md")]);
+  const res = applyDirPageDeltasChecked(
+    start,
+    [{ path: "notes/only-file.md", op: "delete" }],
+    "name",
+    false,
+  );
+  assert.equal(res.needsInvalidate, true);
+});
+
+test("applySummaryDeltasChecked keeps root puts patch-only while revalidating folder puts and deletes", () => {
+  const start: SummaryResult = {
+    file_count: 5,
+    latest_time: "2026-01-01T00:00:00Z",
+    conflicts: [],
+    files: {},
+    fresh_dirs: {},
+  };
+  const since = Date.parse("2026-02-01T00:00:00Z");
+  // Root put does not alter fresh_dirs: safe to patch without summary refetch.
+  const rootPut = applySummaryDeltasChecked(
+    start,
+    [{ path: "peer-cost.md", op: "put", time: "2026-02-05T00:00:00Z", size: 22 }],
+    since,
+  );
+  assert.equal(rootPut.needsInvalidate, false);
+  assert.equal(rootPut.summary.latest_time, "2026-02-05T00:00:00Z");
+
+  // Subfolder put with active since marks summary stale so repeat edits never inflate N new.
+  const folderPut = applySummaryDeltasChecked(
+    start,
+    [{ path: "notes/a.md", op: "put", time: "2026-02-06T00:00:00Z", size: 10 }],
+    since,
+  );
+  assert.equal(folderPut.needsInvalidate, true);
 });

@@ -170,7 +170,7 @@ export function useProjectEvents(
             !(q.queryKey[2] === "edit-rail" && skipped.has(String(q.queryKey[3] ?? ""))),
         });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
-        qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
+        qc.invalidateQueries({ queryKey: ["insights", apiBase] });
         qc.invalidateQueries({ queryKey: ["emptied", apiBase] });
       }, COALESCE_MS);
     };
@@ -310,11 +310,11 @@ export function useProjectEvents(
           cancelRequiredReceipts.clear();
           cancelBrowseAllFenced = true;
           if (done) return;
+          const unfencedWindowClear =
+            lastUnfencedDeltaAt === 0 || Date.now() - lastUnfencedDeltaAt >= UNFENCED_BROWSE_MS;
           if (batch.length) {
             applyDeltasToCachedBrowse(qc, apiBase, batch);
           }
-          const unfencedWindowClear =
-            lastUnfencedDeltaAt === 0 || Date.now() - lastUnfencedDeltaAt >= UNFENCED_BROWSE_MS;
           if (allFenced && unfencedWindowClear && (required.size === 0 || coversProjectReceipts(apiBase, required))) {
             if (unfencedBrowseTimer) {
               window.clearTimeout(unfencedBrowseTimer);
@@ -338,7 +338,13 @@ export function useProjectEvents(
           lastUnfencedDeltaAt = Date.now();
           if (unfencedBrowseTimer) scheduleUnfencedBrowseRefetch();
         }
-        applyDeltasToCachedBrowse(qc, apiBase, deltas);
+        const { staleDirKeys, staleSummaryKeys } = applyDeltasToCachedBrowse(qc, apiBase, deltas);
+        if (hasValidReceipt) {
+          for (const key of staleDirKeys) void qc.invalidateQueries({ queryKey: key, exact: true });
+          for (const key of staleSummaryKeys) void qc.invalidateQueries({ queryKey: key, exact: true });
+        } else if (staleDirKeys.length || staleSummaryKeys.length) {
+          scheduleUnfencedBrowseRefetch();
+        }
         qc.invalidateQueries({
           predicate: (q) => {
             if (q.queryKey[0] !== "resolveStat" || q.queryKey[1] !== apiBase) return false;

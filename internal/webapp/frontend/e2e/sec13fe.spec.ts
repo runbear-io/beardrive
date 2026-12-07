@@ -410,7 +410,7 @@ test.describe("VolumeApp (single-volume mode)", () => {
   // session-long harnesses, which are already listening when this spawns. A
   // port inside it binds nowhere and the readiness poll below then answers
   // 200 from the harness that owns it — every assertion measures the wrong
-  // server (#vault-name reads "BearDrive", /api/tree says "this server hosts
+  // server (#vault-name reads "BearDrive", /api/config says "this server hosts
   // projects") instead of failing.
   const port = 8997;
   const base = `http://127.0.0.1:${port}`;

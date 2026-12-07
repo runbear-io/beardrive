@@ -238,19 +238,25 @@ function cmpFileByOrder(a: DirListFile, b: DirListFile, sortOrder: TreeOrder): n
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 }
 
-export function applyDirPageDeltas(
+export interface DirDeltaResult {
+  page: DirPage;
+  needsInvalidate: boolean;
+}
+
+export function applyDirPageDeltasChecked(
   page: DirPage,
   deltas: ChangeFileDelta[],
   sortOrder: TreeOrder,
   includeSystem: boolean,
-): DirPage {
-  if (!deltas.length) return page;
+): DirDeltaResult {
+  if (!deltas.length) return { page, needsInvalidate: false };
   let dirs: DirListDir[] | null = null;
   let files: DirListFile[] | null = null;
   let dirCount = page.dir_count;
   let fileCount = page.file_count;
   let hasSystem = page.has_system;
   let changed = false;
+  let needsInvalidate = false;
 
   const ensureDirs = () => (dirs ??= page.dirs.slice());
   const ensureFiles = () => (files ??= page.files.slice());
@@ -283,6 +289,17 @@ export function applyDirPageDeltas(
             changed = true;
             continue;
           }
+          if (page.has_more) {
+            // Original might live on an unloaded page; do not render conflict copy as sibling or bump file_count.
+            needsInvalidate = true;
+            continue;
+          }
+        }
+        const idx = curFiles().findIndex((f) => f.path === d.path);
+        if (idx < 0 && page.has_more) {
+          // Avoid double-counting an existing file that lives on an unloaded page.
+          needsInvalidate = true;
+          continue;
         }
         const nextFile: DirListFile = {
           name: tail,
@@ -296,7 +313,6 @@ export function applyDirPageDeltas(
           link: d.link,
         };
         const list = ensureFiles();
-        const idx = list.findIndex((f) => f.path === d.path);
         if (idx >= 0) {
           list[idx] = { ...nextFile, conflict_count: list[idx].conflict_count };
         } else {
@@ -321,7 +337,11 @@ export function applyDirPageDeltas(
               const nextCnt = Math.max(0, (orig.conflict_count ?? 1) - 1);
               list[origIdx] = { ...orig, conflict_count: nextCnt || undefined };
               changed = true;
+            } else if (page.has_more) {
+              needsInvalidate = true;
             }
+          } else if (page.has_more) {
+            needsInvalidate = true;
           }
         }
       }
@@ -353,7 +373,7 @@ export function applyDirPageDeltas(
             list.sort((a, b) => cmpDirByOrder(a, b, sortOrder));
           }
           changed = true;
-        } else if (!page.has_more || sortOrder === "recent") {
+        } else if (!page.has_more) {
           const list = ensureDirs();
           list.push({
             name: seg,
@@ -364,34 +384,61 @@ export function applyDirPageDeltas(
           dirCount++;
           list.sort((a, b) => cmpDirByOrder(a, b, sortOrder));
           changed = true;
+        } else {
+          // Unseen subdir on a paginated page may already live on page 2+ (e.g. sort=recent).
+          needsInvalidate = true;
+        }
+      } else if (d.op === "delete") {
+        const idx = curDirs().findIndex((dir) => dir.path === childDirPath);
+        if (idx >= 0 || page.has_more || (sys && !includeSystem)) {
+          // Deleting inside a subdir can empty it (ghost folder) or change item_count/latest time.
+          needsInvalidate = true;
         }
       }
     }
   }
 
-  if (!changed) return page;
+  if (!changed) return { page, needsInvalidate };
   return {
-    ...page,
-    dir_count: dirCount,
-    file_count: fileCount,
-    has_system: hasSystem,
-    dirs: dirs ?? page.dirs,
-    files: files ?? page.files,
+    page: {
+      ...page,
+      dir_count: dirCount,
+      file_count: fileCount,
+      has_system: hasSystem,
+      dirs: dirs ?? page.dirs,
+      files: files ?? page.files,
+    },
+    needsInvalidate,
   };
 }
 
-export function applySummaryDeltas(
+export function applyDirPageDeltas(
+  page: DirPage,
+  deltas: ChangeFileDelta[],
+  sortOrder: TreeOrder,
+  includeSystem: boolean,
+): DirPage {
+  return applyDirPageDeltasChecked(page, deltas, sortOrder, includeSystem).page;
+}
+
+export interface SummaryDeltaResult {
+  summary: SummaryResult;
+  needsInvalidate: boolean;
+}
+
+export function applySummaryDeltasChecked(
   summary: SummaryResult,
   deltas: ChangeFileDelta[],
   sinceMs: number,
-): SummaryResult {
-  if (!deltas.length) return summary;
+): SummaryDeltaResult {
+  if (!deltas.length) return { summary, needsInvalidate: false };
   let latestTime = summary.latest_time;
   let conflicts: SummaryConflict[] | null = null;
   let files: Record<string, SummaryResult["files"][string]> | null = null;
   let freshDirs: Record<string, number> | null = null;
   let fileCount = summary.file_count;
   let changed = false;
+  let needsInvalidate = false;
 
   const ensureConflicts = () => (conflicts ??= summary.conflicts.slice());
   const ensureFiles = () => (files ??= { ...summary.files });
@@ -429,16 +476,23 @@ export function applySummaryDeltas(
           size: d.size,
         };
         changed = true;
+      } else if (fileCount === 0) {
+        needsInvalidate = true;
       }
       const evMs = d.time ? tsOf(d.time) : Date.now();
-      if (sinceMs > 0 && evMs >= sinceMs && summary.fresh_dirs !== undefined) {
+      const ancestors = ancestorPrefixesOf(d.path);
+      if (sinceMs > 0 && evMs >= sinceMs && summary.fresh_dirs !== undefined && ancestors.length > 0) {
         const fd = ensureFreshDirs();
-        for (const anc of ancestorPrefixesOf(d.path)) {
+        for (const anc of ancestors) {
           fd[anc] = (fd[anc] ?? 0) + 1;
         }
         changed = true;
+        // SummaryResult does not track which individual files were already counted in fresh_dirs;
+        // revalidate against SQL so repeat edits cannot overcount "N new".
+        needsInvalidate = true;
       }
     } else if (d.op === "delete") {
+      needsInvalidate = true;
       const cIdx = (conflicts ?? summary.conflicts).findIndex((x) => x.path === d.path);
       if (cIdx >= 0) {
         ensureConflicts().splice(cIdx, 1);
@@ -453,13 +507,24 @@ export function applySummaryDeltas(
     }
   }
 
-  if (!changed) return summary;
+  if (!changed) return { summary, needsInvalidate };
   return {
-    ...summary,
-    file_count: fileCount,
-    latest_time: latestTime,
-    conflicts: conflicts ?? summary.conflicts,
-    files: files ?? summary.files,
-    fresh_dirs: freshDirs ?? summary.fresh_dirs,
+    summary: {
+      ...summary,
+      file_count: fileCount,
+      latest_time: latestTime,
+      conflicts: conflicts ?? summary.conflicts,
+      files: files ?? summary.files,
+      fresh_dirs: freshDirs ?? summary.fresh_dirs,
+    },
+    needsInvalidate,
   };
+}
+
+export function applySummaryDeltas(
+  summary: SummaryResult,
+  deltas: ChangeFileDelta[],
+  sinceMs: number,
+): SummaryResult {
+  return applySummaryDeltasChecked(summary, deltas, sinceMs).summary;
 }
