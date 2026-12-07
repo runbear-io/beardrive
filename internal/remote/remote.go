@@ -92,6 +92,20 @@ type VersionedRangeGetter interface {
 	GetVersionedRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, Version, error)
 }
 
+// VersionedModGetter is the optional single-GET capability for backends whose
+// reader headers already carry the object's version and modification time,
+// avoiding a separate Stat/Attrs round-trip.
+type VersionedModGetter interface {
+	GetVersionedWithMod(ctx context.Context, key string) (io.ReadCloser, Version, time.Time, error)
+}
+
+// ObjectStatter is the optional single-key metadata capability offered by
+// backends that can inspect one object directly without a prefix List scan.
+// Returns ok=false, err=nil when the object does not exist.
+type ObjectStatter interface {
+	Stat(ctx context.Context, key string) (Object, bool, error)
+}
+
 // ObjectMeta describes an object's current storage revision, byte length,
 // optional CRC32C checksum, and normalized lowercase user metadata.
 type ObjectMeta struct {

@@ -174,12 +174,33 @@ func (b *gcsBackend) Exists(ctx context.Context, key string) (bool, error) {
 	return false, err
 }
 
+func (b *gcsBackend) Stat(ctx context.Context, key string) (Object, bool, error) {
+	attrs, err := b.bucket.Object(b.key(key)).Attrs(ctx)
+	if err != nil {
+		if errors.Is(err, gcs.ErrObjectNotExist) {
+			return Object{}, false, nil
+		}
+		return Object{}, false, err
+	}
+	meta := objectMetaFromGCS(attrs)
+	return Object{
+		Key:              key,
+		Size:             meta.Size,
+		Modified:         attrs.Updated,
+		Version:          meta.Version,
+		ImmutableVersion: true,
+		CRC32C:           meta.CRC32C,
+	}, true, nil
+}
+
 func (b *gcsBackend) Close() error { return b.client.Close() }
 
 // Compile-time: this is the one backend that offers compare-and-swap, and the
 // hub's journal append silently falls back to last-writer-wins without it.
 var _ ConditionalPutter = (*gcsBackend)(nil)
 var _ VersionedMetaBackend = (*gcsBackend)(nil)
+var _ ObjectStatter = (*gcsBackend)(nil)
+var _ VersionedModGetter = (*gcsBackend)(nil)
 
 func objectMetaFromGCS(attrs *gcs.ObjectAttrs) ObjectMeta {
 	if attrs == nil {
@@ -237,21 +258,26 @@ func (b *gcsBackend) GetVersionedRangeWithMeta(ctx context.Context, key string, 
 }
 
 func (b *gcsBackend) GetVersioned(ctx context.Context, key string) (io.ReadCloser, Version, error) {
-	// Single-GET path: ReaderObjectAttrs populates Generation atomically for
-	// the streamed object without a separate Attrs metadata round-trip.
+	rc, ver, _, err := b.GetVersionedWithMod(ctx, key)
+	return rc, ver, err
+}
+
+func (b *gcsBackend) GetVersionedWithMod(ctx context.Context, key string) (io.ReadCloser, Version, time.Time, error) {
+	// Single-GET path: ReaderObjectAttrs populates Generation and LastModified
+	// atomically for the streamed object without a separate Attrs metadata round-trip.
 	rc, err := b.bucket.Object(b.key(key)).NewReader(ctx)
 	if err != nil {
-		return nil, VersionAbsent, err
+		return nil, VersionAbsent, time.Time{}, err
 	}
 	if rc.Attrs.Decompressed {
 		_ = rc.Close()
-		return nil, VersionAbsent, fmt.Errorf("unexpected decompressed response for %s", key)
+		return nil, VersionAbsent, time.Time{}, fmt.Errorf("unexpected decompressed response for %s", key)
 	}
 	if rc.Attrs.Generation == 0 {
 		_ = rc.Close()
-		return nil, VersionAbsent, fmt.Errorf("missing object generation for %s", key)
+		return nil, VersionAbsent, time.Time{}, fmt.Errorf("missing object generation for %s", key)
 	}
-	return rc, gcsVersion(rc.Attrs.Generation), nil
+	return rc, gcsVersion(rc.Attrs.Generation), rc.Attrs.LastModified, nil
 }
 
 func (b *gcsBackend) GetVersionedWithMeta(ctx context.Context, key string) (io.ReadCloser, ObjectMeta, error) {

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	gcs "cloud.google.com/go/storage"
 	"google.golang.org/api/option"
@@ -29,6 +30,7 @@ type gcsStubObj struct {
 	crc32c   uint32
 	metadata map[string]string
 	encoding string
+	updated  time.Time
 }
 
 type gcsStub struct {
@@ -37,6 +39,7 @@ type gcsStub struct {
 	nextGen      int64
 	rangeCalls   int
 	attrsCalls   int
+	listCalls    int
 	uploadStarts int
 	uploadAborts int
 }
@@ -104,7 +107,7 @@ func (s *gcsStub) handleAttrs(w http.ResponseWriter, r *http.Request, key string
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	attrs := map[string]any{
 		"kind":           "storage#object",
 		"bucket":         "b",
 		"name":           key,
@@ -113,16 +116,21 @@ func (s *gcsStub) handleAttrs(w http.ResponseWriter, r *http.Request, key string
 		"metageneration": "1",
 		"crc32c":         encodeGCSCRC(obj.crc32c),
 		"metadata":       obj.metadata,
-	})
+	}
+	if !obj.updated.IsZero() {
+		attrs["updated"] = obj.updated.UTC().Format(time.RFC3339Nano)
+	}
+	_ = json.NewEncoder(w).Encode(attrs)
 }
 
 func (s *gcsStub) handleList(w http.ResponseWriter, r *http.Request) {
 	prefix := r.URL.Query().Get("prefix")
 	s.mu.Lock()
+	s.listCalls++
 	var items []map[string]any
 	for k, obj := range s.objs {
 		if strings.HasPrefix(k, prefix) {
-			items = append(items, map[string]any{
+			item := map[string]any{
 				"kind":       "storage#object",
 				"bucket":     "b",
 				"name":       k,
@@ -130,7 +138,11 @@ func (s *gcsStub) handleList(w http.ResponseWriter, r *http.Request) {
 				"generation": strconv.FormatInt(obj.gen, 10),
 				"crc32c":     encodeGCSCRC(obj.crc32c),
 				"metadata":   obj.metadata,
-			})
+			}
+			if !obj.updated.IsZero() {
+				item["updated"] = obj.updated.UTC().Format(time.RFC3339Nano)
+			}
+			items = append(items, item)
 		}
 	}
 	s.mu.Unlock()
@@ -167,6 +179,9 @@ func (s *gcsStub) handleDownload(w http.ResponseWriter, r *http.Request, key str
 		return
 	}
 	w.Header().Set("X-Goog-Generation", strconv.FormatInt(obj.gen, 10))
+	if !obj.updated.IsZero() {
+		w.Header().Set("Last-Modified", obj.updated.UTC().Format(http.TimeFormat))
+	}
 	if rng == "" {
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
 		w.WriteHeader(http.StatusOK)
@@ -405,5 +420,55 @@ func TestGCSBackendRangeVersionedAndMetadata(t *testing.T) {
 	// Missing object maps to IsNotExist.
 	if _, _, err := be.GetVersionedRangeWithMeta(ctx, "journal/missing.jsonl", 0, -1); !IsNotExist(err) {
 		t.Fatalf("missing GetVersionedRangeWithMeta = %v, want IsNotExist", err)
+	}
+
+	// Stat uses single-key Attrs (0 List calls), maps missing to (Object{}, false, nil),
+	// and GetVersionedWithMod surfaces LastModified from the single GET (0 Attrs, 0 List).
+	modAt := time.Date(2026, 11, 15, 10, 20, 30, 0, time.UTC)
+	stub.mu.Lock()
+	stub.objs["proj/blobs/statkey"] = gcsStubObj{
+		data:    []byte("stat-payload"),
+		gen:     777,
+		crc32c:  crc32cOf([]byte("stat-payload")),
+		updated: modAt,
+	}
+	stub.attrsCalls = 0
+	stub.listCalls = 0
+	stub.mu.Unlock()
+
+	obj, ok, err := be.Stat(ctx, "blobs/statkey")
+	if err != nil || !ok {
+		t.Fatalf("Stat(present) = (%+v, %v, %v), want ok=true, err=nil", obj, ok, err)
+	}
+	if obj.Key != "blobs/statkey" || obj.Size != 12 || !obj.Modified.Equal(modAt) || obj.Version != "777" || !obj.ImmutableVersion {
+		t.Fatalf("Stat(present) obj = %+v", obj)
+	}
+	missObj, missOK, err := be.Stat(ctx, "blobs/does-not-exist")
+	if err != nil || missOK || missObj != (Object{}) {
+		t.Fatalf("Stat(missing) = (%+v, %v, %v), want (zero, false, nil)", missObj, missOK, err)
+	}
+	stub.mu.Lock()
+	statAttrs, statLists := stub.attrsCalls, stub.listCalls
+	stub.attrsCalls = 0
+	stub.listCalls = 0
+	stub.mu.Unlock()
+	if statAttrs != 2 || statLists != 0 {
+		t.Fatalf("Stat calls: attrs=%d lists=%d, want attrs=2 lists=0", statAttrs, statLists)
+	}
+
+	mRc, mVer, mMod, err := be.GetVersionedWithMod(ctx, "blobs/statkey")
+	if err != nil {
+		t.Fatalf("GetVersionedWithMod: %v", err)
+	}
+	mBody, _ := io.ReadAll(mRc)
+	_ = mRc.Close()
+	if string(mBody) != "stat-payload" || mVer != "777" || !mMod.Equal(modAt) {
+		t.Fatalf("GetVersionedWithMod = (%q, %q, %v), want (%q, 777, %v)", mBody, mVer, mMod, "stat-payload", modAt)
+	}
+	stub.mu.Lock()
+	modAttrs, modLists := stub.attrsCalls, stub.listCalls
+	stub.mu.Unlock()
+	if modAttrs != 0 || modLists != 0 {
+		t.Fatalf("GetVersionedWithMod calls: attrs=%d lists=%d, want attrs=0 lists=0", modAttrs, modLists)
 	}
 }

@@ -417,3 +417,30 @@ func TestLocalBackendRangeAndVersionedRange(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalBackendStat(t *testing.T) {
+	ctx := context.Background()
+	be, err := newLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.Put(ctx, "blobs/abc", strings.NewReader("hello"), 5); err != nil {
+		t.Fatal(err)
+	}
+	obj, ok, err := be.Stat(ctx, "blobs/abc")
+	if err != nil || !ok {
+		t.Fatalf("Stat(present) = (%+v, %v, %v)", obj, ok, err)
+	}
+	if obj.Key != "blobs/abc" || obj.Size != 5 || obj.Modified.IsZero() {
+		t.Fatalf("Stat(present) obj = %+v", obj)
+	}
+	if miss, ok, err := be.Stat(ctx, "blobs/missing"); err != nil || ok || miss != (Object{}) {
+		t.Fatalf("Stat(missing) = (%+v, %v, %v), want (zero, false, nil)", miss, ok, err)
+	}
+	if dirObj, ok, err := be.Stat(ctx, "blobs"); err != nil || ok || dirObj != (Object{}) {
+		t.Fatalf("Stat(dir) = (%+v, %v, %v), want (zero, false, nil)", dirObj, ok, err)
+	}
+	if _, _, err := be.Stat(ctx, "../escape"); err == nil {
+		t.Fatal("Stat(../escape) succeeded, want error")
+	}
+}

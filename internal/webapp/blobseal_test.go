@@ -475,3 +475,275 @@ func TestPutBlobRecordsVerifiedGenWithoutPreSealing(t *testing.T) {
 		t.Fatalf("served overwritten blob %q despite generation change", got)
 	}
 }
+
+type statModSealBackend struct {
+	*versionedSealBackend
+	mu       sync.Mutex
+	stats    int
+	vmodGets int
+	exists   int
+	zeroMod  bool
+}
+
+func (b *statModSealBackend) Stat(ctx context.Context, key string) (remote.Object, bool, error) {
+	b.mu.Lock()
+	b.stats++
+	b.mu.Unlock()
+	return b.Backend.(remote.ObjectStatter).Stat(ctx, key)
+}
+
+func (b *statModSealBackend) Exists(ctx context.Context, key string) (bool, error) {
+	b.mu.Lock()
+	b.exists++
+	b.mu.Unlock()
+	return b.Backend.Exists(ctx, key)
+}
+
+func (b *statModSealBackend) GetVersionedWithMod(ctx context.Context, key string) (io.ReadCloser, remote.Version, time.Time, error) {
+	b.mu.Lock()
+	b.vmodGets++
+	zero := b.zeroMod
+	b.mu.Unlock()
+	rc, err := b.Backend.Get(ctx, key)
+	if err != nil {
+		return nil, remote.VersionAbsent, time.Time{}, err
+	}
+	var mod time.Time
+	if !zero {
+		if o, ok, serr := b.Backend.(remote.ObjectStatter).Stat(ctx, key); serr == nil && ok {
+			mod = o.Modified
+		}
+	}
+	return rc, b.curGen(key), mod, nil
+}
+
+func (b *statModSealBackend) counts() (gets, vmodGets, stats, lists, exists int) {
+	b.sealBackend.mu.Lock()
+	g := b.sealBackend.gets
+	b.sealBackend.mu.Unlock()
+	b.versionedSealBackend.mu.Lock()
+	l := b.versionedSealBackend.stats
+	b.versionedSealBackend.mu.Unlock()
+	b.mu.Lock()
+	s, vg, ex := b.stats, b.vmodGets, b.exists
+	b.mu.Unlock()
+	return g, vg, s, l, ex
+}
+
+type listOnlySealBackend struct {
+	remote.Backend
+	mu    sync.Mutex
+	gets  int
+	lists int
+}
+
+func (b *listOnlySealBackend) SignPut(context.Context, string, int64, time.Duration) (*remote.SignedPut, error) {
+	return &remote.SignedPut{URL: "https://storage.invalid/x"}, nil
+}
+
+func (b *listOnlySealBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	b.mu.Lock()
+	b.gets++
+	b.mu.Unlock()
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *listOnlySealBackend) List(ctx context.Context, prefix string) ([]remote.Object, error) {
+	b.mu.Lock()
+	b.lists++
+	b.mu.Unlock()
+	return b.Backend.List(ctx, prefix)
+}
+
+func (b *listOnlySealBackend) Exists(ctx context.Context, key string) (bool, error) {
+	return b.Backend.Exists(ctx, key)
+}
+
+func TestOpenBlobWithVersionedModUsesZeroStatAndZeroList(t *testing.T) {
+	ctx := context.Background()
+	_, baseBe, dir := sealSource(t, time.Minute)
+	vbe := &versionedSealBackend{sealBackend: baseBe, dir: dir, gens: map[string]remote.Version{}}
+	smbe := &statModSealBackend{versionedSealBackend: vbe}
+	src := &RemoteSource{Backend: smbe, PresignTTL: time.Minute}
+
+	// 1) Young blob: two reads use GetVersionedWithMod with 0 Stat and 0 List calls.
+	youngSHA := sealPut(t, baseBe.Backend, "young vmod content")
+	sealAge(t, dir, time.Minute)
+	if got := sealRead(t, src, youngSHA); got != "young vmod content" {
+		t.Fatalf("young read #1 = %q", got)
+	}
+	if got := sealRead(t, src, youngSHA); got != "young vmod content" {
+		t.Fatalf("young read #2 = %q", got)
+	}
+	gets, vmods, stats, lists, _ := smbe.counts()
+	if vmods != 2 || stats != 0 || lists != 0 || gets != 0 {
+		t.Fatalf("young reads counts = gets:%d vmod:%d stat:%d list:%d, want 0/2/0/0", gets, vmods, stats, lists)
+	}
+	if _, sealed := src.sealed.Load(youngSHA); sealed {
+		t.Fatal("young blob should not be sealed")
+	}
+
+	// 2) Old blob: seals on first read with 0 Stat and 0 List calls; next read hits sealed Get.
+	oldSHA := sealPut(t, baseBe.Backend, "old vmod content")
+	sealAge(t, dir, 2*time.Hour)
+	if got := sealRead(t, src, oldSHA); got != "old vmod content" {
+		t.Fatalf("old read #1 = %q", got)
+	}
+	if _, sealed := src.sealed.Load(oldSHA); !sealed {
+		t.Fatal("old blob should seal on first read")
+	}
+	if got := sealRead(t, src, oldSHA); got != "old vmod content" {
+		t.Fatalf("old read #2 = %q", got)
+	}
+	gets2, vmods2, stats2, lists2, _ := smbe.counts()
+	if vmods2-vmods != 1 || stats2 != 0 || lists2 != 0 || gets2-gets != 1 {
+		t.Fatalf("old reads delta = gets:%d vmod:%d stat:%d list:%d, want 1/1/0/0",
+			gets2-gets, vmods2-vmods, stats2, lists2)
+	}
+
+	// 3) putBlob records verifiedGen without blobMod; first OpenBlob seeds blobMod from
+	// GetVersionedWithMod and seals when aged with 0 Stat and 0 List calls.
+	putContent := "hub put then read"
+	sum := sha256.Sum256([]byte(putContent))
+	putSHA := hex.EncodeToString(sum[:])
+	if err := src.putBlob(ctx, putSHA, strings.NewReader(putContent), int64(len(putContent))); err != nil {
+		t.Fatal(err)
+	}
+	sealAge(t, dir, 2*time.Hour)
+	if got := sealRead(t, src, putSHA); got != putContent {
+		t.Fatalf("putBlob read = %q", got)
+	}
+	if _, sealed := src.sealed.Load(putSHA); !sealed {
+		t.Fatal("expected putBlob + aged GetVersionedWithMod read to seal")
+	}
+	gets3, vmods3, stats3, lists3, _ := smbe.counts()
+	if vmods3-vmods2 != 1 || stats3 != 0 || lists3 != 0 || gets3-gets2 != 0 {
+		t.Fatalf("putBlob read delta = gets:%d vmod:%d stat:%d list:%d, want 0/1/0/0",
+			gets3-gets2, vmods3-vmods2, stats3, lists3)
+	}
+
+	// 4) Zero LastModified from GetVersionedWithMod falls back to Stat (0 List).
+	smbe.mu.Lock()
+	smbe.zeroMod = true
+	smbe.mu.Unlock()
+	zeroModSHA := sealPut(t, baseBe.Backend, "zero mod fallback")
+	sealAge(t, dir, 2*time.Hour)
+	if got := sealRead(t, src, zeroModSHA); got != "zero mod fallback" {
+		t.Fatalf("zero-mod read = %q", got)
+	}
+	_, vmods4, stats4, lists4, _ := smbe.counts()
+	if vmods4-vmods3 != 1 || stats4 != 1 || lists4 != 0 {
+		t.Fatalf("zero-mod delta = vmod:%d stat:%d list:%d, want 1/1/0", vmods4-vmods3, stats4, lists4)
+	}
+
+	// 5) Corrupt blob with old LastModified fails verification and never seeds blobMod/verifiedGen/sealed.
+	smbe.mu.Lock()
+	smbe.zeroMod = false
+	smbe.mu.Unlock()
+	badSHA := strings.Repeat("f", 64)
+	if err := baseBe.Backend.Put(ctx, "blobs/"+badSHA, strings.NewReader("tampered"), 8); err != nil {
+		t.Fatal(err)
+	}
+	sealAge(t, dir, 2*time.Hour)
+	if _, err := sealTryRead(src, badSHA); err == nil {
+		t.Fatal("corrupt blob succeeded")
+	}
+	if _, ok := src.blobMod.Load(badSHA); ok {
+		t.Fatal("corrupt blob populated blobMod")
+	}
+	if _, ok := src.verifiedGen.Load(badSHA); ok {
+		t.Fatal("corrupt blob populated verifiedGen")
+	}
+	if _, ok := src.sealed.Load(badSHA); ok {
+		t.Fatal("corrupt blob populated sealed")
+	}
+}
+
+func TestBlobSizeAndStoredSizeUseStatNotList(t *testing.T) {
+	ctx := context.Background()
+	_, baseBe, dir := sealSource(t, time.Minute)
+	vbe := &versionedSealBackend{sealBackend: baseBe, dir: dir, gens: map[string]remote.Version{}}
+	smbe := &statModSealBackend{versionedSealBackend: vbe}
+	src := &RemoteSource{Backend: smbe, PresignTTL: time.Minute}
+
+	// Whole blob: BlobSize uses 1 Stat, 0 List, 0 Get; storedSize uses 1 Stat, 0 List, 0 Get.
+	wholeContent := "whole blob payload"
+	wholeSHA := sealPut(t, baseBe.Backend, wholeContent)
+
+	sz, ok, err := src.BlobSize(ctx, wholeSHA)
+	if err != nil || !ok || sz != int64(len(wholeContent)) {
+		t.Fatalf("BlobSize(whole) = (%d, %v, %v)", sz, ok, err)
+	}
+	g, _, st, li, _ := smbe.counts()
+	if st != 1 || li != 0 || g != 0 {
+		t.Fatalf("BlobSize(whole) counts = stat:%d list:%d get:%d, want 1/0/0", st, li, g)
+	}
+
+	gsz, gcost, probed := src.storedSize(ctx, wholeSHA)
+	if gsz != int64(len(wholeContent)) || gcost != int64(len(wholeContent)) || probed != 0 {
+		t.Fatalf("storedSize(whole) = (%d, %d, %d)", gsz, gcost, probed)
+	}
+	g2, _, st2, li2, _ := smbe.counts()
+	if st2-st != 1 || li2 != 0 || g2-g != 0 {
+		t.Fatalf("storedSize(whole) delta = stat:%d list:%d get:%d, want 1/0/0", st2-st, li2, g2-g)
+	}
+
+	// Manifest (no whole blob): BlobSize uses 1 Stat(blob) + 1 Stat(manifest) + 1 Get(manifest), 0 List.
+	manSHA := placeChunked(t, dir, "chunk-one|", "chunk-two")
+	manLen := int64(len("chunk-one|chunk-two"))
+	sz, ok, err = src.BlobSize(ctx, manSHA)
+	if err != nil || !ok || sz != manLen {
+		t.Fatalf("BlobSize(manifest) = (%d, %v, %v)", sz, ok, err)
+	}
+	g3, _, st3, li3, _ := smbe.counts()
+	if st3-st2 != 2 || g3-g2 != 1 || li3 != 0 {
+		t.Fatalf("BlobSize(manifest) delta = stat:%d get:%d list:%d, want 2/1/0 (1+1+1)", st3-st2, g3-g2, li3)
+	}
+
+	gsz, gcost, probed = src.storedSize(ctx, manSHA)
+	if gsz != manLen || gcost != manLen+2*grepChunkFloor || probed <= 0 {
+		t.Fatalf("storedSize(manifest) = (%d, %d, %d)", gsz, gcost, probed)
+	}
+	g4, _, st4, li4, _ := smbe.counts()
+	if st4-st3 != 1 || g4-g3 != 1 || li4 != 0 {
+		t.Fatalf("storedSize(manifest) delta = stat:%d get:%d list:%d, want 1/1/0", st4-st3, g4-g3, li4)
+	}
+
+	// Missing blob & manifest.
+	missSHA := strings.Repeat("a", 64)
+	if sz, ok, err := src.BlobSize(ctx, missSHA); err != nil || ok || sz != 0 {
+		t.Fatalf("BlobSize(missing) = (%d, %v, %v)", sz, ok, err)
+	}
+	if gsz, gcost, _ := src.storedSize(ctx, missSHA); gsz != -1 || gcost != -1 {
+		t.Fatalf("storedSize(missing) = (%d, %d)", gsz, gcost)
+	}
+	_, _, _, li5, _ := smbe.counts()
+	if li5 != 0 {
+		t.Fatalf("expected 0 List calls across all Stat-capable ops, got %d", li5)
+	}
+
+	// Minimal backend without ObjectStatter or VersionedModGetter falls back cleanly to List.
+	lo := &listOnlySealBackend{Backend: baseBe.Backend}
+	fallbackSrc := &RemoteSource{Backend: lo, PresignTTL: time.Minute}
+	if sz, ok, err := fallbackSrc.BlobSize(ctx, wholeSHA); err != nil || !ok || sz != int64(len(wholeContent)) {
+		t.Fatalf("fallback BlobSize(whole) = (%d, %v, %v)", sz, ok, err)
+	}
+	if sz, ok, err := fallbackSrc.BlobSize(ctx, manSHA); err != nil || !ok || sz != manLen {
+		t.Fatalf("fallback BlobSize(manifest) = (%d, %v, %v)", sz, ok, err)
+	}
+	if gsz, _, _ := fallbackSrc.storedSize(ctx, wholeSHA); gsz != int64(len(wholeContent)) {
+		t.Fatalf("fallback storedSize(whole) = %d", gsz)
+	}
+	if gsz, _, _ := fallbackSrc.storedSize(ctx, manSHA); gsz != manLen {
+		t.Fatalf("fallback storedSize(manifest) = %d", gsz)
+	}
+	if sz, ok, err := fallbackSrc.BlobSize(ctx, missSHA); err != nil || ok || sz != 0 {
+		t.Fatalf("fallback BlobSize(missing) = (%d, %v, %v)", sz, ok, err)
+	}
+	lo.mu.Lock()
+	fallbackLists := lo.lists
+	lo.mu.Unlock()
+	if fallbackLists == 0 {
+		t.Fatal("expected List fallback to be used when ObjectStatter is absent")
+	}
+}

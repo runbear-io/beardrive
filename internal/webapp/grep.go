@@ -209,12 +209,8 @@ func (r *RemoteSource) storedSize(ctx context.Context, sha string) (size, cost, 
 	// signature covers Content-Length — so the listed size is the size.
 	whole := int64(-1)
 	man, chunks, probed := r.manifestSize(ctx, sha)
-	if objs, err := r.Backend.List(ctx, "blobs/"+sha); err == nil {
-		for _, o := range objs {
-			if o.Key == "blobs/"+sha {
-				whole = o.Size
-			}
-		}
+	if o, ok, err := r.statObject(ctx, "blobs/"+sha); err == nil && ok {
+		whole = o.Size
 	}
 	size = max(whole, man)
 	return size, max(whole, man+chunks*grepChunkFloor), probed
