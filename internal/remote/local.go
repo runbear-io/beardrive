@@ -123,9 +123,28 @@ func (b *localBackend) Exists(_ context.Context, key string) (bool, error) {
 	return false, err
 }
 
+func (b *localBackend) Stat(_ context.Context, key string) (Object, bool, error) {
+	p, err := b.path(key)
+	if err != nil {
+		return Object{}, false, err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Object{}, false, nil
+		}
+		return Object{}, false, err
+	}
+	if info.IsDir() {
+		return Object{}, false, nil
+	}
+	return Object{Key: key, Size: info.Size(), Modified: info.ModTime()}, true, nil
+}
+
 func (b *localBackend) Close() error { return nil }
 
 var _ RangeGetter = (*localBackend)(nil)
+var _ ObjectStatter = (*localBackend)(nil)
 
 func (b *localBackend) GetRange(_ context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	if offset < 0 {

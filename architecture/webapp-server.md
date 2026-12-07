@@ -160,8 +160,10 @@ classDiagram
         -reassemble(ctx, sha) chunked fallback
         -verify(ctx, sha) re-hash until sealed; returns the hashed bytes ≤8 MiB
         -maybeSeal(ctx, sha) first-seen Modified + sealAfter
+        -seedBlobMod(sha, mod) records earliest GET LastModified
         -blobMod sync.Map sha→first Modified seen
         -historyIndex(ctx) histIndex
+        -statObject(ctx, key) ObjectStatter.Stat else List
         -blobStat(ctx, blob) remote.Object
         -sealed sync.Map sha→proved immutable
         -jcache map key→cachedJournal
@@ -354,7 +356,15 @@ classDiagram
         <<interface>>
         +GetJournalTail(ctx, key, offset, prefixSHA256) rc, appended, error
     }
-    note for ConditionalPutter "internal/remote — optional capabilities exposed via exact capability-preserving combinators in remote.Prefixed: gcsBackend (object generations), s3Backend (ETag If-Match / If-None-Match:*), and localBackend (directory flock + SHA-256 content version in local_cas.go) implement ConditionalPutter, RangeGetter, and VersionedRangeGetter; gcsBackend and s3Backend also implement VersionedMetaBackend for atomic bdrive-append-chain metadata alongside conditional writes and generation/ETag-pinned range GETs. Version is OPAQUE and VersionAbsent means &quot;create, and fail if somebody beat me&quot;. appendOps retries a bounded five times, re-reading after each precondition failure and re-stamping seq/lamport."
+    class ObjectStatter {
+        <<interface>>
+        +Stat(ctx, key) Object, ok
+    }
+    class VersionedModGetter {
+        <<interface>>
+        +GetVersionedWithMod(ctx, key) body, Version, mod
+    }
+    note for ConditionalPutter "internal/remote — optional capabilities exposed via exact capability-preserving combinators in remote.Prefixed: gcsBackend (object generations), s3Backend (ETag If-Match / If-None-Match:*), and localBackend (directory flock + SHA-256 content version in local_cas.go) implement ConditionalPutter, RangeGetter, and VersionedRangeGetter; gcsBackend and localBackend also implement ObjectStatter (single-key Stat without Class A List), and gcsBackend implements VersionedModGetter (reusing GET LastModified in verify/maybeSeal with zero extra Attrs RPC); gcsBackend and s3Backend also implement VersionedMetaBackend for atomic bdrive-append-chain metadata alongside conditional writes and generation/ETag-pinned range GETs. Version is OPAQUE and VersionAbsent means &quot;create, and fail if somebody beat me&quot;. appendOps retries a bounded five times, re-reading after each precondition failure and re-stamping seq/lamport."
     note for ConditionalPutter "file:// CAS opens one descriptor, tries LOCK_EX|LOCK_NB immediately and creates a reusable timer only under contention. Cancellation closes an unacquired descriptor without unlocking the external holder. A successful acquisition is checked for cancellation and released once by its owner."
     note for Watcher "internal/remote — optional, in the PutSigner mold: only httpBackend implements it (GET /api/p/id/events). The channel carries NO payload — the daemon's only question is &quot;talk to the remote now?&quot;, and the answer to a burst is one cycle, so the impl coalesces on a buffer of one and can never make the hub's writer block. A closed channel means the path is gone (hub down, proxy timeout, an older hub with no route) and the caller falls back to its interval. Accelerator only: nothing may depend on a signal arriving, because for every object-store backend none ever will. Its stream gets a client WITHOUT httpBackend's 5-minute whole-request timeout (doWith), which would otherwise sever a healthy idle stream on the dot"
     note for Grepper "internal/remote — optional, in the ReadReporter mold: only httpBackend implements it (POST /api/p/id/grep, handleGrep in webapp/grep.go, PermRead through proj()). A lazy device names the exact paths it does not hold; the hub scans them in order within one page's budget (maxGrepFiles / maxGrepBytes / the match cap, reusing the MCP grep's scanBlob) and answers Scanned, so the client resends the remainder — a search pages and is never cut silently. Paths the caller may not read come back as Missing, the same absence every other door shows"
@@ -1010,6 +1020,8 @@ classDiagram
     Backend <|-- Grepper : optional capability
     Backend <|-- JournalAppender : optional capability (https:// v2 append)
     Backend <|-- JournalTailGetter : optional capability (https:// v2 tail pull)
+    Backend <|-- ObjectStatter : optional single-key Stat
+    Backend <|-- VersionedModGetter : optional single-GET LastModified
     Server *-- eventHub : live change fan-out
     Server *-- presenceHub : who is looking at what
     eventHub *-- subscriber

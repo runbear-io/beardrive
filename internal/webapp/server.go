@@ -1119,6 +1119,7 @@ func foldFilesAndTombstones(ops []journal.Op) (map[string]FileInfo, map[string]w
 	}
 	return files, tombs
 }
+
 type versionedBlobBackend interface {
 	GetVersioned(context.Context, string) (io.ReadCloser, remote.Version, error)
 }
@@ -1415,8 +1416,18 @@ func (r *RemoteSource) verify(ctx context.Context, sha string) (io.ReadCloser, e
 		rc      io.ReadCloser
 		err     error
 		version remote.Version
+		mod     time.Time
 	)
-	if vb, ok := r.Backend.(versionedBlobBackend); ok {
+	if vm, ok := r.Backend.(remote.VersionedModGetter); ok {
+		rc, version, mod, err = vm.GetVersionedWithMod(ctx, "blobs/"+sha)
+		if err == nil && version != remote.VersionAbsent {
+			if v, verified := r.verifiedGen.Load(sha); verified && v.(remote.Version) == version {
+				r.seedBlobMod(sha, mod)
+				r.maybeSeal(ctx, sha)
+				return rc, nil
+			}
+		}
+	} else if vb, ok := r.Backend.(versionedBlobBackend); ok {
 		rc, version, err = vb.GetVersioned(ctx, "blobs/"+sha)
 		if err == nil && version != remote.VersionAbsent {
 			if v, verified := r.verifiedGen.Load(sha); verified && v.(remote.Version) == version {
@@ -1448,6 +1459,7 @@ func (r *RemoteSource) verify(ctx context.Context, sha string) (io.ReadCloser, e
 	if version != remote.VersionAbsent {
 		r.verifiedGen.Store(sha, version)
 	}
+	r.seedBlobMod(sha, mod)
 	r.maybeSeal(ctx, sha)
 	if keep.over {
 		if _, sealed := r.sealed.Load(sha); !sealed {
@@ -1543,6 +1555,19 @@ func copyOrAbort(dst io.Writer, src io.Reader) {
 	}
 }
 
+// seedBlobMod records the first non-zero modification time observed for an
+// unsealed blob (e.g., from VersionedModGetter) so maybeSeal does not need an
+// extra Stat/List RPC.
+func (r *RemoteSource) seedBlobMod(sha string, mod time.Time) {
+	if mod.IsZero() {
+		return
+	}
+	if _, sealed := r.sealed.Load(sha); sealed {
+		return
+	}
+	r.blobMod.LoadOrStore(sha, mod)
+}
+
 // maybeSeal stops re-hashing a blob once no presigned URL for it can still be
 // live.
 //
@@ -1559,6 +1584,11 @@ func copyOrAbort(dst io.Writer, src io.Reader) {
 // still live — after which a replay is served from cache for the life of the
 // process.
 func (r *RemoteSource) maybeSeal(ctx context.Context, sha string) {
+	if _, sealed := r.sealed.Load(sha); sealed {
+		r.blobMod.Delete(sha)
+		r.verifiedGen.Delete(sha)
+		return
+	}
 	var mod time.Time
 	if v, ok := r.blobMod.Load(sha); ok {
 		mod = v.(time.Time)
@@ -2406,7 +2436,9 @@ func (s *Server) Handler() http.Handler {
 	if s.Auth != nil {
 		// Wire clientIP before Register so CLIAuth device-flow IP resolution
 		// honors TrustProxy and local/link-local proxies.
-		if ci, ok := s.Auth.(interface{ UseClientIP(func(*http.Request) string) }); ok {
+		if ci, ok := s.Auth.(interface {
+			UseClientIP(func(*http.Request) string)
+		}); ok {
 			ci.UseClientIP(s.clientIP)
 		}
 		// The provider registers /auth/* on the concrete mux: those routes are

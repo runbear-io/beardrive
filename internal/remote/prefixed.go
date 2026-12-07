@@ -20,12 +20,73 @@ func Prefixed(be Backend, prefix string) Backend {
 	prefix = strings.Trim(prefix, "/")
 	p := &prefixed{be: be, prefix: prefix}
 	signer, signs := be.(PutSigner)
+	statter, hasStat := be.(ObjectStatter)
+	vmod, hasVMod := be.(VersionedModGetter)
+	var ps *pSigner
+	var pst *pStat
+	var pvm *pVMod
+	if signs {
+		ps = &pSigner{p: p, signer: signer}
+	}
+	if hasStat {
+		pst = &pStat{p: p, statter: statter}
+	}
+	if hasVMod {
+		pvm = &pVMod{p: p, vmod: vmod}
+	}
 	if meta, ok := be.(VersionedMetaBackend); ok {
 		pc := &pCond{p: p, cond: meta}
 		pr := &pRange{p: p, rg: meta}
 		pv := &pVRange{p: p, vrg: meta}
 		pm := &pMeta{p: p, meta: meta}
+		metaMask := 0
 		if signs {
+			metaMask |= 4
+		}
+		if hasStat {
+			metaMask |= 2
+		}
+		if hasVMod {
+			metaMask |= 1
+		}
+		switch metaMask {
+		case 0:
+			return struct {
+				*prefixed
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+			}{p, pc, pr, pv, pm}
+		case 1:
+			return struct {
+				*prefixed
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pVMod
+			}{p, pc, pr, pv, pm, pvm}
+		case 2:
+			return struct {
+				*prefixed
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pStat
+			}{p, pc, pr, pv, pm, pst}
+		case 3:
+			return struct {
+				*prefixed
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pStat
+				*pVMod
+			}{p, pc, pr, pv, pm, pst, pvm}
+		case 4:
 			return struct {
 				*prefixed
 				*pSigner
@@ -33,26 +94,46 @@ func Prefixed(be Backend, prefix string) Backend {
 				*pRange
 				*pVRange
 				*pMeta
-			}{p, &pSigner{p: p, signer: signer}, pc, pr, pv, pm}
+			}{p, ps, pc, pr, pv, pm}
+		case 5:
+			return struct {
+				*prefixed
+				*pSigner
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pVMod
+			}{p, ps, pc, pr, pv, pm, pvm}
+		case 6:
+			return struct {
+				*prefixed
+				*pSigner
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pStat
+			}{p, ps, pc, pr, pv, pm, pst}
+		default: // 7
+			return struct {
+				*prefixed
+				*pSigner
+				*pCond
+				*pRange
+				*pVRange
+				*pMeta
+				*pStat
+				*pVMod
+			}{p, ps, pc, pr, pv, pm, pst, pvm}
 		}
-		return struct {
-			*prefixed
-			*pCond
-			*pRange
-			*pVRange
-			*pMeta
-		}{p, pc, pr, pv, pm}
 	}
 	cond, hasCond := be.(ConditionalPutter)
 	rg, hasRange := be.(RangeGetter)
 	vrg, hasVRange := be.(VersionedRangeGetter)
-	var ps *pSigner
 	var pc *pCond
 	var pr *pRange
 	var pv *pVRange
-	if signs {
-		ps = &pSigner{p: p, signer: signer}
-	}
 	if hasCond {
 		pc = &pCond{p: p, cond: cond}
 	}
@@ -63,6 +144,12 @@ func Prefixed(be Backend, prefix string) Backend {
 		pv = &pVRange{p: p, vrg: vrg}
 	}
 	mask := 0
+	if hasStat {
+		mask |= 32
+	}
+	if hasVMod {
+		mask |= 16
+	}
 	if signs {
 		mask |= 8
 	}
@@ -162,7 +249,7 @@ func Prefixed(be Backend, prefix string) Backend {
 			*pCond
 			*pRange
 		}{p, ps, pc, pr}
-	default: // 15
+	case 15:
 		return struct {
 			*prefixed
 			*pSigner
@@ -170,6 +257,358 @@ func Prefixed(be Backend, prefix string) Backend {
 			*pRange
 			*pVRange
 		}{p, ps, pc, pr, pv}
+	case 16:
+		return struct {
+			*prefixed
+			*pVMod
+		}{p, pvm}
+	case 17:
+		return struct {
+			*prefixed
+			*pVMod
+			*pVRange
+		}{p, pvm, pv}
+	case 18:
+		return struct {
+			*prefixed
+			*pVMod
+			*pRange
+		}{p, pvm, pr}
+	case 19:
+		return struct {
+			*prefixed
+			*pVMod
+			*pRange
+			*pVRange
+		}{p, pvm, pr, pv}
+	case 20:
+		return struct {
+			*prefixed
+			*pVMod
+			*pCond
+		}{p, pvm, pc}
+	case 21:
+		return struct {
+			*prefixed
+			*pVMod
+			*pCond
+			*pVRange
+		}{p, pvm, pc, pv}
+	case 22:
+		return struct {
+			*prefixed
+			*pVMod
+			*pCond
+			*pRange
+		}{p, pvm, pc, pr}
+	case 23:
+		return struct {
+			*prefixed
+			*pVMod
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pvm, pc, pr, pv}
+	case 24:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+		}{p, pvm, ps}
+	case 25:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pVRange
+		}{p, pvm, ps, pv}
+	case 26:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pRange
+		}{p, pvm, ps, pr}
+	case 27:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pRange
+			*pVRange
+		}{p, pvm, ps, pr, pv}
+	case 28:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pCond
+		}{p, pvm, ps, pc}
+	case 29:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pCond
+			*pVRange
+		}{p, pvm, ps, pc, pv}
+	case 30:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pCond
+			*pRange
+		}{p, pvm, ps, pc, pr}
+	case 31:
+		return struct {
+			*prefixed
+			*pVMod
+			*pSigner
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pvm, ps, pc, pr, pv}
+	case 32:
+		return struct {
+			*prefixed
+			*pStat
+		}{p, pst}
+	case 33:
+		return struct {
+			*prefixed
+			*pStat
+			*pVRange
+		}{p, pst, pv}
+	case 34:
+		return struct {
+			*prefixed
+			*pStat
+			*pRange
+		}{p, pst, pr}
+	case 35:
+		return struct {
+			*prefixed
+			*pStat
+			*pRange
+			*pVRange
+		}{p, pst, pr, pv}
+	case 36:
+		return struct {
+			*prefixed
+			*pStat
+			*pCond
+		}{p, pst, pc}
+	case 37:
+		return struct {
+			*prefixed
+			*pStat
+			*pCond
+			*pVRange
+		}{p, pst, pc, pv}
+	case 38:
+		return struct {
+			*prefixed
+			*pStat
+			*pCond
+			*pRange
+		}{p, pst, pc, pr}
+	case 39:
+		return struct {
+			*prefixed
+			*pStat
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pst, pc, pr, pv}
+	case 40:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+		}{p, pst, ps}
+	case 41:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pVRange
+		}{p, pst, ps, pv}
+	case 42:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pRange
+		}{p, pst, ps, pr}
+	case 43:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pRange
+			*pVRange
+		}{p, pst, ps, pr, pv}
+	case 44:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pCond
+		}{p, pst, ps, pc}
+	case 45:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pCond
+			*pVRange
+		}{p, pst, ps, pc, pv}
+	case 46:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pCond
+			*pRange
+		}{p, pst, ps, pc, pr}
+	case 47:
+		return struct {
+			*prefixed
+			*pStat
+			*pSigner
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pst, ps, pc, pr, pv}
+	case 48:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+		}{p, pst, pvm}
+	case 49:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pVRange
+		}{p, pst, pvm, pv}
+	case 50:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pRange
+		}{p, pst, pvm, pr}
+	case 51:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pRange
+			*pVRange
+		}{p, pst, pvm, pr, pv}
+	case 52:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pCond
+		}{p, pst, pvm, pc}
+	case 53:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pCond
+			*pVRange
+		}{p, pst, pvm, pc, pv}
+	case 54:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pCond
+			*pRange
+		}{p, pst, pvm, pc, pr}
+	case 55:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pst, pvm, pc, pr, pv}
+	case 56:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+		}{p, pst, pvm, ps}
+	case 57:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pVRange
+		}{p, pst, pvm, ps, pv}
+	case 58:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pRange
+		}{p, pst, pvm, ps, pr}
+	case 59:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pRange
+			*pVRange
+		}{p, pst, pvm, ps, pr, pv}
+	case 60:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pCond
+		}{p, pst, pvm, ps, pc}
+	case 61:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pCond
+			*pVRange
+		}{p, pst, pvm, ps, pc, pv}
+	case 62:
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pCond
+			*pRange
+		}{p, pst, pvm, ps, pc, pr}
+	default: // 63
+		return struct {
+			*prefixed
+			*pStat
+			*pVMod
+			*pSigner
+			*pCond
+			*pRange
+			*pVRange
+		}{p, pst, pvm, ps, pc, pr, pv}
 	}
 }
 
@@ -366,4 +805,35 @@ func (m *pMeta) GetVersionedRangeWithMeta(ctx context.Context, key string, offse
 		return nil, ObjectMeta{}, err
 	}
 	return m.meta.GetVersionedRangeWithMeta(ctx, k, offset, length)
+}
+
+type pStat struct {
+	p       *prefixed
+	statter ObjectStatter
+}
+
+func (s *pStat) Stat(ctx context.Context, key string) (Object, bool, error) {
+	k, err := s.p.key(key)
+	if err != nil {
+		return Object{}, false, err
+	}
+	o, ok, err := s.statter.Stat(ctx, k)
+	if err != nil || !ok {
+		return Object{}, false, err
+	}
+	o.Key = key
+	return o, true, nil
+}
+
+type pVMod struct {
+	p    *prefixed
+	vmod VersionedModGetter
+}
+
+func (m *pVMod) GetVersionedWithMod(ctx context.Context, key string) (io.ReadCloser, Version, time.Time, error) {
+	k, err := m.p.key(key)
+	if err != nil {
+		return nil, VersionAbsent, time.Time{}, err
+	}
+	return m.vmod.GetVersionedWithMod(ctx, k)
 }

@@ -223,3 +223,108 @@ func TestPrefixedCapabilitiesAndContainment(t *testing.T) {
 		}
 	}
 }
+
+type statModMem struct {
+	metaSignerMem
+	statKeys []string
+	vmodKeys []string
+	modAt    time.Time
+}
+
+func (m *statModMem) Stat(_ context.Context, key string) (Object, bool, error) {
+	m.statKeys = append(m.statKeys, key)
+	return Object{Key: key, Size: 42, Modified: m.modAt}, true, nil
+}
+
+func (m *statModMem) GetVersionedWithMod(_ context.Context, key string) (io.ReadCloser, Version, time.Time, error) {
+	m.vmodKeys = append(m.vmodKeys, key)
+	return io.NopCloser(strings.NewReader("vmod")), "9", m.modAt, nil
+}
+
+type statOnlyMem struct {
+	plainMem
+	keys []string
+}
+
+func (m *statOnlyMem) Stat(_ context.Context, key string) (Object, bool, error) {
+	m.keys = append(m.keys, key)
+	return Object{Key: key, Size: 7}, true, nil
+}
+
+func TestPrefixedForwardsObjectStatterAndVersionedModGetter(t *testing.T) {
+	ctx := context.Background()
+	if _, ok := Prefixed(&plainMem{}, "proj").(ObjectStatter); ok {
+		t.Fatal("Prefixed invented ObjectStatter on plainMem")
+	}
+	if _, ok := Prefixed(&plainMem{}, "proj").(VersionedModGetter); ok {
+		t.Fatal("Prefixed invented VersionedModGetter on plainMem")
+	}
+	if _, ok := Prefixed(&metaMem{}, "proj").(ObjectStatter); ok {
+		t.Fatal("Prefixed invented ObjectStatter on metaMem")
+	}
+	if _, ok := Prefixed(&metaMem{}, "proj").(VersionedModGetter); ok {
+		t.Fatal("Prefixed invented VersionedModGetter on metaMem")
+	}
+
+	modAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	raw := &statModMem{modAt: modAt}
+	be := Prefixed(raw, "proj")
+	if _, ok := be.(VersionedMetaBackend); !ok {
+		t.Fatal("Prefixed dropped VersionedMetaBackend")
+	}
+	if _, ok := be.(PutSigner); !ok {
+		t.Fatal("Prefixed dropped PutSigner")
+	}
+	st, ok := be.(ObjectStatter)
+	if !ok {
+		t.Fatal("Prefixed dropped ObjectStatter")
+	}
+	vm, ok := be.(VersionedModGetter)
+	if !ok {
+		t.Fatal("Prefixed dropped VersionedModGetter")
+	}
+
+	if _, _, err := st.Stat(ctx, "../victim/blobs/x"); err == nil {
+		t.Fatal("Stat accepted escape key")
+	}
+	if _, _, _, err := vm.GetVersionedWithMod(ctx, "../victim/blobs/x"); err == nil {
+		t.Fatal("GetVersionedWithMod accepted escape key")
+	}
+
+	obj, found, err := st.Stat(ctx, "blobs/abc")
+	if err != nil || !found || obj.Key != "blobs/abc" || obj.Size != 42 || !obj.Modified.Equal(modAt) {
+		t.Fatalf("Stat = (%+v, %v, %v)", obj, found, err)
+	}
+	rc, ver, mod, err := vm.GetVersionedWithMod(ctx, "blobs/abc")
+	if err != nil {
+		t.Fatalf("GetVersionedWithMod: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(body) != "vmod" || ver != "9" || !mod.Equal(modAt) {
+		t.Fatalf("GetVersionedWithMod = (%q, %q, %v)", body, ver, mod)
+	}
+	if len(raw.statKeys) != 1 || raw.statKeys[0] != "proj/blobs/abc" {
+		t.Fatalf("underlying statKeys = %v", raw.statKeys)
+	}
+	if len(raw.vmodKeys) != 1 || raw.vmodKeys[0] != "proj/blobs/abc" {
+		t.Fatalf("underlying vmodKeys = %v", raw.vmodKeys)
+	}
+
+	soRaw := &statOnlyMem{}
+	so := Prefixed(soRaw, "proj")
+	if _, ok := so.(VersionedModGetter); ok {
+		t.Fatal("Prefixed invented VersionedModGetter on statOnlyMem")
+	}
+	soSt, ok := so.(ObjectStatter)
+	if !ok {
+		t.Fatal("Prefixed dropped ObjectStatter on statOnlyMem")
+	}
+	obj, found, err = soSt.Stat(ctx, "blobs/only")
+	if err != nil || !found || obj.Key != "blobs/only" || obj.Size != 7 {
+		t.Fatalf("statOnlyMem Stat = (%+v, %v, %v)", obj, found, err)
+	}
+	if len(soRaw.keys) != 1 || soRaw.keys[0] != "proj/blobs/only" {
+		t.Fatalf("statOnlyMem keys = %v", soRaw.keys)
+	}
+}

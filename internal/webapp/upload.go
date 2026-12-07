@@ -80,11 +80,10 @@ func (r *RemoteSource) BlobSize(ctx context.Context, blob string) (int64, bool, 
 	return o.Size, ok, err
 }
 
-// blobStat is the stored object behind a blob: its size, its last-modified
-// time (zero on a backend that does not report one), and whether it is there.
-// One metadata call, no egress.
-func (r *RemoteSource) blobStat(ctx context.Context, blob string) (remote.Object, bool, error) {
-	key := "blobs/" + blob
+func (r *RemoteSource) statObject(ctx context.Context, key string) (remote.Object, bool, error) {
+	if st, ok := r.Backend.(remote.ObjectStatter); ok {
+		return st.Stat(ctx, key)
+	}
 	objs, err := r.Backend.List(ctx, key) // full key as prefix: at most one hit
 	if err != nil {
 		return remote.Object{}, false, err
@@ -94,32 +93,37 @@ func (r *RemoteSource) blobStat(ctx context.Context, blob string) (remote.Object
 			return o, true, nil
 		}
 	}
+	return remote.Object{}, false, nil
+}
+
+// blobStat is the stored object behind a blob: its size, its last-modified
+// time (zero on a backend that does not report one), and whether it is there.
+// One metadata call, no egress.
+func (r *RemoteSource) blobStat(ctx context.Context, blob string) (remote.Object, bool, error) {
+	key := "blobs/" + blob
+	if o, ok, err := r.statObject(ctx, key); err != nil || ok {
+		return o, ok, err
+	}
 	// Chunked files have no blobs/<sha> object; their manifest carries the
 	// logical file size while retaining the blob-shaped address used by ops.
 	mkey := "manifests/" + blob
-	mobjs, err := r.Backend.List(ctx, mkey)
+	mo, ok, err := r.statObject(ctx, mkey)
+	if err != nil || !ok {
+		return remote.Object{}, false, err
+	}
+	rc, err := r.Backend.Get(ctx, mkey)
 	if err != nil {
 		return remote.Object{}, false, err
 	}
-	for _, o := range mobjs {
-		if o.Key != mkey {
-			continue
-		}
-		rc, err := r.Backend.Get(ctx, mkey)
-		if err != nil {
-			return remote.Object{}, false, err
-		}
-		var m struct {
-			Size int64 `json:"size"`
-		}
-		decErr := json.NewDecoder(io.LimitReader(rc, 4<<20)).Decode(&m)
-		rc.Close()
-		if decErr != nil {
-			return remote.Object{}, false, decErr
-		}
-		return remote.Object{Key: key, Size: m.Size, Modified: o.Modified}, true, nil
+	var m struct {
+		Size int64 `json:"size"`
 	}
-	return remote.Object{}, false, nil
+	decErr := json.NewDecoder(io.LimitReader(rc, 4<<20)).Decode(&m)
+	rc.Close()
+	if decErr != nil {
+		return remote.Object{}, false, decErr
+	}
+	return remote.Object{Key: key, Size: m.Size, Modified: mo.Modified}, true, nil
 }
 
 // presignTTL is how long a presigned upload URL to this source stays valid —
