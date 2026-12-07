@@ -1023,11 +1023,20 @@ export default function Browser(props: {
           );
           return;
         }
-      } catch {
-        // Proceed to create if resolve fails transiently; upload/content will still validate.
+      } catch (err) {
+        toast("Could not check " + p + ": " + (err as Error).message, true);
+        return;
       }
       try {
-        const res = await putText(apiBase + "upload/content?path=" + encodeURIComponent(p), "");
+        const res = await putText(
+          apiBase + "upload/content?path=" + encodeURIComponent(p),
+          "",
+          undefined,
+          false,
+          false,
+          false,
+          true,
+        );
         await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]);
         const seeded: BlobText = res.sha ? { kind: "text", text: "", sha: res.sha } : { kind: "text", text: "" };
         qc.setQueryData(textQueryOptions(fileURLFor(apiBase, p)).queryKey, seeded);
