@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRecents, pushRecent } from "./recents.ts";
+import { liveRecents, parseRecents, pushRecent } from "./recents.ts";
 
 test("a reopened file moves to the front without a duplicate", () => {
   const a = pushRecent(pushRecent(pushRecent([], "a.md", 1), "b.md", 2), "a.md", 3);
@@ -21,4 +21,17 @@ test("garbage in storage reads as nothing", () => {
   assert.deepEqual(parseRecents("{"), []);
   assert.deepEqual(parseRecents('{"a":1}'), []);
   assert.deepEqual(parseRecents('[{"path":"x"},{"path":"y","at":2},null]'), [{ path: "y", at: 2 }]);
+});
+
+test("liveRecents keeps only entries confirmed live in summary files", () => {
+  const list = [
+    { path: "live.md", at: 3 },
+    { path: "deleted.md", at: 2 },
+    { path: "constructor", at: 1 },
+  ];
+  assert.deepEqual(liveRecents(list, undefined), []);
+  assert.deepEqual(
+    liveRecents(list, { "live.md": { live: true }, "deleted.md": { live: false } }).map((r) => r.path),
+    ["live.md"],
+  );
 });

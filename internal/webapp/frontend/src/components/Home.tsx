@@ -16,7 +16,7 @@ import { urlForPath, urlForView } from "../router";
 import { agentName, isAgent } from "../lib/activity";
 import { ACTIVITY_CAP, agoText, useSinceHistory } from "../hooks/useSidebar";
 import { useVisitBaseline } from "../lib/visits";
-import { useRecents } from "../lib/recents";
+import { useRecents, liveRecents } from "../lib/recents";
 import { agoLabel } from "../lib/heat";
 import { groupRuns, runFileCount } from "../lib/runs";
 import {
@@ -97,10 +97,7 @@ export function Home(props: {
   const summary = useMemo(() => sinceSummary(fresh, fresh.length >= ACTIVITY_CAP), [fresh]);
   const devices = useMemo(() => devicesFrom(entries, me?.email), [entries, me?.email]);
   const jump = useMemo(
-    () =>
-      recents
-        .filter((r) => !!projectSummary?.files && Object.hasOwn(projectSummary.files, r.path) && projectSummary.files[r.path].live === true)
-        .slice(0, 4),
+    () => liveRecents(recents, projectSummary?.files).slice(0, 4),
     [recents, projectSummary],
   );
 

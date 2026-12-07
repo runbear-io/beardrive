@@ -301,3 +301,10 @@ test("buildDirRows emits includeSystem more row when sysDirPage has_more", () =>
   assert.equal(bothKeys.includes("more:"), true);
   assert.equal(bothKeys.includes("more-sys:"), true);
 });
+
+test("applyDirPageDeltasChecked invalidates folder when deleted original had folded conflicts", () => {
+  const start = page("", [], [file("doc.md", { conflict_count: 1 }), file("other.md")]);
+  const res = applyDirPageDeltasChecked(start, [{ path: "doc.md", op: "delete" }], "name", false);
+  assert.equal(res.needsInvalidate, true);
+  assert.deepEqual(res.page.files.map((f) => f.path), ["other.md"]);
+});

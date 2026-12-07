@@ -43,7 +43,7 @@ import { CommentPanel, CommentSurface } from "../components/Comments";
 import { useComments } from "../hooks/useComments";
 import { Palette, type PaletteItem } from "../components/Palette";
 import { Home } from "../components/Home";
-import { noteOpened, useRecents } from "../lib/recents";
+import { liveRecents, noteOpened, useRecents } from "../lib/recents";
 import { Insights, useInsightsDevices } from "../components/Insights";
 import { HistoryView, historyTitle } from "../components/HistoryView";
 import { WidthHandles } from "../components/WidthHandle";
@@ -936,7 +936,10 @@ export default function Browser(props: {
     }
     return items;
   }, [hub, project, path, isFile, canShare, canCopy, canPrint, config.auth?.enabled, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow]);
-  const paletteRecent = useMemo(() => recents.map((r) => r.path).filter((p) => p !== path), [recents, path]);
+  const paletteRecent = useMemo(
+    () => liveRecents(recents, summary?.files).map((r) => r.path).filter((p) => p !== path),
+    [recents, summary, path],
+  );
 
   /* ---- sidebar: last visit, pins, filter mode, row actions ---- */
   useEffect(() => {

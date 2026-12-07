@@ -342,9 +342,11 @@ export function applyDirPageDeltasChecked(
       } else if (d.op === "delete") {
         const idx = curFiles().findIndex((f) => f.path === d.path);
         if (idx >= 0) {
+          const hadConflicts = (curFiles()[idx].conflict_count ?? 0) > 0;
           ensureFiles().splice(idx, 1);
           fileCount = Math.max(0, fileCount - 1);
           changed = true;
+          if (hadConflicts) needsInvalidate = true;
         } else {
           const c = parseConflict(d.path);
           if (c) {
