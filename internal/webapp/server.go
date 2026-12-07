@@ -293,6 +293,7 @@ type Server struct {
 
 	wikiLinkCache      sync.Map // blob SHA -> bool (whether rendered HTML has href="wiki:")
 	wikiLinkCacheCount atomic.Int64
+	testWikiHook       func(stage string) error
 }
 
 func (s *Server) requirePostgresOpStore() {
@@ -3339,12 +3340,22 @@ func renderETag(path string, fi FileInfo, wikiSuffix string) string {
 	return fmt.Sprintf(`"r-%x"`, sum[:12])
 }
 
-func (s *Server) renderWikiSuffix(ctx context.Context, v *volume, vis pathFilter, hasWiki bool) string {
+func renderWikiSuffixFromState(vis pathFilter, hasWiki bool, seq, rev int64) string {
 	if !hasWiki {
 		return "w0"
 	}
-	seq, rev := s.renderStateToken(ctx, v, true)
 	return fmt.Sprintf("w1-%s-%d-%d", vis.tag, seq, rev)
+}
+
+func (s *Server) renderWikiSuffix(ctx context.Context, v *volume, vis pathFilter, hasWiki bool) (string, bool) {
+	if !hasWiki {
+		return "w0", true
+	}
+	seq, rev, ok := s.renderStateToken(ctx, v, true)
+	if !ok {
+		return "", false
+	}
+	return renderWikiSuffixFromState(vis, true, seq, rev), true
 }
 
 const maxRenderBytes = 2 << 20
@@ -3432,11 +3443,13 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 	if inm := r.Header.Get("If-None-Match"); inm != "" && fi.Blob != "" {
 		if raw, cached := s.wikiLinkCache.Load(fi.Blob); cached {
 			hasWiki, _ := raw.(bool)
-			etag := renderETag(p, fi, s.renderWikiSuffix(r.Context(), v, vis, hasWiki))
-			if etagMatches(inm, etag) {
-				w.Header().Set("ETag", etag)
-				w.WriteHeader(http.StatusNotModified)
-				return
+			if suffix, ok := s.renderWikiSuffix(r.Context(), v, vis, hasWiki); ok {
+				etag := renderETag(p, fi, suffix)
+				if etagMatches(inm, etag) {
+					w.Header().Set("ETag", etag)
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 			}
 		}
 	}
@@ -3463,8 +3476,14 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 		http.Error(w, fmt.Sprintf("render: %v", err), http.StatusInternalServerError)
 		return
 	}
-	hasWiki := s.attachWikilinks(r.Context(), v, vis, fi.Blob, doc)
-	etag := renderETag(p, fi, s.renderWikiSuffix(r.Context(), v, vis, hasWiki))
+	hasWiki, seq, rev, resolvedOK := s.attachWikilinks(r.Context(), v, vis, fi.Blob, doc)
+	if hasWiki && !resolvedOK {
+		w.Header().Del("ETag")
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, doc)
+		return
+	}
+	etag := renderETag(p, fi, renderWikiSuffixFromState(vis, hasWiki, seq, rev))
 	w.Header().Set("ETag", etag)
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -3521,11 +3540,13 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		if raw, cached := s.wikiLinkCache.Load(sha); cached {
 			hasWiki, _ := raw.(bool)
-			etag := `"` + baseTag + `-` + s.renderWikiSuffix(r.Context(), v, vis, hasWiki) + `"`
-			if etagMatches(inm, etag) && (vis.hides() || vis.shaExists(r.Context(), rs, sha)) {
-				setConditionalCacheHeaders(w, etag, "private, no-cache")
-				w.WriteHeader(http.StatusNotModified)
-				return
+			if suffix, ok := s.renderWikiSuffix(r.Context(), v, vis, hasWiki); ok {
+				etag := `"` + baseTag + `-` + suffix + `"`
+				if etagMatches(inm, etag) && (vis.hides() || vis.shaExists(r.Context(), rs, sha)) {
+					setConditionalCacheHeaders(w, etag, "private, no-cache")
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 			}
 		}
 	}
@@ -3564,8 +3585,14 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if f := renderFindings(src); len(f) > 0 {
 		doc["findings"] = f
 	}
-	hasWiki := s.attachWikilinks(r.Context(), v, vis, sha, doc)
-	etag := `"` + baseTag + `-` + s.renderWikiSuffix(r.Context(), v, vis, hasWiki) + `"`
+	hasWiki, seq, rev, resolvedOK := s.attachWikilinks(r.Context(), v, vis, sha, doc)
+	if hasWiki && !resolvedOK {
+		w.Header().Del("ETag")
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, doc)
+		return
+	}
+	etag := `"` + baseTag + `-` + renderWikiSuffixFromState(vis, hasWiki, seq, rev) + `"`
 	setConditionalCacheHeaders(w, etag, "private, no-cache")
 	if etagMatches(r.Header.Get("If-None-Match"), etag) && (vis.hides() || vis.shaExists(r.Context(), rs, sha)) {
 		w.WriteHeader(http.StatusNotModified)

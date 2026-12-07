@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -1091,6 +1092,174 @@ func TestBrowse_ReviewRegressions(t *testing.T) {
 		var healedUnix int64
 		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT op_unix FROM project_files WHERE project = ? AND path = ?`), projMix, sqlPathKey("mix/a.md")).Scan(&healedUnix); err != nil || healedUnix != tNew.Unix() {
 			t.Fatalf("expected stale op_unix healed to %d (%s), got %d (err=%v)", tNew.Unix(), driver, healedUnix, err)
+		}
+	})
+}
+
+func TestBrowse_SearchTier3MultiTokenFallback(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := uniqueProject("tier3-" + driver)
+		t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+
+		var seedOps []journal.Op
+		var seq int64 = 1
+		for i := 1; i <= 10; i++ {
+			p := fmt.Sprintf("docs/alpha-%02d.md", i)
+			seedOps = append(seedOps, journal.Op{
+				Seq: seq, Lamport: seq, Time: t0, Device: "d1", Kind: journal.KindPut,
+				Path: p, Blob: testSHA(p), Size: 4, Mode: 0o644,
+			})
+			seq++
+		}
+		// Matches "alpha beta" via Tier-3 subsequence ("a_l_p_h_a") even though Tier-1+2
+		// already returns 10 files (>= limitFiles=5) containing only "alpha".
+		targetPath := "notes/a_l_p_h_a_beta.md"
+		seedOps = append(seedOps, journal.Op{
+			Seq: seq, Lamport: seq, Time: t0.Add(time.Minute), Device: "d1", Kind: journal.KindPut,
+			Path: targetPath, Blob: testSHA(targetPath), Size: 4, Mode: 0o644,
+		})
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project: proj, JournalDev: "d1", Ops: seedOps, MarkBackfil: true,
+		}); err != nil {
+			t.Fatalf("seed tier3 (%s): %v", driver, err)
+		}
+
+		sres, err := ops.SearchPaths(ctx, proj, "alpha beta", "", "file", 40, 5, false, pathFilter{})
+		if err != nil {
+			t.Fatalf("SearchPaths (%s): %v", driver, err)
+		}
+		if len(sres.Files) != 1 || sres.Files[0].Path != targetPath || sres.FileCount != 1 {
+			t.Fatalf("Tier-3 multi-token search (%s) = %+v, want [%s]", driver, sres, targetPath)
+		}
+	})
+}
+
+func TestBrowse_RenderWikilinksTransientErrorAndConcurrentRace(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		srv, h, p, be := seedBrowseOpStoreHub(t, ops)
+		base := "/api/p/" + p.ID + "/"
+		pb := remote.Prefixed(be, p.ID)
+
+		docBytes := []byte("# Index\nLinks to [[target]] and [[later]].\n")
+		docSHA := testSHA(string(docBytes))
+		if err := pb.Put(ctx, "blobs/"+docSHA, bytes.NewReader(docBytes), int64(len(docBytes))); err != nil {
+			t.Fatal(err)
+		}
+		targetBytes := []byte("# Target\n")
+		targetSHA := testSHA(string(targetBytes))
+		if err := pb.Put(ctx, "blobs/"+targetSHA, bytes.NewReader(targetBytes), int64(len(targetBytes))); err != nil {
+			t.Fatal(err)
+		}
+
+		t0 := time.Date(2026, 12, 1, 19, 0, 0, 0, time.UTC)
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    p.ID,
+			JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "index.md", Blob: docSHA, Size: int64(len(docBytes)), Mode: 0o644},
+				{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "notes/target.md", Blob: targetSHA, Size: int64(len(targetBytes)), Mode: 0o644},
+			},
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatalf("seed (%s): %v", driver, err)
+		}
+
+		// (a) Transient wikilink lookup failure -> response MUST have NO ETag and Cache-Control: no-store.
+		srv.testWikiHook = func(stage string) error {
+			if stage == "before" {
+				return errors.New("simulated transient db error")
+			}
+			return nil
+		}
+		for _, urlPath := range []string{
+			base + "render?path=index.md",
+			base + "render?sha=" + docSHA + "&path=index.md",
+		} {
+			recErr := get(t, h, urlPath)
+			if recErr.Code != http.StatusOK {
+				t.Fatalf("transient error %s (%s): code=%d body=%s", urlPath, driver, recErr.Code, recErr.Body)
+			}
+			if et := recErr.Header().Get("ETag"); et != "" {
+				t.Fatalf("transient error %s (%s): leaked ETag %q", urlPath, driver, et)
+			}
+			if cc := recErr.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("transient error %s (%s): Cache-Control = %q, want no-store", urlPath, driver, cc)
+			}
+			if strings.Contains(recErr.Body.String(), `"wikilinks"`) {
+				t.Fatalf("transient error %s (%s): unexpected wikilinks in body: %s", urlPath, driver, recErr.Body)
+			}
+		}
+
+		// Clear transient error: recovery serves wikilinks + valid ETag, then If-None-Match returns 304.
+		srv.testWikiHook = nil
+		recOK := get(t, h, base+"render?path=index.md")
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("recovery render (%s): %d %s", driver, recOK.Code, recOK.Body)
+		}
+		etag1 := recOK.Header().Get("ETag")
+		if etag1 == "" || recOK.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatalf("recovery render (%s): etag=%q cc=%q", driver, etag1, recOK.Header().Get("Cache-Control"))
+		}
+		if rec304 := secfixDo(t, h, "GET", base+"render?path=index.md", nil, nil, map[string]string{"If-None-Match": etag1}); rec304.Code != http.StatusNotModified {
+			t.Fatalf("recovery 304 (%s): got %d", driver, rec304.Code)
+		}
+
+		// (b) Concurrent commit race AFTER wikilinks snapshot read BEFORE response ETag generation:
+		// First render must stamp the OLDER snapshot's (seq, rev) ETag matching its resolved wikilinks (without "later"),
+		// and a follow-up request with that ETag must NOT get 304 — it must get 200 OK with "later" resolved!
+		laterBytes := []byte("# Later\n")
+		laterSHA := testSHA(string(laterBytes))
+		if err := pb.Put(ctx, "blobs/"+laterSHA, bytes.NewReader(laterBytes), int64(len(laterBytes))); err != nil {
+			t.Fatal(err)
+		}
+		// Reset wikiLinkCache to force full render + attachWikilinks even if If-None-Match wasn't sent.
+		srv.wikiLinkCache.Clear()
+		committedConcurrent := false
+		srv.testWikiHook = func(stage string) error {
+			if stage == "after" && !committedConcurrent {
+				committedConcurrent = true
+				_, cerr := ops.CommitOps(ctx, CommitOpsRequest{
+					Project:     p.ID,
+					JournalDev:  "d1",
+					Ops:         []journal.Op{{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Second), Device: "d1", Kind: journal.KindPut, Path: "notes/later.md", Blob: laterSHA, Size: int64(len(laterBytes)), Mode: 0o644}},
+					MarkBackfil: true,
+				})
+				return cerr
+			}
+			return nil
+		}
+
+		recRace := get(t, h, base+"render?path=index.md")
+		if recRace.Code != http.StatusOK {
+			t.Fatalf("race render (%s): %d %s", driver, recRace.Code, recRace.Body)
+		}
+		if !committedConcurrent {
+			t.Fatalf("race hook never triggered (%s)", driver)
+		}
+		var doc1 map[string]any
+		_ = json.Unmarshal(recRace.Body.Bytes(), &doc1)
+		wl1, _ := doc1["wikilinks"].(map[string]any)
+		if wl1["target"] != "notes/target.md" || wl1["later"] != nil {
+			t.Fatalf("race render (%s) should reflect pre-commit snapshot wikilinks, got %v", driver, wl1)
+		}
+		raceETag := recRace.Header().Get("ETag")
+		if raceETag != etag1 {
+			t.Fatalf("race render (%s): ETag = %q, want snapshot-consistent %q (must NOT use newer seq)", driver, raceETag, etag1)
+		}
+
+		// Follow-up request carrying raceETag must miss 304 and return 200 OK with "later" resolved.
+		srv.testWikiHook = nil
+		recFollow := secfixDo(t, h, "GET", base+"render?path=index.md", nil, nil, map[string]string{"If-None-Match": raceETag})
+		if recFollow.Code != http.StatusOK {
+			t.Fatalf("post-race follow-up (%s): got %d (stale 304!), want 200 OK", driver, recFollow.Code)
+		}
+		var doc2 map[string]any
+		_ = json.Unmarshal(recFollow.Body.Bytes(), &doc2)
+		wl2, _ := doc2["wikilinks"].(map[string]any)
+		if wl2["later"] != "notes/later.md" {
+			t.Fatalf("post-race follow-up (%s) wikilinks = %v, want notes/later.md", driver, wl2)
 		}
 	})
 }

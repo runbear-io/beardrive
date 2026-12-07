@@ -2780,8 +2780,13 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 			}
 		}
 
-		// Tier-3: subsequence / typo fallback when Tier-1+2 returned few candidates.
-		if len(candSet) < limitFiles {
+		// Score Tier-1+2 candidates first, then fall back to Tier-3 subsequence search
+		// only when validated fzy matches are fewer than limitFiles.
+		hits, total, err := s.scoreSearchFiles(ctx, project, query, limitFiles, nameOnly, vis, candSet)
+		if err != nil {
+			return out, err
+		}
+		if len(hits) < limitFiles {
 			foldCol := "path_fold"
 			if nameOnly {
 				foldCol = "base_fold"
@@ -2809,61 +2814,76 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 				if err != nil {
 					return out, err
 				}
+				prevLen := len(candSet)
 				if err := addRows(rows); err != nil {
 					rows.Close()
 					return out, err
 				}
 				rows.Close()
+				if len(candSet) > prevLen {
+					hits, total, err = s.scoreSearchFiles(ctx, project, query, limitFiles, nameOnly, vis, candSet)
+					if err != nil {
+						return out, err
+					}
+				}
 			}
 		}
-
-		// Exclude folded conflict copies whose original exists (matching sidebar search).
-		var conflictOrigs []string
-		conflictCopyMap := make(map[string]string)
-		for p := range candSet {
-			if orig, _, _, ok := parseConflictPath(p); ok && vis.canRead(orig) {
-				conflictCopyMap[p] = orig
-				conflictOrigs = append(conflictOrigs, orig)
-			}
-		}
-		var liveOrig map[string]bool
-		if len(conflictOrigs) > 0 {
-			var err error
-			liveOrig, err = s.ExistingLivePaths(ctx, project, conflictOrigs)
-			if err != nil {
-				return out, err
-			}
-		}
-		candPaths := make([]string, 0, len(candSet))
-		for p := range candSet {
-			if orig, isCopy := conflictCopyMap[p]; isCopy && liveOrig[orig] {
-				continue
-			}
-			candPaths = append(candPaths, p)
-		}
-		sort.Strings(candPaths)
-
-		hits, total := fzySearch(query, candPaths, limitFiles, nameOnly)
 		out.FileCount = total
-		for _, h := range hits {
-			p := candPaths[h.index]
-			fi := candSet[p]
-			out.Files = append(out.Files, SearchFileHit{
-				Name:   stdpath.Base(p),
-				Path:   p,
-				Score:  h.score,
-				Ranges: h.ranges,
-				Size:   fi.Size,
-				Time:   fi.Time,
-				User:   fi.User,
-				Author: fi.Author,
-				Device: fi.Device,
-				Link:   fi.Link,
-			})
-		}
+		out.Files = hits
 	}
 
 	return out, nil
+}
+
+func (s *OpStore) scoreSearchFiles(ctx context.Context, project, query string, limitFiles int, nameOnly bool, vis pathFilter, candSet map[string]FileInfo) ([]SearchFileHit, int, error) {
+	if len(candSet) == 0 {
+		return []SearchFileHit{}, 0, nil
+	}
+	// Exclude folded conflict copies whose original exists (matching sidebar search).
+	var conflictOrigs []string
+	conflictCopyMap := make(map[string]string)
+	for p := range candSet {
+		if orig, _, _, ok := parseConflictPath(p); ok && vis.canRead(orig) {
+			conflictCopyMap[p] = orig
+			conflictOrigs = append(conflictOrigs, orig)
+		}
+	}
+	var liveOrig map[string]bool
+	if len(conflictOrigs) > 0 {
+		var err error
+		liveOrig, err = s.ExistingLivePaths(ctx, project, conflictOrigs)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	candPaths := make([]string, 0, len(candSet))
+	for p := range candSet {
+		if orig, isCopy := conflictCopyMap[p]; isCopy && liveOrig[orig] {
+			continue
+		}
+		candPaths = append(candPaths, p)
+	}
+	sort.Strings(candPaths)
+
+	hits, total := fzySearch(query, candPaths, limitFiles, nameOnly)
+	files := make([]SearchFileHit, 0, len(hits))
+	for _, h := range hits {
+		p := candPaths[h.index]
+		fi := candSet[p]
+		files = append(files, SearchFileHit{
+			Name:   stdpath.Base(p),
+			Path:   p,
+			Score:  h.score,
+			Ranges: h.ranges,
+			Size:   fi.Size,
+			Time:   fi.Time,
+			User:   fi.User,
+			Author: fi.Author,
+			Device: fi.Device,
+			Link:   fi.Link,
+		})
+	}
+	return files, total, nil
 }
 
 func subsequenceLikePatterns(tokens []fzyToken) []string {
@@ -3376,14 +3396,21 @@ func (s *OpStore) maxVisibleLiveTime(ctx context.Context, project, dirKey string
 }
 
 func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets []string, vis pathFilter) (map[string]string, error) {
+	links, _, _, err := s.ResolveWikilinksWithState(ctx, project, targets, vis)
+	return links, err
+}
+
+// ResolveWikilinksWithState resolves wikilink targets and returns the exact
+// (seq, rev) watermark observed within the same snapshot read transaction.
+func (s *OpStore) ResolveWikilinksWithState(ctx context.Context, project string, targets []string, vis pathFilter) (map[string]string, int64, int64, error) {
 	if len(targets) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	if err := s.ensureDirsReady(ctx, project); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if err := s.backfillMissingPathFold(ctx, project); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	pathFoldsMap := make(map[string]struct{}, len(targets)*2)
@@ -3405,6 +3432,20 @@ func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets 
 		}
 	}
 
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var seq, rev int64
+	err = tx.QueryRowContext(ctx, s.q(`SELECT seq, rev FROM project_seq WHERE project = ?`), project).Scan(&seq, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		seq, rev = 0, 0
+	} else if err != nil {
+		return nil, 0, 0, err
+	}
+
 	candSet := make(map[string]struct{})
 	queryCol := func(col string, keys []string) error {
 		const chunk = 500
@@ -3422,7 +3463,7 @@ func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets 
 				args = append(args, k)
 			}
 			b.WriteByte(')')
-			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
 			if err != nil {
 				return err
 			}
@@ -3453,7 +3494,7 @@ func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets 
 		}
 		sort.Strings(keys)
 		if err := queryCol("path_fold", keys); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 	}
 	if len(baseFoldsMap) > 0 {
@@ -3463,7 +3504,7 @@ func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets 
 		}
 		sort.Strings(keys)
 		if err := queryCol("base_fold", keys); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 	}
 
@@ -3472,7 +3513,7 @@ func (s *OpStore) ResolveWikilinks(ctx context.Context, project string, targets 
 		cands = append(cands, p)
 	}
 	sort.Strings(cands)
-	return resolveWikiTargetsFromPaths(targets, cands), nil
+	return resolveWikiTargetsFromPaths(targets, cands), seq, rev, nil
 }
 
 // ---- /insights ----

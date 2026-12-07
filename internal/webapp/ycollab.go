@@ -475,7 +475,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 					sum := sha256.Sum256([]byte(rpcResp.Text))
 					if hex.EncodeToString(sum[:]) == rpcResp.SHA {
 						if doc, rerr := buildRenderDoc(path, *rpcResp.File, []byte(rpcResp.Text)); rerr == nil {
-							s.attachWikilinks(r.Context(), v, s.visibility(r), rpcResp.SHA, doc)
+							_, _, _, _ = s.attachWikilinks(r.Context(), v, s.visibility(r), rpcResp.SHA, doc)
 							resp["render"] = doc
 							s.recordRead(r, path)
 						}
@@ -652,7 +652,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 		sum := sha256.Sum256([]byte(text))
 		if hex.EncodeToString(sum[:]) == sha {
 			if doc, rerr := buildRenderDoc(path, matchedFI, []byte(text)); rerr == nil {
-				s.attachWikilinks(r.Context(), v, s.visibility(r), sha, doc)
+				_, _, _, _ = s.attachWikilinks(r.Context(), v, s.visibility(r), sha, doc)
 				resp["render"] = doc
 				s.recordRead(r, path)
 			}

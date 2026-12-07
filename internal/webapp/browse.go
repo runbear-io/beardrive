@@ -906,20 +906,35 @@ func insightsFromFiles(files map[string]FileInfo, scope string, days int, drill 
 	return out
 }
 
-// resolveWikilinksForVolume resolves wikilink targets for /render, renderVersion, and ycollab.
-func (s *Server) resolveWikilinksForVolume(ctx context.Context, v *volume, targets []string, vis pathFilter) (map[string]string, error) {
+// resolveWikilinksForVolume resolves wikilink targets and returns the matching
+// state token (seq, rev) observed from the exact same snapshot.
+func (s *Server) resolveWikilinksForVolume(ctx context.Context, v *volume, targets []string, vis pathFilter) (map[string]string, int64, int64, error) {
 	if len(targets) == 0 || v == nil {
-		return nil, nil
+		return nil, 0, 0, nil
+	}
+	if s.testWikiHook != nil {
+		if err := s.testWikiHook("before"); err != nil {
+			return nil, 0, 0, err
+		}
 	}
 	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
 		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
-		return rs.ops.ResolveWikilinks(ctx, rs.project, targets, vis)
+		links, seq, rev, err := rs.ops.ResolveWikilinksWithState(ctx, rs.project, targets, vis)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if s.testWikiHook != nil {
+			if err := s.testWikiHook("after"); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		return links, seq, rev, nil
 	}
 	snap, err := v.snapshot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	visFiles := visibleFiles(snap.files, vis)
 	paths := make([]string, 0, len(visFiles))
@@ -927,21 +942,33 @@ func (s *Server) resolveWikilinksForVolume(ctx context.Context, v *volume, targe
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	return resolveWikiTargetsFromPaths(targets, paths), nil
+	links := resolveWikiTargetsFromPaths(targets, paths)
+	if s.testWikiHook != nil {
+		if err := s.testWikiHook("after"); err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	return links, int64(snap.gen), 0, nil
 }
 
-func (s *Server) renderStateToken(ctx context.Context, v *volume, hasWiki bool) (seq, rev int64) {
-	if !hasWiki || v == nil {
-		return 0, 0
+func (s *Server) renderStateToken(ctx context.Context, v *volume, hasWiki bool) (seq, rev int64, ok bool) {
+	if !hasWiki {
+		return 0, 0, true
+	}
+	if v == nil {
+		return 0, 0, false
 	}
 	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
-		seq, rev, _ = rs.ops.ProjectState(ctx, rs.project)
-		return seq, rev
+		seq, rev, err := rs.ops.ProjectState(ctx, rs.project)
+		if err != nil {
+			return 0, 0, false
+		}
+		return seq, rev, true
 	}
 	if snap, err := v.snapshot(ctx); err == nil && snap != nil {
-		return int64(snap.gen), 0
+		return int64(snap.gen), 0, true
 	}
-	return 0, 0
+	return 0, 0, false
 }
 
 func (s *Server) recordWikiLinksCache(blob string, hasWiki bool) {
@@ -959,17 +986,22 @@ func (s *Server) recordWikiLinksCache(blob string, hasWiki bool) {
 	}
 }
 
-func (s *Server) attachWikilinks(ctx context.Context, v *volume, vis pathFilter, blob string, doc map[string]any) bool {
+func (s *Server) attachWikilinks(ctx context.Context, v *volume, vis pathFilter, blob string, doc map[string]any) (hasWiki bool, seq, rev int64, resolvedOK bool) {
 	htmlStr, _ := doc["html"].(string)
 	targets := extractWikiTargets(htmlStr)
-	hasWiki := len(targets) > 0
+	hasWiki = len(targets) > 0
 	s.recordWikiLinksCache(blob, hasWiki)
-	if hasWiki {
-		if wikilinks, err := s.resolveWikilinksForVolume(ctx, v, targets, vis); err == nil && len(wikilinks) > 0 {
-			doc["wikilinks"] = wikilinks
-		}
+	if !hasWiki {
+		return false, 0, 0, true
 	}
-	return hasWiki
+	wikilinks, seq, rev, err := s.resolveWikilinksForVolume(ctx, v, targets, vis)
+	if err != nil {
+		return true, 0, 0, false
+	}
+	if len(wikilinks) > 0 {
+		doc["wikilinks"] = wikilinks
+	}
+	return true, seq, rev, true
 }
 
 // Unused import guard for errors if needed in future edits.

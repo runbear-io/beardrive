@@ -847,6 +847,7 @@ classDiagram
         +SearchPaths(ctx, project, q, prefix, kind, limitDirs, limitFiles, nameOnly, vis) SearchResult
         +Summary(ctx, project, paths, since, hasSince, vis) SummaryResult
         +ResolveWikilinks(ctx, project, targets, vis) map
+        +ResolveWikilinksWithState(ctx, project, targets, vis) (map, seq, rev, err)
         +Insights(ctx, project, scope, days, drill, hasDrill, mode, heat, vis, now) InsightsResponse
         +Close() leaves shared DB open when !ownsDB
     }
