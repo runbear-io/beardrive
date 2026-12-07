@@ -2488,20 +2488,11 @@ func (s *Server) copyHolds(ctx context.Context, project, path, text string) bool
 		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
 			return false
 		}
-		copies, err := rs.ops.findConflictCopiesFor(ctx, rs.project, path, pathFilter{})
-		if err != nil || len(copies) == 0 {
-			return false
-		}
-		live, err := rs.ops.LiveFilesBatch(ctx, rs.project, copies, pathFilter{})
+		held, err := rs.ops.HasConflictCopyWithBlob(ctx, rs.project, path, want)
 		if err != nil {
 			return false
 		}
-		for _, fi := range live {
-			if fi.Blob == want {
-				return true
-			}
-		}
-		return false
+		return held
 	}
 	snap, err := v.current(ctx)
 	if err != nil {

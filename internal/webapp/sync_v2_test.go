@@ -1631,6 +1631,16 @@ func TestS2TreeRemovedAndSnapshotDisabled(t *testing.T) {
 	if !srv.copyHolds(ctx, p.ID, "notes/doc.md", "conflict body") {
 		t.Fatal("copyHolds returned false, want true for matching conflict copy")
 	}
+	longCopy := conflictPath("notes/doc.md", User{Name: "Very Long Display Name Exceeding Thirty Two Characters"}, time.Date(2026, 12, 7, 1, 2, 3, 0, time.UTC))
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path="+longCopy, []byte("long conflict body"), cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("upload long conflict copy: %d %s", rec.Code, rec.Body)
+	}
+	if !srv.copyHolds(ctx, p.ID, "notes/doc.md", "long conflict body") {
+		t.Fatalf("copyHolds returned false for >32-char conflict copy path %q", longCopy)
+	}
+	if srv.copyHolds(ctx, p.ID, "notes/doc.md", "unseen body") {
+		t.Fatal("copyHolds returned true for unmatched text")
+	}
 	docsTpl, err := templates.Get("docs")
 	if err != nil {
 		t.Fatalf("templates.Get(docs): %v", err)
