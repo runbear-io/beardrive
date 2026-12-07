@@ -33,36 +33,25 @@ func TestHubListsASyncedSymlinkAndNeverServesIt(t *testing.T) {
 		link(2, "escape.txt", "/etc/passwd"),
 	}, c["alice"])
 
-	var tree struct {
-		Children []*struct {
-			Name     string `json:"name"`
-			Path     string `json:"path"`
-			Link     string `json:"link"`
-			Size     int64  `json:"size"`
-			Children []*struct {
-				Path string `json:"path"`
-				Link string `json:"link"`
-				Size int64  `json:"size"`
-			} `json:"children"`
-		} `json:"children"`
-	}
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"])
-	if err := json.Unmarshal(rec.Body.Bytes(), &tree); err != nil {
-		t.Fatalf("tree: %d %s", rec.Code, rec.Body)
-	}
 	seen := map[string]string{}
-	for _, n := range tree.Children {
-		if n.Link != "" && n.Size == 0 {
-			seen[n.Path] = n.Link
+	for _, prefix := range []string{"", "docs"} {
+		u := "/api/p/" + p.ID + "/dir"
+		if prefix != "" {
+			u += "?prefix=" + prefix
 		}
-		for _, k := range n.Children {
-			if k.Link != "" && k.Size == 0 {
-				seen[k.Path] = k.Link
+		rec := doAs(t, h, "GET", u, nil, c["alice"])
+		var page DirPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("dir %s: %d %s", u, rec.Code, rec.Body)
+		}
+		for _, f := range page.Files {
+			if f.Link != "" && f.Size == 0 {
+				seen[f.Path] = f.Link
 			}
 		}
 	}
 	if seen["docs/alias.md"] != "real.md" || seen["escape.txt"] != "/etc/passwd" {
-		t.Fatalf("tree does not list the links as links: %v in %s", seen, rec.Body)
+		t.Fatalf("dir does not list the links as links: %v", seen)
 	}
 
 	for _, route := range []string{"file", "download", "render"} {

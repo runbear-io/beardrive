@@ -460,6 +460,19 @@ func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hd
 	if path == "" || !vis.canRead(path) {
 		return "", path != ""
 	}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return "", false
+		}
+		fi, ok, err := rs.ops.LiveFile(ctx, rs.project, path)
+		if err != nil {
+			return "", false
+		}
+		if ok {
+			return fi.Blob, true
+		}
+		return "", true
+	}
 	snap, err := v.snapshotWithReceipts(ctx, hdr)
 	if err != nil {
 		return "", false

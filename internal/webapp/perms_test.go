@@ -89,14 +89,14 @@ func permHubAt(t *testing.T) (h http.Handler, srv *Server, cookies map[string]*h
 // member still has full read+write on every project.
 func TestDefaultIsWriteForEveryMember(t *testing.T) {
 	h, _, c, p := permHub(t)
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Fatalf("member read: %d %s", rec.Code, rec.Body)
 	}
 	if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/store/object?key=journal/d.jsonl", []byte("{}"), c["bob"]); rec.Code == http.StatusForbidden {
 		t.Fatalf("member write refused by default: %s", rec.Body)
 	}
 	// and an outsider is still walled out
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["dave"]); rec.Code != http.StatusForbidden {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["dave"]); rec.Code != http.StatusForbidden {
 		t.Fatalf("outsider read: %d, want 403", rec.Code)
 	}
 }
@@ -173,7 +173,7 @@ func TestReadOnlyMemberRoutes(t *testing.T) {
 		}
 	}
 	reads := []struct{ method, url string }{
-		{"GET", base + "tree"},
+		{"GET", base + "dir"},
 		{"GET", base + "file?path=x.md"},
 		{"GET", base + "download?path=x.md"},
 		{"GET", base + "render?path=x.md"},
@@ -208,7 +208,7 @@ func TestNoAccessMemberIsInvisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := "/api/p/" + p.ID + "/"
-	for _, url := range []string{"tree", "history", "heat", "shares", "permissions", "store/list?prefix=journal/"} {
+	for _, url := range []string{"dir", "history", "heat", "shares", "permissions", "store/list?prefix=journal/"} {
 		if rec := doAs(t, h, "GET", base+url, nil, c["bob"]); rec.Code != http.StatusForbidden {
 			t.Errorf("GET %s as none: %d, want 403", url, rec.Code)
 		}
@@ -221,7 +221,7 @@ func TestNoAccessMemberIsInvisible(t *testing.T) {
 		t.Errorf("join-by-name as none: %d, want 403", rec.Code)
 	}
 	// carol, with no explicit grant, is unaffected
-	if rec := doAs(t, h, "GET", base+"tree", nil, c["carol"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", base+"dir", nil, c["carol"]); rec.Code != 200 {
 		t.Errorf("carol: %d %s", rec.Code, rec.Body)
 	}
 }
@@ -236,7 +236,7 @@ func TestInviteOnlyDefault(t *testing.T) {
 	if err := srv.Projects.SetPerm(p.ID, "bob@x.io", PermRead); err != nil {
 		t.Fatal(err)
 	}
-	base := "/api/p/" + p.ID + "/tree"
+	base := "/api/p/" + p.ID + "/dir"
 	if rec := doAs(t, h, "GET", base, nil, c["carol"]); rec.Code != http.StatusForbidden {
 		t.Errorf("carol with default none: %d, want 403", rec.Code)
 	}
@@ -264,7 +264,7 @@ func TestOrgOwnerAlwaysAdmin(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("grant on an org owner: %d, want 400", rec.Code)
 	}
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["alice"]); rec.Code != 200 {
 		t.Fatalf("org owner locked out: %d", rec.Code)
 	}
 	// even a hand-written grant in storage cannot outrank her

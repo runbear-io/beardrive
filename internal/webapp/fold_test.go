@@ -179,10 +179,8 @@ func TestIsBlobSHAMatchesBlobRe(t *testing.T) {
 	}
 }
 
-// The tree is encoded once per snapshot and served compressed as stored; it
-// must still be the same tree, honor If-None-Match, and pick up a journal that
-// grew.
-func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
+// /dir revalidates with If-None-Match on the hub and picks up new journal pushes.
+func TestDirRevalidatesWithAnETagOnHub(t *testing.T) {
 	srv, p, _ := newHub(t, true, nil)
 	h := srv.Handler()
 	push := func(line string) {
@@ -199,8 +197,8 @@ func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
 		return fmt.Sprintf(`{"seq":%d,"lamport":%d,"time":"2026-01-01T00:00:0%dZ","device":"dev-1","kind":"put","path":%q,"blob":%q,"size":1}`+"\n",
 			seq, seq, seq, path, strings.Repeat("a", 64))
 	}
-	get := func(etag string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("GET", "/api/p/"+p.ID+"/tree?slim=1", nil)
+	getDir := func(etag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/p/"+p.ID+"/dir", nil)
 		req.Header.Set("Accept-Encoding", "gzip")
 		if etag != "" {
 			req.Header.Set("If-None-Match", etag)
@@ -212,43 +210,34 @@ func TestTreeIsEncodedOncePerSnapshot(t *testing.T) {
 	names := func(rec *httptest.ResponseRecorder) []string {
 		t.Helper()
 		if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "gzip" {
-			t.Fatalf("tree: %d, encoding %q", rec.Code, rec.Header().Get("Content-Encoding"))
+			t.Fatalf("dir: %d, encoding %q", rec.Code, rec.Header().Get("Content-Encoding"))
 		}
 		zr, err := gzip.NewReader(rec.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var tree Node
-		if err := json.NewDecoder(zr).Decode(&tree); err != nil {
+		var page DirPage
+		if err := json.NewDecoder(zr).Decode(&page); err != nil {
 			t.Fatal(err)
 		}
 		var out []string
-		for _, c := range tree.Children {
-			out = append(out, c.Name)
+		for _, f := range page.Files {
+			out = append(out, f.Name)
 		}
 		return out
 	}
 
 	push(line(1, "a.md"))
-	first := get("")
+	first := getDir("")
 	if got := names(first); !reflect.DeepEqual(got, []string{"a.md"}) {
-		t.Fatalf("tree = %v", got)
+		t.Fatalf("dir = %v", got)
 	}
-	_, vol, _ := srv.projectVolume(p.ID)
-	snap, _ := vol.snapshot(context.Background())
-	enc, _ := snap.fullTree(true)
-
-	if rec := get(first.Header().Get("ETag")); rec.Code != http.StatusNotModified {
+	if rec := getDir(first.Header().Get("ETag")); rec.Code != http.StatusNotModified {
 		t.Fatalf("If-None-Match: %d, want 304", rec.Code)
-	}
-	get("")
-	snap2, _ := vol.snapshot(context.Background())
-	if again, _ := snap2.fullTree(true); again != enc {
-		t.Fatal("an unchanged project re-encoded its tree")
 	}
 
 	push(line(2, "b.md"))
-	if got := names(get("")); !reflect.DeepEqual(got, []string{"a.md", "b.md"}) {
-		t.Fatalf("after push, tree = %v", got)
+	if got := names(getDir("")); !reflect.DeepEqual(got, []string{"a.md", "b.md"}) {
+		t.Fatalf("after push, dir = %v", got)
 	}
 }

@@ -221,7 +221,7 @@ func TestSec_Account_RemovedAccountsGrantsDoNotOutliveIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Control: he can read it today, so the fixture is wired.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Fatalf("control: member read before removal: %d %s", rec.Code, rec.Body)
 	}
 
@@ -239,14 +239,14 @@ func TestSec_Account_RemovedAccountsGrantsDoNotOutliveIt(t *testing.T) {
 
 	// Control: an untouched member is unaffected by the removal, so anything
 	// asked for below is the server deciding about bob, not a broken fixture.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["carol"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["carol"]); rec.Code != 200 {
 		t.Fatalf("control: untouched member read: %d %s", rec.Code, rec.Body)
 	}
 
 	// The consequence, end to end: a brand-new account on the same address
 	// walks straight back into the project as its admin.
 	fresh := signupAndSession(t, h, "bob@x.io", "Bob", "password1")
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, fresh)
+	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, fresh)
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("a brand-new account on a removed member's address reached the project: %d %s; want 403",
 			rec.Code, rec.Body)
@@ -551,7 +551,7 @@ func TestSec_Auth_AProviderIdentityTheHubCannotResolveReachesNothing(t *testing.
 	real := srv.Auth
 
 	// Control: with the real provider, bob is in.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Fatalf("control: member read: %d %s", rec.Code, rec.Body)
 	}
 	t.Cleanup(func() { srv.Auth = real })
@@ -564,7 +564,7 @@ func TestSec_Auth_AProviderIdentityTheHubCannotResolveReachesNothing(t *testing.
 		"@x.io",                  // the domain alone
 	} {
 		srv.Auth = secapiStubAuth{user: User{ID: "u-stub", Email: email, Name: "Stub"}}
-		for _, route := range []string{"/api/p/" + p.ID + "/tree", "/api/p/" + p.ID + "/history", "/api/p/" + p.ID + "/store/list"} {
+		for _, route := range []string{"/api/p/" + p.ID + "/dir", "/api/p/" + p.ID + "/history", "/api/p/" + p.ID + "/store/list"} {
 			rec := doAs(t, h, "GET", route, nil, nil)
 			if rec.Code != http.StatusForbidden {
 				t.Errorf("a provider identity with email %q reached %s: %d %s; want 403",
@@ -576,7 +576,7 @@ func TestSec_Auth_AProviderIdentityTheHubCannotResolveReachesNothing(t *testing.
 	// Case must not mint a second principal: a provider that upper-cases the
 	// same person is the same person, not a stranger with a fresh grant map.
 	srv.Auth = secapiStubAuth{user: User{ID: "u-stub", Email: "BOB@X.IO", Name: "Bob"}}
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, nil); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, nil); rec.Code != 200 {
 		t.Errorf("the same address in upper case resolved to a different principal: %d %s", rec.Code, rec.Body)
 	}
 }

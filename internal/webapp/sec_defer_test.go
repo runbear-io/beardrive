@@ -258,7 +258,7 @@ func TestSec_Config_NoServedConfigurationReachesTheAdminEscape(t *testing.T) {
 				{"GET", "/api/projects", nil},
 				{"POST", "/api/projects", []byte(`{"name":"pwned"}`)},
 				{"GET", "/api/projects/" + id, nil},
-				{"GET", "/api/p/" + id + "/tree", nil},
+				{"GET", "/api/p/" + id + "/dir", nil},
 				{"GET", "/api/p/" + id + "/file?path=secret.md", nil},
 				{"GET", "/api/p/" + id + "/history", nil},
 				{"GET", "/api/p/" + id + "/permissions", nil},
@@ -296,7 +296,7 @@ func TestSec_Config_NoServedConfigurationReachesTheAdminEscape(t *testing.T) {
 			if tc.allowsSignup {
 				stranger := secdefSession(t, base, "stranger@x.io", "Stranger")
 				for _, p := range []struct{ method, path string }{
-					{"GET", "/api/p/" + id + "/tree"},
+					{"GET", "/api/p/" + id + "/dir"},
 					{"GET", "/api/p/" + id + "/history"},
 					{"GET", "/api/p/" + id + "/permissions"},
 					{"GET", "/api/p/" + id + "/store/list?prefix="},
@@ -355,7 +355,7 @@ func TestSec_Config_OrgMigrationLeavesNoProjectWorldWritable(t *testing.T) {
 	if orphan.ID == "" {
 		t.Fatal("fixture wrong: newHub should seed an org-less project")
 	}
-	req := httptest.NewRequest("GET", "/api/p/"+orphan.ID+"/tree", nil)
+	req := httptest.NewRequest("GET", "/api/p/"+orphan.ID+"/dir", nil)
 	req.AddCookie(stranger)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -424,7 +424,7 @@ func TestSec_Token_EveryEndOfAccessEndsTheToken(t *testing.T) {
 
 	// bob is a plain member with write; his device syncs with a token.
 	tok := secdefTokenFor(t, auth, "bob@x.io")
-	if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/tree", tok, nil); rec.Code != 200 {
+	if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/dir", tok, nil); rec.Code != 200 {
 		t.Fatalf("fixture wrong: bob's device token cannot read his project: %d %s", rec.Code, rec.Body)
 	}
 
@@ -433,7 +433,7 @@ func TestSec_Token_EveryEndOfAccessEndsTheToken(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer srv.Projects.ClearPerm(p.ID, "bob@x.io")
-		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/tree", tok, nil); rec.Code != http.StatusForbidden {
+		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/dir", tok, nil); rec.Code != http.StatusForbidden {
 			t.Errorf("a device token still reads the project after its account was set to %q: %d %s",
 				PermNone, rec.Code, rec.Body)
 		}
@@ -444,7 +444,7 @@ func TestSec_Token_EveryEndOfAccessEndsTheToken(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer orgs.AddMember(p.Org, "bob@x.io", RoleMember)
-		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/tree", tok, nil); rec.Code != http.StatusForbidden {
+		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/dir", tok, nil); rec.Code != http.StatusForbidden {
 			t.Errorf("a device token still reads the project after its account was removed from the org: %d %s",
 				rec.Code, rec.Body)
 		}
@@ -455,13 +455,13 @@ func TestSec_Token_EveryEndOfAccessEndsTheToken(t *testing.T) {
 		u := auth.findByEmail("carol@x.io")
 		auth.mu.Unlock()
 		ctok := secdefTokenFor(t, auth, "carol@x.io")
-		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/tree", ctok, nil); rec.Code != 200 {
+		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/dir", ctok, nil); rec.Code != 200 {
 			t.Fatalf("fixture wrong: carol's token cannot read: %d %s", rec.Code, rec.Body)
 		}
 		if err := auth.Deny(u.ID); err != nil { // the hub's only account-removal path
 			t.Fatal(err)
 		}
-		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/tree", ctok, nil); rec.Code == 200 {
+		if rec := secdefBearer(t, h, "GET", "/api/p/"+p.ID+"/dir", ctok, nil); rec.Code == 200 {
 			t.Errorf("a device token minted for a DELETED account still reads the project: %d %s",
 				rec.Code, rec.Body)
 		}
@@ -993,10 +993,10 @@ func TestSec_Upload_UnsizedBrowserUploadIsBookedAtItsRealSize(t *testing.T) {
 	}
 
 	// The bytes really landed: the file is in the project.
-	tree := httptest.NewRecorder()
-	h.ServeHTTP(tree, httptest.NewRequest("GET", "/api/p/"+p.ID+"/tree", nil))
-	if !strings.Contains(tree.Body.String(), "big.bin") {
-		t.Fatalf("fixture wrong: the upload did not land:\n%s", tree.Body)
+	dirRec := httptest.NewRecorder()
+	h.ServeHTTP(dirRec, httptest.NewRequest("GET", "/api/p/"+p.ID+"/dir", nil))
+	if !strings.Contains(dirRec.Body.String(), "big.bin") {
+		t.Fatalf("fixture wrong: the upload did not land:\n%s", dirRec.Body)
 	}
 
 	want := int64(len(content))

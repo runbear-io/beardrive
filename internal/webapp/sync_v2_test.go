@@ -20,6 +20,7 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
+	"github.com/runbear-io/beardrive/internal/templates"
 )
 
 // jsonlToSyncPushBody converts JSONL op lines into a /sync/push JSON payload
@@ -1559,15 +1560,15 @@ func TestLegacyJournalStreamFilteredMemberTailProgress(t *testing.T) {
 	}
 }
 
-func TestS2VolumeInvalidateNonBlockingAndReceiptSnapSeq(t *testing.T) {
-	srv, p, _ := newHub(t, true, nil)
-	_, v, err := srv.projectVolume(p.ID)
-	if err != nil || v == nil {
-		t.Fatalf("expected volume: v=%v err=%v", v, err)
-	}
+func TestS2TreeRemovedAndSnapshotDisabled(t *testing.T) {
+	h, srv, p, cookies := readsHub(t)
 	ops := srv.opStore()
 	if ops == nil {
 		t.Fatal("expected OpStore")
+	}
+	_, v, err := srv.projectVolume(p.ID)
+	if err != nil || v == nil {
+		t.Fatalf("projectVolume: %v", err)
 	}
 
 	// Holding v.mu across a slow load must not block v.invalidate() on S2.
@@ -1585,121 +1586,73 @@ func TestS2VolumeInvalidateNonBlockingAndReceiptSnapSeq(t *testing.T) {
 	}
 	v.mu.Unlock()
 
-	// Commit an op and verify snapshotForReceipts updates v.snapSeq/v.snapRev so
-	// subsequent snapshotCoveringFresh hits the cache without reloading.
+	// Both /api/tree and /api/p/{id}/tree are removed and must return 404.
+	for _, u := range []string{"/api/tree", "/api/p/" + p.ID + "/tree"} {
+		rec := doAs(t, h, http.MethodGet, u, nil, cookies["alice"])
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", u, rec.Code)
+		}
+	}
+
+	// S2 OpStore volumes must fail closed on snapshot()/current() and must not
+	// populate v.snap via refreshThen or beginRefresh.
 	ctx := context.Background()
-	res, err := ops.CommitOps(ctx, CommitOpsRequest{
-		Project:    p.ID,
-		JournalDev: "dev-rc",
-		Ops: []journal.Op{{
-			Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-rc",
-			User: "alice@x.io", Kind: journal.KindPut, Path: "rc.md",
-			Blob: fmt.Sprintf("%x", sha256.Sum256([]byte("rc"))), Size: 2,
-		}},
-	})
-	if err != nil {
-		t.Fatalf("CommitOps: %v", err)
+	if _, err := v.snapshot(ctx); !errors.Is(err, errS2SnapshotDisabled) {
+		t.Fatalf("v.snapshot error = %v, want errS2SnapshotDisabled", err)
 	}
-	snap1, err := v.snapshotForReceipts(ctx, []journalReceipt{{dev: "dev-rc", seq: 1}})
-	if err != nil || snap1 == nil {
-		t.Fatalf("snapshotForReceipts: snap=%v err=%v", snap1, err)
+	if _, err := v.current(ctx); !errors.Is(err, errS2SnapshotDisabled) {
+		t.Fatalf("v.current error = %v, want errS2SnapshotDisabled", err)
 	}
-	v.mu.Lock()
-	gotSeq, gotRev := v.snapSeq, v.snapRev
-	v.mu.Unlock()
-	if gotSeq != res.Seq || gotRev != res.Rev {
-		t.Fatalf("after snapshotForReceipts: (snapSeq, snapRev) = (%d, %d), want (%d, %d)", gotSeq, gotRev, res.Seq, res.Rev)
-	}
-	snap2, stale, err := v.snapshotCoveringFresh(ctx, 0)
-	if err != nil || stale || snap2 != snap1 {
-		t.Fatalf("expected cache hit reusing snap1: snap2==snap1:%v stale=%v err=%v", snap2 == snap1, stale, err)
-	}
-}
-
-func TestS2TreeEarly304AndRebuildLoopUpdatesSnapSeq(t *testing.T) {
-	h, srv, p, cookies := readsHub(t)
-	ops := srv.opStore()
-	if ops == nil {
-		t.Fatal("expected OpStore")
-	}
-	_, v, err := srv.projectVolume(p.ID)
-	if err != nil || v == nil {
-		t.Fatalf("projectVolume: %v", err)
-	}
-	// Restrict secret folder so alice (admin) and bob (member) get distinct scopeTags.
-	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/folders", map[string]any{"prefix": "secret", "default": "none"}, cookies["alice"]); rec.Code != 200 {
-		t.Fatalf("put folders: %d %s", rec.Code, rec.Body)
-	}
-	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=secret/hidden.md", "hidden", cookies["alice"]); rec.Code != 200 {
-		t.Fatalf("put hidden: %d %s", rec.Code, rec.Body)
-	}
-
-	reqTree := func(slim bool, etag string, c *http.Cookie) *httptest.ResponseRecorder {
-		u := "/api/p/" + p.ID + "/tree"
-		if slim {
-			u += "?slim=1"
-		}
-		r := httptest.NewRequest(http.MethodGet, u, nil)
-		r.AddCookie(c)
-		if etag != "" {
-			r.Header.Set("If-None-Match", etag)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, r)
-		return rec
-	}
-
-	// 1. Fetch initial ETags for slim=1 (alice), slim=0 (alice), and slim=1 (bob).
-	rSlim := reqTree(true, "", cookies["alice"])
-	rFull := reqTree(false, "", cookies["alice"])
-	rBob := reqTree(true, "", cookies["bob"])
-	if rSlim.Code != 200 || rFull.Code != 200 || rBob.Code != 200 {
-		t.Fatalf("initial tree fetches: slim=%d full=%d bob=%d", rSlim.Code, rFull.Code, rBob.Code)
-	}
-	etagSlim := rSlim.Header().Get("ETag")
-	etagFull := rFull.Header().Get("ETag")
-	etagBob := rBob.Header().Get("ETag")
-	if etagSlim == "" || etagSlim == etagFull || etagSlim == etagBob {
-		t.Fatalf("expected distinct ETags for slim/full/scope: slim=%q full=%q bob=%q", etagSlim, etagFull, etagBob)
-	}
-
-	// 2. Evict in-memory v.snap to simulate cold pod; matching If-None-Match must return 304
-	//    WITHOUT rebuilding v.snap.
-	v.mu.Lock()
-	v.snap = nil
-	v.snapSeq, v.snapRev = 0, 0
-	v.mu.Unlock()
-
-	r304 := reqTree(true, etagSlim, cookies["alice"])
-	if r304.Code != http.StatusNotModified {
-		t.Fatalf("expected early 304, got %d %s", r304.Code, r304.Body)
-	}
-	v.mu.Lock()
-	snapAfter304 := v.snap
-	v.mu.Unlock()
-	if snapAfter304 != nil {
-		t.Fatal("early /tree 304 unexpectedly loaded full project snapshot")
-	}
-	// Wrong-slim ETag must NOT get 304.
-	if rMiss := reqTree(false, etagSlim, cookies["alice"]); rMiss.Code != 200 {
-		t.Fatalf("slim ETag on full /tree got %d, want 200", rMiss.Code)
-	}
-
-	// 3. rebuildLoop (used when refresh > 0) must update v.snapSeq/v.snapRev so
-	//    subsequent snapshotCoveringFresh hits cache with zero extra load.
 	v.refresh = time.Hour
-	done := make(chan struct{})
-	v.refreshThen(func() { close(done) })
-	<-done
-	seq, rev, err := ops.ProjectState(context.Background(), p.ID)
+	refreshDone := make(chan struct{})
+	v.refreshThen(func() { close(refreshDone) })
+	<-refreshDone
+	finish := v.beginRefresh()
+	finishDone := make(chan struct{})
+	finish(func() { close(finishDone) })
+	<-finishDone
+	v.mu.Lock()
+	snap := v.snap
+	v.mu.Unlock()
+	if snap != nil {
+		t.Fatalf("S2 volume unexpectedly populated v.snap: %+v", snap)
+	}
+
+	// Verify S2 currentFileBlob, copyHolds, and seedTemplate work without v.snap.
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=notes/doc.md", []byte("v1 body"), cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("upload doc.md: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path=notes/doc.md.bdrive-conflict-dev1-20261207T000000Z", []byte("conflict body"), cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("upload conflict copy: %d %s", rec.Code, rec.Body)
+	}
+	if blob, ok := srv.currentFileBlob(ctx, v, "notes/doc.md", nil, pathFilter{}); !ok || blob == "" {
+		t.Fatalf("currentFileBlob = (%q, %v), want live blob", blob, ok)
+	}
+	if !srv.copyHolds(ctx, p.ID, "notes/doc.md", "conflict body") {
+		t.Fatal("copyHolds returned false, want true for matching conflict copy")
+	}
+	longCopy := conflictPath("notes/doc.md", User{Name: "Very Long Display Name Exceeding Thirty Two Characters"}, time.Date(2026, 12, 7, 1, 2, 3, 0, time.UTC))
+	if rec := doAs(t, h, http.MethodPut, "/api/p/"+p.ID+"/upload/content?path="+longCopy, []byte("long conflict body"), cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("upload long conflict copy: %d %s", rec.Code, rec.Body)
+	}
+	if !srv.copyHolds(ctx, p.ID, "notes/doc.md", "long conflict body") {
+		t.Fatalf("copyHolds returned false for >32-char conflict copy path %q", longCopy)
+	}
+	if srv.copyHolds(ctx, p.ID, "notes/doc.md", "unseen body") {
+		t.Fatal("copyHolds returned true for unmatched text")
+	}
+	docsTpl, err := templates.Get("docs")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("templates.Get(docs): %v", err)
+	}
+	if err := srv.seedTemplate(ctx, p.ID, docsTpl, User{Email: "alice@x.io", Name: "Alice"}); err != nil {
+		t.Fatalf("seedTemplate on S2 without v.snap: %v", err)
 	}
 	v.mu.Lock()
-	gotSeq, gotRev := v.snapSeq, v.snapRev
+	snap = v.snap
 	v.mu.Unlock()
-	if gotSeq != seq || gotRev != rev {
-		t.Fatalf("after rebuildLoop: (snapSeq, snapRev)=(%d,%d), want (%d,%d)", gotSeq, gotRev, seq, rev)
+	if snap != nil {
+		t.Fatalf("S2 currentFileBlob/copyHolds/seedTemplate populated v.snap")
 	}
 }
 
@@ -2409,7 +2362,7 @@ func TestDataIndex_BatchedWriteRowsDuplicatePathRefusedExactness(t *testing.T) {
 	}
 }
 
-func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
+func TestDir_304WithoutSnapshotLoadOnS2(t *testing.T) {
 	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -2419,51 +2372,51 @@ func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
 	srv.Ops = ops
 	h := srv.Handler()
 
-	// Push 1 op via /sync/push and capture receipt + slim tree ETag.
-	blob := secfx4Sha("tree304")
+	// Push 1 op via /sync/push and capture /dir ETag.
+	blob := secfx4Sha("dir304")
 	if err := srv.Root.Put(context.Background(), p.ID+"/blobs/"+blob, strings.NewReader("hi"), 2); err != nil {
 		t.Fatal(err)
 	}
 	op := journal.Op{
-		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-tree",
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-dir",
 		Kind: journal.KindPut, Path: "dir/Sub.md", Blob: blob, Size: 2, Mode: 0o644,
 	}
 	line, _ := json.Marshal(op)
 	pushReq := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/sync/push", strings.NewReader(`{"ops":[`+string(line)+`]}`))
 	pushReq.Header.Set("Content-Type", "application/json")
-	pushReq.Header.Set("X-Bdrive-Device", "dev-tree")
+	pushReq.Header.Set("X-Bdrive-Device", "dev-dir")
 	pushRec := httptest.NewRecorder()
 	h.ServeHTTP(pushRec, pushReq)
 	if pushRec.Code != http.StatusOK {
 		t.Fatalf("push = %d %s", pushRec.Code, pushRec.Body.String())
 	}
 
-	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	req1 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/dir", nil)
 	rec1 := httptest.NewRecorder()
 	h.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusOK {
-		t.Fatalf("cold tree = %d %s", rec1.Code, rec1.Body.String())
+		t.Fatalf("cold dir = %d %s", rec1.Code, rec1.Body.String())
 	}
 	etag := rec1.Header().Get("ETag")
 	if etag == "" {
-		t.Fatal("missing tree ETag")
+		t.Fatal("missing /dir ETag")
 	}
 
-	// Simulate a second pod whose in-memory volume snapshot is stale/cold (nil v.snap),
-	// receiving If-None-Match + X-Bdrive-Receipt for dev-tree:1. Must answer 304 without full fold!
+	// Simulate a second pod whose in-memory volume snapshot is nil,
+	// receiving If-None-Match + X-Bdrive-Receipt. Must answer 304 without loading v.snap.
 	srv2, _, _ := newHub(t, true, nil)
 	srv2.Projects = srv.Projects
 	srv2.Root = srv.Root
 	srv2.Ops = ops
 	h2 := srv2.Handler()
 
-	req304 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
+	req304 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/dir", nil)
 	req304.Header.Set("If-None-Match", etag)
-	req304.Header.Set(receiptHeader, "dev-tree:1")
+	req304.Header.Set(receiptHeader, "dev-dir:1")
 	rec304 := httptest.NewRecorder()
 	h2.ServeHTTP(rec304, req304)
 	if rec304.Code != http.StatusNotModified {
-		t.Fatalf("stale-pod tree with covered receipt = %d, want 304", rec304.Code)
+		t.Fatalf("stale-pod /dir 304 = %d, want 304", rec304.Code)
 	}
 	if rec304.Header().Get("ETag") != etag {
 		t.Fatalf("304 ETag = %q, want %q", rec304.Header().Get("ETag"), etag)
@@ -2475,50 +2428,7 @@ func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
 	snapAfter304 := vol2.snap
 	vol2.mu.Unlock()
 	if snapAfter304 != nil {
-		t.Fatalf("stale-pod 304 fast path loaded snapshot unnecessarily: %+v", snapAfter304)
-	}
-
-	// Uncovered future receipt must bypass the 304 fast path and fall back to snapshotForRequest
-	// (populating vol2.snap to verify receipt coverage against storage).
-	reqFut := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree?slim=1", nil)
-	reqFut.Header.Set("If-None-Match", etag)
-	reqFut.Header.Set(receiptHeader, "dev-tree:99")
-	recFut := httptest.NewRecorder()
-	h2.ServeHTTP(recFut, reqFut)
-	if recFut.Code != http.StatusNotModified {
-		t.Fatalf("uncovered future receipt fallback status = %d, want 304 for unchanged seq", recFut.Code)
-	}
-	vol2.mu.Lock()
-	snapAfterFut := vol2.snap
-	vol2.mu.Unlock()
-	if snapAfterFut == nil {
-		t.Fatal("uncovered future receipt stayed on 304 fast path instead of consulting snapshotForRequest")
-	}
-}
-
-func TestTree_BuildTreeZeroAllocOrderParity(t *testing.T) {
-	files := map[string]FileInfo{
-		"readme.md":     {Size: 1},
-		"README.md":     {Size: 2},
-		"b/file.md":     {Size: 3},
-		"A/nested/z.md": {Size: 4},
-		"A/nested/a.md": {Size: 5},
-		"A/top.md":      {Size: 6},
-		"a-file.md":     {Size: 7},
-		"docs/한글-가.md":  {Size: 8},
-		"docs/한글-나.md":  {Size: 9},
-		"docs/Ascii.md": {Size: 10},
-	}
-	slim := buildTree(files, true)
-	if slim.Children[0].Name != "A" || !slim.Children[0].Dir || slim.Children[0].Path != "" {
-		t.Fatalf("slim dir sorting/path unexpected: %+v", slim.Children[0])
-	}
-	if slim.Children[1].Name != "b" || slim.Children[2].Name != "docs" {
-		t.Fatalf("dir order = %s, %s, want b, docs", slim.Children[1].Name, slim.Children[2].Name)
-	}
-	full := buildTree(files, false)
-	if full.Children[0].Path != "A" || full.Children[0].Children[0].Path != "A/nested" {
-		t.Fatalf("full paths missing: %+v", full.Children[0])
+		t.Fatalf("S2 /dir 304 fast path loaded snapshot unnecessarily: %+v", snapAfter304)
 	}
 }
 

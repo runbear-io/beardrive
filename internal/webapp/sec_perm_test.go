@@ -56,7 +56,7 @@ func secpermAdmins(id string) []secpermReq {
 func secpermReads(id string) []secpermReq {
 	base := "/api/p/" + id + "/"
 	return []secpermReq{
-		{"GET", base + "tree", nil},
+		{"GET", base + "dir", nil},
 		{"GET", base + "file?path=x.md", nil},
 		{"GET", base + "download?path=x.md", nil},
 		{"GET", base + "render?path=x.md", nil},
@@ -202,7 +202,7 @@ func TestSec_Perms_RemovedOrgMemberLosesProjectAccess(t *testing.T) {
 		t.Fatalf("grant bob write: %d %s", rec.Code, rec.Body)
 	}
 	// control: while he is a member the grant works.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Fatalf("control: granted member read: %d %s", rec.Code, rec.Body)
 	}
 	// alice offboards bob from the organization.

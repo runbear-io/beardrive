@@ -88,7 +88,7 @@ func TestRolloutDrain_SSENormalCutoverAndLastEventIDResume(t *testing.T) {
 	a, b, p, _ := newRolloutTestPair(t, true)
 
 	// Seed real HTTP traffic on rev-a so rev-a is active in Redis.
-	if rec := get(t, a.Handler(), "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
+	if rec := get(t, a.Handler(), "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
 		t.Fatalf("seed traffic rev-a: %d", rec.Code)
 	}
 
@@ -139,7 +139,7 @@ func TestRolloutDrain_SSENormalCutoverAndLastEventIDResume(t *testing.T) {
 			case <-stopB:
 				return
 			case <-tk.C:
-				_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+				_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 			}
 		}
 	}()
@@ -193,7 +193,7 @@ func TestRolloutDrain_RollbackRecoveryAndReversal(t *testing.T) {
 	a, b, p, _ := newRolloutTestPair(t, true)
 	ha, hb := a.Handler(), b.Handler()
 
-	_ = get(t, ha, "/api/p/"+p.ID+"/tree")
+	_ = get(t, ha, "/api/p/"+p.ID+"/dir")
 
 	// Drive rev-b with sustained traffic until rev-a enters draining=true.
 	doneB := make(chan struct{})
@@ -205,7 +205,7 @@ func TestRolloutDrain_RollbackRecoveryAndReversal(t *testing.T) {
 			case <-doneB:
 				return
 			case <-tk.C:
-				_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+				_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 			}
 		}
 	}()
@@ -217,7 +217,7 @@ func TestRolloutDrain_RollbackRecoveryAndReversal(t *testing.T) {
 
 	// Rollback traffic to rev-a: rev-a must clear draining immediately, keep new SSE open,
 	// and once rev-a sustains traffic while rev-b goes quiet, rev-b drains instead.
-	if rec := get(t, ha, "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
+	if rec := get(t, ha, "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
 		t.Fatalf("rollback hit rev-a: %d", rec.Code)
 	}
 	if _, d := a.drainState(); d {
@@ -237,7 +237,7 @@ func TestRolloutDrain_RollbackRecoveryAndReversal(t *testing.T) {
 
 	// Keep routing traffic to rev-a past quiet+confirm window.
 	for i := 0; i < 12; i++ {
-		_ = get(t, ha, "/api/p/"+p.ID+"/tree")
+		_ = get(t, ha, "/api/p/"+p.ID+"/dir")
 		time.Sleep(25 * time.Millisecond)
 	}
 	if _, d := a.drainState(); d {
@@ -253,7 +253,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 	t.Run("no-traffic canary and excluded probes never trigger heartbeat", func(t *testing.T) {
 		a, b, p, mr := newRolloutTestPair(t, true)
 		ha, hb := a.Handler(), b.Handler()
-		_ = get(t, ha, "/api/p/"+p.ID+"/tree")
+		_ = get(t, ha, "/api/p/"+p.ID+"/dir")
 
 		// Hit rev-b only with excluded probes, static config, root GET, /events, and /ycollab.
 		for i := 0; i < 6; i++ {
@@ -262,11 +262,11 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 				rec := httptest.NewRecorder()
 				hb.ServeHTTP(rec, r)
 			}
-			hcReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree", nil)
+			hcReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/dir", nil)
 			hcReq.Header.Set("User-Agent", "GoogleHC/1.0")
 			hb.ServeHTTP(httptest.NewRecorder(), hcReq)
 
-			kpReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree", nil)
+			kpReq := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/dir", nil)
 			kpReq.Header.Set("User-Agent", "kube-probe/1.28")
 			hb.ServeHTTP(httptest.NewRecorder(), kpReq)
 
@@ -300,10 +300,10 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 
 	t.Run("crash canary single request does not drain", func(t *testing.T) {
 		a, b, p, _ := newRolloutTestPair(t, true)
-		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/dir")
 
 		// rev-b handles ONE request and crashes (stops completely).
-		if rec := get(t, b.Handler(), "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
+		if rec := get(t, b.Handler(), "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
 			t.Fatalf("crash canary single hit: %d", rec.Code)
 		}
 		_ = b.Close(context.Background())
@@ -319,8 +319,8 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 		ha, hb := a.Handler(), b.Handler()
 
 		for i := 0; i < 12; i++ {
-			_ = get(t, ha, "/api/p/"+p.ID+"/tree")
-			_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+			_ = get(t, ha, "/api/p/"+p.ID+"/dir")
+			_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 			time.Sleep(25 * time.Millisecond)
 		}
 		if _, d := a.drainState(); d {
@@ -336,7 +336,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 		// newRolloutTestPair configures DrainActiveTTL=5s while recentWindow is ~120ms,
 		// verifying recovery comes from recent-activity checks long before ActiveTTL expires.
 
-		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/dir")
 
 		// Drive rev-b past confirm+quiet windows so rev-a enters draining=true.
 		stopB := make(chan struct{})
@@ -349,7 +349,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 				case <-stopB:
 					return
 				case <-tk.C:
-					_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+					_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 				}
 			}
 		}()
@@ -382,7 +382,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 		ha, hb := a.Handler(), b.Handler()
 
 		// Seed authenticated real traffic on rev-a.
-		if rec := get(t, ha, "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
+		if rec := get(t, ha, "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
 			t.Fatalf("authenticated seed traffic rev-a: %d", rec.Code)
 		}
 
@@ -392,7 +392,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 				hb.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, u, nil))
 			}
 			// Even an unauthenticated request hitting an API route gets 401 before mux.
-			hb.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/tree", nil))
+			hb.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/dir", nil))
 			time.Sleep(35 * time.Millisecond)
 		}
 		if val := mr.HGet(revActiveHashKey, "rev-b"); val != "" {
@@ -405,7 +405,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 
 	t.Run("store outage clears draining after recency window", func(t *testing.T) {
 		a, b, p, mr := newRolloutTestPair(t, true)
-		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+		_ = get(t, a.Handler(), "/api/p/"+p.ID+"/dir")
 
 		stopB := make(chan struct{})
 		hb := b.Handler()
@@ -417,7 +417,7 @@ func TestRolloutDrain_NonDrainGuards(t *testing.T) {
 				case <-stopB:
 					return
 				case <-tk.C:
-					_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+					_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 				}
 			}
 		}()
@@ -509,7 +509,7 @@ func TestRolloutDrain_YCollabWebSocketPreservesEdits(t *testing.T) {
 			case <-stopB:
 				return
 			case <-tk.C:
-				_ = get(t, hb, "/api/p/"+p.ID+"/tree")
+				_ = get(t, hb, "/api/p/"+p.ID+"/dir")
 			}
 		}
 	}()
@@ -558,7 +558,7 @@ func TestRolloutDrain_YCollabWebSocketPreservesEdits(t *testing.T) {
 func TestRolloutDrain_SQLFallbackAndEmptyRevisionDisabled(t *testing.T) {
 	// WithRedis=false forces OpStore (hub_revisions table) fallback path.
 	a, b, p, _ := newRolloutTestPair(t, false)
-	_ = get(t, a.Handler(), "/api/p/"+p.ID+"/tree")
+	_ = get(t, a.Handler(), "/api/p/"+p.ID+"/dir")
 
 	stopB := make(chan struct{})
 	go func() {
@@ -569,7 +569,7 @@ func TestRolloutDrain_SQLFallbackAndEmptyRevisionDisabled(t *testing.T) {
 			case <-stopB:
 				return
 			case <-tk.C:
-				_ = get(t, b.Handler(), "/api/p/"+p.ID+"/tree")
+				_ = get(t, b.Handler(), "/api/p/"+p.ID+"/dir")
 			}
 		}
 	}()

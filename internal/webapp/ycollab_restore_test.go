@@ -51,7 +51,42 @@ func restoreVia(t *testing.T, h http.Handler, id, path, sha string) restoreOut {
 }
 
 func conflictCopies(t *testing.T, h http.Handler, id string) int {
-	return strings.Count(get(t, h, "/api/p/"+id+"/tree?slim=1").Body.String(), ".bdrive-conflict-")
+	t.Helper()
+	total := 0
+	var walk func(prefix string)
+	walk = func(prefix string) {
+		cursor := ""
+		for {
+			u := "/api/p/" + id + "/dir?limit=200"
+			if prefix != "" {
+				u += "&prefix=" + strings.TrimSuffix(prefix, "/")
+			}
+			if cursor != "" {
+				u += "&cursor=" + cursor
+			}
+			rec := get(t, h, u)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("dir conflict copies (%s): %d %s", u, rec.Code, rec.Body)
+			}
+			var page DirPage
+			mustJSON(t, rec, &page)
+			for _, f := range page.Files {
+				total += f.ConflictCount
+				if strings.Contains(f.Name, ".bdrive-conflict-") {
+					total++
+				}
+			}
+			for _, d := range page.Dirs {
+				walk(d.Path)
+			}
+			if !page.HasMore || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+	}
+	walk("")
+	return total
 }
 
 func TestRestoreFoldsIntoALiveRoom(t *testing.T) {

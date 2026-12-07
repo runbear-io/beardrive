@@ -2212,6 +2212,40 @@ func (s *OpStore) findConflictCopiesFor(ctx context.Context, project, origPath s
 	return out, rows.Err()
 }
 
+// HasConflictCopyWithBlob reports whether any live conflict copy of origPath
+// (matching prefix origPath + ".bdrive-conflict-", regardless of actor slug length)
+// currently holds wantBlob.
+func (s *OpStore) HasConflictCopyWithBlob(ctx context.Context, project, origPath, wantBlob string) (bool, error) {
+	prefix := origPath + ".bdrive-conflict-"
+	var rows *sql.Rows
+	var err error
+	if hi, ok := utf8PrefixUpper(prefix); ok {
+		rows, err = s.r.QueryContext(ctx,
+			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ? AND blob = ?`),
+			project, sqlPathKey(prefix), sqlPathKey(hi), wantBlob,
+		)
+	} else {
+		rows, err = s.r.QueryContext(ctx,
+			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND blob = ?`),
+			project, sqlPathKey(prefix), wantBlob,
+		)
+	}
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		if strings.HasPrefix(decodeSQLPathKey(raw), prefix) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 func (s *OpStore) findDirTwins(ctx context.Context, project, cleanPath string, vis pathFilter) (nfcDirs, caseDirs []string, err error) {
 	segs := strings.Split(cleanPath, "/")
 	type cand struct {

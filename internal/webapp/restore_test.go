@@ -237,14 +237,14 @@ func TestRestoreAfterDelete(t *testing.T) {
 	h := srv.Handler()
 	base := "/api/p/" + p.ID + "/"
 
-	if rec := do(t, h, "GET", base+"tree", nil); strings.Contains(rec.Body.String(), "gone.md") {
+	if rec := do(t, h, "GET", base+"dir", nil); strings.Contains(rec.Body.String(), "gone.md") {
 		t.Fatal("file should be deleted before the restore")
 	}
 	rec := do(t, h, "POST", base+"restore", map[string]string{"path": "gone.md", "sha": shaOf("still here")})
 	if rec.Code != 200 {
 		t.Fatalf("restore: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(t, h, "GET", base+"tree", nil); !strings.Contains(rec.Body.String(), "gone.md") {
+	if rec := do(t, h, "GET", base+"dir", nil); !strings.Contains(rec.Body.String(), "gone.md") {
 		t.Fatalf("file did not come back: %s", rec.Body)
 	}
 	if rec := do(t, h, "GET", base+"file?path=gone.md", nil); rec.Body.String() != "still here" {

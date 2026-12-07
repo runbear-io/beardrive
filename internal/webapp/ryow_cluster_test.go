@@ -116,7 +116,7 @@ func TestRYOWNewFileAcrossProcesses(t *testing.T) {
 	if rec := a.call(t, "PUT", base+"/upload/content?path=seed.md", []byte("seed"), nil); rec.Code != 200 {
 		t.Fatalf("seed: %d %s", rec.Code, rec.Body)
 	}
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "seed.md") {
+	if rec := b.call(t, "GET", base+"/dir", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "seed.md") {
 		t.Fatalf("prime B: %d %s", rec.Code, rec.Body)
 	}
 
@@ -127,13 +127,13 @@ func TestRYOWNewFileAcrossProcesses(t *testing.T) {
 
 	// S2 shares SQL OpStore across processes so sibling B immediately sees ui-final.md
 	// even before any receipt header, and continues to honor receipt requests.
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ui-final.md") {
-		t.Fatalf("B strong-consistent tree missing ui-final.md: %d %s", rec.Code, rec.Body)
+	if rec := b.call(t, "GET", base+"/dir", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ui-final.md") {
+		t.Fatalf("B strong-consistent dir missing ui-final.md: %d %s", rec.Code, rec.Body)
 	}
 
 	rh := map[string]string{receiptHeader: receipt}
-	if rec := b.call(t, "GET", base+"/tree", nil, rh); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ui-final.md") {
-		t.Fatalf("B tree with receipt: %d, missing ui-final.md: %s", rec.Code, rec.Body)
+	if rec := b.call(t, "GET", base+"/dir", nil, rh); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ui-final.md") {
+		t.Fatalf("B dir with receipt: %d, missing ui-final.md: %s", rec.Code, rec.Body)
 	}
 	rec := b.call(t, "GET", base+"/file?path=ui-final.md", nil, rh)
 	if rec.Code != 200 || rec.Body.Len() != 0 {
@@ -299,13 +299,13 @@ func TestRYOWCommentThreadAcrossProcesses(t *testing.T) {
 func TestRYOWForgedReceiptCostsOneList(t *testing.T) {
 	_, b, p, be := newRYOWHubPair(t)
 	base := "/api/p/" + p.ID
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 {
+	if rec := b.call(t, "GET", base+"/dir", nil, nil); rec.Code != 200 {
 		t.Fatalf("prime: %d %s", rec.Code, rec.Body)
 	}
 
 	be.journalLists.Store(0)
 	for range 10 {
-		if rec := b.call(t, "GET", base+"/tree", nil, map[string]string{receiptHeader: "not a receipt, ::1, a/b:5, x:0"}); rec.Code != 200 {
+		if rec := b.call(t, "GET", base+"/dir", nil, map[string]string{receiptHeader: "not a receipt, ::1, a/b:5, x:0"}); rec.Code != 200 {
 			t.Fatalf("malformed receipt: %d %s", rec.Code, rec.Body)
 		}
 	}
@@ -314,7 +314,7 @@ func TestRYOWForgedReceiptCostsOneList(t *testing.T) {
 	}
 
 	for range 10 {
-		if rec := b.call(t, "GET", base+"/tree", nil, map[string]string{receiptHeader: "fake00000001:999999"}); rec.Code != 200 {
+		if rec := b.call(t, "GET", base+"/dir", nil, map[string]string{receiptHeader: "fake00000001:999999"}); rec.Code != 200 {
 			t.Fatalf("forged receipt: %d %s", rec.Code, rec.Body)
 		}
 	}
@@ -474,7 +474,7 @@ func TestRYOWSSEChangeFrameFencesSiblingTreeRead(t *testing.T) {
 	if rec := a.call(t, "PUT", base+"/upload/content?path=seed.md", []byte("seed"), nil); rec.Code != 200 {
 		t.Fatalf("seed: %d %s", rec.Code, rec.Body)
 	}
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "seed.md") {
+	if rec := b.call(t, "GET", base+"/dir", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "seed.md") {
 		t.Fatalf("prime B: %d %s", rec.Code, rec.Body)
 	}
 
@@ -502,12 +502,12 @@ func TestRYOWSSEChangeFrameFencesSiblingTreeRead(t *testing.T) {
 	}
 
 	// S2 shares OpStore so sibling B already sees live-peer.md even without the receipt.
-	if rec := b.call(t, "GET", base+"/tree", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {
-		t.Fatalf("B strong-consistent tree missing live-peer.md: %d %s", rec.Code, rec.Body)
+	if rec := b.call(t, "GET", base+"/dir", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {
+		t.Fatalf("B strong-consistent dir missing live-peer.md: %d %s", rec.Code, rec.Body)
 	}
-	// With the receipt learned from the SSE frame alone, B refolds and serves live-peer.md.
-	if rec := b.call(t, "GET", base+"/tree", nil, map[string]string{receiptHeader: ev.Receipt}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {
-		t.Fatalf("B tree with SSE receipt %q: %d %s", ev.Receipt, rec.Code, rec.Body)
+	// With the receipt learned from the SSE frame alone, B serves live-peer.md.
+	if rec := b.call(t, "GET", base+"/dir", nil, map[string]string{receiptHeader: ev.Receipt}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "live-peer.md") {
+		t.Fatalf("B dir with SSE receipt %q: %d %s", ev.Receipt, rec.Code, rec.Body)
 	}
 }
 

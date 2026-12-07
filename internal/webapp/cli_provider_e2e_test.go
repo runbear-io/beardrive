@@ -178,7 +178,7 @@ func cliprovRun(t *testing.T, callBinder bool) (string, string, error) {
 	// fails the command (BEA-183), so the two callers want opposite answers and
 	// the exit code is part of what each is pinning.
 	out, syncErr := run(work, "sync", work)
-	return out, hub.URL + "/api/p/" + projectID + "/tree", syncErr
+	return out, hub.URL + "/api/p/" + projectID + "/dir", syncErr
 }
 
 // A managed provider that honours the contract: the device binds at mint and

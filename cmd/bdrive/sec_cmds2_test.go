@@ -305,13 +305,13 @@ func TestSec_Import_AHostileArchiveCannotLandInAProjectTheUserNeverNamed(t *test
 
 	// Whatever import decided, the victim's existing project must not now hold
 	// the archive's content.
-	var tree struct {
-		Entries []struct {
+	var dir struct {
+		Files []struct {
 			Path string `json:"path"`
-		} `json:"entries"`
+		} `json:"files"`
 	}
-	sec8JSON(t, browser, "GET", hub.URL+"/api/p/"+made.Project.ID+"/tree", nil, &tree, "")
-	for _, e := range tree.Entries {
+	sec8JSON(t, browser, "GET", hub.URL+"/api/p/"+made.Project.ID+"/dir", nil, &dir, "")
+	for _, e := range dir.Files {
 		if strings.Contains(e.Path, "PLANTED") {
 			t.Fatalf("an archive's own manifest chose the project it landed in: %q now holds %q\n"+
 				"(importCmd takes `name` from man.Project and posts it to POST /api/projects, which is\n"+

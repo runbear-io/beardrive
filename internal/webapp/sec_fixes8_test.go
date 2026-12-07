@@ -248,7 +248,7 @@ func TestSec_Logout_ATokenCannotEndAnotherDevicesCredential(t *testing.T) {
 	}
 
 	live := func(tok string) int {
-		req := httptest.NewRequest("GET", "/api/p/"+p.ID+"/tree", nil)
+		req := httptest.NewRequest("GET", "/api/p/"+p.ID+"/dir", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -286,7 +286,7 @@ func TestSec_Logout_ATokenCannotEndAnotherDevicesCredential(t *testing.T) {
 	}
 	if live(victimTok) != 200 {
 		t.Errorf("bob's sign-out ended ALICE's device token: a self-service logout is a hub-wide "+
-			"credential killer. GET /api/p/%s/tree with alice's token = %d", p.ID, live(victimTok))
+			"credential killer. GET /api/p/%s/dir with alice's token = %d", p.ID, live(victimTok))
 	}
 	if live(attackerTok) == 200 {
 		t.Errorf("bob's own token survived his own logout: DELETE /api/auth/token did not revoke " +

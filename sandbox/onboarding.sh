@@ -119,9 +119,9 @@ echo "== 5. the payoff link serves real content =="
 if [ -z "$PID" ]; then
   fail "no project named '$PROJ' exists on the hub"
 else
-  curl -sf -b "$jar" -o /dev/null -w "  /api/p/$PID/tree -> %{http_code}\n" "$HUB/api/p/$PID/tree" \
+  curl -sf -b "$jar" -o /dev/null -w "  /api/p/$PID/dir -> %{http_code}\n" "$HUB/api/p/$PID/dir?limit=20" \
     && pass "hub serves the project ($PID)" || fail "hub did not serve the project"
-  curl -sf -b "$jar" "$HUB/api/p/$PID/tree" | json 'JSON.stringify(d).slice(0,300)'
+  curl -sf -b "$jar" "$HUB/api/p/$PID/dir?limit=20" | json 'JSON.stringify(d).slice(0,300)'
 fi
 
 echo

@@ -334,9 +334,9 @@ func TestSec_Template_JoiningAnExistingProjectNeverReseeds(t *testing.T) {
 	if created2 || p2.ID != p.ID {
 		t.Fatalf("fixture: expected to join %s, got %s (created=%v)", p.ID, p2.ID, created2)
 	}
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"])
+	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["alice"])
 	if rec.Code != 200 {
-		t.Fatalf("fixture: tree: %d %s", rec.Code, rec.Body)
+		t.Fatalf("fixture: dir: %d %s", rec.Code, rec.Body)
 	}
 	// projects/ is PARA-only; decisions/ is docs-only. Only the latter may be there.
 	if strings.Contains(rec.Body.String(), "projects") {

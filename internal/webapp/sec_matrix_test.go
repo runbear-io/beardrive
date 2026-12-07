@@ -130,10 +130,10 @@ func TestSec_Matrix_ARevokedDeviceTokenIsDeadOnEveryHubProcess(t *testing.T) {
 	hB := srvB.Handler()
 
 	// Positive control: the token reads the project on BOTH processes.
-	if rec := sec13mBearer(h, "GET", "/api/p/"+p.ID+"/tree", tok); rec.Code != 200 {
+	if rec := sec13mBearer(h, "GET", "/api/p/"+p.ID+"/dir", tok); rec.Code != 200 {
 		t.Fatalf("fixture: token on process A: %d %s", rec.Code, rec.Body)
 	}
-	if rec := sec13mBearer(hB, "GET", "/api/p/"+p.ID+"/tree", tok); rec.Code != 200 {
+	if rec := sec13mBearer(hB, "GET", "/api/p/"+p.ID+"/dir", tok); rec.Code != 200 {
 		t.Fatalf("fixture: token on process B: %d %s", rec.Code, rec.Body)
 	}
 
@@ -141,11 +141,11 @@ func TestSec_Matrix_ARevokedDeviceTokenIsDeadOnEveryHubProcess(t *testing.T) {
 	if rec := sec13mBearer(h, "DELETE", "/api/auth/token", tok); rec.Code != 200 {
 		t.Fatalf("revoke: %d %s", rec.Code, rec.Body)
 	}
-	if rec := sec13mBearer(h, "GET", "/api/p/"+p.ID+"/tree", tok); rec.Code == 200 {
+	if rec := sec13mBearer(h, "GET", "/api/p/"+p.ID+"/dir", tok); rec.Code == 200 {
 		t.Fatal("fixture: the token should be dead on the process that revoked it")
 	}
 
-	if rec := sec13mBearer(hB, "GET", "/api/p/"+p.ID+"/tree", tok); rec.Code == 200 {
+	if rec := sec13mBearer(hB, "GET", "/api/p/"+p.ID+"/dir", tok); rec.Code == 200 {
 		t.Fatalf("a device token revoked on process A still reads the project on process B "+
 			"(%d): BuiltinAuth.userForToken answers from a.tokens, loaded once at open. "+
 			"`bdrive logout` on a lost laptop revokes on one replica and no other.", rec.Code)
@@ -310,10 +310,10 @@ func TestSec_Matrix_RemovedOrgMembershipIsGoneOnEveryHubProcess(t *testing.T) {
 	hB := srvB.Handler()
 
 	// Positive control: bob reads the project on both processes.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code != 200 {
 		t.Fatalf("fixture: bob on A: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(t, hB, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code != 200 {
+	if rec := doAs(t, hB, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code != 200 {
 		t.Fatalf("fixture: bob on B: %d %s", rec.Code, rec.Body)
 	}
 
@@ -321,11 +321,11 @@ func TestSec_Matrix_RemovedOrgMembershipIsGoneOnEveryHubProcess(t *testing.T) {
 	if rec := doAs(t, h, "DELETE", "/api/orgs/"+p.Org+"/members/bob@x.io", nil, cookies["alice"]); rec.Code != 200 {
 		t.Fatalf("remove member: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code == 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code == 200 {
 		t.Fatal("fixture: bob should be out on the process that removed him")
 	}
 
-	if rec := doAs(t, hB, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code == 200 {
+	if rec := doAs(t, hB, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code == 200 {
 		t.Fatalf("a removed member still reads the project on a second hub process (%d): "+
 			"OrgDB.Role answers from db.byID, loaded once at open. ProjectDB got refresh() "+
 			"in round 12; the org wall in front of it did not.", rec.Code)

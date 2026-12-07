@@ -325,9 +325,9 @@ func TestUploadParkOnConflictAcrossProcessesNeverReplacesACopy(t *testing.T) {
 	url := "/api/p/" + p.ID + "/upload/content?path=" + path
 	baseSha := putSHA(t, ha, url, "l1\nl2\nl3\n", "")
 	putSHA(t, ha, url, "l1 from somebody else\nl2\nl3\n", baseSha)
-	// B reads before A parks, so its snapshot predates A's copy.
-	if rec := get(t, hb, "/api/p/"+p.ID+"/tree"); rec.Code != http.StatusOK {
-		t.Fatalf("tree on B: %d", rec.Code)
+	// B reads before A parks.
+	if rec := get(t, hb, "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
+		t.Fatalf("dir on B: %d", rec.Code)
 	}
 
 	const tab1, tab2 = "l1 from tab one on A\nl2\nl3\n", "l1 from tab two on B\nl2\nl3\n"

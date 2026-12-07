@@ -39,7 +39,7 @@ func sec12invite(t *testing.T, h http.Handler, org string, who *http.Cookie) str
 // sec12member reports whether `who` currently reaches the org's project.
 func sec12member(t *testing.T, h http.Handler, project string, who *http.Cookie) int {
 	t.Helper()
-	return doAs(t, h, "GET", "/api/p/"+project+"/tree", nil, who).Code
+	return doAs(t, h, "GET", "/api/p/"+project+"/dir", nil, who).Code
 }
 
 /*
@@ -87,7 +87,7 @@ func TestSec_Invite_ARemovedOwnerCannotRejoinWithTheInviteTheyMinted(t *testing.
 		t.Errorf("a removed owner rejoined with the invite she minted: POST /api/invites/<tok> = 200 %s", rec.Body)
 	}
 	if got := sec12member(t, h, p.ID, c["alice"]); got != http.StatusForbidden {
-		t.Fatalf("a removed owner is back in the org: GET /api/p/%s/tree = %d, want 403", p.ID, got)
+		t.Fatalf("a removed owner is back in the org: GET /api/p/%s/dir = %d, want 403", p.ID, got)
 	}
 }
 

@@ -194,7 +194,7 @@ func TestSec_Row10_MemberCannotReportReadsUnderAPeersDeviceId(t *testing.T) {
 
 	// Control 2: bob may read this project, so nothing in the permission
 	// layer is what refuses the attack below.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Fatalf("control: bob cannot read the project: %d %s", rec.Code, rec.Body)
 	}
 

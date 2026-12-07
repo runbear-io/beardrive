@@ -126,29 +126,30 @@ func get(t *testing.T, h http.Handler, url string) *httptest.ResponseRecorder {
 	return rec
 }
 
-func TestTreeAndFile(t *testing.T) {
+func TestDirAndFile(t *testing.T) {
 	f := newFakeRemote(t)
 	f.put("deva", "readme.md", "# Hello")
 	f.put("deva", "notes/plan.md", "- step one")
 	f.put("devb", "notes/img.png", "not-really-a-png")
 	h := f.server().Handler()
 
-	rec := get(t, h, "/api/tree")
+	rec := get(t, h, "/api/dir")
 	if rec.Code != 200 {
-		t.Fatalf("tree: %d %s", rec.Code, rec.Body)
+		t.Fatalf("dir: %d %s", rec.Code, rec.Body)
 	}
-	var root Node
+	var root DirPage
 	if err := json.Unmarshal(rec.Body.Bytes(), &root); err != nil {
 		t.Fatal(err)
 	}
-	if len(root.Children) != 2 {
-		t.Fatalf("root children = %d, want 2 (notes/, readme.md)", len(root.Children))
+	if len(root.Dirs) != 1 || root.Dirs[0].Name != "notes" || len(root.Files) != 1 || root.Files[0].Name != "readme.md" {
+		t.Fatalf("root = dirs:%+v files:%+v, want [notes] [readme.md]", root.Dirs, root.Files)
 	}
-	if !root.Children[0].Dir || root.Children[0].Name != "notes" {
-		t.Fatalf("first child = %+v, want dir notes (folders first)", root.Children[0])
+	var notes DirPage
+	if err := json.Unmarshal(get(t, h, "/api/dir?prefix=notes").Body.Bytes(), &notes); err != nil {
+		t.Fatal(err)
 	}
-	if got := len(root.Children[0].Children); got != 2 {
-		t.Fatalf("notes/ children = %d, want 2", got)
+	if got := len(notes.Files); got != 2 {
+		t.Fatalf("notes/ files = %d, want 2", got)
 	}
 
 	rec = get(t, h, "/api/file?path=readme.md")
@@ -182,12 +183,12 @@ func TestDeleteHidesFile(t *testing.T) {
 	f.del("devb", "a.md")
 	h := f.server().Handler()
 
-	var root Node
-	if err := json.Unmarshal(get(t, h, "/api/tree").Body.Bytes(), &root); err != nil {
+	var page DirPage
+	if err := json.Unmarshal(get(t, h, "/api/dir").Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	if len(root.Children) != 1 || root.Children[0].Name != "b.md" {
-		t.Fatalf("tree after delete = %+v, want only b.md", root.Children)
+	if len(page.Dirs) != 0 || len(page.Files) != 1 || page.Files[0].Name != "b.md" {
+		t.Fatalf("dir after delete = dirs:%+v files:%+v, want only b.md", page.Dirs, page.Files)
 	}
 	if rec := get(t, h, "/api/file?path=a.md"); rec.Code != 404 {
 		t.Fatalf("deleted file: %d, want 404", rec.Code)
@@ -258,19 +259,19 @@ func TestViewerCreditsSignedInAccount(t *testing.T) {
 		t.Errorf("no-account op author = %q, want devb@test", doc.Author)
 	}
 
-	var root Node
-	if err := json.Unmarshal(get(t, h, "/api/tree").Body.Bytes(), &root); err != nil {
+	var page DirPage
+	if err := json.Unmarshal(get(t, h, "/api/dir").Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range root.Children {
+	for _, n := range page.Files {
 		switch n.Name {
 		case "memory.md":
 			if n.User != "solo@example.com" || n.UserName != "E2E Solo" || n.Author != "deva@test" {
-				t.Errorf("tree node = %+v, want all three fields", n)
+				t.Errorf("dir entry = %+v, want all three fields", n)
 			}
 		case "old.md":
 			if n.User != "" || n.UserName != "" || n.Author != "devb@test" {
-				t.Errorf("no-account tree node = %+v, want author only", n)
+				t.Errorf("no-account dir entry = %+v, want author only", n)
 			}
 		}
 	}

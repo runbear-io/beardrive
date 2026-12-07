@@ -513,16 +513,16 @@ func TestSec_Store_AJournaledPathTheUploadDoorRefusesIsAlsoUnremovable(t *testin
 		return // refused: the doors agree, which is the secure outcome
 	}
 
-	tree := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"])
-	if !strings.Contains(tree.Body.String(), hostile) {
-		t.Fatalf("control: the op was accepted but never reached the tree: %s", tree.Body)
+	dirRec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?prefix=.git/hooks&include_system=1", nil, c["alice"])
+	if !strings.Contains(dirRec.Body.String(), hostile) {
+		t.Fatalf("control: the op was accepted but never reached /dir: %s", dirRec.Body)
 	}
 
 	rm := doAs(t, h, "POST", "/api/p/"+p.ID+"/remove", map[string]string{"path": hostile}, c["alice"])
 	sh := doAs(t, h, "POST", "/api/p/"+p.ID+"/shares", map[string]string{"path": hostile}, c["alice"])
 	t.Errorf("the /store/* journal door accepted an op naming %q (%d) that the upload door "+
 		"answers %d to, and it is now in the project tree.\n"+
-		"  GET /tree:                      %s\n"+
+		"  GET /dir:                       %s\n"+
 		"  POST /remove for the same path: %d %s\n"+
 		"  POST /shares for the same path: %d %s\n"+
 		"journalOps applies journal.SafePath and nothing else; cleanUploadPath applies "+
@@ -531,7 +531,7 @@ func TestSec_Store_AJournaledPathTheUploadDoorRefusesIsAlsoUnremovable(t *testin
 		"entry back out goes through cleanUploadPath, the entry is permanent: the project "+
 		"tree carries a .git/ (or .bdrive/) path that the hub serves and that no request can "+
 		"delete, un-share or restore over.",
-		hostile, put.Code, up.Code, strings.TrimSpace(tree.Body.String()),
+		hostile, put.Code, up.Code, strings.TrimSpace(dirRec.Body.String()),
 		rm.Code, strings.TrimSpace(rm.Body.String()), sh.Code, strings.TrimSpace(sh.Body.String()))
 }
 

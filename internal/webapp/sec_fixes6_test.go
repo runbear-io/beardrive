@@ -65,7 +65,7 @@ func TestSec_Offboard_ASoleOwnersGrantsDoNotOutliveHerAccount(t *testing.T) {
 
 	// Control 1: a stranger reaches nothing on this project, so a 200 below is
 	// about the inherited grant and not about the fixture being open.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["dave"]); rec.Code != http.StatusForbidden {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["dave"]); rec.Code != http.StatusForbidden {
 		t.Fatalf("control: outsider read = %d, want 403 — the fixture is not walled", rec.Code)
 	}
 	// Control 2: alice really is the org's only owner, so RemoveMember will
@@ -87,11 +87,11 @@ func TestSec_Offboard_ASoleOwnersGrantsDoNotOutliveHerAccount(t *testing.T) {
 	// Control 3: an address that never held a grant gets nothing from the same
 	// signup path, so the delta below is the inherited grant.
 	stranger := signupAndSession(t, h, "mallory@x.io", "Mallory", "password3")
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, stranger); rec.Code != http.StatusForbidden {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, stranger); rec.Code != http.StatusForbidden {
 		t.Fatalf("control: a brand-new account read the project: %d, want 403", rec.Code)
 	}
 
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, newbie); rec.Code != http.StatusForbidden {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, newbie); rec.Code != http.StatusForbidden {
 		t.Errorf("a brand-new account that merely signed up on a removed owner's address read "+
 			"the project: %d, want 403.\nRemoveMember refuses to drop the last owner and offboard "+
 			"only logs the refusal, so orgs.json still carries alice@x.io=owner after the account "+
@@ -213,8 +213,8 @@ func TestSec_Store_AJournalCannotNameAPathTheUploadDoorRefuses(t *testing.T) {
 				// Where the accepted path ends up, so the harm is shown and
 				// not asserted: the project's own tree, which every member
 				// reads and the Share button mints links from.
-				tree := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"])
-				t.Logf("tree after the push (%d): %s", tree.Code, strings.TrimSpace(tree.Body.String()))
+				dirRec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"])
+				t.Logf("dir after the push (%d): %s", dirRec.Code, strings.TrimSpace(dirRec.Body.String()))
 				t.Errorf("the /store/* proxy journaled %q that /upload/commit answers 400 to. "+
 					"One rule, three spellings: cleanUploadPath refuses control characters, "+
 					"templates.SafePath refuses them, syncer.unsafeRel — the rule this door "+

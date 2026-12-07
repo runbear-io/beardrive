@@ -1056,6 +1056,10 @@ func TestShareSecretScanSeesAPushNotYetFolded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Exercise non-OpStore background-rebuild lag: S2 OpStore reads SQL directly.
+	if rs, ok := v.source.(*RemoteSource); ok {
+		rs.ops = nil
+	}
 	v.refresh = time.Hour
 	f.put("dev1", "deploy.md", "# Deploy\n\nrun it\n")
 	v.invalidate()

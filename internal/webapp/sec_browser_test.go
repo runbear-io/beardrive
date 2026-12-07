@@ -304,7 +304,7 @@ func TestSec_Browser_CommitAfterTheObjectVanishesJournalsNothing(t *testing.T) {
 	if rec.Code == 200 {
 		t.Errorf("commit journaled an op for a blob that is no longer in storage: %s", rec.Body)
 	}
-	if got := secsignReq(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, nil); strings.Contains(got.Body.String(), "gone.md") {
+	if got := secsignReq(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, nil); strings.Contains(got.Body.String(), "gone.md") {
 		t.Errorf("the volume lists a file with no content: %s", got.Body)
 	}
 }

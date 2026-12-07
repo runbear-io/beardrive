@@ -301,7 +301,7 @@ func TestFolderRulesDoNotYetGateContent(t *testing.T) {
 	if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/folders", body, cookies["alice"]); rec.Code != 200 {
 		t.Fatalf("set rule: %d %s", rec.Code, rec.Body)
 	}
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"])
+	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"])
 	if rec.Code != 200 {
 		t.Fatalf("Phase 0 changed a content route for a denied member: %d %s", rec.Code, rec.Body)
 	}
@@ -347,7 +347,7 @@ func TestFolderGrantDoesNotOpenAProjectYouCannotSee(t *testing.T) {
 		t.Fatalf("set rule: %d %s", rec.Code, rec.Body)
 	}
 	// bob is denied the project, so the folder grant is unreachable.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code != 403 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code != 403 {
 		t.Fatalf("a folder grant let bob into an invite-only project: %d %s", rec.Code, rec.Body)
 	}
 	fresh, _ := srv.Projects.Get(p.ID)

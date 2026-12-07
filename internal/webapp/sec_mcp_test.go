@@ -162,14 +162,14 @@ func TestSecMCPTokenIsScopedOnEveryProjectRoute(t *testing.T) {
 
 	// The same grant DOES work on the project it names, or the sweep above
 	// would pass by simply breaking every route.
-	if rec := send("GET", "/api/p/"+f.wiki.ID+"/tree"); rec.Code != 200 {
+	if rec := send("GET", "/api/p/"+f.wiki.ID+"/dir"); rec.Code != 200 {
 		t.Fatalf("granted project answered %d: %s", rec.Code, truncate(rec.Body.String(), 200))
 	}
 
 	// And an MCP access token is not a session credential: replayed against
 	// the public handler it does not authenticate at all.
 	token := f.connect("alice", f.wiki.ID)
-	req := httptest.NewRequest("GET", "/api/p/"+f.wiki.ID+"/tree", nil)
+	req := httptest.NewRequest("GET", "/api/p/"+f.wiki.ID+"/dir", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)

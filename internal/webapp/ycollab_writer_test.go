@@ -278,8 +278,7 @@ func TestRoomParksItsVersionWhenSomeoneOutsideWrote(t *testing.T) {
 	if got := get(t, h, url).Body.String(); got != "REWRITTEN BY AN AGENT\n" {
 		t.Fatalf("the room's snapshot overwrote an outside write: file is %q", got)
 	}
-	tree := get(t, h, "/api/p/"+p.ID+"/tree?slim=1").Body.String()
-	if !strings.Contains(tree, "notes.md.bdrive-conflict-") {
+	if conflictCopies(t, h, p.ID) == 0 {
 		t.Fatal("the room's version was refused and then dropped: no conflict copy beside the file")
 	}
 

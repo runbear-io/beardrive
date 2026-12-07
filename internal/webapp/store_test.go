@@ -270,8 +270,8 @@ func TestSingleVolumeServerHostsNoProjects(t *testing.T) {
 	if rec := do(t, h, "GET", "/api/projects", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("projects on single server: %d, want 404", rec.Code)
 	}
-	if rec := do(t, h, "GET", "/api/p/p-00000000/tree", nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("project tree on single server: %d, want 404", rec.Code)
+	if rec := do(t, h, "GET", "/api/p/p-00000000/dir", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("project dir on single server: %d, want 404", rec.Code)
 	}
 }
 

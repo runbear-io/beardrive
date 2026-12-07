@@ -38,7 +38,7 @@ func TestWave2RawFrameQueryReceiptRevalidates(t *testing.T) {
 	a, b, p, _ := newRYOWHubPair(t)
 	base := "/api/p/" + p.ID
 	writeReceipt(t, a.call(t, "PUT", base+"/upload/content?path=site/index.html", []byte("<p>old</p>"), nil), "seed")
-	b.call(t, "GET", base+"/tree", nil, nil)
+	b.call(t, "GET", base+"/dir", nil, nil)
 	receipt := writeReceipt(t, a.call(t, "PUT", base+"/upload/content?path=site/index.html", []byte("<p>new</p>"), nil), "edit")
 	token, err := b.s.signFrame(context.Background(), frameClaims{Project: p.ID, Dir: "site", Email: "editor@example.com", Expires: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
@@ -76,7 +76,7 @@ func TestWave2FreshShareRefoldsAndUnwrapsWiki(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := "/api/p/" + p.ID
-	b.call(t, "GET", base+"/tree", nil, nil) // cached empty fold predates the file
+	b.call(t, "GET", base+"/dir", nil, nil) // warm read predating the file
 	writeReceipt(t, a.call(t, "PUT", base+"/upload/content?path=note.md", []byte("# Public\n[[private|Readable & safe]]\n"), nil), "create")
 	sh, err := a.s.Shares.Create(p.ID, "note.md", "", 0)
 	if err != nil {

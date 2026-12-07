@@ -223,7 +223,7 @@ func TestSec_Matrix_ExplicitProjectGrantDemotionIsHonouredOnEveryRoute(t *testin
 		{"remove a path", "POST", "/api/p/" + p.ID + "/remove", map[string]string{"path": "wiki/a.md"}},
 	}
 	readRoutes := []struct{ name, url string }{
-		{"tree", "/api/p/" + p.ID + "/tree"},
+		{"dir", "/api/p/" + p.ID + "/dir"},
 		{"file", "/api/p/" + p.ID + "/file?path=wiki/a.md"},
 		{"download", "/api/p/" + p.ID + "/download?path=wiki/a.md"},
 		{"render", "/api/p/" + p.ID + "/render?path=wiki/a.md"},
@@ -391,7 +391,7 @@ func TestSec_Matrix_AnEmptiedOrgGrantsNothingToAnybody(t *testing.T) {
 	f.put("dev14d", "wiki/secret.md", "the org's content")
 
 	// Positive control: while the org has members, everything works.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); rec.Code != 200 {
 		t.Fatalf("fixture: member read: %d %s", rec.Code, rec.Body)
 	}
 	rec := doAs(t, h, "POST", "/api/p/"+p.ID+"/shares", map[string]string{"path": "wiki/secret.md"}, cookies["alice"])
@@ -429,7 +429,7 @@ func TestSec_Matrix_AnEmptiedOrgGrantsNothingToAnybody(t *testing.T) {
 
 	// Nothing in it may be reachable by anyone.
 	for _, who := range []string{"bob", "carol"} {
-		for _, u := range []string{"/api/p/" + p.ID + "/tree", "/api/p/" + p.ID + "/history",
+		for _, u := range []string{"/api/p/" + p.ID + "/dir", "/api/p/" + p.ID + "/history",
 			"/api/p/" + p.ID + "/store/list", "/api/p/" + p.ID + "/permissions"} {
 			if r := doAs(t, h, "GET", u, nil, cookies[who]); r.Code == 200 {
 				t.Errorf("%s still reads %s of a project in an org with no members: %s", who, u, r.Body)
@@ -480,7 +480,7 @@ func TestSec_Matrix_ProjectDeleteLeavesNoReachableResidue(t *testing.T) {
 	json.Unmarshal(rec.Body.Bytes(), &sh)
 
 	reads := []string{
-		"/api/p/" + p.ID + "/tree",
+		"/api/p/" + p.ID + "/dir",
 		"/api/p/" + p.ID + "/file?path=wiki/secret.md",
 		"/api/p/" + p.ID + "/download?path=wiki/secret.md",
 		"/api/p/" + p.ID + "/render?path=wiki/secret.md",
@@ -586,10 +586,10 @@ func TestSec_Matrix_OrgRenameMovesNoGrant(t *testing.T) {
 	if lvl := srv.projectPerm(sec13mAs(cookies["carol"]), p.ID); lvl != PermNone {
 		t.Errorf("after the org rename carol's level is %q, not the %q she was denied", lvl, PermNone)
 	}
-	if r := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["carol"]); r.Code != http.StatusForbidden {
+	if r := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["carol"]); r.Code != http.StatusForbidden {
 		t.Errorf("an org rename gave a denied member read access back: %d %s", r.Code, r.Body)
 	}
-	if r := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, cookies["bob"]); r.Code != 200 {
+	if r := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, cookies["bob"]); r.Code != 200 {
 		t.Errorf("an org rename took an ordinary member's access away: %d %s", r.Code, r.Body)
 	}
 	if r := doHTTP(h, httptest.NewRequest("GET", "/s/"+sh.Token, nil)); r.Code != 200 {
@@ -634,7 +634,7 @@ func TestSec_Matrix_TemplateSeedingIsNotAWriteDoorIntoAnExistingProject(t *testi
 		Project Project `json:"project"`
 	}
 	json.Unmarshal(rec.Body.Bytes(), &seeded)
-	before := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/tree", nil, cookies["alice"]).Body.String()
+	before := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/dir", nil, cookies["alice"]).Body.String()
 	if !strings.Contains(before, ".md") {
 		t.Fatalf("fixture: the template seeded nothing: %s", before)
 	}
@@ -659,7 +659,7 @@ func TestSec_Matrix_TemplateSeedingIsNotAWriteDoorIntoAnExistingProject(t *testi
 		t.Errorf("a denied member reached an existing project through create-or-join with a template: %d %s",
 			r.Code, r.Body)
 	}
-	after := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/tree", nil, cookies["alice"]).Body.String()
+	after := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/dir", nil, cookies["alice"]).Body.String()
 	if after != before {
 		t.Errorf("create-or-join with a template CHANGED an existing project's tree — a write door "+
 			"with no PermWrite on it.\nbefore: %s\nafter:  %s", before, after)
@@ -673,7 +673,7 @@ func TestSec_Matrix_TemplateSeedingIsNotAWriteDoorIntoAnExistingProject(t *testi
 		map[string]string{"name": "seeded", "org": p.Org, "template": "para"}, cookies["carol"]); r.Code != 200 {
 		t.Fatalf("read-only create-or-join: %d %s", r.Code, r.Body)
 	}
-	if now := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/tree", nil, cookies["alice"]).Body.String(); now != before {
+	if now := doAs(t, h, "GET", "/api/p/"+seeded.Project.ID+"/dir", nil, cookies["alice"]).Body.String(); now != before {
 		t.Errorf("a read-only member re-seeded an existing project through create-or-join:\n%s", now)
 	}
 	_ = srv
@@ -867,7 +867,7 @@ func TestSec_Matrix_CreateOrJoinByNameIsHonouredOnEveryHubProcess(t *testing.T) 
 	bobB := sec14mLogin(t, hB, "bob@x.io", "password1")
 
 	// Positive control: process B resolves the project fine when asked by id.
-	if r := doAs(t, hB, "GET", "/api/p/"+p.ID+"/tree", nil, bobB); r.Code != 200 {
+	if r := doAs(t, hB, "GET", "/api/p/"+p.ID+"/dir", nil, bobB); r.Code != 200 {
 		t.Fatalf("fixture: process B cannot read the project: %d %s", r.Code, r.Body)
 	}
 

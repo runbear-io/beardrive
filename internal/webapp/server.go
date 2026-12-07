@@ -19,7 +19,6 @@ package webapp
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -34,7 +33,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -536,12 +534,7 @@ type volume struct {
 	gen, snapGen, staleThrough uint64
 	// covers is how many device pushes (accepted) had been counted when the
 	// listing in snap started loading: snap includes all of them.
-	covers    uint64
-	snapSeq   int64
-	snapRev   int64
-	treeMu    sync.Mutex
-	treeCache map[treeCacheKey]*treeCacheEntry
-	treeTick  uint64
+	covers uint64
 
 	// unseen is the negative cache for causal receipts (see snapshotWithReceipts): a
 	// receipt a fresh fold still did not contain is not refolded for again
@@ -564,25 +557,11 @@ type volume struct {
 	accepted uint64
 }
 
-type treeCacheKey struct {
-	gen  uint64
-	tag  string
-	slim bool
-}
-
-type treeCacheEntry struct {
-	enc  *encodedJSON
-	used uint64
-}
-
 type snapshot struct {
-	gen         uint64
-	seq, rev    int64
-	hasOpsState bool
-	files       map[string]FileInfo
+	gen   uint64
+	files map[string]FileInfo
 	// moves is the derived rename index (see moves.go), cached with the
-	// listing it was replayed alongside, or loaded lazily via movesLoader on
-	// S2 hubs so cold /tree reads never scan project_move_halves unless needed.
+	// listing it was replayed alongside.
 	moves       moveIndex
 	movesMu     sync.Mutex
 	movesLoaded bool
@@ -591,13 +570,6 @@ type snapshot struct {
 	// causal receipt (see snapshotWithReceipts) can be checked without storage. Nil for a
 	// source with no journals: every receipt then counts as covered.
 	cov *seqCoverage
-
-	// tree holds the encoded /tree answer for callers who may see every file,
-	// keyed by the slim flag. A snapshot never changes once built, so neither
-	// does its tree, and building, hashing and compressing several MB of JSON
-	// was nearly all of what the endpoint cost a large project per request.
-	treeMu sync.Mutex
-	tree   map[bool]*encodedJSON
 }
 
 func (s *snapshot) moveIndex(ctx context.Context) (moveIndex, error) {
@@ -618,56 +590,18 @@ func (s *snapshot) moveIndex(ctx context.Context) (moveIndex, error) {
 	return m, nil
 }
 
-// encodedJSON is a response body encoded once: plain, gzipped, and its ETag.
-type encodedJSON struct {
-	body, gz []byte
-	etag     string
-}
-
-func encodeJSON(v any) (*encodedJSON, error) {
-	body, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	var gz bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
-	if err != nil {
-		zw = gzip.NewWriter(&gz)
-	}
-	if _, err := zw.Write(body); err != nil {
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(body)
-	return &encodedJSON{body: body, gz: gz.Bytes(), etag: `"` + hex.EncodeToString(sum[:16]) + `"`}, nil
-}
-
-// fullTree is the tree of every file in the snapshot, encoded once.
-func (s *snapshot) fullTree(slim bool) (*encodedJSON, error) {
-	s.treeMu.Lock()
-	defer s.treeMu.Unlock()
-	if enc := s.tree[slim]; enc != nil {
-		return enc, nil
-	}
-	tree := buildTree(s.files, slim)
-	enc, err := encodeJSON(tree)
-	if err != nil {
-		return nil, err
-	}
-	if s.tree == nil {
-		s.tree = map[bool]*encodedJSON{}
-	}
-	s.tree[slim] = enc
-	return enc, nil
-}
-
 // MoveSource is a Source that can also report where its files came from.
 // Optional, like Uploader: implementing it keeps the replay ONE pass, so the
 // move index costs no extra journal read.
 type MoveSource interface {
 	FilesWithMoves(context.Context) (map[string]FileInfo, moveIndex, error)
+}
+
+var errS2SnapshotDisabled = errors.New("S2 OpStore volumes do not load full-project snapshots")
+
+func (v *volume) isOpStore() bool {
+	rs, ok := v.source.(*RemoteSource)
+	return ok && rs.ops != nil
 }
 
 func (v *volume) snapshot(ctx context.Context) (*snapshot, error) {
@@ -683,44 +617,27 @@ func (v *volume) snapshotCovering(ctx context.Context, want uint64) (*snapshot, 
 }
 
 // snapshotCoveringFresh reports a stale fallback separately so derived state
-// cannot mistake a storage outage for a successful refresh.
+// cannot mistake a storage outage for a successful refresh. S2 OpStore volumes
+// never materialize full-project snapshots.
 func (v *volume) snapshotCoveringFresh(ctx context.Context, want uint64) (*snapshot, bool, error) {
+	if v.isOpStore() {
+		return nil, false, errS2SnapshotDisabled
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	var opsSeq, opsRev int64
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
-		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
-			if v.snap != nil {
-				return v.snap, true, nil
-			}
-			return nil, false, err
-		}
-		var err error
-		opsSeq, opsRev, err = rs.ops.ProjectState(ctx, rs.project)
-		if err == nil && v.snap != nil && v.snapSeq == opsSeq && v.snapRev == opsRev && v.covers >= want {
-			return v.snap, false, nil
-		}
-	} else if v.snap != nil && time.Since(v.at) < v.refresh && v.covers >= want {
+	if v.snap != nil && time.Since(v.at) < v.refresh && v.covers >= want {
 		return v.snap, false, nil
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
+	files, moves, cov, err := v.load(ctx)
 	if err != nil {
 		if v.snap != nil {
 			return v.snap, true, nil // readers may serve stale; indexes must stay behind
 		}
 		return nil, false, err
 	}
-	if loadedOK {
-		v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, true)
-		v.snapSeq, v.snapRev = loadedSeq, loadedRev
-	} else if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
-		v.installState(files, moves, cov, gen, acc, opsSeq, opsRev, true)
-		v.snapSeq, v.snapRev = opsSeq, opsRev
-	} else {
-		v.installState(files, moves, cov, gen, acc, 0, 0, false)
-	}
+	v.install(files, moves, cov, gen, acc)
 	return v.snap, false, nil
 }
 
@@ -731,41 +648,20 @@ func (v *volume) acceptedNow() uint64 {
 }
 
 func (v *volume) load(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, error) {
-	files, moves, cov, _, _, _, err := v.loadState(ctx)
-	return files, moves, cov, err
-}
-
-func (v *volume) newMoveLoader() func(context.Context) (moveIndex, error) {
-	rs, ok := v.source.(*RemoteSource)
-	if !ok || rs.ops == nil {
-		return nil
-	}
-	return func(ctx context.Context) (moveIndex, error) {
-		return rs.ops.MoveIndex(ctx, rs.project)
-	}
-}
-
-func (v *volume) loadState(ctx context.Context) (map[string]FileInfo, moveIndex, *seqCoverage, int64, int64, bool, error) {
 	if rs, ok := v.source.(*RemoteSource); ok {
-		return rs.filesMovesCoverageState(ctx, false)
+		return rs.filesMovesCoverage(ctx)
 	}
 	if ms, ok := v.source.(MoveSource); ok {
 		files, moves, err := ms.FilesWithMoves(ctx)
-		return files, moves, nil, 0, 0, false, err
+		return files, moves, nil, err
 	}
 	files, err := v.source.Files(ctx)
-	return files, nil, nil, 0, 0, false, err
+	return files, nil, nil, err
 }
 
 // install makes a rebuild the current snapshot unless a newer one already is.
-// Callers hold mu.
-func (v *volume) install(files map[string]FileInfo, moves moveIndex, cov *seqCoverage, gen, acc uint64) {
-	v.installState(files, moves, cov, gen, acc, 0, 0, false)
-}
-
-// installState is install carrying optional S2 (opsSeq, opsRev) state metadata.
 // Callers hold mu; existing *snapshot structs are never mutated in place.
-func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *seqCoverage, gen, acc uint64, opsSeq, opsRev int64, hasOps bool) {
+func (v *volume) install(files map[string]FileInfo, moves moveIndex, cov *seqCoverage, gen, acc uint64) {
 	if gen < v.snapGen {
 		return
 	}
@@ -774,38 +670,28 @@ func (v *volume) installState(files map[string]FileInfo, moves moveIndex, cov *s
 	if gen <= v.staleThrough {
 		at = time.Time{}
 	}
-	var loader func(context.Context) (moveIndex, error)
-	if moves == nil {
-		loader = v.newMoveLoader()
-	}
-	// The same fold as last time (see FilesWithMoves) keeps the same snapshot,
-	// and with it everything already encoded from it.
+	// The same fold as last time (see FilesWithMoves) keeps the same snapshot.
 	if v.snap != nil && sameMap(v.snap.files, files) {
 		v.at = at
 		nextCov := v.snap.cov
 		if cov != nil && cov != v.snap.cov {
 			nextCov = cov
 		}
-		if nextCov != v.snap.cov || v.snap.hasOpsState != hasOps || v.snap.seq != opsSeq || v.snap.rev != opsRev {
-			// Same listing, updated coverage or S2 seq/rev: clone container so
-			// previously published *snapshot pointers stay immutable for readers.
-			// Never copy old.moves: ops that leave the live file map intact
-			// (historical delete+recreate or move chains) still alter moveIndex.
+		if nextCov != v.snap.cov {
+			// Same listing, updated coverage: clone container so previously published
+			// *snapshot pointers stay immutable for readers.
 			old := v.snap
-			old.treeMu.Lock()
-			tree := maps.Clone(old.tree)
-			old.treeMu.Unlock()
 			v.snap = &snapshot{
-				gen: old.gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
-				files: old.files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
-				cov: nextCov, tree: tree,
+				gen: old.gen, files: old.files,
+				moves: moves, movesLoaded: moves != nil,
+				cov: nextCov,
 			}
 		}
 		return
 	}
 	v.snap, v.at = &snapshot{
-		gen: gen, seq: opsSeq, rev: opsRev, hasOpsState: hasOps,
-		files: files, moves: moves, movesLoaded: moves != nil, movesLoader: loader,
+		gen: gen, files: files,
+		moves: moves, movesLoaded: moves != nil,
 		cov: cov,
 	}, at
 }
@@ -827,8 +713,8 @@ const rebuildRetryMax = 30 * time.Second
 // told only once fetching will find it. Writes arriving during a rebuild are
 // gathered into the next one.
 func (v *volume) refreshThen(done func()) {
-	if v.refresh <= 0 {
-		// Every read rebuilds anyway; there is nothing to do in the background.
+	if v.isOpStore() || v.refresh <= 0 {
+		// S2 OpStore is transactionally current; uncached readers rebuild on read.
 		done()
 		return
 	}
@@ -850,6 +736,12 @@ func (v *volume) refreshThen(done func()) {
 // refreshThen, and only its first call counts — so a caller can defer it with
 // a no-op as well as calling it on the success path.
 func (v *volume) beginRefresh() func(done func()) {
+	if v.isOpStore() {
+		var once sync.Once
+		return func(done func()) {
+			once.Do(done)
+		}
+	}
 	v.bgMu.Lock()
 	v.accepted++
 	v.bgMu.Unlock()
@@ -879,7 +771,7 @@ func (v *volume) rebuildLoop() {
 		gen, acc := v.gen, v.acceptedNow()
 		v.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), backgroundRebuildTimeout)
-		files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
+		files, moves, cov, err := v.load(ctx)
 		cancel()
 		if err != nil {
 			// The batch is kept for a retry: telling watchers now would send
@@ -894,10 +786,7 @@ func (v *volume) rebuildLoop() {
 		}
 		v.mu.Lock()
 		if gen >= v.snapGen {
-			v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
-			if loadedOK {
-				v.snapSeq, v.snapRev = loadedSeq, loadedRev
-			}
+			v.install(files, moves, cov, gen, acc)
 		}
 		v.mu.Unlock()
 		for _, f := range batch {
@@ -936,11 +825,11 @@ func sameMap(a, b map[string]FileInfo) bool {
 	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
-// invalidate forces the next snapshot to refetch, so an upload shows up in
-// the tree immediately instead of after refresh.
+// invalidate forces the next snapshot to refetch, so a non-OpStore upload
+// shows up immediately instead of after refresh. S2 OpStore serves directly
+// from SQL without snapshots, so invalidation is a no-op there.
 func (v *volume) invalidate() {
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
-		// S2 invalidation keys off OpStore (snapSeq, snapRev), never v.at/v.staleThrough.
+	if v.isOpStore() {
 		return
 	}
 	v.mu.Lock()
@@ -2306,7 +2195,6 @@ func (s *Server) Handler() http.Handler {
 		"/api/":             single,
 		"/api/p/{project}/": proj,
 	} {
-		mux.HandleFunc("GET "+prefix+"tree", resolve(PermRead, s.handleTree))
 		mux.HandleFunc("GET "+prefix+"dir", resolve(PermRead, s.handleDir))
 		mux.HandleFunc("GET "+prefix+"search", resolve(PermRead, s.handleSearch))
 		mux.HandleFunc("GET "+prefix+"summary", resolve(PermRead, s.handleSummary))
@@ -2869,114 +2757,6 @@ func (s *Server) orgForCreate(r *http.Request, requested string) (string, error)
 	return o.ID, nil
 }
 
-// Node is one entry of the file tree returned by the tree endpoint.
-type Node struct {
-	Name string    `json:"name"`
-	Path string    `json:"path,omitempty"`
-	Dir  bool      `json:"dir"`
-	Size int64     `json:"size,omitempty"`
-	Time time.Time `json:"time,omitzero"`
-	// Same three-field "who" shape as HistoryEntry (history.go), so the
-	// frontend has one attribution helper for every surface.
-	User     string `json:"user,omitempty"`
-	UserName string `json:"user_name,omitempty"`
-	Author   string `json:"author,omitempty"`
-	Device   string `json:"device,omitempty"`
-	// Link is the symlink target, verbatim. Set only on symlink entries; the
-	// viewer shows it and never follows it.
-	Link     string  `json:"link,omitempty"`
-	Children []*Node `json:"children,omitempty"`
-}
-
-func treeStateETag(seq, rev int64, scopeTag string, slim bool) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("s2-tree:%d:%d:%t:%s", seq, rev, slim, scopeTag)))
-	return `"` + hex.EncodeToString(sum[:16]) + `"`
-}
-
-func (s *Server) handleTree(v *volume, w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", receiptHeader)
-	vis := s.visibility(r)
-	slim := r.URL.Query().Get("slim") == "1"
-	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil && r.Header.Get("If-None-Match") != "" {
-		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err == nil {
-			rcs := parseReceipts(r)
-			if seq, rev, covered, err := rs.ops.ProjectStateAndCoversReceipts(r.Context(), rs.project, rcs); err == nil && covered {
-				etag := treeStateETag(seq, rev, vis.tag, slim)
-				if etagMatches(r.Header.Get("If-None-Match"), etag) {
-					h := w.Header()
-					h.Set("ETag", etag)
-					h.Set("Cache-Control", "no-cache")
-					w.WriteHeader(http.StatusNotModified)
-					return
-				}
-			}
-		}
-	}
-	snap, err := v.snapshotForRequest(r)
-	if err != nil {
-		if errors.Is(err, errReceiptUnavailable) {
-			snapshotErr(w, err)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	var enc *encodedJSON
-	if !vis.hides() {
-		enc, err = snap.fullTree(slim)
-	} else {
-		enc, err = v.filteredTree(snap, vis, slim)
-	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	etag := enc.etag
-	if snap.hasOpsState {
-		etag = treeStateETag(snap.seq, snap.rev, vis.tag, slim)
-	}
-	writeEncodedJSONWithETag(w, r, enc, etag)
-}
-
-func (v *volume) filteredTree(snap *snapshot, vis pathFilter, slim bool) (*encodedJSON, error) {
-	key := treeCacheKey{gen: snap.gen, tag: vis.tag, slim: slim}
-	v.treeMu.Lock()
-	if e := v.treeCache[key]; e != nil {
-		v.treeTick++
-		e.used = v.treeTick
-		enc := e.enc
-		v.treeMu.Unlock()
-		return enc, nil
-	}
-	v.treeMu.Unlock()
-	tree := buildTree(visibleFiles(snap.files, vis), slim)
-	enc, err := encodeJSON(tree)
-	if err != nil {
-		return nil, err
-	}
-	v.treeMu.Lock()
-	if v.treeCache == nil {
-		v.treeCache = make(map[treeCacheKey]*treeCacheEntry)
-	}
-	v.treeTick++
-	v.treeCache[key] = &treeCacheEntry{enc: enc, used: v.treeTick}
-	for len(v.treeCache) > 16 {
-		var victim treeCacheKey
-		var oldest uint64
-		for k, e := range v.treeCache {
-			if k == key {
-				continue
-			}
-			if oldest == 0 || e.used < oldest {
-				victim, oldest = k, e.used
-			}
-		}
-		delete(v.treeCache, victim)
-	}
-	v.treeMu.Unlock()
-	return enc, nil
-}
-
 // visibleFiles drops the entries this account may not read. It returns the
 // original map untouched when the filter hides nothing, which is every project
 // on a hub that has never used a folder rule — so the tree of a project with
@@ -2992,112 +2772,6 @@ func visibleFiles(files map[string]FileInfo, f pathFilter) map[string]FileInfo {
 		}
 	}
 	return out
-}
-
-func buildTree(files map[string]FileInfo, slim bool) *Node {
-	root := &Node{Name: "/", Dir: true}
-	dirs := map[string]*Node{"": root}
-	for p, fi := range files {
-		parent := root
-		off := 0
-		for {
-			slash := strings.IndexByte(p[off:], '/')
-			if slash < 0 {
-				break
-			}
-			dp := p[:off+slash]
-			n, ok := dirs[dp]
-			if !ok {
-				var nodePath string
-				if !slim {
-					nodePath = dp
-				}
-				n = &Node{Name: p[off : off+slash], Path: nodePath, Dir: true}
-				dirs[dp] = n
-				parent.Children = append(parent.Children, n)
-			}
-			parent = n
-			off += slash + 1
-		}
-		var nodePath string
-		if !slim {
-			nodePath = p
-		}
-		parent.Children = append(parent.Children, &Node{
-			Name: p[off:], Path: nodePath,
-			Size: fi.Size, Time: fi.Time, Link: fi.Link,
-			User: fi.User, UserName: fi.UserName, Author: fi.Author, Device: fi.Device,
-		})
-	}
-	sortTree(root)
-	return root
-}
-
-func asciiLowerCmp(a, b string) int {
-	n := min(len(a), len(b))
-	for i := 0; i < n; i++ {
-		ca, cb := a[i], b[i]
-		if ca >= 0x80 || cb >= 0x80 {
-			la, lb := strings.ToLower(a), strings.ToLower(b)
-			if la != lb {
-				if la < lb {
-					return -1
-				}
-				return 1
-			}
-			if a < b {
-				return -1
-			}
-			if a > b {
-				return 1
-			}
-			return 0
-		}
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			if ca < cb {
-				return -1
-			}
-			return 1
-		}
-	}
-	if len(a) != len(b) {
-		if len(a) < len(b) {
-			return -1
-		}
-		return 1
-	}
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func sortTree(n *Node) {
-	if len(n.Children) > 1 {
-		slices.SortFunc(n.Children, func(a, b *Node) int {
-			if a.Dir != b.Dir {
-				if a.Dir {
-					return -1 // folders first, like Obsidian
-				}
-				return 1
-			}
-			return asciiLowerCmp(a.Name, b.Name)
-		})
-	}
-	for _, c := range n.Children {
-		if c.Dir {
-			sortTree(c)
-		}
-	}
 }
 
 // lookup resolves ?path= against the volume's current snapshot.
@@ -3743,17 +3417,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 /*
 writeJSONCached is writeJSON for a response worth revalidating instead of
 
-	re-sending: the whole file tree, the whole heat map.
+	re-sending (such as /insights or the heat map).
 
 	The ETag is over the encoded bytes, which means encoding them even for a
 	304 — the saving is the transfer, not the work, and the work was already
-	being done (buildTree walks a snapshot that is itself cached). For a
-	5,700-node project that is ~150 KB compressed versus 30 bytes.
+	being done.
 
 	Cache-Control: no-cache is REVALIDATE, not "do not store": the browser
-	keeps the body and asks whether it still holds, which is the entire point.
-	Without it a heuristic cache would serve a tree from an hour ago with no
-	way for anyone to notice.
+	keeps the body and asks whether it still holds.
 */
 func writeJSONCached(w http.ResponseWriter, r *http.Request, v any) {
 	body, err := json.Marshal(v)
@@ -3774,30 +3445,6 @@ func writeJSONCached(w http.ResponseWriter, r *http.Request, v any) {
 	}
 	h.Set("Content-Type", "application/json")
 	w.Write(body)
-}
-
-// writeEncodedJSON is writeJSONCached for a body encoded ahead of time. The
-// gzip middleware passes a body that already carries Content-Encoding through
-// untouched, so the compressed bytes are served as they are.
-func writeEncodedJSON(w http.ResponseWriter, r *http.Request, enc *encodedJSON) {
-	writeEncodedJSONWithETag(w, r, enc, enc.etag)
-}
-
-func writeEncodedJSONWithETag(w http.ResponseWriter, r *http.Request, enc *encodedJSON, etag string) {
-	h := w.Header()
-	h.Set("ETag", etag)
-	h.Set("Cache-Control", "no-cache")
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	h.Set("Content-Type", "application/json")
-	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
-		h.Set("Content-Encoding", "gzip")
-		w.Write(enc.gz)
-		return
-	}
-	w.Write(enc.body)
 }
 
 func setConditionalCacheHeaders(w http.ResponseWriter, etag, cacheControl string) {
@@ -4084,7 +3731,7 @@ func (v *volume) snapshotWithReceipts(ctx context.Context, h http.Header) (*snap
 // deleted file at one storage List per cooldown however hard it is hammered.
 // ok is false when no refold was taken (cooling down, or storage failed).
 func (v *volume) snapshotForShareMiss(ctx context.Context, token string, seen *snapshot, found func(*snapshot) bool) (*snapshot, bool) {
-	if v.shareCooling(token) {
+	if v.isOpStore() || v.shareCooling(token) {
 		return nil, false
 	}
 	v.mu.Lock()
@@ -4097,15 +3744,12 @@ func (v *volume) snapshotForShareMiss(ctx context.Context, token string, seen *s
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
+	files, moves, cov, err := v.load(ctx)
 	if err != nil {
 		log.Printf("beardrive: refold for a share link: %v", err)
 		return nil, false
 	}
-	v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
-	if loadedOK {
-		v.snapSeq, v.snapRev = loadedSeq, loadedRev
-	}
+	v.install(files, moves, cov, gen, acc)
 	if !found(v.snap) {
 		v.unseenMu.Lock()
 		v.shareMiss = insertUnseen(v.shareMiss, token, time.Now(), receiptMissCooldown)
@@ -4153,15 +3797,12 @@ func (v *volume) snapshotForReceipts(ctx context.Context, rcs []journalReceipt) 
 	}
 	v.gen++
 	gen, acc := v.gen, v.acceptedNow()
-	files, moves, cov, loadedSeq, loadedRev, loadedOK, err := v.loadState(ctx)
+	files, moves, cov, err := v.load(ctx)
 	if err != nil {
 		log.Printf("beardrive: refold for a receipt: %v", err)
 		return nil, errReceiptUnavailable
 	}
-	v.installState(files, moves, cov, gen, acc, loadedSeq, loadedRev, loadedOK)
-	if loadedOK {
-		v.snapSeq, v.snapRev = loadedSeq, loadedRev
-	}
+	v.install(files, moves, cov, gen, acc)
 	now := time.Now()
 	for _, rc := range need {
 		if !v.snap.coversReceipt(rc) {

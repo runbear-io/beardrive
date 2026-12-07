@@ -69,7 +69,7 @@ func TestAuthGatesAPI(t *testing.T) {
 	}
 
 	// gated surface
-	for _, u := range []string{"/api/projects", "/api/p/" + p.ID + "/tree", "/api/p/" + p.ID + "/store/list?prefix=journal/"} {
+	for _, u := range []string{"/api/projects", "/api/p/" + p.ID + "/dir", "/api/p/" + p.ID + "/store/list?prefix=journal/"} {
 		if rec := do(t, h, "GET", u, nil); rec.Code != http.StatusUnauthorized {
 			t.Errorf("GET %s without auth: %d, want 401", u, rec.Code)
 		}
@@ -141,7 +141,7 @@ func TestAuthenticateOncePerRequest(t *testing.T) {
 	base := "/api/p/" + pa.ID + "/"
 	for _, u := range []string{
 		"/api/config", "/api/orgs", "/api/projects",
-		base + "tree?slim=1", base + "folders", base + "shares",
+		base + "dir", base + "folders", base + "shares",
 		base + "store/list?prefix=blobs/", base + "sync/pull?after_seq=0",
 	} {
 		auth.calls.Store(0)
@@ -324,7 +324,7 @@ func TestCLICallbackFlow(t *testing.T) {
 		t.Fatalf("code reuse: %d, want 401", rec.Code)
 	}
 	// the token opens the API
-	req = httptest.NewRequest("GET", "/api/p/"+p.ID+"/tree", nil)
+	req = httptest.NewRequest("GET", "/api/p/"+p.ID+"/dir", nil)
 	req.Header.Set("Authorization", "Bearer "+out.Token)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

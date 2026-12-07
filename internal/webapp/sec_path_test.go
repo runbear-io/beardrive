@@ -393,9 +393,9 @@ func TestSec_Path_DirViewerRefusesTraversal(t *testing.T) {
 			}
 		}
 	}
-	// The tree must not advertise .bdrive either.
-	if body := get(t, h, "/api/tree").Body.String(); strings.Contains(body, ".bdrive") {
-		t.Errorf("tree lists the settings dir: %s", body)
+	// /api/dir (even with include_system=1) must not advertise .bdrive either.
+	if body := get(t, h, "/api/dir?include_system=1").Body.String(); strings.Contains(body, ".bdrive") {
+		t.Errorf("dir lists the settings dir: %s", body)
 	}
 }
 
@@ -420,20 +420,21 @@ func TestSec_Path_DirSymlinkIsNotServed(t *testing.T) {
 	}
 	h := secpathDirServer(t, root, false)
 
-	var tree struct {
-		Children []struct {
-			Name string `json:"name"`
-			Link string `json:"link"`
-			Size int64  `json:"size"`
-		} `json:"children"`
-	}
-	if err := json.Unmarshal(get(t, h, "/api/tree").Body.Bytes(), &tree); err != nil {
+	var page DirPage
+	if err := json.Unmarshal(get(t, h, "/api/dir").Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range tree.Children {
-		if (n.Name == "leak.txt" || n.Name == "up") && (n.Link == "" || n.Size != 0) {
-			t.Errorf("tree lists %s as a file rather than a link: %+v", n.Name, n)
+	seenLinks := map[string]bool{}
+	for _, n := range page.Files {
+		if n.Name == "leak.txt" || n.Name == "up" {
+			seenLinks[n.Name] = true
+			if n.Link == "" || n.Size != 0 {
+				t.Errorf("dir lists %s as a file rather than a link: %+v", n.Name, n)
+			}
 		}
+	}
+	if !seenLinks["leak.txt"] || !seenLinks["up"] {
+		t.Errorf("missing expected symlinks in /api/dir: %+v (dirs=%+v files=%+v)", seenLinks, page.Dirs, page.Files)
 	}
 	for _, route := range []string{"file", "download", "render"} {
 		for _, p := range []string{"leak.txt", "up", "up/linked-secret.txt", "up/../linked-secret.txt"} {
@@ -479,7 +480,7 @@ func TestSec_Path_SingleVolumeRoutesAreModeScoped(t *testing.T) {
 	srv, p, _ := newHub(t, true, nil)
 	hub := srv.Handler()
 	for _, u := range []string{
-		"GET /api/tree", "GET /api/file?path=x", "GET /api/download?path=x", "GET /api/render?path=x",
+		"GET /api/dir", "GET /api/file?path=x", "GET /api/download?path=x", "GET /api/render?path=x",
 	} {
 		m, url, _ := strings.Cut(u, " ")
 		if rec := do(t, hub, m, url, nil); rec.Code != http.StatusNotFound {
@@ -501,23 +502,23 @@ func TestSec_Path_SingleVolumeRoutesAreModeScoped(t *testing.T) {
 	// unprefixed family of this same server — assert it never serves content.)
 	dir := secpathDirServer(t, t.TempDir(), true)
 	for _, id := range []string{p.ID, "p-deadbeef", "..", "%2e%2e"} {
-		if rec := get(t, dir, "/api/p/"+id+"/tree"); rec.Code == 200 {
-			t.Errorf("volume-mode /api/p/%s/tree served content: %s", id, rec.Body)
+		if rec := get(t, dir, "/api/p/"+id+"/dir"); rec.Code == 200 {
+			t.Errorf("volume-mode /api/p/%s/dir served content: %s", id, rec.Body)
 		}
 		if rec := get(t, dir, "/api/p/"+id+"/store/object?key=blobs/"+strings.Repeat("a", 64)); rec.Code == 200 {
 			t.Errorf("volume-mode store on /api/p/%s served content: %s", id, rec.Body)
 		}
 	}
 	for _, id := range []string{p.ID, "p-deadbeef"} {
-		if rec := get(t, dir, "/api/p/"+id+"/tree"); rec.Code != http.StatusNotFound {
-			t.Errorf("volume-mode /api/p/%s/tree: %d, want 404: %s", id, rec.Code, rec.Body)
+		if rec := get(t, dir, "/api/p/"+id+"/dir"); rec.Code != http.StatusNotFound {
+			t.Errorf("volume-mode /api/p/%s/dir: %d, want 404: %s", id, rec.Code, rec.Body)
 		}
 	}
 
 	// An authenticated hub gates the family before the mode check: a stranger
 	// gets 401, never a 404 that would confirm the shape of the server.
 	authed, _, _, _ := permHub(t)
-	for _, u := range []string{"/api/tree", "/api/file?path=x", "/api/render?path=x"} {
+	for _, u := range []string{"/api/dir", "/api/file?path=x", "/api/render?path=x"} {
 		if rec := get(t, authed, u); rec.Code != http.StatusUnauthorized {
 			t.Errorf("anonymous %s on an auth hub: %d, want 401: %s", u, rec.Code, rec.Body)
 		}
@@ -590,7 +591,7 @@ func TestSec_Path_VerifyGrantIsSingleUseAndTypeBound(t *testing.T) {
 // browser's cookie jar.
 func TestSec_Path_LogoutRevokesTheTokenNotJustTheCookie(t *testing.T) {
 	h, _, c, p := permHub(t)
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["alice"]); rec.Code != 200 {
 		t.Fatalf("control: %d %s", rec.Code, rec.Body)
 	}
 	if rec := doAs(t, h, "GET", "/auth/logout", nil, c["alice"]); rec.Code != http.StatusSeeOther {
@@ -598,7 +599,7 @@ func TestSec_Path_LogoutRevokesTheTokenNotJustTheCookie(t *testing.T) {
 	}
 	// Replaying the same cookie value must now fail: a stolen session id has
 	// to die with the sign-out, not linger until it expires.
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["alice"]); rec.Code != http.StatusUnauthorized {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["alice"]); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("session survived logout: %d %s", rec.Code, rec.Body)
 	}
 }

@@ -302,7 +302,7 @@ func TestSec_AuthGate_ForgedAndTamperedCredentialsRefused(t *testing.T) {
 	}
 
 	targets := []struct{ method, target string }{
-		{"GET", "/api/p/" + p.ID + "/tree"},
+		{"GET", "/api/p/" + p.ID + "/dir"},
 		{"GET", "/api/p/" + p.ID + "/store/list?prefix=journal/"},
 		{"PUT", "/api/p/" + p.ID + "/upload/content?path=x.md"},
 		{"GET", "/api/projects"},
@@ -334,7 +334,7 @@ func TestSec_AuthGate_CredentialDiesWithAccountAndMembership(t *testing.T) {
 
 	// carol's device token, minted while she is a member in good standing
 	carolTok := secauthzToken(t, srv, "carol@x.io", "carol-laptop")
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, carolTok, nil); rec.Code != 200 {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, carolTok, nil); rec.Code != 200 {
 		t.Fatalf("harness problem: carol's token does not work to begin with: %d %s", rec.Code, rec.Body)
 	}
 
@@ -343,7 +343,7 @@ func TestSec_AuthGate_CredentialDiesWithAccountAndMembership(t *testing.T) {
 	if err := srv.Dir.RemoveMember(p.Org, "carol@x.io"); err != nil {
 		t.Fatal(err)
 	}
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, carolTok, nil); rec.Code != http.StatusForbidden {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, carolTok, nil); rec.Code != http.StatusForbidden {
 		t.Errorf("removed member's device token still reads the project: %d %s", rec.Code, rec.Body)
 	}
 	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/store/list?prefix=journal/", nil, carolTok, nil); rec.Code != http.StatusForbidden {
@@ -365,7 +365,7 @@ func TestSec_AuthGate_CredentialDiesWithAccountAndMembership(t *testing.T) {
 	if rec := secauthzDo(h, "GET", "/api/auth/me", nil, bobTok, nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("token of a deleted account still authenticates: %d %s", rec.Code, rec.Body)
 	}
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, bobTok, nil); rec.Code != http.StatusUnauthorized {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, bobTok, nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("token of a deleted account still reaches a project: %d %s", rec.Code, rec.Body)
 	}
 }
@@ -398,7 +398,7 @@ func TestSec_Password_ResetKillsCLIIssuedToken(t *testing.T) {
 		Token string `json:"token"`
 	}
 	mustJSON(t, rec, &out)
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, out.Token, nil); rec.Code != 200 {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, out.Token, nil); rec.Code != 200 {
 		t.Fatalf("harness problem: CLI token does not work to begin with: %d %s", rec.Code, rec.Body)
 	}
 
@@ -416,10 +416,10 @@ func TestSec_Password_ResetKillsCLIIssuedToken(t *testing.T) {
 		t.Fatalf("reset confirm: %d %s", rr.Code, rr.Body)
 	}
 
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, out.Token, nil); rec.Code != http.StatusUnauthorized {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, out.Token, nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("CLI device token survived the password reset: %d %s", rec.Code, rec.Body)
 	}
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, "", c["bob"]); rec.Code != http.StatusUnauthorized {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, "", c["bob"]); rec.Code != http.StatusUnauthorized {
 		t.Errorf("browser session survived the password reset: %d %s", rec.Code, rec.Body)
 	}
 }
@@ -643,7 +643,7 @@ func TestSec_Invite_SeatCheckCannotBeSkipped(t *testing.T) {
 		t.Errorf("seat-refused account is in the org as %q", role)
 	}
 	// and it reaches nothing of the org's
-	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/tree", nil, "", c["dave"]); rec.Code != http.StatusForbidden {
+	if rec := secauthzDo(h, "GET", "/api/p/"+p.ID+"/dir", nil, "", c["dave"]); rec.Code != http.StatusForbidden {
 		t.Errorf("seat-refused account reads the project: %d %s", rec.Code, rec.Body)
 	}
 
