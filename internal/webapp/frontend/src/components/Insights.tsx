@@ -2,30 +2,25 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Archive, BellOff, Users } from "lucide-react";
 import { getJSON } from "../api/http";
-import type { HeatMap, Node } from "../api/types";
-import { heatTotal } from "../hooks/useBrowse";
+import type { InsightsFilePoint, InsightsResponse, InsightsTreemapFolder } from "../api/types";
+import { useInsights } from "../hooks/useBrowse";
 import {
   HEAT_DISCLOSURE,
   HOT_READS,
   STALE_DAYS,
-  ageRange,
   ageSpanLabel,
-  daysSince,
-  emptiedFilesKey,
   isFlatRange,
   minMax,
-  orphanPaths,
   placeLabels,
 } from "../lib/heat";
 import { linkProps, navigate, useLocationPath } from "../nav";
 
 /* ---- Insights: what the team and its agents actually read ----
-   Every file joined from two sources: reads over 30 days (the heat API) and
-   the file's mtime, size and last editor (the tree). A hot file nobody has
-   changed in a while is the danger zone; a file that was emptied and is still
-   being read is an anomaly worth restoring. /heat returns counts only, never
-   actor identities (reads.go); the coverage matrix names DEVICES, which
-   History already shows every member. */
+   Served from GET /api/p/{id}/insights: SQL joins 30-day read counts against
+   live file mtimes, sizes, and last editors, while threshold sliders (th)
+   and the reader lens (all / agent / human / share) still filter live in the
+   browser. /heat returns counts only, never actor identities (reads.go); the
+   coverage matrix names DEVICES, which History already shows every member. */
 
 export interface DeviceHeat {
   id?: string;
@@ -133,35 +128,49 @@ function StatusMark({ p }: { p: { danger: boolean; empty: boolean } }) {
   return null;
 }
 
-/* "Read, but now empty" means EMPTIED: 0 B now and had content before. The
-   tree only knows today's size, so a file that was always 0 B (a placeholder,
-   an empty robots.txt) looks the same; the hub answers which files are
-   emptied in one pass over the whole history (GET history/emptied). */
-function useEmptied(apiBase: string | undefined, files: Node[]): Set<string> {
-  const emptyKey = useMemo(() => emptiedFilesKey(files), [files]);
+/* "Read, but now empty" means EMPTIED: 0 B now and had content before. Only
+   queried when at least one file in scope currently has size === 0. */
+function useEmptied(apiBase: string | undefined, enabled: boolean): Set<string> {
   const { data } = useQuery({
-    queryKey: ["emptied", apiBase, emptyKey],
+    queryKey: ["emptied", apiBase],
     queryFn: () => getJSON<{ paths: string[] }>(apiBase + "history/emptied"),
-    enabled: !!apiBase && emptyKey !== "",
+    enabled: !!apiBase && enabled,
     staleTime: 60_000,
   });
-  return useMemo(() => new Set(data?.paths ?? []), [data?.paths]);
+  return useMemo(() => new Set(enabled ? data?.paths ?? [] : []), [enabled, data?.paths]);
+}
+
+function toPt(
+  f: InsightsFilePoint,
+  lens: Lens,
+  emptied: Set<string>,
+  th: Thresholds,
+): Pt {
+  const reads = lens === "all" ? f.total : f[lens] || 0;
+  const empty = !f.size && emptied.has(f.path) && reads > 0;
+  return {
+    path: f.path,
+    reads,
+    agent: f.agent || 0,
+    human: f.human || 0,
+    share: f.share || 0,
+    total: f.total || 0,
+    days: f.days,
+    editor: f.editor || "",
+    empty,
+    danger: !empty && reads >= th.hot && f.days >= th.stale,
+  };
 }
 
 export function Insights(props: {
-  apiBase?: string; // checks emptied files against their history; omitted, none is flagged
-  flatFiles: Node[];
-  heatMap: HeatMap | null;
+  apiBase: string;
   devices: DeviceHeat[] | null;
   scope?: string; // "" = whole project; a folder scopes to its subtree, a file to itself
-  loading?: boolean; // tree not in yet — "this project has no files" would be a lie for a frame
   installHref?: string; // omitted on the project home, which already leads with ConnectGuide
   onOpenFile: (path: string) => void;
   onOpenFolder: (path: string) => void;
   onOpenHistory: (path: string) => void;
-  isFolder: (path: string) => boolean;
 }) {
-  const emptied = useEmptied(props.apiBase, props.flatFiles);
   const [lens, setLens] = useState<Lens>("all");
   const [th, setTh] = useState<Thresholds>(loadThresholds);
   useEffect(() => {
@@ -171,15 +180,19 @@ export function Insights(props: {
       /* not persisted; the control still works for this visit */
     }
   }, [th]);
-  const { flatFiles, heatMap, devices, scope } = props;
+  const { apiBase, devices, scope } = props;
+  const locationPath = useLocationPath();
+  const params = new URLSearchParams(locationPath.split("?")[1] ?? "");
+  const requestedDrill = params.get("prefix");
 
-  const scoped = useMemo(
+  const { data, isLoading } = useInsights(apiBase, scope || "", 30, requestedDrill);
+  const hasZeroByte = useMemo(
     () =>
-      scope
-        ? flatFiles.filter((f) => f.path === scope || f.path.startsWith(scope + "/"))
-        : flatFiles,
-    [flatFiles, scope],
+      (data?.read_files ?? []).some((f) => !f.size) ||
+      (data?.drill_files ?? []).some((f) => !f.size),
+    [data],
   );
+  const emptied = useEmptied(apiBase, hasZeroByte);
 
   const scopedDevices = useMemo(() => {
     if (!devices || !scope) return devices;
@@ -193,62 +206,45 @@ export function Insights(props: {
       .filter((d) => Object.keys(d.folders).length > 0);
   }, [devices, scope]);
 
-  const pts: Pt[] = useMemo(() => {
-    const now = Date.now();
-    const lensReads = (e: { agent?: number; human?: number; share?: number }) =>
-      lens === "all" ? heatTotal(e) : e[lens] || 0;
-    return scoped.map((f) => {
-      const e =
-        heatMap && Object.prototype.hasOwnProperty.call(heatMap, f.path)
-          ? heatMap[f.path]
-          : {};
-      const days = daysSince(f.time, now) ?? 0;
-      const reads = lensReads(e);
-      const empty = emptied.has(f.path) && reads > 0;
-      return {
-        path: f.path,
-        reads,
-        agent: e.agent || 0,
-        human: e.human || 0,
-        share: e.share || 0,
-        total: heatTotal(e),
-        days,
-        editor: f.user_name || f.user || f.author || "",
-        empty,
-        danger: !empty && reads >= th.hot && days >= th.stale,
-      };
-    });
-  }, [scoped, heatMap, lens, emptied, th.hot, th.stale]);
+  const pts: Pt[] = useMemo(
+    () => (data?.read_files ?? []).map((f) => toPt(f, lens, emptied, th)),
+    [data?.read_files, lens, emptied, th],
+  );
+
+  const drillPts: Pt[] = useMemo(
+    () => (data?.drill_files ?? []).map((f) => toPt(f, lens, emptied, th)),
+    [data?.drill_files, lens, emptied, th],
+  );
 
   /* Reads whose file left the project. Neither plot can position them (no
      mtime), so the hot path ranks them and the plots carry a count. */
   const orphans: Pt[] = useMemo(() => {
-    const lensReads = (e: { agent?: number; human?: number; share?: number }) =>
-      lens === "all" ? heatTotal(e) : e[lens] || 0;
-    return orphanPaths(heatMap, new Set(flatFiles.map((f) => f.path)))
-      .filter((p) => !scope || p === scope || p.startsWith(scope + "/"))
-      .map((path) => {
-        const e = heatMap![path];
-        return {
-          path,
-          reads: lensReads(e),
-          agent: e.agent || 0,
-          human: e.human || 0,
-          share: e.share || 0,
-          total: heatTotal(e),
-          days: 0,
-          editor: "",
-          danger: false,
-          empty: false,
-          orphan: true,
-        };
-      })
+    const lensReads = (e: { agent: number; human: number; share: number; total: number }) =>
+      lens === "all" ? e.total : e[lens] || 0;
+    return (data?.orphans ?? [])
+      .map((o) => ({
+        path: o.path,
+        reads: lensReads(o),
+        agent: o.agent || 0,
+        human: o.human || 0,
+        share: o.share || 0,
+        total: o.total || 0,
+        days: 0,
+        editor: "",
+        danger: false,
+        empty: false,
+        orphan: true,
+      }))
       .filter((p) => p.reads > 0);
-  }, [heatMap, flatFiles, scope, lens]);
+  }, [data?.orphans, lens]);
+
+  if (isLoading && !data) return <div className="empty">Loading…</div>;
+
+  const totalFiles = data?.total_files ?? 0;
 
   /* Gate on "no files", never on "no reads": files nobody has read still get
      a map and a self-explaining hot path. */
-  if (!props.loading && !scoped.length)
+  if (!data || totalFiles === 0)
     return (
       <div className="insights">
         <h1 className="in-title">
@@ -308,7 +304,7 @@ export function Insights(props: {
             HEAT_DISCLOSURE}
       </p>
 
-      <Kpis pts={pts} orphans={orphans} lens={lens} th={th} />
+      <Kpis pts={pts} totalFiles={totalFiles} orphans={orphans} lens={lens} th={th} />
 
       <FixFirst
         pts={pts}
@@ -322,11 +318,13 @@ export function Insights(props: {
       <div className="in-split">
         <section className="in-sec in-sec-map">
           <Treemap
+            insights={data}
             pts={pts}
+            drillPts={drillPts}
+            lens={lens}
             scope={scope || ""}
             onOpenFile={props.onOpenFile}
             onOpenFolder={props.onOpenFolder}
-            isFolder={props.isFolder}
           />
           {orphanNote}
         </section>
@@ -385,13 +383,25 @@ function Frame(props: {
 }
 
 /* ---- 1. KPI row ---- */
-function Kpis({ pts, orphans, lens, th }: { pts: Pt[]; orphans: Pt[]; lens: Lens; th: Thresholds }) {
+function Kpis({
+  pts,
+  totalFiles,
+  orphans,
+  lens,
+  th,
+}: {
+  pts: Pt[];
+  totalFiles: number;
+  orphans: Pt[];
+  lens: Lens;
+  th: Thresholds;
+}) {
   const all = [...pts, ...orphans];
   const sum = (k: Kind) => all.reduce((s, p) => s + (lens === "all" || lens === k ? p[k] : 0), 0);
   const split = { human: sum("human"), agent: sum("agent"), share: sum("share") };
   const reads = split.human + split.agent + split.share;
   const readFiles = pts.filter((p) => p.reads > 0).length;
-  const pct = pts.length ? Math.round((readFiles / pts.length) * 100) : 0;
+  const pct = totalFiles ? Math.round((readFiles / totalFiles) * 100) : 0;
   const stale = pts.filter((p) => p.danger).length;
   const empty = pts.filter((p) => p.empty);
   const emptyReads = empty.reduce((s, p) => s + p.reads, 0);
@@ -416,7 +426,7 @@ function Kpis({ pts, orphans, lens, th }: { pts: Pt[]; orphans: Pt[]; lens: Lens
       <div className="in-kpi" data-kpi="coverage">
         <div className="in-kpi-l">Files read at least once</div>
         <div className="in-kpi-v">
-          {pct}% <small>{readFiles.toLocaleString("en")} of {pts.length.toLocaleString("en")}</small>
+          {pct}% <small>{readFiles.toLocaleString("en")} of {totalFiles.toLocaleString("en")}</small>
         </div>
         <div className="in-kpi-bar in-kpi-meter" aria-hidden>
           <span className="in-kpi-fill" style={{ width: pct + "%" }} />
@@ -703,6 +713,10 @@ interface Cell {
   reads: number;
   days: number;
   files: Pt[];
+  fileCount: number;
+  agent: number;
+  human: number;
+  share: number;
   danger: boolean;
   empty: boolean;
 }
@@ -714,24 +728,34 @@ function groupKey(path: string, base: string): string {
   return path.split("/").slice(0, -1).slice(0, depth + 2).join("/");
 }
 
-function folderCells(files: Pt[], base: string): Cell[] {
-  const groups = new Map<string, Pt[]>();
-  for (const p of files) {
+function folderCells(
+  folders: InsightsTreemapFolder[],
+  readPts: Pt[],
+  base: string,
+  lens: Lens,
+): Cell[] {
+  const byGroup = new Map<string, Pt[]>();
+  for (const p of readPts) {
     const key = groupKey(p.path, base);
-    const g = groups.get(key);
+    const g = byGroup.get(key);
     if (g) g.push(p);
-    else groups.set(key, [p]);
+    else byGroup.set(key, [p]);
   }
-  return [...groups.entries()].map(([key, fs]) => {
-    const read = fs.filter((p) => p.reads > 0);
+  return folders.map((f) => {
+    const fs = byGroup.get(f.key) ?? [];
+    const reads = lens === "all" ? f.agent + f.human + f.share : f[lens] || 0;
     return {
-      key,
-      label: !key ? "(root)" : key === base ? "(files here)" : key.slice(base ? base.length + 1 : 0),
+      key: f.key,
+      label: f.label,
       file: false,
-      value: fs.reduce((s, p) => s + p.reads + 1, 0),
-      reads: read.reduce((s, p) => s + p.reads, 0),
-      days: median((read.length ? read : fs).map((p) => p.days)),
+      value: reads + f.file_count,
+      reads,
+      days: f.days,
       files: fs,
+      fileCount: f.file_count,
+      agent: f.agent,
+      human: f.human,
+      share: f.share,
       danger: fs.some((p) => p.danger),
       empty: fs.some((p) => p.empty),
     };
@@ -747,6 +771,10 @@ function fileCells(files: Pt[], base: string): Cell[] {
     reads: p.reads,
     days: p.days,
     files: [p],
+    fileCount: 1,
+    agent: p.agent,
+    human: p.human,
+    share: p.share,
     danger: p.danger,
     empty: p.empty,
   }));
@@ -754,15 +782,14 @@ function fileCells(files: Pt[], base: string): Cell[] {
 
 function cellTip(c: Cell): string {
   if (c.file) return tip(c.files[0]);
-  const k = (key: Kind) => c.files.reduce((s, p) => s + p[key], 0);
   const flags = [
     c.danger ? `⚠ ${c.files.filter((p) => p.danger).length} hot + stale` : "",
     c.empty ? `⛔ ${c.files.filter((p) => p.empty).length} emptied` : "",
   ].filter(Boolean);
   return [
     `${c.key || "(root)"}/`,
-    `${plural(c.reads, "read")}/30d (${k("human")} people · ${k("agent")} agents · ${k("share")} share)`,
-    `${plural(c.files.length, "file")} · read files changed ~${daysLabel(c.days)}`,
+    `${plural(c.reads, "read")}/30d (${c.human} people · ${c.agent} agents · ${c.share} share)`,
+    `${plural(c.fileCount, "file")} · read files changed ~${daysLabel(c.days)}`,
     ...flags,
   ].join(" — ");
 }
@@ -773,17 +800,21 @@ const TM_W = 600,
 const TM_OUTLINES = 8;
 
 function Treemap({
+  insights,
   pts,
+  drillPts,
+  lens,
   scope,
   onOpenFile,
   onOpenFolder,
-  isFolder,
 }: {
+  insights: InsightsResponse;
   pts: Pt[];
+  drillPts: Pt[];
+  lens: Lens;
   scope: string;
   onOpenFile: (p: string) => void;
   onOpenFolder: (p: string) => void;
-  isFolder: (p: string) => boolean;
 }) {
   // Treemap depth is part of the location, independently of the page's
   // /insights/<scope> target. Back removes one drill step, not the whole
@@ -791,9 +822,11 @@ function Treemap({
   const locationPath = useLocationPath();
   const params = new URLSearchParams(locationPath.split("?")[1] ?? "");
   const requested = params.get("prefix");
-  const scopeDir = scope && isFolder(scope) ? scope : "";
+  const scopeDir = scope && insights.scope_is_dir ? scope : "";
+  const folders = insights.treemap_folders ?? [];
+  const drillFolder = requested !== null ? folders.find((f) => f.key === requested) : undefined;
   const drill =
-    requested !== null && pts.some((p) => groupKey(p.path, scopeDir) === requested)
+    requested !== null && (drillFolder || (insights.drill_files?.length ?? 0) > 0)
       ? requested
       : null;
   const setDrill = (next: string | null) => {
@@ -809,19 +842,16 @@ function Treemap({
       if (content && top !== undefined) content.scrollTo({ top, behavior: "instant" });
     });
   };
-  // `pts` is every file in scope, read or not, so the range is per-scope and
-  // independent of the lens.
-  const range = ageRange(pts.map((p) => p.days));
+  const range = insights.age_range ?? null;
   const flat = !!range && isFlatRange(range.min, range.max);
   const edges = freshEdges(range ? range.max : 0);
 
-  const inDrill = useMemo(
-    () => (drill === null ? pts : pts.filter((p) => groupKey(p.path, scopeDir) === drill)),
-    [pts, drill, scopeDir],
-  );
   const allCells = useMemo(
-    () => (drill === null ? folderCells(pts, scopeDir) : fileCells(inDrill, drill || scopeDir)),
-    [pts, inDrill, drill, scopeDir],
+    () =>
+      drill === null
+        ? folderCells(folders, pts, scopeDir, lens)
+        : fileCells(drillPts, drill || scopeDir),
+    [folders, pts, drillPts, scopeDir, lens, drill],
   );
   const cells = useMemo(() => {
     if (allCells.length <= TM_MAX_CELLS) return allCells;
@@ -829,11 +859,19 @@ function Treemap({
     const head = sorted.slice(0, TM_MAX_CELLS - 1);
     const tail = sorted.slice(TM_MAX_CELLS - 1);
     let reads = 0,
-      value = 0;
+      value = 0,
+      fileCount = 0,
+      agent = 0,
+      human = 0,
+      share = 0;
     const files: Pt[] = [];
     for (const c of tail) {
       reads += c.reads;
       value += c.value;
+      fileCount += c.fileCount;
+      agent += c.agent;
+      human += c.human;
+      share += c.share;
       for (const f of c.files) files.push(f);
     }
     head.push({
@@ -844,6 +882,10 @@ function Treemap({
       reads,
       days: median(files.map((p) => p.days)),
       files,
+      fileCount,
+      agent,
+      human,
+      share,
       danger: false,
       empty: false,
     });
@@ -869,7 +911,7 @@ function Treemap({
         <>
           <span aria-hidden>›</span>
           <span className="cur">{drill || "(root)"}</span>
-          {drill && isFolder(drill) && (
+          {drill && drillFolder && (
             <button className="in-tm-open" onClick={() => onOpenFolder(drill)}>
               Open folder
             </button>
@@ -898,7 +940,7 @@ function Treemap({
             <tr key={c.key}>
               <td>{c.label}</td>
               <td>{c.reads}</td>
-              <td>{c.files.length}</td>
+              <td>{c.fileCount}</td>
               <td>{daysLabel(c.days)}</td>
               <td>{c.empty ? "⛔ emptied" : c.danger ? "⚠ hot + stale" : ""}</td>
             </tr>
@@ -965,7 +1007,7 @@ function Treemap({
                   {h > 36 && (
                     <tspan x={x + 7} dy={13} className="in-tm-sub">
                       {c.reads}
-                      {c.file ? "" : ` · ${plural(c.files.length, "file")}`}
+                      {c.file ? "" : ` · ${plural(c.fileCount, "file")}`}
                     </tspan>
                   )}
                 </text>

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { HistoryEntry, Node } from "../api/types.ts";
-import { devicesFrom, mergeEntries, freshness, greeting, readsByFolder, sinceSummary, staleHot } from "./home.ts";
+import type { HistoryEntry } from "../api/types.ts";
+import { devicesFrom, mergeEntries, freshness, greeting, sinceSummary } from "./home.ts";
 
 const e = (time: string, path: string, dev: string, extra: Partial<HistoryEntry> = {}): HistoryEntry => ({
   time,
@@ -50,21 +50,12 @@ test("devices: newest first, agent from the newest stamped change, you marked", 
   );
 });
 
-test("hot-but-stale and folder reads", () => {
-  const now = Date.parse("2026-10-16T00:00:00Z");
-  const files: Node[] = [
-    { name: "x.md", path: "docs/x.md", time: "2026-08-01T00:00:00Z" },
-    { name: "y.md", path: "docs/y.md", time: "2026-10-15T00:00:00Z" },
-  ];
-  const heat = { "docs/x.md": { human: 12 }, "docs/y.md": { agent: 9 } };
-  assert.deepEqual(
-    staleHot(files, heat, now).map((a) => a.path),
-    ["docs/x.md"],
-  );
-  const root: Node = { name: "", path: "", dir: true, children: [{ name: "docs", path: "docs", dir: true, children: files }] };
-  assert.deepEqual(readsByFolder(root, heat, now), [{ name: "docs", reads: 21, fresh: "fresh" }]);
+test("freshness thresholds", () => {
   assert.equal(freshness(null), "stale");
+  assert.equal(freshness(0), "fresh");
+  assert.equal(freshness(6), "fresh");
   assert.equal(freshness(20), "aging");
+  assert.equal(freshness(60), "stale");
 });
 
 test("merging two pages keeps each change once, newest first", () => {

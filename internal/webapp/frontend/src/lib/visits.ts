@@ -114,8 +114,12 @@ export function usePins(pid: string | undefined): string[] {
 
 const ORDER_KEY = "bdrive.treeOrder";
 
+export function readTreeOrder(): "name" | "recent" {
+  return read(ORDER_KEY) === "recent" ? "recent" : "name";
+}
+
 export function useTreeOrder(): "name" | "recent" {
-  return useSyncExternalStore(subscribe, () => (read(ORDER_KEY) === "recent" ? "recent" : "name"));
+  return useSyncExternalStore(subscribe, readTreeOrder);
 }
 
 export function setTreeOrder(order: "name" | "recent") {

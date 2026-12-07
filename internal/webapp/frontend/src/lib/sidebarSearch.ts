@@ -14,6 +14,8 @@ interface State {
 let state: State = { query: "", sel: 0 };
 let count = 0;
 let activate: ((i: number) => void) | null = null;
+let ready = false;
+let pendingEnter = false;
 const listeners = new Set<() => void>();
 
 function set(next: State) {
@@ -32,6 +34,7 @@ export function useSidebarSearch(): State {
 }
 
 export function setFilterQuery(query: string) {
+  pendingEnter = false;
   if (query !== state.query) set({ query, sel: 0 });
 }
 
@@ -40,21 +43,44 @@ export function clearFilter() {
 }
 
 // `n` counts every selectable row, the "More results" footer included.
-export function registerFilterResults(n: number, fn: (i: number) => void) {
+export function registerFilterResults(n: number, fn: ((i: number) => void) | null, isReady = true) {
   count = n;
   activate = fn;
-  if (state.sel >= n) set({ ...state, sel: Math.max(0, n - 1) });
+  ready = isReady;
+  if (isReady && state.sel >= n) {
+    const clamped = Math.max(0, n - 1);
+    if (clamped !== state.sel) set({ ...state, sel: clamped });
+  }
+  if (isReady && pendingEnter && fn) {
+    pendingEnter = false;
+    fn(state.sel);
+  }
+}
+
+export function resetFilterResults() {
+  count = 0;
+  activate = null;
+  ready = false;
+  pendingEnter = false;
 }
 
 export function moveFilterSel(delta: number) {
-  if (count === 0) return;
+  pendingEnter = false;
+  if (!ready || count === 0) return;
   set({ ...state, sel: (state.sel + delta + count) % count });
 }
 
 export function setFilterSel(i: number) {
+  pendingEnter = false;
+  if (!ready) return;
   if (i !== state.sel) set({ ...state, sel: i });
 }
 
 export function activateFilterSel() {
+  if (!ready) {
+    pendingEnter = true;
+    return;
+  }
+  pendingEnter = false;
   activate?.(state.sel);
 }

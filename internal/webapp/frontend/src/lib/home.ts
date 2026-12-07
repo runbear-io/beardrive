@@ -1,12 +1,8 @@
-import type { HeatMap, HistoryEntry, Node } from "../api/types";
+import type { HistoryEntry } from "../api/types";
 import { agentName, isAgent } from "./activity.ts";
-import { daysSince, heatFor, heatTotal, isDanger } from "./heat.ts";
-import { parseConflict } from "./conflict.ts";
 
 /* ---- project Home ----
-   Pure derivations for the Home view, no React: everything is computed from
-   responses other surfaces already fetch (history, tree, heat), so Home adds
-   no server aggregate. Unit-tested in home.test.ts (`npm test`). */
+   Pure derivations for the Home view, no React. Unit-tested in home.test.ts (`npm test`). */
 
 export function greeting(name: string | undefined, now = new Date()): string {
   const h = now.getHours();
@@ -101,54 +97,8 @@ export type Attention =
   | { kind: "comments"; path: string; count: number }
   | { kind: "stale"; path: string; reads: number; days: number };
 
-export function conflictsIn(files: Node[]): Attention[] {
-  const out: Attention[] = [];
-  for (const f of files) {
-    const c = parseConflict(f.path);
-    if (c) out.push({ kind: "conflict", path: f.path, original: c.original, device: c.device });
-  }
-  return out;
-}
-
-// Hot-but-stale files, most-read first.
-export function staleHot(files: Node[], heat: HeatMap | null, now = Date.now(), max = 3): Attention[] {
-  if (!heat) return [];
-  const out: { kind: "stale"; path: string; reads: number; days: number }[] = [];
-  for (const f of files) {
-    const e = heat[f.path];
-    const days = daysSince(f.time, now);
-    if (!e || days === null) continue;
-    const reads = heatTotal(e);
-    if (isDanger(reads, days)) out.push({ kind: "stale", path: f.path, reads, days });
-  }
-  return out.sort((a, b) => b.reads - a.reads).slice(0, max);
-}
-
 export type Freshness = "fresh" | "aging" | "stale";
 export function freshness(days: number | null): Freshness {
   if (days === null || days > 30) return "stale";
   return days > 7 ? "aging" : "fresh";
-}
-
-export type FolderReads = { name: string; reads: number; fresh: Freshness };
-
-/* 30-day reads per top-level folder, busiest first, coloured by the newest
-   change anywhere under it. Folders nobody read are left out. */
-export function readsByFolder(root: Node | undefined, heat: HeatMap | null, now = Date.now()): FolderReads[] {
-  if (!root || !heat) return [];
-  const newest = (n: Node): number => {
-    let t = n.dir ? 0 : Date.parse(n.time || "") || 0;
-    for (const c of n.children || []) t = Math.max(t, newest(c));
-    return t;
-  };
-  const out: FolderReads[] = [];
-  for (const c of root.children || []) {
-    if (!c.dir) continue;
-    const e = heatFor(heat, c.path, true);
-    const reads = e ? heatTotal(e) : 0;
-    if (!reads) continue;
-    const t = newest(c);
-    out.push({ name: c.name, reads, fresh: freshness(t ? (now - t) / 86400000 : null) });
-  }
-  return out.sort((a, b) => b.reads - a.reads);
 }

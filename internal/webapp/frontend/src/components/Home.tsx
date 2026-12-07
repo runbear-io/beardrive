@@ -1,39 +1,43 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
-import type { CommentThread, HeatMap, HistoryEntry, Node, Project } from "../api/types";
+import type {
+  CommentThread,
+  DirPage,
+  FolderRule,
+  HeatMap,
+  HistoryEntry,
+  InsightsResponse,
+  Project,
+  SummaryResult,
+} from "../api/types";
 import { linkProps } from "../nav";
 import { urlForPath, urlForView } from "../router";
 import { agentName, isAgent } from "../lib/activity";
 import { ACTIVITY_CAP, agoText, useSinceHistory } from "../hooks/useSidebar";
 import { useVisitBaseline } from "../lib/visits";
-import { useRecents } from "../lib/recents";
+import { useRecents, liveRecents } from "../lib/recents";
 import { agoLabel } from "../lib/heat";
 import { groupRuns, runFileCount } from "../lib/runs";
 import {
   ACTIVE_MS,
-  conflictsIn,
   devicesFrom,
   greeting,
-  readsByFolder,
   mergeEntries,
   sinceSummary,
-  staleHot,
   type Attention,
 } from "../lib/home";
 import { agentPrompt } from "../lib/prompt";
 import { ConnectGuide, GuideCode } from "./ConnectGuide";
 import { FolderListing } from "./FolderListing";
-import type { FolderRule } from "../api/types";
 import { Icon } from "./shell";
 
 /* ---- project Home ----
-   "What changed and what needs me?" — every section is derived from routes
-   other surfaces already call: one page of history (summary, feed, devices),
-   the tree (recents, conflicts, freshness), heat (stale files, where reads
-   go) and the open-comments list the sidebar's pin badges share. An empty
-   project shows the connect guide instead: there is nothing to summarise
-   until a device has synced. */
+   "What changed and what needs me?" — derived from SQL-backed endpoints:
+   one page of history (summary, feed, devices), /summary (file count,
+   conflicts, recent liveness), /dir (root folder listing), /insights?mode=home
+   (stale files, where reads go), and the open-comments list shared with the
+   sidebar's pin badges. An empty project shows the connect guide instead. */
 
 const PAGE = 200;
 const base = (pid: string) => "/api/p/" + pid + "/";
@@ -44,9 +48,9 @@ type Actor = "" | "agent" | "human";
 
 export function Home(props: {
   project: Project;
-  tree: Node | undefined;
-  flatFiles: Node[];
-  loaded: boolean;
+  summary: SummaryResult | undefined;
+  rootDir: DirPage | undefined;
+  homeInsights: InsightsResponse | undefined;
   heatMap: HeatMap | null;
   folders: FolderRule[];
   me?: { email: string; name: string };
@@ -54,14 +58,18 @@ export function Home(props: {
   existing?: boolean;
   onOpen: (path: string) => void;
   onFullHistory: (path: string) => void;
+  onLoadMoreRoot?: () => void;
+  loadingMoreRoot?: boolean;
   onRendered?: () => void;
 }) {
-  const { project, flatFiles, heatMap, me } = props;
+  const { project, summary: projectSummary, rootDir, homeInsights, heatMap, me } = props;
   const pid = project.id;
   const apiBase = base(pid);
   const since = useVisitBaseline(pid);
   const recents = useRecents(pid);
   const [actor, setActor] = useState<Actor>("");
+  const loaded = projectSummary !== undefined;
+  const hasFiles = (projectSummary?.file_count ?? 0) > 0;
 
   /* Two history pages. The sidebar's since-last-visit page is shared (same
      key, one request) and is the one the change stream refreshes, so a
@@ -72,7 +80,7 @@ export function Home(props: {
   const hist = useQuery({
     queryKey: ["homeHistory", apiBase],
     queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?n=" + PAGE),
-    enabled: props.loaded && flatFiles.length > 0,
+    enabled: loaded && hasFiles,
     retry: false,
     staleTime: 60_000,
   });
@@ -80,7 +88,7 @@ export function Home(props: {
   const comments = useQuery({
     queryKey: ["comments", apiBase, "open"],
     queryFn: () => getJSON<{ comments: CommentThread[] }>(apiBase + "comments?status=open"),
-    enabled: props.comments && flatFiles.length > 0,
+    enabled: props.comments && loaded && hasFiles,
     retry: false,
   });
 
@@ -88,31 +96,41 @@ export function Home(props: {
   const entries = useMemo(() => mergeEntries(fresh, hist.data?.entries || []), [fresh, hist.data]);
   const summary = useMemo(() => sinceSummary(fresh, fresh.length >= ACTIVITY_CAP), [fresh]);
   const devices = useMemo(() => devicesFrom(entries, me?.email), [entries, me?.email]);
-  const fileSet = useMemo(() => new Set(flatFiles.map((f) => f.path)), [flatFiles]);
-  const jump = useMemo(() => recents.filter((r) => fileSet.has(r.path)).slice(0, 4), [recents, fileSet]);
+  const jump = useMemo(
+    () => liveRecents(recents, projectSummary?.files).slice(0, 4),
+    [recents, projectSummary],
+  );
 
   const attention = useMemo(() => {
-    const out: Attention[] = conflictsIn(flatFiles);
-    // "Your files": the latest change is yours, or you are in the thread.
-    const mine = new Set(flatFiles.filter((f) => me && f.user === me.email).map((f) => f.path));
+    const out: Attention[] = (projectSummary?.conflicts ?? []).map((c) => ({
+      kind: "conflict",
+      path: c.path,
+      original: c.original,
+      device: c.device,
+    }));
     const per = new Map<string, number>();
     for (const t of comments.data?.comments || []) {
-      const involved = !!me && (t.author === me.email || t.messages.some((m) => m.author === me.email));
-      if (!mine.has(t.path) && !involved) continue;
+      const involved =
+        !!me &&
+        (t.file_user === me.email || t.author === me.email || t.messages.some((m) => m.author === me.email));
+      if (!involved) continue;
       per.set(t.path, (per.get(t.path) || 0) + 1);
     }
     for (const [path, count] of per) out.push({ kind: "comments", path, count });
-    return out.concat(staleHot(flatFiles, heatMap));
-  }, [flatFiles, comments.data, heatMap, me]);
+    for (const s of homeInsights?.stale_hot ?? []) {
+      out.push({ kind: "stale", path: s.path, reads: s.reads, days: s.days });
+    }
+    return out;
+  }, [projectSummary, comments.data, homeInsights, me]);
 
-  const reads = useMemo(() => readsByFolder(props.tree, heatMap), [props.tree, heatMap]);
+  const reads = useMemo(() => homeInsights?.reads_by_folder ?? [], [homeInsights]);
   const feed = useMemo(() => {
     const list = actor ? entries.filter((e) => (actor === "agent") === isAgent(e)) : entries;
     return { list, items: groupRuns(list).slice(0, 6) };
   }, [entries, actor]);
 
-  if (!props.loaded) return <div className="empty">Loading…</div>;
-  if (flatFiles.length === 0) {
+  if (!loaded) return <div className="empty">Loading…</div>;
+  if (!hasFiles) {
     return (
       <div className="home home-empty">
         <ConnectGuide project={project} existing={props.existing} />
@@ -314,17 +332,22 @@ export function Home(props: {
         </aside>
       </div>
 
-      {props.tree && (
+      {rootDir && (
         <section className="home-sec home-files" aria-label="Browse files" id="home-files">
           {/* No folder feed under it: Recent activity above is that feed. */}
           <FolderListing
-            node={{ ...props.tree, name: project.name, path: "" }}
+            title={project.name}
+            path=""
+            dirPage={rootDir}
+            conflicts={projectSummary?.conflicts}
             heatMap={heatMap}
             folders={props.folders}
             hub={false}
             apiBase={apiBase}
             onOpen={props.onOpen}
             onFullHistory={props.onFullHistory}
+            onLoadMore={props.onLoadMoreRoot}
+            loadingMore={props.loadingMoreRoot}
             onRendered={props.onRendered}
           />
         </section>

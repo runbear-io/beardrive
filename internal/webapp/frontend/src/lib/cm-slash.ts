@@ -20,7 +20,7 @@ export type SlashOptions = {
   // people in the room.
   people: () => string[];
   // Project file paths, for `[[`.
-  files: () => string[];
+  files: (query: string) => Promise<string[]>;
   me: string;
   // The previous meeting note's open `- [ ]` lines, or null when there is
   // no previous note. Absent outside meeting notes.
@@ -119,13 +119,16 @@ export function slashMenu(o: SlashOptions): Extension {
     };
   };
 
-  const files = (ctx: CompletionContext): CompletionResult | null => {
+  const files = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
     const m = ctx.matchBefore(/\[\[[^\]\n]*$/);
     if (!m) return null;
+    const query = m.text.slice(2);
     const after = ctx.state.sliceDoc(ctx.pos, ctx.pos + 2);
+    const paths = await o.files(query);
     return {
       from: m.from + 2,
-      options: o.files().map((p) => {
+      filter: false,
+      options: paths.map((p) => {
         const name = (p.split("/").pop() ?? p).replace(/\.md$/i, "");
         return {
           label: name,

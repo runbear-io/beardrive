@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { postJSON, putText } from "../api/http";
 import type { ChangeFileDelta } from "../api/types";
 import type { Conflict } from "../lib/conflict";
-import { patchTreeAndRevalidate } from "../hooks/useBrowse";
+import { patchBrowseAndRevalidate } from "../hooks/useBrowse";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { DiffView } from "./DiffView";
@@ -61,7 +61,7 @@ export function ConflictBanner(props: {
   const copy = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflictPath || "")), enabled: compare });
 
   const invalidateChanges = async (deltas: ChangeFileDelta[] = []) => {
-    if (apiBase) await patchTreeAndRevalidate(qc, apiBase, deltas);
+    if (apiBase) await patchBrowseAndRevalidate(qc, apiBase, deltas);
     qc.invalidateQueries({ queryKey: ["history", apiBase] });
     qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
   };

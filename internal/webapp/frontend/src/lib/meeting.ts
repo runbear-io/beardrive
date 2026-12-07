@@ -148,6 +148,47 @@ export function previousNote(path: string, files: string[]): string | null {
   return best;
 }
 
+export interface CarryOverDirPage {
+  files: readonly { path: string }[];
+  dirs: readonly { path: string }[];
+  has_more?: boolean;
+  next_cursor?: string;
+}
+
+export async function collectCarryOverFiles(
+  meetingRoot: string,
+  fetchDir: (prefix: string, cursor?: string) => Promise<CarryOverDirPage | null>,
+  maxPages = 200,
+): Promise<string[]> {
+  if (!meetingRoot) return [];
+  const queue: string[] = [meetingRoot];
+  const visited = new Set<string>(queue);
+  const files: string[] = [];
+  let pages = 0;
+
+  while (queue.length > 0 && pages < maxPages) {
+    const prefix = queue.shift()!;
+    let cursor: string | undefined;
+    for (;;) {
+      if (pages >= maxPages) break;
+      pages++;
+      const page = await fetchDir(prefix, cursor);
+      if (!page) break;
+      for (const f of page.files) files.push(f.path);
+      for (const d of page.dirs) {
+        const sub = d.path.endsWith("/") ? d.path : d.path + "/";
+        if (!visited.has(sub)) {
+          visited.add(sub);
+          queue.push(sub);
+        }
+      }
+      if (!page.has_more || !page.next_cursor || page.next_cursor === cursor) break;
+      cursor = page.next_cursor;
+    }
+  }
+  return files;
+}
+
 export const SHRINK_RATIO_FLOOR = 256;
 
 /* sharpShrink is the hub's rule (upload.go) for a save that needs explicit

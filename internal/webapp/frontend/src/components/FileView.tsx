@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getJSON, HttpError } from "../api/http";
-import type { HeatMap, Node, RenderDoc } from "../api/types";
+import type { HeatMap, RenderDoc } from "../api/types";
 import { fetchBlobTextRevalidated, fileURLFor, isTransientBlobError, textQueryOptions, useFrameURL, withReceipt, type BlobText } from "../hooks/useBlob";
 import { reconcileRestoreHead } from "../lib/restoreHead";
 import type { SharedFile } from "../lib/sharedfile";
@@ -15,7 +15,8 @@ import {
   TEXT_EXT,
   humanSize,
   joinPath,
-  resolveWikiTarget,
+  resolveWikilinkPath,
+  splitWikiTarget,
 } from "../util";
 import { urlForPath, urlForView } from "../router";
 import { DocHeader, FileRail, useWideRail } from "./FileRail";
@@ -142,7 +143,10 @@ export function FileView(props: {
   // Pinned to one past version by content hash (?v=), otherwise current.
   version?: string;
   heatMap: HeatMap | null;
-  flatFiles: Node[];
+  // Resolved symlink metadata when the current path is a symlink.
+  symlink?: { target: string; inProject: boolean };
+  // File byte size from /resolve?stat=1 or directory listing, for 413 cards.
+  fileSize?: number;
   // Hub mode only; absent in volume mode, where file URLs are "/<path>".
   projectId?: string;
   // `hash`: a #fragment the link named, to scroll to once the file renders.
@@ -170,9 +174,9 @@ export function FileView(props: {
   // timer or room snapshot. False: the save is waiting on a question to the
   // user (a sharp shrink), which leaving would withdraw unanswered.
   flushRef?: { current: (() => Promise<boolean>) | null };
-  // False while Browser is still loading /tree so speculative renders keep
-  // showing the skeleton instead of flashing an error for symlinks/folders.
-  treeLoaded?: boolean;
+  // False while Browser is still loading /resolve?stat=1 so speculative renders
+  // keep showing the skeleton instead of flashing an error for symlinks/folders.
+  statLoaded?: boolean;
 }) {
   const { apiBase, path, version, onMeta } = props;
   const fileURL = fileURLFor(apiBase, path, version);
@@ -182,13 +186,12 @@ export function FileView(props: {
   // A symlink has no content of its own: show the link and its target, never
   // resolve it. This takes precedence over every reader and the editor below —
   // there are no bytes here to render or edit.
-  const link = props.flatFiles.find((f) => f.path === path)?.link;
-  if (link) {
+  if (props.symlink) {
     return (
       <SymlinkView
         path={path}
-        target={link}
-        flatFiles={props.flatFiles}
+        target={props.symlink.target}
+        inProject={props.symlink.inProject}
         onOpenFile={props.onOpenFile}
         onRendered={props.onRendered}
       />
@@ -310,7 +313,7 @@ function SniffView(
   useEffect(() => {
     if (data) onRendered?.();
   }, [data, onRendered]);
-  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
+  if (error) return props.statLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!data) return <FileSkeleton />;
   if (data.kind === "text")
     return (
@@ -377,14 +380,14 @@ function resolveLink(fromPath: string, target: string): string | null {
 function SymlinkView(props: {
   path: string;
   target: string;
-  flatFiles: Node[];
+  inProject: boolean;
   onOpenFile: (path: string) => void;
   onRendered?: () => void;
 }) {
-  const { path, target, flatFiles, onOpenFile, onRendered } = props;
+  const { path, target, inProject: targetInProject, onOpenFile, onRendered } = props;
   useEffect(() => onRendered?.(), [onRendered]);
   const resolved = resolveLink(path, target);
-  const inProject = resolved !== null && flatFiles.some((f) => f.path === resolved);
+  const inProject = resolved !== null && targetInProject;
   return (
     <div className="filecard">
       <div className="sb-icon" style={{ justifyContent: "center", color: "var(--text-dim)", marginBottom: 6 }}>
@@ -1042,7 +1045,6 @@ function EditView(props: Parameters<typeof FileView>[0]) {
           apiBase={apiBase}
           mode={mode === "preview" ? "write" : mode}
           meeting={meeting}
-          files={props.flatFiles.map((f) => f.path)}
           onInfo={setInfo}
           onPending={setPending}
           handle={fileHandle}
@@ -1110,11 +1112,11 @@ export function renderQuery(apiBase: string, path: string, version?: string) {
    written — the room snapshots within a second of a pause — while the editor
    stays mounted, hidden, so going back to Write is the same session. */
 function EditPreview(props: Parameters<typeof FileView>[0]) {
-  const { apiBase, path, flatFiles, projectId, onOpenFile } = props;
+  const { apiBase, path, projectId, onOpenFile } = props;
   const { data: doc, error } = useQuery(renderQuery(apiBase, path));
   const html = useMemo(
-    () => (doc ? transformHTML(doc.html, path, apiBase, flatFiles, projectId) : ""),
-    [doc, path, apiBase, flatFiles, projectId],
+    () => (doc ? transformHTML(doc.html, path, apiBase, doc.wikilinks, projectId) : ""),
+    [doc, path, apiBase, projectId],
   );
   if (error) {
     return (
@@ -1143,7 +1145,6 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
     path,
     version,
     heatMap,
-    flatFiles,
     projectId,
     onOpenFile,
     onRendered,
@@ -1164,8 +1165,8 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
   // is delegated on the container for the same reason.
   const html = useMemo(
     () =>
-      doc ? transformHTML(doc.html, path, apiBase, flatFiles, projectId) : "",
-    [doc, path, apiBase, flatFiles, projectId],
+      doc ? transformHTML(doc.html, path, apiBase, doc.wikilinks, projectId) : "",
+    [doc, path, apiBase, projectId],
   );
 
   // Diagrams are rendered into a NEW html string and fed back through state,
@@ -1208,8 +1209,7 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
 
   if (tooLargeRender) {
     const fileURL = fileURLFor(apiBase, path, version);
-    const treeSize = !version ? props.flatFiles.find((f) => f.path === path)?.size : undefined;
-    let bodySize = treeSize;
+    let bodySize = !version ? props.fileSize : undefined;
     if (bodySize === undefined && error instanceof HttpError && error.body) {
       try {
         const parsed = JSON.parse(error.body) as { size?: number };
@@ -1224,7 +1224,7 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
       </FileCard>
     );
   }
-  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
+  if (error) return props.statLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!doc) return <FileSkeleton />;
   // Read counts belong to the path, not to one version — showing them beside
   // content the banner just called historical reads as if they counted views
@@ -1356,7 +1356,7 @@ export function transformHTML(
   html: string,
   p: string,
   apiBase: string,
-  files: Node[],
+  wikilinks: Record<string, string> | undefined,
   projectId?: string,
 ): string {
   const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
@@ -1376,11 +1376,10 @@ export function transformHTML(
   }
   for (const a of parsed.querySelectorAll("a")) {
     const href = a.getAttribute("href") || "";
-    // The server has no file tree, so it leaves [[target]] as the marker
-    // href="wiki:<target>" (markdown.go). Resolving it HERE — before the
-    // mount — is what makes the anchor an ordinary link: copy-link,
-    // middle-click and open-in-new-tab all read the attribute, and only a
-    // plain click ever reaches the handler above.
+    // The server resolves [[target]] against live project paths and attaches
+    // the resulting `wikilinks` map alongside rendered HTML. Resolving it HERE
+    // — before the mount — turns it into an ordinary link: copy-link,
+    // middle-click and open-in-new-tab all read the attribute.
     if (href.startsWith("wiki:")) {
       let target = href.slice(5);
       try {
@@ -1388,20 +1387,23 @@ export function transformHTML(
       } catch {
         // malformed escape: match the target as written
       }
-      const hit = resolveWikiTarget(target, files);
-      if (hit && !hit.path) {
+      const { file: filePart, fragment } = splitWikiTarget(target);
+      if (!filePart && fragment) {
         // [[#Heading]]: a heading of this document, an ordinary in-page link.
-        a.setAttribute("href", hit.fragment);
-      } else if (hit) {
-        a.setAttribute("href", urlForPath(hit.path, projectId) + hit.fragment);
-        a.setAttribute("data-wiki", hit.path);
-        if (hit.fragment) a.setAttribute("data-wiki-hash", hit.fragment);
+        a.setAttribute("href", fragment);
       } else {
-        // No file matches: an unusable "wiki:" string must not survive the
-        // mount, so the anchor loses its href and says why on hover.
-        a.removeAttribute("href");
-        a.classList.add("wiki-missing");
-        a.setAttribute("title", "No file matches this wikilink");
+        const resolved = resolveWikilinkPath(wikilinks, filePart);
+        if (resolved) {
+          a.setAttribute("href", urlForPath(resolved, projectId) + fragment);
+          a.setAttribute("data-wiki", resolved);
+          if (fragment) a.setAttribute("data-wiki-hash", fragment);
+        } else {
+          // No file matches: an unusable "wiki:" string must not survive the
+          // mount, so the anchor loses its href and says why on hover.
+          a.removeAttribute("href");
+          a.classList.add("wiki-missing");
+          a.setAttribute("title", "No file matches this wikilink");
+        }
       }
       continue;
     }
@@ -1474,7 +1476,7 @@ function TextView(
     () => (delim && text != null ? parseDelimited(text, delim, CSV_ROWS) : null),
     [text, delim],
   );
-  if (error) return props.treeLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
+  if (error) return props.statLoaded === false ? <FileSkeleton /> : <LoadError version={version} err={error as Error} />;
   if (!data) return <FileSkeleton />;
   if (data.kind !== "text") {
     return (

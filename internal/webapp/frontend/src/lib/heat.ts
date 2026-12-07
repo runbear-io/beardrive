@@ -4,7 +4,7 @@
 // can never disagree about arithmetic. Unit-tested in heat.test.ts
 // (`npm test`); re-exported from hooks/useBrowse.ts for existing importers.
 
-import type { HeatEntry, HeatMap, Node } from "../api/types";
+import type { HeatEntry, HeatMap } from "../api/types";
 
 /* Heat for one listing entry: a file's own bucket, or the subtree sum for a
    folder. Null when there is nothing to show. */
@@ -72,17 +72,6 @@ export function hotPathSplit(e: HeatEntry): { agent: number; human: number; shar
     human: (e.human || 0) / total,
     share: (e.share || 0) / total,
   };
-}
-
-/* Heat rows for paths the tree no longer has. A deleted or renamed file keeps
-   its read history, and dropping it is how "the doc everyone read just
-   vanished" became invisible — the Dashboard joined heat onto the file tree
-   and silently discarded whatever didn't match. */
-export function orphanPaths(heatMap: HeatMap | null, known: Set<string>): string[] {
-  if (!heatMap) return [];
-  return Object.keys(heatMap)
-    .filter((p) => !known.has(p))
-    .sort();
 }
 
 /* Freshness-scale helpers for the Dashboard treemap legend.
@@ -231,19 +220,4 @@ export function staleNote(e: HeatEntry | null, time: string | undefined, now = D
   const days = daysSince(time, now);
   if (!e || days === null || !isDanger(heatTotal(e), days)) return "";
   return `stale · last changed ${agoLabel(days)}`;
-}
-
-/* Keyed on all 0-byte files' path and mtime so history/emptied stays in sync
-   with the tree even when projects contain more than 200 empty files. */
-export function emptiedFilesKey(
-  files: Pick<Node, "path" | "size" | "time">[],
-): string {
-  const parts: [string, string][] = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    if (!f.size) {
-      parts.push([f.path, f.time || ""]);
-    }
-  }
-  return parts.length === 0 ? "" : JSON.stringify(parts);
 }

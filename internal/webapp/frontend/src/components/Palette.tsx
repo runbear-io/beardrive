@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getJSON } from "../api/http";
+import type { SearchResult } from "../api/types";
 import { Icon } from "./shell";
 import { Marked } from "./Marked";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -49,42 +52,119 @@ export function Palette({
   open,
   onClose,
   candidates,
+  apiBase = "",
+  onOpenPath,
   recent = [],
   initialQuery = "",
 }: {
   open: boolean;
   onClose: () => void;
   candidates: () => PaletteItem[];
+  apiBase?: string;
+  onOpenPath?: (path: string) => void;
   recent?: string[]; // file paths, newest first
   initialQuery?: string; // what the sidebar's filter already had typed
 }) {
   const [query, setQuery] = useState("");
+  const pendingEnterRef = useRef<string | null>(null);
   useEffect(() => {
     if (open) setQuery(initialQuery);
+    else pendingEnterRef.current = null;
   }, [open, initialQuery]);
 
-  // Built once per opening, not per keystroke: a tree can hold tens of
-  // thousands of paths. Preparing them waits for the first character typed,
-  // so the palette itself opens at once.
+  // Static items (pages, projects, actions); files and folders come from /search.
   const items = useMemo(() => (open ? candidates() : []), [open, candidates]);
-  const typing = query.trim() !== "";
+  const q = query.trim();
+  const typing = q !== "";
+
   const prepared = useMemo(() => (typing ? items.map((i) => prepare(i.label)) : []), [items, typing]);
-  const hits = useMemo(() => search(query, prepared, { limit: LIMIT }).hits, [query, prepared]);
+  const localHits = useMemo(() => search(query, prepared, { limit: LIMIT }).hits, [query, prepared]);
+
+  const remoteQ = useQuery({
+    queryKey: ["search", "palette", apiBase, q],
+    queryFn: ({ signal }) =>
+      getJSON<SearchResult>(
+        apiBase +
+          "search?q=" +
+          encodeURIComponent(q) +
+          "&kind=all&limit_dirs=20&limit_files=40",
+        signal,
+      ),
+    enabled: open && !!apiBase && typing,
+    staleTime: 10_000,
+  });
+
+  const mergedHits = useMemo(() => {
+    if (!typing) return [];
+    const out: { key: string; item: PaletteItem; score: number; ranges: readonly Range[] }[] = [];
+    for (const h of localHits) {
+      const item = items[h.index];
+      out.push({
+        key: "local:" + h.index,
+        item,
+        score: Number.isFinite(h.score) ? h.score : 1e12,
+        ranges: h.ranges,
+      });
+    }
+    if (onOpenPath && remoteQ.data && remoteQ.data.query === q) {
+      for (const d of remoteQ.data.dirs) {
+        out.push({
+          key: "dir:" + d.path,
+          item: { icon: "folder", label: d.path, kind: "folder", run: () => onOpenPath(d.path) },
+          score: Number.isFinite(d.score) ? d.score : 1e12,
+          ranges: d.ranges,
+        });
+      }
+      for (const f of remoteQ.data.files) {
+        out.push({
+          key: "file:" + f.path,
+          item: {
+            icon: f.link ? "link" : "doc",
+            label: f.path,
+            kind: "file",
+            run: () => onOpenPath(f.path),
+          },
+          score: Number.isFinite(f.score) ? f.score : 1e12,
+          ranges: f.ranges,
+        });
+      }
+    }
+    out.sort((a, b) => b.score - a.score || a.item.label.length - b.item.label.length);
+    return out.slice(0, LIMIT);
+  }, [typing, q, localHits, items, remoteQ.data, onOpenPath]);
 
   const sections = useMemo(() => {
     const out = new Map<string, PaletteItem[]>();
-    const files = new Map<string, PaletteItem>();
-    for (const i of items) if (i.kind === "file") files.set(i.label, i);
-    const recentItems = recent.flatMap((p) => files.get(p) ?? []).slice(0, RECENT);
-    if (recentItems.length) out.set("Recent", recentItems);
+    if (onOpenPath && recent.length) {
+      out.set(
+        "Recent",
+        recent.slice(0, RECENT).map((p) => ({
+          icon: "doc",
+          label: p,
+          kind: "file" as const,
+          run: () => onOpenPath(p),
+        })),
+      );
+    }
     for (const i of items) if (i.group) (out.get(i.group) ?? out.set(i.group, []).get(i.group)!).push(i);
     return [...out];
-  }, [items, recent]);
+  }, [items, recent, onOpenPath]);
 
   const run = (item: PaletteItem) => {
+    pendingEnterRef.current = null;
     onClose();
     item.run();
   };
+
+  useEffect(() => {
+    if (!open || !typing || pendingEnterRef.current !== q) return;
+    if (remoteQ.isFetching) return;
+    pendingEnterRef.current = null;
+    if (mergedHits.length > 0) {
+      onClose();
+      mergedHits[0].item.run();
+    }
+  }, [open, typing, q, remoteQ.isFetching, mergedHits, onClose]);
 
   // cmdk owns keyboard nav/selection/aria; our matcher owns matching and
   // order (shouldFilter=false).
@@ -103,22 +183,34 @@ export function Palette({
               autoComplete="off"
               spellCheck={false}
               value={query}
-              onValueChange={setQuery}
+              onValueChange={(v) => {
+                pendingEnterRef.current = null;
+                setQuery(v);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && typing && apiBase && remoteQ.isFetching) {
+                  e.preventDefault();
+                  pendingEnterRef.current = q;
+                } else if (e.key !== "Enter") {
+                  pendingEnterRef.current = null;
+                }
+              }}
             />
           </div>
           <CommandList>
             {typing ? (
-              hits.length === 0 ? (
-                <div className="pempty">No matches — search covers file names, projects, and actions</div>
+              mergedHits.length === 0 ? (
+                <div className="pempty">
+                  {remoteQ.isFetching
+                    ? "Searching…"
+                    : "No matches — search covers file names, projects, and actions"}
+                </div>
               ) : (
-                hits.map((h) => {
-                  const item = items[h.index];
-                  return (
-                    <CommandItem key={h.index} value={String(h.index)} data-kind={item.kind} onSelect={() => run(item)}>
-                      <Row item={item} ranges={h.ranges} hint={item.hint} />
-                    </CommandItem>
-                  );
-                })
+                mergedHits.map((h) => (
+                  <CommandItem key={h.key} value={h.key} data-kind={h.item.kind} onSelect={() => run(h.item)}>
+                    <Row item={h.item} ranges={h.ranges} hint={h.item.hint} />
+                  </CommandItem>
+                ))
               )
             ) : (
               sections.map(([name, rows]) => (

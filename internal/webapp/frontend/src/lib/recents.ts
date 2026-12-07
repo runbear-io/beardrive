@@ -66,3 +66,11 @@ export function noteOpened(pid: string, path: string) {
 export function useRecents(pid: string | undefined): Recent[] {
   return useSyncExternalStore(subscribe, () => (pid ? recentsOf(pid) : NONE));
 }
+
+export function liveRecents(
+  recents: readonly Recent[],
+  files?: Readonly<Record<string, { live?: boolean }>>,
+): Recent[] {
+  if (!files) return [];
+  return recents.filter((r) => Object.hasOwn(files, r.path) && files[r.path].live === true);
+}

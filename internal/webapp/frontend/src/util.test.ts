@@ -9,8 +9,7 @@ import {
   headingSlug,
   lastProject,
   rememberProject,
-  resolveWiki,
-  resolveWikiTarget,
+  resolveWikilinkPath,
   splitWikiTarget,
 } from "./util.ts";
 
@@ -51,55 +50,22 @@ test("round-trips the last project through storage", () => {
   );
 });
 
-/* The wikilink match matrix. It used to run at click time inside the file
-   view, where a browser was the only way to reach it; the rules did not
-   change when they moved (BEA-136), so this is the whole contract. */
-const FILES = [
-  { path: "guide.md", name: "guide.md" },
-  { path: "notes/readme.md", name: "readme.md" },
-  { path: "notes/deep/Topic.md", name: "Topic.md" },
-  { path: "LICENSE", name: "LICENSE" },
-  // Same basename as a file higher up, to pin the path-before-basename rule.
-  { path: "archive/guide.md", name: "guide.md" },
-];
-
-test("wikilink target resolves by path, then basename", () => {
-  const hit = (t: string) => resolveWiki(t, FILES)?.path;
-  assert.equal(hit("notes/readme.md"), "notes/readme.md"); // exact path
-  assert.equal(hit("notes/readme"), "notes/readme.md"); // path, .md implied
-  assert.equal(hit("readme"), "notes/readme.md"); // basename, .md implied
-  assert.equal(hit("readme.md"), "notes/readme.md"); // basename
-  assert.equal(hit("LICENSE"), "LICENSE"); // no extension at all
-  assert.equal(hit("x y"), undefined); // spaces are just characters
-  assert.equal(hit("nowhere"), undefined); // a miss is undefined, not a throw
-});
-
-test("wikilink matching is case-insensitive on both sides", () => {
-  const hit = (t: string) => resolveWiki(t, FILES)?.path;
-  assert.equal(hit("GUIDE"), "guide.md");
-  assert.equal(hit("NOTES/DEEP/topic"), "notes/deep/Topic.md");
-  assert.equal(hit("topic.MD"), "notes/deep/Topic.md");
-});
-
-test("an exact path beats a basename anywhere else in the tree", () => {
-  assert.equal(resolveWiki("archive/guide", FILES)?.path, "archive/guide.md");
-  // Bare "guide" is ambiguous by basename; the top-level path wins.
-  assert.equal(resolveWiki("guide", FILES)?.path, "guide.md");
-});
-
 test("a #heading or ^block suffix names the fragment, not the file", () => {
   assert.deepEqual(splitWikiTarget("other-doc#Target Heading"), { file: "other-doc", fragment: "#target-heading" });
   assert.deepEqual(splitWikiTarget("doc#^abc123"), { file: "doc", fragment: "#abc123" });
   assert.deepEqual(splitWikiTarget("doc^abc123"), { file: "doc", fragment: "#abc123" });
   assert.deepEqual(splitWikiTarget("#Only Here"), { file: "", fragment: "#only-here" });
   assert.deepEqual(splitWikiTarget("doc#"), { file: "doc", fragment: "" });
-  assert.equal(resolveWiki("guide#Setup", FILES)?.path, "guide.md");
-  assert.deepEqual(resolveWikiTarget("notes/readme#Install Steps", FILES), {
-    path: "notes/readme.md",
-    fragment: "#install-steps",
-  });
-  assert.deepEqual(resolveWikiTarget("#Top", FILES), { path: "", fragment: "#top" });
-  assert.equal(resolveWikiTarget("nowhere#x", FILES), undefined);
+});
+
+test("resolveWikilinkPath reads only own string entries", () => {
+  const map = { guide: "docs/guide.md" } as unknown as Record<string, string>;
+  assert.equal(resolveWikilinkPath(map, "guide"), "docs/guide.md");
+  assert.equal(resolveWikilinkPath(map, "constructor"), undefined);
+  assert.equal(resolveWikilinkPath(map, "toString"), undefined);
+  assert.equal(resolveWikilinkPath(map, "__proto__"), undefined);
+  assert.equal(resolveWikilinkPath(map, "missing"), undefined);
+  assert.equal(resolveWikilinkPath(undefined, "guide"), undefined);
 });
 
 test("heading slugs match the hub's ids, Unicode kept", () => {
@@ -111,26 +77,6 @@ test("heading slugs match the hub's ids, Unicode kept", () => {
   assert.equal(headingSlug("한글".normalize("NFD")), "한글");
   assert.equal(headingSlug("Ünïcode"), "ünïcode");
   assert.equal(headingSlug("!!!"), "heading");
-});
-
-test("wikilinks match across NFC/NFD and return the tree's own path", () => {
-  const nfd = "notes/회의록.md".normalize("NFD");
-  const files = [{ path: nfd, name: "회의록.md".normalize("NFD") }];
-  assert.equal(resolveWiki("회의록", files)?.path, nfd); // NFC target, NFD file
-  assert.equal(resolveWiki("notes/회의록".normalize("NFD"), files)?.path, nfd);
-  assert.deepEqual(resolveWikiTarget("회의록#안건", files), { path: nfd, fragment: "#안건" });
-
-  // Two stored files whose NFC forms collide: exact spelling resolves, a third mixed spelling refuses to guess.
-  const mixedA = "한".normalize("NFC") + "글.md".normalize("NFD");
-  const mixedB = "한".normalize("NFD") + "글.md".normalize("NFC");
-  const third = "한글.md".normalize("NFC");
-  const twins = [
-    { path: `notes/${mixedA}`, name: mixedA },
-    { path: `notes/${mixedB}`, name: mixedB },
-  ];
-  assert.equal(resolveWiki(`notes/${mixedA}`, twins)?.path, `notes/${mixedA}`);
-  assert.equal(resolveWiki(`notes/${third}`, twins), undefined);
-  assert.equal(resolveWiki(third, twins), undefined);
 });
 
 test("storage that throws is swallowed on both sides", () => {

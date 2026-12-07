@@ -2,14 +2,15 @@ import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { coversProjectReceipts, recordProjectReceipt } from "../api/http";
 import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
-import { applyTreeDeltas } from "./useBrowse";
+import { applyDeltasToCachedBrowse, cancelDirLoads, hasActiveDirLoads } from "./useBrowse";
+import { parseConflict } from "../lib/conflict";
 import { confirmActiveSharedFile, hasActiveSharedFile } from "../lib/sharedfile";
 import {
   createEventStreamController,
   createLeaderStreamCoordinator,
 } from "../lib/sseReconnect";
 import { commentFileKey, commentOpenKey } from "./useComments";
-import type { ChangeFileDelta, HistoryEntry, Node, RenderDoc } from "../api/types";
+import type { ChangeFileDelta, HistoryEntry, RenderDoc } from "../api/types";
 /* Live change notification.
    The hub streams "these paths changed" over server-sent events, so a
    teammate's edit lands in about a second — and an OPEN file updates at all,
@@ -92,52 +93,65 @@ export function useProjectEvents(
      nothing when no history view is mounted: invalidateQueries refetches
      ACTIVE queries and only marks inactive ones stale.
 
-     THE TREE IS, BUT ON A DELAY. It is the single biggest response the hub
-     serves — 1.65 MB raw, ~148 KB compressed, for 5,700 nodes — and a sync
-     push or a multi-file agent run announces itself as a burst of frames.
-     Coalescing them costs a couple of seconds of staleness in a listing and
-     saves that payload N-1 times.
+     PER-DIRECTORY AND SUMMARY CACHES ARE PATCHED IN PLACE, WITH DELAYED REVALIDATION.
+     A sync push or a multi-file agent run announces itself as a burst of frames.
+     Small complete deltas patch cached /dir pages and /summary in place; larger
+     bursts coalesce before revalidating active queries.
 
      Per-path bodies are NOT delayed: an open file updating is the thing a
      reader actually notices, and one body is small. */
     const COALESCE_MS = 2_000;
     // Exceeds the hub's 10s snapshot TTL when an older hub sends a frame with no receipt.
-    const UNFENCED_TREE_MS = 10_500;
+    const UNFENCED_BROWSE_MS = 10_500;
     let coalesce: number | null = null;
     let historyCoalesce: number | null = null;
-    let unfencedTreeTimer: number | null = null;
+    let unfencedBrowseTimer: number | null = null;
     let lastUnfencedDeltaAt = 0;
-    let cancelTreeInFlight = false;
-    let cancelTreeAllFenced = true;
+    let cancelBrowseInFlight = false;
+    let cancelBrowseAllFenced = true;
     const cancelRequiredReceipts = new Set<string>();
     const pendingCancelDeltas: ChangeFileDelta[] = [];
-    const scheduleUnfencedTreeRefetch = () => {
+    const hasLoadedBrowse = () =>
+      qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] }).some((q) => q.state.data !== undefined) ||
+      qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] }).some((q) => q.state.data !== undefined);
+    const isBrowseFetching = () =>
+      hasActiveDirLoads(qc, apiBase) ||
+      qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] }).some((q) => q.state.fetchStatus === "fetching") ||
+      qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] }).some((q) => q.state.fetchStatus === "fetching");
+    const invalidateBrowseNow = () => {
+      cancelDirLoads(qc, apiBase);
+      void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+      void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
+      void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase] });
+      void qc.invalidateQueries({ queryKey: ["insights", apiBase] });
+    };
+    const scheduleUnfencedBrowseRefetch = () => {
       if (done) return;
-      if (unfencedTreeTimer) window.clearTimeout(unfencedTreeTimer);
+      if (unfencedBrowseTimer) window.clearTimeout(unfencedBrowseTimer);
       const elapsed = lastUnfencedDeltaAt ? Math.max(0, Date.now() - lastUnfencedDeltaAt) : 0;
-      const delay = Math.max(250, UNFENCED_TREE_MS - elapsed);
-      unfencedTreeTimer = window.setTimeout(() => {
-        unfencedTreeTimer = null;
-        qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+      const delay = Math.max(250, UNFENCED_BROWSE_MS - elapsed);
+      unfencedBrowseTimer = window.setTimeout(() => {
+        unfencedBrowseTimer = null;
+        invalidateBrowseNow();
       }, delay);
     };
-    const invalidateTreeRespectingFence = () => {
-      const hasLoadedTree = !!qc.getQueryData<Node>(["tree", apiBase]);
+    const invalidateBrowseRespectingFence = () => {
+      const loaded = hasLoadedBrowse();
       const windowClear =
         lastUnfencedDeltaAt === 0 ||
-        Date.now() - lastUnfencedDeltaAt >= UNFENCED_TREE_MS;
+        Date.now() - lastUnfencedDeltaAt >= UNFENCED_BROWSE_MS;
       if (windowClear) {
-        if (unfencedTreeTimer) {
-          window.clearTimeout(unfencedTreeTimer);
-          unfencedTreeTimer = null;
+        if (unfencedBrowseTimer) {
+          window.clearTimeout(unfencedBrowseTimer);
+          unfencedBrowseTimer = null;
         }
-        void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        invalidateBrowseNow();
         return;
       }
-      if (!hasLoadedTree) {
-        void qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+      if (!loaded) {
+        invalidateBrowseNow();
       }
-      scheduleUnfencedTreeRefetch();
+      scheduleUnfencedBrowseRefetch();
     };
     const skipEditRailPaths = new Set<string>();
     const invalidateHistory = (skipEditRailPath?: string) => {
@@ -158,7 +172,7 @@ export function useProjectEvents(
             !(q.queryKey[2] === "edit-rail" && skipped.has(String(q.queryKey[3] ?? ""))),
         });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
-        qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
+        qc.invalidateQueries({ queryKey: ["insights", apiBase] });
         qc.invalidateQueries({ queryKey: ["emptied", apiBase] });
       }, COALESCE_MS);
     };
@@ -187,7 +201,7 @@ export function useProjectEvents(
       if (coalesce) return;
       coalesce = window.setTimeout(() => {
         coalesce = null;
-        invalidateTreeRespectingFence();
+        invalidateBrowseRespectingFence();
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
@@ -236,10 +250,10 @@ export function useProjectEvents(
       }
       if (ev.type === "scope") {
         pendingCancelDeltas.length = 0;
-        if (lastUnfencedDeltaAt > 0 && Date.now() - lastUnfencedDeltaAt < UNFENCED_TREE_MS) {
-          scheduleUnfencedTreeRefetch();
+        if (lastUnfencedDeltaAt > 0 && Date.now() - lastUnfencedDeltaAt < UNFENCED_BROWSE_MS) {
+          scheduleUnfencedBrowseRefetch();
         }
-        qc.invalidateQueries({ queryKey: ["tree", apiBase] });
+        invalidateBrowseNow();
         qc.invalidateQueries({ queryKey: ["emptied", apiBase] });
         // These two are keyed on the project id, not apiBase (useHub.ts), and
         // they are small and usually unmounted — invalidateQueries only marks
@@ -267,74 +281,100 @@ export function useProjectEvents(
       const recordedReceipts = ev.receipt ? recordProjectReceipt(apiBase, ev.receipt) : [];
       const hasValidReceipt = recordedReceipts.length > 0;
       const changes = (ev.puts || 0) + (ev.deletes || 0);
-      const treeKey = ["tree", apiBase] as const;
-      const oldTree = qc.getQueryData<Node>(treeKey);
-      const treeFetching = qc.getQueryState(treeKey)?.fetchStatus === "fetching";
-      const canPatchTree = ev.type === "change" && !ev.more && changes > 0 && !!ev.files?.length && !!oldTree;
-      const cancelAndReplayTree = (
+      const loadedBrowse = hasLoadedBrowse();
+      const browseFetching = isBrowseFetching();
+      const canPatchBrowse = ev.type === "change" && !ev.more && changes > 0 && !!ev.files?.length && loadedBrowse;
+      const cancelAndReplayBrowse = (
         deltas: ChangeFileDelta[],
         fenced: boolean,
         receipts: string[],
       ) => {
-        if (!cancelTreeInFlight) {
-          cancelTreeAllFenced = true;
+        if (!cancelBrowseInFlight) {
+          cancelBrowseAllFenced = true;
           cancelRequiredReceipts.clear();
         }
         if (deltas.length) pendingCancelDeltas.push(...deltas);
         if (fenced) {
           for (const tok of receipts) cancelRequiredReceipts.add(tok);
         } else {
-          cancelTreeAllFenced = false;
+          cancelBrowseAllFenced = false;
         }
-        if (cancelTreeInFlight) return;
-        cancelTreeInFlight = true;
-        void qc.cancelQueries({ queryKey: treeKey }).then(() => {
-          cancelTreeInFlight = false;
+        if (cancelBrowseInFlight) return;
+        cancelBrowseInFlight = true;
+        cancelDirLoads(qc, apiBase);
+        void Promise.all([
+          qc.cancelQueries({ queryKey: ["dir", apiBase] }),
+          qc.cancelQueries({ queryKey: ["summary", apiBase] }),
+        ]).then(() => {
+          cancelBrowseInFlight = false;
           const batch = pendingCancelDeltas.splice(0);
           const required = new Set(cancelRequiredReceipts);
-          const allFenced = cancelTreeAllFenced;
+          const allFenced = cancelBrowseAllFenced;
           cancelRequiredReceipts.clear();
-          cancelTreeAllFenced = true;
+          cancelBrowseAllFenced = true;
           if (done) return;
-          if (batch.length) {
-            qc.setQueryData<Node>(treeKey, (old) => (old ? applyTreeDeltas(old, batch) : old));
-          }
           const unfencedWindowClear =
-            lastUnfencedDeltaAt === 0 || Date.now() - lastUnfencedDeltaAt >= UNFENCED_TREE_MS;
+            lastUnfencedDeltaAt === 0 || Date.now() - lastUnfencedDeltaAt >= UNFENCED_BROWSE_MS;
+          if (batch.length) {
+            applyDeltasToCachedBrowse(qc, apiBase, batch);
+          }
           if (allFenced && unfencedWindowClear && (required.size === 0 || coversProjectReceipts(apiBase, required))) {
-            if (unfencedTreeTimer) {
-              window.clearTimeout(unfencedTreeTimer);
-              unfencedTreeTimer = null;
+            if (unfencedBrowseTimer) {
+              window.clearTimeout(unfencedBrowseTimer);
+              unfencedBrowseTimer = null;
             }
-            return qc.invalidateQueries({ queryKey: treeKey });
+            void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+            void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
+            return;
           }
           if (!lastUnfencedDeltaAt) lastUnfencedDeltaAt = Date.now();
-          scheduleUnfencedTreeRefetch();
+          scheduleUnfencedBrowseRefetch();
         });
       };
       const deltaByPath = new Map<string, ChangeFileDelta>();
       if (ev.type === "change" && !ev.more && ev.files?.length) {
         for (const d of ev.files) deltaByPath.set(d.path, d);
       }
-      if (canPatchTree) {
+      if (canPatchBrowse) {
         const deltas = ev.files!;
         if (!hasValidReceipt) {
           lastUnfencedDeltaAt = Date.now();
-          if (unfencedTreeTimer) scheduleUnfencedTreeRefetch();
+          if (unfencedBrowseTimer) scheduleUnfencedBrowseRefetch();
         }
-        qc.setQueryData<Node>(treeKey, (old) => (old ? applyTreeDeltas(old, deltas) : old));
-        if (treeFetching || cancelTreeInFlight) {
-          cancelAndReplayTree(deltas, hasValidReceipt, recordedReceipts);
+        const { staleDirKeys, staleSummaryKeys } = applyDeltasToCachedBrowse(qc, apiBase, deltas);
+        if (hasValidReceipt) {
+          for (const key of staleDirKeys) void qc.invalidateQueries({ queryKey: key, exact: true });
+          for (const key of staleSummaryKeys) void qc.invalidateQueries({ queryKey: key, exact: true });
+        } else if (staleDirKeys.length || staleSummaryKeys.length) {
+          scheduleUnfencedBrowseRefetch();
+        }
+        qc.invalidateQueries({
+          predicate: (q) => {
+            if (q.queryKey[0] !== "resolveStat" || q.queryKey[1] !== apiBase) return false;
+            const target = String(q.queryKey[2] ?? "");
+            if (!target) return false;
+            const prefix = target + "/";
+            return deltas.some(
+              (d) =>
+                d.path === target ||
+                d.path.startsWith(prefix) ||
+                parseConflict(d.path)?.original === target,
+            );
+          },
+        });
+        if (browseFetching || cancelBrowseInFlight) {
+          cancelAndReplayBrowse(deltas, hasValidReceipt, recordedReceipts);
         }
       } else {
+        cancelDirLoads(qc, apiBase);
         if (ev.type === "change" && !hasValidReceipt) {
           lastUnfencedDeltaAt = Date.now();
-          if (!oldTree || unfencedTreeTimer) scheduleUnfencedTreeRefetch();
+          if (!loadedBrowse || unfencedBrowseTimer) scheduleUnfencedBrowseRefetch();
         }
         const inUnfencedWindow =
-          !!oldTree && lastUnfencedDeltaAt > 0 && Date.now() - lastUnfencedDeltaAt < UNFENCED_TREE_MS;
-        if (inUnfencedWindow && (treeFetching || cancelTreeInFlight)) {
-          cancelAndReplayTree([], false, []);
+          loadedBrowse && lastUnfencedDeltaAt > 0 && Date.now() - lastUnfencedDeltaAt < UNFENCED_BROWSE_MS;
+        if (inUnfencedWindow && (browseFetching || cancelBrowseInFlight)) {
+          cancelAndReplayBrowse([], false, []);
         }
         invalidateProject();
       }
@@ -343,7 +383,7 @@ export function useProjectEvents(
       // move is to drop every cached body rather than guess at a path list.
       if (ev.type === "resync" || ev.more || !ev.paths?.length) {
         if (ev.type === "resync") qc.invalidateQueries({ queryKey: ["comments", apiBase] });
-        if (canPatchTree) invalidateHistory();
+        if (canPatchBrowse) invalidateHistory();
         qc.invalidateQueries({ queryKey: ["render", apiBase] });
         qc.invalidateQueries({ queryKey: ["text"] });
         return;
@@ -362,7 +402,7 @@ export function useProjectEvents(
               const nextText: BlobText = { kind: "text", text: res.text, sha };
               qc.setQueryData(textKey, nextText);
               patchEditRailHistory(delta);
-              if (canPatchTree) invalidateHistory(p);
+              if (canPatchBrowse) invalidateHistory(p);
               const renderDoc = qc.getQueryData<RenderDoc>(["render", apiBase, p, ""]);
               if (shaChanged && renderDoc?.sha !== sha) {
                 void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
@@ -370,7 +410,7 @@ export function useProjectEvents(
               return;
             }
             if (res.stale) return;
-            if (canPatchTree) invalidateHistory();
+            if (canPatchBrowse) invalidateHistory();
             void qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
             void qc.invalidateQueries({ queryKey: ["text", url] });
           });
@@ -378,7 +418,7 @@ export function useProjectEvents(
         }
         const url = fileURLFor(apiBase, p);
         const putSha = delta?.op === "put" ? delta.sha : undefined;
-        if (canPatchTree) invalidateHistory();
+        if (canPatchBrowse) invalidateHistory();
         if (!putSha) {
           qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
           qc.invalidateQueries({ queryKey: ["text", url] });
@@ -393,6 +433,17 @@ export function useProjectEvents(
           }
         }
       }
+      const changedSet = new Set(ev.paths);
+      qc.invalidateQueries({
+        predicate: (q) => {
+          if (q.queryKey[0] !== "render" || q.queryKey[1] !== apiBase) return false;
+          const docPath = typeof q.queryKey[2] === "string" ? q.queryKey[2] : "";
+          if (!docPath || changedSet.has(docPath)) return false;
+          const doc = q.state.data as RenderDoc | undefined;
+          if (!doc) return false;
+          return Object.keys(doc.wikilinks ?? {}).length > 0 || (doc.html ?? "").includes('href="wiki:');
+        },
+      });
     };
 
     // Scoped to the project: tabs on different projects share nothing, and
@@ -434,8 +485,8 @@ export function useProjectEvents(
     const clearTimers = () => {
       if (coalesce) window.clearTimeout(coalesce);
       if (historyCoalesce) window.clearTimeout(historyCoalesce);
-      if (unfencedTreeTimer) window.clearTimeout(unfencedTreeTimer);
-      coalesce = historyCoalesce = unfencedTreeTimer = null;
+      if (unfencedBrowseTimer) window.clearTimeout(unfencedBrowseTimer);
+      coalesce = historyCoalesce = unfencedBrowseTimer = null;
     };
     const cleanup = () => {
       done = true;

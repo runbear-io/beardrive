@@ -4,10 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "./heat.ts";
-import { ageRange, ageSpanLabel, isFlatRange, minMax, FLAT_AGE_SPREAD, orphanPaths } from "./heat.ts";
+import { ageRange, ageSpanLabel, isFlatRange, minMax, FLAT_AGE_SPREAD } from "./heat.ts";
 import { placeLabels, LABEL_MAX } from "./heat.ts";
 import { HEAT_DISCLOSURE } from "./heat.ts";
-import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote, emptiedFilesKey } from "./heat.ts";
+import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote } from "./heat.ts";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { HeatMap } from "../api/types.ts";
@@ -124,15 +124,6 @@ test("ageSpanLabel: rounds, and collapses when both ends round alike", () => {
   assert.equal(ageSpanLabel(0.2, 2.8), "0–3d");
   assert.equal(ageSpanLabel(1.9, 2.1), "2d");
   assert.equal(ageSpanLabel(0, 0), "0d");
-});
-
-test("orphanPaths: heat rows whose file left the tree, sorted", () => {
-  const known = new Set(["guide.md", "notes/read-by-people.md", "notes/untouched.md"]);
-  // "notes/shared-only.md" was deleted; its reads must not vanish with it.
-  assert.deepEqual(orphanPaths(FIXTURE, known), ["notes/shared-only.md"]);
-  assert.deepEqual(orphanPaths(FIXTURE, new Set(Object.keys(FIXTURE))), []);
-  assert.deepEqual(orphanPaths({}, known), []);
-  assert.deepEqual(orphanPaths(null, known), []);
 });
 
 /* ---- placeLabels: the danger dots' basenames (BEA-60) ---- */
@@ -273,25 +264,4 @@ test("minMax handles 200k entries without call stack overflow", () => {
   for (let i = 0; i < big.length; i++) big[i] = i - 500;
   assert.deepEqual(minMax(big), { min: -500, max: 199_499 });
   assert.equal(minMax([]), null);
-});
-
-test("emptiedFilesKey detects changes past the 200th empty file when total count matches", () => {
-  assert.equal(
-    emptiedFilesKey([{ path: "a.md", size: 10, time: "2026-01-01T00:00:00Z" }]),
-    "",
-  );
-  const base = Array.from({ length: 205 }, (_, i) => ({
-    path: `dir/empty-${i}.md`,
-    size: 0,
-    time: "2026-01-01T00:00:00Z",
-  }));
-  const replacedPath = base.map((f, i) =>
-    i === 200 ? { ...f, path: "dir/replaced-200.md" } : f,
-  );
-  const updatedTime = base.map((f, i) =>
-    i === 204 ? { ...f, time: "2026-01-02T00:00:00Z" } : f,
-  );
-  const kBase = emptiedFilesKey(base);
-  assert.notEqual(emptiedFilesKey(replacedPath), kBase);
-  assert.notEqual(emptiedFilesKey(updatedTime), kBase);
 });

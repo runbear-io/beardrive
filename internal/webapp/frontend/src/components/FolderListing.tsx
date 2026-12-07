@@ -1,15 +1,23 @@
 import { useEffect } from "react";
-import type { FolderRule, HeatMap, Node } from "../api/types";
+import type { DirListDir, DirListFile, DirPage, FolderRule, HeatMap, SummaryConflict } from "../api/types";
 import { heatFor, heatLevel, heatText, useFolderHistory } from "../hooks/useBrowse";
 import { parseConflict } from "../lib/conflict";
 import { HEAT_DISCLOSURE, staleNote } from "../lib/heat";
+import { parentOf } from "../lib/treeview";
 import { humanSize } from "../util";
 import { Icon } from "./shell";
 import { HistoryRow } from "./HistoryRow";
 import { useHoverPrefetch } from "./FileTree";
 
+type ListingItem =
+  | (DirListDir & { dir: true })
+  | (DirListFile & { dir: false });
+
 export function FolderListing(props: {
-  node: Node;
+  title: string;
+  path: string;
+  dirPage: DirPage | undefined;
+  conflicts?: SummaryConflict[];
   heatMap: HeatMap | null;
   /* Folder rules, so a restricted folder says so where you can see it.
      Settings no longer lists them, and a rule you cannot find is a rule you
@@ -20,27 +28,53 @@ export function FolderListing(props: {
   apiBase: string;
   onOpen: (path: string, version?: string) => void;
   onFullHistory: (prefix: string) => void;
+  onLoadMore?: () => void;
+  loadingMore?: boolean;
   onRendered?: () => void; // scroll restoration: content height just grew
   // Start loading a file row's content on hover, and its editor on press.
   onPrefetch?: (path: string, press: boolean) => void;
 }) {
-  const { node, heatMap, folders, onOpen } = props;
+  const { title, path, dirPage, conflicts, heatMap, folders, onOpen } = props;
   const hover = useHoverPrefetch(props.onPrefetch);
-  const kids = (node.children || [])
+  const prefix = path ? path + "/" : "";
+
+  const dirList = (dirPage?.dirs ?? [])
     .slice()
-    .sort((a, b) => Number(b.dir || false) - Number(a.dir || false) || a.name.localeCompare(b.name));
-  const dirs = kids.filter((c) => c.dir).length;
-  const files = kids.length - dirs;
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rawFiles = dirPage?.files ?? [];
+  const fileSeen = new Set(rawFiles.map((f) => f.path));
+  const extraConflicts: DirListFile[] = [];
+  for (const c of conflicts ?? []) {
+    if (parentOf(c.path) !== prefix || fileSeen.has(c.path)) continue;
+    // On paginated directories, only inject conflict copies whose original is
+    // on a loaded page (proven folded by the server); orphaned copies on later
+    // pages are already counted in dirPage.file_count.
+    if (dirPage?.has_more && !fileSeen.has(c.original)) continue;
+    fileSeen.add(c.path);
+    extraConflicts.push({
+      name: c.path.slice(prefix.length),
+      path: c.path,
+      time: c.time,
+    });
+  }
+  const fileList = [...rawFiles, ...extraConflicts].sort((a, b) => a.name.localeCompare(b.name));
+  const kids: ListingItem[] = [
+    ...dirList.map((d) => ({ ...d, dir: true as const })),
+    ...fileList.map((f) => ({ ...f, dir: false as const })),
+  ];
+
+  const dirs = dirPage ? dirPage.dir_count : dirList.length;
+  const files = dirPage ? dirPage.file_count + extraConflicts.length : fileList.length;
   const counts: string[] = [];
   if (dirs) counts.push(dirs + (dirs === 1 ? " folder" : " folders"));
   if (files) counts.push(files + (files === 1 ? " file" : " files"));
-  const folderHeat = heatFor(heatMap, node.path, true);
+  const folderHeat = heatFor(heatMap, path, true);
   if (folderHeat) counts.push(heatText(folderHeat) + " in 30 days");
   // One sentence per page covers the summary count and every row count at
   // once; a full disclosure repeated down fifty dense rows would not fit and
   // would not be read. The rows keep it on the dot for anyone who meets a row
   // on its own (hover, screen reader).
-  const anyHeat = !!folderHeat || kids.some((c) => heatFor(heatMap, c.path, !!c.dir));
+  const anyHeat = !!folderHeat || kids.some((c) => heatFor(heatMap, c.path, c.dir));
 
   return (
     <div className="dirlist">
@@ -48,25 +82,25 @@ export function FolderListing(props: {
         <span className="dl-title-icon">
           <Icon name="folder" />
         </span>
-        <span>{node.name}</span>
+        <span>{title}</span>
       </h1>
-      <p className="dl-sub">{counts.join(" · ") || "Empty folder"}</p>
+      <p className="dl-sub">{dirPage ? counts.join(" · ") || "Empty folder" : "Loading…"}</p>
       {anyHeat && <p className="dl-heatnote">{HEAT_DISCLOSURE}</p>}
-      {kids.length === 0 ? (
+      {dirPage && kids.length === 0 ? (
         <div className="dl-empty">Nothing in this folder yet.</div>
       ) : (
         <div className="dl-items">
           {kids.map((c) => {
             let meta = "";
             if (c.dir) {
-              const n = (c.children || []).length;
+              const n = c.item_count;
               meta = n + (n === 1 ? " item" : " items");
             } else {
               meta = [c.size ? humanSize(c.size) : "", c.time ? new Date(c.time).toLocaleDateString() : ""]
                 .filter(Boolean)
                 .join(" · ");
             }
-            const he = heatFor(heatMap, c.path, !!c.dir);
+            const he = heatFor(heatMap, c.path, c.dir);
             if (he) meta = heatText(he) + (meta ? " · " + meta : "");
             const conflict = c.dir ? null : parseConflict(c.path);
             // A folder's OWN rule only — a rule on an ancestor already showed
@@ -161,12 +195,17 @@ export function FolderListing(props: {
           })}
         </div>
       )}
+      {dirPage?.has_more && props.onLoadMore && (
+        <button className="ai-btn dl-more" onClick={props.onLoadMore} disabled={props.loadingMore}>
+          {props.loadingMore ? "Loading…" : "Show more"}
+        </button>
+      )}
       {props.hub && (
         <FolderHistory
           apiBase={props.apiBase}
-          prefix={node.path + "/"}
+          prefix={path + "/"}
           onOpen={onOpen}
-          onFullHistory={() => props.onFullHistory(node.path + "/")}
+          onFullHistory={() => props.onFullHistory(path + "/")}
           onRendered={props.onRendered}
         />
       )}

@@ -27,10 +27,13 @@ import { completionKeymap } from "@codemirror/autocomplete";
 import { foldKeymap } from "@codemirror/language";
 import { yCollab, yUndoManagerKeymap } from "y-codemirror.next";
 import * as Y from "yjs";
+import { getJSON } from "../api/http";
+import type { DirPage, SearchResult } from "../api/types";
+import { parentOf } from "../lib/treeview";
 import { type CollabDoc, type CollabStatus } from "../lib/collab";
 import { meetingSections } from "../lib/cm-meeting";
 import { slashMenu } from "../lib/cm-slash";
-import { openItems, previousNote, sections } from "../lib/meeting";
+import { collectCarryOverFiles, openItems, previousNote, sections } from "../lib/meeting";
 import { fetchBlobText, fileURLFor } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { askShrink, withdrawShrink } from "./ShrinkDialog";
@@ -110,7 +113,6 @@ export function Editor({
   me,
   mode = "markdown",
   meeting = false,
-  files,
   onInfo,
   onPending,
   handle,
@@ -140,8 +142,6 @@ export function Editor({
   // A meeting note (lib/meeting.ts isMeetingNote): per-person sections and
   // the meeting commands in the / menu.
   meeting?: boolean;
-  // Project file paths, for [[ links and finding the previous meeting.
-  files?: string[];
   onInfo?: (i: EditorInfo) => void;
   onPending?: (n: number) => void;
   // The open file, for a caller that writes it from outside the editor and
@@ -164,8 +164,6 @@ export function Editor({
   //    typist's cursor, which is the one thing this component must never do.
   const cb = useRef({ onSaved, onWriting, onStateChange, onCollab, onPeers, onExternal, onConflictCopy, onInfo, onPending });
   cb.current = { onSaved, onWriting, onStateChange, onCollab, onPeers, onExternal, onConflictCopy, onInfo, onPending };
-  const filesRef = useRef(files ?? []);
-  filesRef.current = files ?? [];
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const meetingRef = useRef(meeting);
@@ -325,7 +323,30 @@ export function Editor({
           syntaxHighlighting(editorHighlightStyle),
           slashMenu({
             me: who,
-            files: () => filesRef.current,
+            files: async (query: string) => {
+              const q = query.trim();
+              if (!q) {
+                const folder = parentOf(path);
+                const dp = await getJSON<DirPage>(
+                  apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=recent&limit=30",
+                ).catch(() => null);
+                const local = (dp?.files ?? []).map((f) => f.path);
+                if (local.length >= 10 || !folder) return local;
+                const rootDp = await getJSON<DirPage>(apiBase + "dir?sort=recent&limit=30").catch(() => null);
+                const seen = new Set(local);
+                for (const f of rootDp?.files ?? []) {
+                  if (!seen.has(f.path)) {
+                    seen.add(f.path);
+                    local.push(f.path);
+                  }
+                }
+                return local;
+              }
+              const res = await getJSON<SearchResult>(
+                apiBase + "search?q=" + encodeURIComponent(q) + "&kind=file&limit=30",
+              ).catch(() => null);
+              return (res?.files ?? []).map((f) => f.path);
+            },
             people: () => {
               const names = sections(view?.state.doc.toString() ?? "").map((x) => x.name);
               file.collab.awareness.getStates().forEach((st) => {
@@ -336,7 +357,20 @@ export function Editor({
             },
             carryOver: meetingRef.current
               ? async () => {
-                  const prev = previousNote(path, filesRef.current);
+                  const segs = path.split("/");
+                  const dmIdx = segs.lastIndexOf("daily-meetings");
+                  if (dmIdx < 0) return null;
+                  const meetingRoot = segs.slice(0, dmIdx + 1).join("/") + "/";
+                  const allFiles = await collectCarryOverFiles(meetingRoot, (prefix, cursor) =>
+                    getJSON<DirPage>(
+                      apiBase +
+                        "dir?prefix=" +
+                        encodeURIComponent(prefix) +
+                        "&sort=name&limit=500" +
+                        (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
+                    ).catch(() => null),
+                  );
+                  const prev = previousNote(path, allFiles);
                   if (!prev) return null;
                   const got = await fetchBlobText(fileURLFor(apiBase, prev));
                   return { from: prev, items: got.kind === "text" ? openItems(got.text) : [] };

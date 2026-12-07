@@ -492,16 +492,26 @@ func (s *Server) handleSummary(v *volume, w http.ResponseWriter, r *http.Request
 	q := r.URL.Query()
 	var paths []string
 	seen := map[string]bool{}
+	addPath := func(p string) bool {
+		if p == "" || seen[p] {
+			return true
+		}
+		seen[p] = true
+		paths = append(paths, p)
+		if len(paths) > 50 {
+			http.Error(w, "too many paths (max 50)", http.StatusBadRequest)
+			return false
+		}
+		return true
+	}
+	for _, raw := range q["path"] {
+		if !addPath(raw) {
+			return
+		}
+	}
 	for _, raw := range q["paths"] {
 		for _, part := range strings.Split(raw, ",") {
-			p := strings.TrimSpace(part)
-			if p == "" || seen[p] {
-				continue
-			}
-			seen[p] = true
-			paths = append(paths, p)
-			if len(paths) > 50 {
-				http.Error(w, "too many paths (max 50)", http.StatusBadRequest)
+			if !addPath(strings.TrimSpace(part)) {
 				return
 			}
 		}

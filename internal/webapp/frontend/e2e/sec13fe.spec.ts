@@ -410,7 +410,7 @@ test.describe("VolumeApp (single-volume mode)", () => {
   // session-long harnesses, which are already listening when this spawns. A
   // port inside it binds nowhere and the readiness poll below then answers
   // 200 from the harness that owns it — every assertion measures the wrong
-  // server (#vault-name reads "BearDrive", /api/tree says "this server hosts
+  // server (#vault-name reads "BearDrive", /api/config says "this server hosts
   // projects") instead of failing.
   const port = 8997;
   const base = `http://127.0.0.1:${port}`;
@@ -498,11 +498,11 @@ test.describe("VolumeApp (single-volume mode)", () => {
     // from the listing is a file the reader cannot reach or audit.
     // The server's own answer is the reference: a name the API lists and the
     // page does not is a file the reader cannot reach or audit.
-    const tree = await (await page.request.get(base + "/api/tree")).json();
-    const inApi = (tree.children ?? [])
-      .find((c: { path: string }) => c.path === "sec13")
-      ?.children?.map((c: { name: string }) => c.name) as string[] | undefined;
-    console.log("sec13fe volume /api/tree sec13:", JSON.stringify(inApi));
+    const dirPage = await (
+      await page.request.get(base + "/api/dir?prefix=" + encodeURIComponent("sec13/") + "&limit=500")
+    ).json();
+    const inApi = (dirPage.files ?? []).map((c: { name: string }) => c.name) as string[] | undefined;
+    console.log("sec13fe volume /api/dir sec13:", JSON.stringify(inApi));
     console.log(
       "sec13fe volume payloads written to disk:",
       JSON.stringify(accepted.map((s) => [...s].map((c) => c.codePointAt(0)!.toString(16)).join(" "))),
