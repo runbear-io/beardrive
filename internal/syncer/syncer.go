@@ -830,11 +830,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		localOps = nil
 		return nil
 	}
-	if s.Backend == nil {
-		// Offline / store-only cycle: commit scanned local ops immediately.
-		// Remote cycles hold localOps across pullWithState (while their blobs
-		// are already in the store and before materialize touches the working
-		// folder) so PullOps own_max_seq can renumber localOps before appending.
+	if !joining {
+		// Journal local edits before the pull on existing mounts so nothing
+		// remote or slow in pull can lose or overtake local work. If pull raises
+		// own_max_seq above preScanSeqBase, RebaseUnpushedOps renumbers only the
+		// still-unpushed tail in s.Store.
 		if err := commitLocal(); err != nil {
 			return nil, err
 		}
@@ -862,6 +862,19 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		for _, op := range pulled {
 			st.Lamport = absorbLamport(st.Lamport, op.Lamport)
 		}
+		if st.OwnMaxSeq > s.ownMaxSeq {
+			s.ownMaxSeq = st.OwnMaxSeq
+		}
+		if !joining && s.ownMaxSeq > preScanSeqBase && int64(myOpCount) > st.PushedOps {
+			newMax, _, rerr := s.Store.RebaseUnpushedOps(s.Device.ID, st.PushedOps, s.ownMaxSeq)
+			if rerr != nil {
+				return nil, fmt.Errorf("rebase unpushed ops: %w", rerr)
+			}
+			if newMax > ownMaxLocalSeq {
+				ownMaxLocalSeq = newMax
+			}
+		}
+		seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
 		switch {
 		case err == nil:
 			if st.Access == store.AccessNone {

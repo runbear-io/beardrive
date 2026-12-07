@@ -487,6 +487,136 @@ func (s *Store) AppendOps(device string, ops []journal.Op) error {
 	return nil
 }
 
+// RebaseUnpushedOps renumbers unpushed ops in device's local journal above
+// max(seqBase, max(pushed.Seq)) when a concurrent pull reveals the hub already
+// holds higher sequences for this device. Already-pushed prefix bytes remain
+// bit-for-bit intact; returns changed=false with zero disk writes when all
+// unpushed ops are already strictly above the floor.
+func (s *Store) RebaseUnpushedOps(device string, pushedOps, seqBase int64) (int64, bool, error) {
+	ops, err := s.DeviceOps(device)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(ops) == 0 {
+		return 0, false, nil
+	}
+	if pushedOps < 0 {
+		pushedOps = 0
+	}
+	if pushedOps >= int64(len(ops)) {
+		var maxExisting int64
+		for _, op := range ops {
+			if op.Seq > maxExisting {
+				maxExisting = op.Seq
+			}
+		}
+		return maxExisting, false, nil
+	}
+
+	floor := seqBase
+	for _, op := range ops[:pushedOps] {
+		if op.Seq > floor {
+			floor = op.Seq
+		}
+	}
+	cur := floor
+	needsRebase := false
+	maxSeq := cur
+	for i := int(pushedOps); i < len(ops); i++ {
+		if ops[i].Seq <= cur {
+			needsRebase = true
+			break
+		}
+		cur = ops[i].Seq
+		if cur > maxSeq {
+			maxSeq = cur
+		}
+	}
+	if !needsRebase {
+		return maxSeq, false, nil
+	}
+
+	for i := int(pushedOps); i < len(ops); i++ {
+		ops[i].Seq = floor + int64(i-int(pushedOps)) + 1
+	}
+	tailData, err := journal.Marshal(ops[pushedOps:])
+	if err != nil {
+		return 0, false, err
+	}
+
+	lp := s.JournalPath(device)
+	var prefix []byte
+	if pushedOps > 0 {
+		if off, _, ok := s.JournalPrefixAt(device, pushedOps); ok && off > 0 {
+			f, oerr := os.Open(lp)
+			if oerr == nil {
+				buf := make([]byte, off)
+				_, rerr := io.ReadFull(f, buf)
+				_ = f.Close()
+				if rerr == nil {
+					prefix = buf
+				}
+			}
+		}
+		if prefix == nil {
+			prefix, err = journal.Marshal(ops[:pushedOps])
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if len(prefix) > 0 && prefix[len(prefix)-1] != '\n' {
+			prefix = append(prefix, '\n')
+		}
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(lp), ".bdrive-tmp-")
+	if err != nil {
+		return 0, false, err
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpName) }
+	if len(prefix) > 0 {
+		if _, err := tmp.Write(prefix); err != nil {
+			_ = tmp.Close()
+			cleanupTmp()
+			return 0, false, err
+		}
+	}
+	if len(tailData) > 0 {
+		if _, err := tmp.Write(tailData); err != nil {
+			_ = tmp.Close()
+			cleanupTmp()
+			return 0, false, err
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := os.Rename(tmpName, lp); err != nil {
+		cleanupTmp()
+		return 0, false, err
+	}
+
+	s.mu.Lock()
+	delete(s.folds, device)
+	delete(s.prefixCache, device)
+	s.cachedFoldOK = false
+	_ = os.Remove(s.foldPath(device))
+	s.mu.Unlock()
+	return ops[len(ops)-1].Seq, true, nil
+}
+
 func countValidOps(ops []journal.Op) int {
 	n := 0
 	for _, op := range ops {
