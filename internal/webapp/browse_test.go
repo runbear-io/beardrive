@@ -1309,3 +1309,61 @@ func TestBrowse_SearchExactMatchFiniteJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestBrowse_BackfillDoesNotClobberConcurrentUpdate(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := uniqueProject("bf-race-" + driver)
+		tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		tNew := time.Date(2026, 12, 1, 22, 0, 0, 0, time.UTC)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:     proj,
+			JournalDev:  "d1",
+			Ops:         []journal.Op{{Seq: 1, Lamport: 1, Time: tOld, Device: "d1", Kind: journal.KindPut, Path: "notes/race.md", Blob: testSHA("old"), Size: 3, Mode: 0o644}},
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatalf("seed (%s): %v", driver, err)
+		}
+		// Force row into pre-backfill state (NULL dir columns + stale dirs_seq) so ensureDirsReady runs backfill.
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_files SET parent_dir = NULL, base_fold = NULL, op_unix = NULL, op_nsec = NULL WHERE project = ? AND path = ?`), proj, sqlPathKey("notes/race.md")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.w.ExecContext(ctx, ops.q(`UPDATE project_seq SET dirs_seq = -1 WHERE project = ?`), proj); err != nil {
+			t.Fatal(err)
+		}
+
+		fired := false
+		ops.testBackfillHook = func() {
+			if fired {
+				return
+			}
+			fired = true
+			// Simulate concurrent CommitOps updating notes/race.md to tNew after backfill read tOld.
+			if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+				Project:     proj,
+				JournalDev:  "d1",
+				Ops:         []journal.Op{{Seq: 2, Lamport: 2, Time: tNew, Device: "d1", Kind: journal.KindPut, Path: "notes/race.md", Blob: testSHA("new"), Size: 3, Mode: 0o644}},
+				MarkBackfil: true,
+			}); err != nil {
+				t.Errorf("concurrent CommitOps (%s): %v", driver, err)
+			}
+		}
+		defer func() { ops.testBackfillHook = nil }()
+
+		page, err := ops.ListDirPage(ctx, proj, "notes/", 50, "", "recent", false, pathFilter{})
+		if err != nil {
+			t.Fatalf("ListDirPage (%s): %v", driver, err)
+		}
+		if !fired {
+			t.Fatalf("testBackfillHook never fired (%s)", driver)
+		}
+		if len(page.Files) != 1 || !page.Files[0].Time.Equal(tNew) {
+			t.Fatalf("backfill clobbered concurrent update (%s): files=%+v, want Time=%v", driver, page.Files, tNew)
+		}
+		var gotUnix int64
+		if err := ops.r.QueryRowContext(ctx, ops.q(`SELECT op_unix FROM project_files WHERE project = ? AND path = ?`), proj, sqlPathKey("notes/race.md")).Scan(&gotUnix); err != nil || gotUnix != tNew.Unix() {
+			t.Fatalf("project_files.op_unix (%s) = %d (err=%v), want %d", driver, gotUnix, err, tNew.Unix())
+		}
+	})
+}

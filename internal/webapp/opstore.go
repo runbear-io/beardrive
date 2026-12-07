@@ -59,11 +59,12 @@ type OpStore struct {
 	backfilled     sync.Map // project -> bool
 	backfillFlight map[string]*backfillCall
 
-	largeStreamOnce sync.Once
-	largeStreamSem  chan struct{}
-	leaseSeq        atomic.Uint64
-	bucketFlight    singleflight.Group
-	dirsFlight      singleflight.Group
+	largeStreamOnce  sync.Once
+	largeStreamSem   chan struct{}
+	leaseSeq         atomic.Uint64
+	bucketFlight     singleflight.Group
+	dirsFlight       singleflight.Group
+	testBackfillHook func()
 }
 
 // acquireLargePage serializes SQL page fetches for >= 8 MiB full-history legacy

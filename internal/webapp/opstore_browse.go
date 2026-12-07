@@ -456,6 +456,9 @@ func (s *OpStore) backfillMissingDirFields(ctx context.Context, project string) 
 		if len(batch) == 0 {
 			return nil
 		}
+		if s.testBackfillHook != nil {
+			s.testBackfillHook()
+		}
 
 		tx, err := s.w.BeginTx(ctx, nil)
 		if err != nil {
@@ -475,13 +478,14 @@ func (s *OpStore) backfillMissingDirFields(ctx context.Context, project string) 
 					pf = pathFold(logical)
 				}
 				upds[i] = dirFieldUpd{
-					project:   it.proj,
-					rawPath:   it.rawPath,
-					parentDir: parentDir(logical),
-					baseFold:  baseFold(logical),
-					pathFold:  pf,
-					opUnix:    u,
-					opNsec:    ns,
+					project:    it.proj,
+					rawPath:    it.rawPath,
+					origOpTime: it.opTime,
+					parentDir:  parentDir(logical),
+					baseFold:   baseFold(logical),
+					pathFold:   pf,
+					opUnix:     u,
+					opNsec:     ns,
 				}
 			}
 			return upds
@@ -499,13 +503,14 @@ func (s *OpStore) backfillMissingDirFields(ctx context.Context, project string) 
 }
 
 type dirFieldUpd struct {
-	project   string
-	rawPath   string
-	parentDir string
-	baseFold  string
-	pathFold  string
-	opUnix    int64
-	opNsec    int32
+	project    string
+	rawPath    string
+	origOpTime string
+	parentDir  string
+	baseFold   string
+	pathFold   string
+	opUnix     int64
+	opNsec     int32
 }
 
 func (s *OpStore) applyDirFieldsBatchTx(ctx context.Context, tx *sql.Tx, upds []dirFieldUpd) error {
@@ -518,73 +523,36 @@ func (s *OpStore) applyDirFieldsBatchTx(ctx context.Context, tx *sql.Tx, upds []
 		if s.d == dialectPostgres {
 			var b strings.Builder
 			b.WriteString(`UPDATE project_files AS pf SET parent_dir = v.pd, base_fold = v.bf, path_fold = v.pf, op_unix = v.ou, op_nsec = v.ons FROM (VALUES `)
-			args := make([]any, 0, len(chunk)*7)
+			args := make([]any, 0, len(chunk)*8)
 			for i, u := range chunk {
 				if i > 0 {
 					b.WriteByte(',')
 				}
-				off := i*7 + 1
-				fmt.Fprintf(&b, `($%d::text,$%d::text,$%d::text,$%d::text,$%d::text,$%d::bigint,$%d::integer)`,
-					off, off+1, off+2, off+3, off+4, off+5, off+6)
-				args = append(args, u.project, u.rawPath, u.parentDir, u.baseFold, u.pathFold, u.opUnix, int(u.opNsec))
+				off := i*8 + 1
+				fmt.Fprintf(&b, `($%d::text,$%d::text,$%d::text,$%d::text,$%d::text,$%d::text,$%d::bigint,$%d::integer)`,
+					off, off+1, off+2, off+3, off+4, off+5, off+6, off+7)
+				args = append(args, u.project, u.rawPath, u.origOpTime, u.parentDir, u.baseFold, u.pathFold, u.opUnix, int(u.opNsec))
 			}
-			b.WriteString(`) AS v(proj, p, pd, bf, pf, ou, ons) WHERE pf.project = v.proj AND pf.path = v.p`)
+			// Guard on deleted = 0 AND op_time = v.ot so a stale read before tx
+			// never overwrites a concurrent CommitOps update with older op_unix/op_nsec.
+			b.WriteString(`) AS v(proj, p, ot, pd, bf, pf, ou, ons) WHERE pf.project = v.proj AND pf.path = v.p AND pf.deleted = 0 AND pf.op_time = v.ot`)
 			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 				return err
 			}
 			continue
 		}
-		// SQLite: group by project inside chunk (usually all rows share one project).
-		byProj := make(map[string][]dirFieldUpd)
-		var projs []string
-		for _, u := range chunk {
-			if _, ok := byProj[u.project]; !ok {
-				projs = append(projs, u.project)
-			}
-			byProj[u.project] = append(byProj[u.project], u)
+		stmt, err := tx.PrepareContext(ctx, `UPDATE project_files SET parent_dir = ?, base_fold = ?, path_fold = ?, op_unix = ?, op_nsec = ? WHERE project = ? AND path = ? AND deleted = 0 AND op_time = ?`)
+		if err != nil {
+			return err
 		}
-		for _, proj := range projs {
-			sub := byProj[proj]
-			var b strings.Builder
-			args := make([]any, 0, len(sub)*11+1)
-			b.WriteString(`UPDATE project_files SET parent_dir = CASE path`)
-			for _, u := range sub {
-				b.WriteString(` WHEN ? THEN ?`)
-				args = append(args, u.rawPath, u.parentDir)
-			}
-			b.WriteString(` END, base_fold = CASE path`)
-			for _, u := range sub {
-				b.WriteString(` WHEN ? THEN ?`)
-				args = append(args, u.rawPath, u.baseFold)
-			}
-			b.WriteString(` END, path_fold = CASE path`)
-			for _, u := range sub {
-				b.WriteString(` WHEN ? THEN ?`)
-				args = append(args, u.rawPath, u.pathFold)
-			}
-			b.WriteString(` END, op_unix = CASE path`)
-			for _, u := range sub {
-				b.WriteString(` WHEN ? THEN ?`)
-				args = append(args, u.rawPath, u.opUnix)
-			}
-			b.WriteString(` END, op_nsec = CASE path`)
-			for _, u := range sub {
-				b.WriteString(` WHEN ? THEN ?`)
-				args = append(args, u.rawPath, int(u.opNsec))
-			}
-			b.WriteString(` END WHERE project = ? AND path IN (`)
-			args = append(args, proj)
-			for i, u := range sub {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteByte('?')
-				args = append(args, u.rawPath)
-			}
-			b.WriteByte(')')
-			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+		for _, u := range chunk {
+			if _, err := stmt.ExecContext(ctx, u.parentDir, u.baseFold, u.pathFold, u.opUnix, int(u.opNsec), u.project, u.rawPath, u.origOpTime); err != nil {
+				_ = stmt.Close()
 				return err
 			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -639,13 +607,14 @@ func (s *OpStore) refreshTouchedDirFieldsTx(ctx context.Context, tx *sql.Tx, pro
 			if !pd.Valid || !bf.Valid || !ou.Valid || !ons.Valid ||
 				pd.String != wantPD || bf.String != wantBF || ou.Int64 != wantU || int32(ons.Int64) != wantNs || pf == "" {
 				upds = append(upds, dirFieldUpd{
-					project:   project,
-					rawPath:   rawPath,
-					parentDir: wantPD,
-					baseFold:  wantBF,
-					pathFold:  wantPF,
-					opUnix:    wantU,
-					opNsec:    wantNs,
+					project:    project,
+					rawPath:    rawPath,
+					origOpTime: opTime,
+					parentDir:  wantPD,
+					baseFold:   wantBF,
+					pathFold:   wantPF,
+					opUnix:     wantU,
+					opNsec:     wantNs,
 				})
 			}
 		}
@@ -742,13 +711,14 @@ func (s *OpStore) loadAllDirAggFromLiveFiles(ctx context.Context, q opQuerier, p
 		if !pd.Valid || !bf.Valid || !ou.Valid || !ons.Valid ||
 			pd.String != wantPD || bf.String != wantBF || ou.Int64 != wantU || int32(ons.Int64) != wantNs || pf == "" {
 			upds = append(upds, dirFieldUpd{
-				project:   project,
-				rawPath:   rawPath,
-				parentDir: wantPD,
-				baseFold:  wantBF,
-				pathFold:  wantPF,
-				opUnix:    wantU,
-				opNsec:    wantNs,
+				project:    project,
+				rawPath:    rawPath,
+				origOpTime: opTime,
+				parentDir:  wantPD,
+				baseFold:   wantBF,
+				pathFold:   wantPF,
+				opUnix:     wantU,
+				opNsec:     wantNs,
 			})
 		}
 		files[p] = FileInfo{Time: ts}
