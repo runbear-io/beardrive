@@ -656,9 +656,16 @@ func fzySearch(query string, labels []string, limit int, nameOnly bool) ([]fzyHi
 	for k, idx := range merged.idx {
 		var pos []int
 		fzyScoreLabel(q, &items[idx], nameOnly || (typoRows[idx] && typoNameOnly), typoRows[idx], lo, suffix, &rowsBuf, &pos)
+		sc := merged.score[k]
+		if math.IsInf(sc, 1) {
+			// encoding/json rejects +Inf; match frontend's finite ceiling (Palette.tsx 1e12).
+			sc = 1e12
+		} else if math.IsInf(sc, -1) || math.IsNaN(sc) {
+			sc = -1e12
+		}
 		hits[k] = fzyHit{
 			index:  idx,
-			score:  merged.score[k],
+			score:  sc,
 			ranges: fzyToRanges(pos, &items[idx]),
 		}
 	}

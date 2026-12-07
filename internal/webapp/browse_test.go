@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1260,6 +1261,51 @@ func TestBrowse_RenderWikilinksTransientErrorAndConcurrentRace(t *testing.T) {
 		wl2, _ := doc2["wikilinks"].(map[string]any)
 		if wl2["later"] != "notes/later.md" {
 			t.Fatalf("post-race follow-up (%s) wikilinks = %v, want notes/later.md", driver, wl2)
+		}
+	})
+}
+
+func TestBrowse_SearchExactMatchFiniteJSON(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		_, h, p, _ := seedBrowseOpStoreHub(t, ops)
+		base := "/api/p/" + p.ID + "/"
+		t0 := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    p.ID,
+			JournalDev: "d1",
+			Ops: []journal.Op{
+				{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: "sec13/notes.md", Blob: testSHA("sec13"), Size: 5, Mode: 0o644},
+				{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "d1", Kind: journal.KindPut, Path: "exact", Blob: testSHA("exact"), Size: 5, Mode: 0o644},
+			},
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatalf("seed (%s): %v", driver, err)
+		}
+
+		for _, q := range []string{"sec13", "exact", "sec13/notes.md", "notes.md sec13"} {
+			rec := get(t, h, base+"search?q="+url.QueryEscape(q))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET search?q=%s (%s): status=%d body=%s", q, driver, rec.Code, rec.Body)
+			}
+			var sr SearchResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &sr); err != nil {
+				t.Fatalf("GET search?q=%s (%s): invalid JSON (%v): %q", q, driver, err, rec.Body.String())
+			}
+			if len(sr.Dirs) == 0 && len(sr.Files) == 0 {
+				t.Fatalf("GET search?q=%s (%s): expected hits, got %+v", q, driver, sr)
+			}
+			for _, d := range sr.Dirs {
+				if math.IsInf(d.Score, 0) || math.IsNaN(d.Score) {
+					t.Fatalf("non-finite dir score %v for %s", d.Score, d.Path)
+				}
+			}
+			for _, f := range sr.Files {
+				if math.IsInf(f.Score, 0) || math.IsNaN(f.Score) {
+					t.Fatalf("non-finite file score %v for %s", f.Score, f.Path)
+				}
+			}
 		}
 	})
 }
