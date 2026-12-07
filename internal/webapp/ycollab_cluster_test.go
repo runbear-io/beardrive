@@ -598,9 +598,12 @@ func TestCollabParkCopyCallerCancellationPreservesBytes(t *testing.T) {
 		return blocked
 	})
 	t.Cleanup(blocked.release)
-	blocked.prefix = p.ID + "/blobs/"
 	h := srv.Handler()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	if rec := get(t, h, "/api/p/"+p.ID+"/dir"); rec.Code != http.StatusOK {
+		t.Fatalf("warm OpStore before timed parkCopy: %d %s", rec.Code, rec.Body)
+	}
+	blocked.prefix = p.ID + "/blobs/"
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if err := waitShutdownCall(t, func() error {
 		srv.parkCopy(ctx, coEditor, p.ID, "notes.md", "parked.md", "parked tail\n")
