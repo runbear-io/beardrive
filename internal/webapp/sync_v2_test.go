@@ -2639,3 +2639,39 @@ func TestSyncV2_PushRedefinesOpEmitsDiagnosticLog(t *testing.T) {
 		t.Fatalf("409 log leaked path/blob content: %q", logged)
 	}
 }
+
+func TestSyncV2_PullFailsClosedWhenJournalHeadErrors(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+	h, srv, c, p := permHub(t)
+	srv.Ops = ops
+	aliceDev := "alice-head-err"
+	secRegisterDevice(t, h, p.ID, c["alice"], aliceDev, "Alice Box", "darwin")
+
+	// Initial pull opens and backfills the volume's OpStore cleanly (200 OK).
+	req0 := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil)
+	req0.Header.Set("X-Bdrive-Device", aliceDev)
+	req0.AddCookie(c["alice"])
+	rec0 := httptest.NewRecorder()
+	h.ServeHTTP(rec0, req0)
+	if rec0.Code != http.StatusOK {
+		t.Fatalf("initial GET /sync/pull = %d %s, want 200 OK", rec0.Code, rec0.Body)
+	}
+
+	// Break journal_dev_heads so PullOps succeeds while JournalHead returns a DB error.
+	if _, err := ops.w.Exec(`DROP TABLE journal_dev_heads`); err != nil {
+		t.Fatalf("drop journal_dev_heads: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/p/"+p.ID+"/sync/pull?after_seq=0", nil)
+	req.Header.Set("X-Bdrive-Device", aliceDev)
+	req.AddCookie(c["alice"])
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("GET /sync/pull with broken journal_dev_heads = %d %s, want 502 Bad Gateway (must not spoof own_max_seq=0)", rec.Code, rec.Body)
+	}
+}

@@ -794,7 +794,20 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		return nil, fmt.Errorf("scan: %w", err)
 	}
 	res.RetryPaths = retryPaths
+	renumberLocalOps := func() {
+		if st.OwnMaxSeq > s.ownMaxSeq {
+			s.ownMaxSeq = st.OwnMaxSeq
+		}
+		afterPullBase := max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
+		if len(localOps) > 0 && ((joining && mountJoining) || afterPullBase > preScanSeqBase) {
+			for i := range localOps {
+				localOps[i].Seq = afterPullBase + int64(i) + 1
+			}
+		}
+		seqBase = afterPullBase
+	}
 	commitLocal := func() error {
+		renumberLocalOps()
 		if len(localOps) == 0 {
 			return nil
 		}
@@ -951,15 +964,6 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				kept = append(kept, op)
 			}
 			localOps = kept
-		}
-	}
-	if len(localOps) > 0 {
-		afterPullBase := max(s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
-		if (joining && mountJoining) || afterPullBase > preScanSeqBase {
-			for i := range localOps {
-				localOps[i].Seq = afterPullBase + int64(i) + 1
-			}
-			seqBase = afterPullBase
 		}
 	}
 	if err := commitLocal(); err != nil {

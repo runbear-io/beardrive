@@ -410,8 +410,13 @@ func (s *Server) handleSyncPull(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 	dev := deviceID(r)
 	if validDeviceID(dev) && s.ownsDevice(r, dev) && (s.Device.ID == "" || dev != canonDeviceID(s.Device.ID)) {
+		maxSeq, _, _, found, herr := opsStore.JournalHead(r.Context(), project, dev)
+		if herr != nil {
+			storageErr(w, http.StatusBadGateway, "could not read device journal head", herr)
+			return
+		}
 		var ownMaxSeq int64
-		if maxSeq, _, _, found, herr := opsStore.JournalHead(r.Context(), project, dev); herr == nil && found {
+		if found {
 			ownMaxSeq = maxSeq
 		}
 		resp["own_max_seq"] = ownMaxSeq

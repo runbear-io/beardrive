@@ -888,3 +888,71 @@ func TestSyncV2_ExistingDeviceRenumbersLocalOpsAfterPullRaisesOwnMaxSeq(t *testi
 		t.Fatalf("pushed Seq = %v, want [11] (renumbered above pull own_max_seq=10 even when joining=false)", got)
 	}
 }
+
+func TestSyncV2_PartialPullOwnMaxSeqRenumbersBeforeEarlyReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		page2Fn func() error
+	}{
+		{name: "forbidden", page2Fn: func() error { return remote.ErrForbidden }},
+		{name: "upgrade-required", page2Fn: func() error { return remote.ErrUpgradeRequired }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := sharedRemote(t)
+			sha1, sz1 := putMockBlob(t, base, "peer page 1\n")
+			t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+			var mu sync.Mutex
+			multiPage := false
+			mb := &mockOpSyncBackend{
+				Backend: base,
+				pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+					mu.Lock()
+					mp := multiPage
+					mu.Unlock()
+					if !mp {
+						return remote.PullOpsPage{NextSeq: afterSeq}, nil
+					}
+					if afterSeq == 0 {
+						return remote.PullOpsPage{
+							Ops: []journal.Op{{
+								Seq: 1, Lamport: 1, Time: t0, Device: "peer-1", Author: "alice@x.io",
+								Kind: journal.KindPut, Path: "peer.md", Blob: sha1, Size: sz1,
+							}},
+							NextSeq:   1,
+							HasMore:   true,
+							OwnMaxSeq: 15,
+						}, nil
+					}
+					return remote.PullOpsPage{}, tc.page2Fn()
+				},
+			}
+
+			sess := newDevice(t, "dev-partial-early", mb)
+			write(t, sess.Folder, "init.md", "initial\n")
+			if res, err := sess.Cycle(context.Background()); err != nil || !res.Pushed {
+				t.Fatalf("seed cycle: res=%+v err=%v", res, err)
+			}
+
+			mu.Lock()
+			multiPage = true
+			mu.Unlock()
+
+			write(t, sess.Folder, "local.md", "offline edit before error\n")
+			res2, err := sess.Cycle(context.Background())
+			if err != nil {
+				t.Fatalf("cycle 2 error: %v", err)
+			}
+			if !res2.NoAccess && !res2.UpgradeRequired {
+				t.Fatalf("expected early-return refusal result, got %+v", res2)
+			}
+			committed, err := sess.Store.OwnOpsFrom(sess.Device.ID, 1)
+			if err != nil {
+				t.Fatalf("OwnOpsFrom: %v", err)
+			}
+			if len(committed) != 1 || committed[0].Seq != 16 {
+				t.Fatalf("early-return committed ops = %+v, want 1 op renumbered to Seq=16", committed)
+			}
+		})
+	}
+}
