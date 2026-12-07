@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { coversProjectReceipts, recordProjectReceipt } from "../api/http";
 import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
-import { applyDeltasToCachedBrowse } from "./useBrowse";
+import { applyDeltasToCachedBrowse, cancelDirLoads, hasActiveDirLoads } from "./useBrowse";
 import { parseConflict } from "../lib/conflict";
 import { confirmActiveSharedFile, hasActiveSharedFile } from "../lib/sharedfile";
 import {
@@ -115,9 +115,11 @@ export function useProjectEvents(
       qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] }).some((q) => q.state.data !== undefined) ||
       qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] }).some((q) => q.state.data !== undefined);
     const isBrowseFetching = () =>
+      hasActiveDirLoads(qc, apiBase) ||
       qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] }).some((q) => q.state.fetchStatus === "fetching") ||
       qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] }).some((q) => q.state.fetchStatus === "fetching");
     const invalidateBrowseNow = () => {
+      cancelDirLoads(qc, apiBase);
       void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
       void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
       void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase] });
@@ -299,6 +301,7 @@ export function useProjectEvents(
         }
         if (cancelBrowseInFlight) return;
         cancelBrowseInFlight = true;
+        cancelDirLoads(qc, apiBase);
         void Promise.all([
           qc.cancelQueries({ queryKey: ["dir", apiBase] }),
           qc.cancelQueries({ queryKey: ["summary", apiBase] }),

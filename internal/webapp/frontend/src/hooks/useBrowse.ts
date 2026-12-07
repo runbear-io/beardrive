@@ -21,9 +21,9 @@ import {
   applyDirPageDeltasChecked,
   applySummaryDeltas,
   applySummaryDeltasChecked,
-  mergeDirPages,
   type TreeOrder,
 } from "../lib/treeview";
+import { cancelDirLoads, hasActiveDirLoads, loadMoreDirPageWith } from "../lib/dirLoad";
 
 export function dirQueryKey(
   apiBase: string,
@@ -176,15 +176,7 @@ export async function loadMoreDirPage(
   sort: TreeOrder,
   includeSystem = false,
 ): Promise<boolean> {
-  const key = dirQueryKey(apiBase, prefix, sort, includeSystem);
-  const current = qc.getQueryData<DirPage>(key);
-  if (!current?.has_more || !current.next_cursor) return false;
-  const req = buildDirRequest(apiBase, prefix, sort, includeSystem);
-  const next = await getJSON<DirPage>(
-    req.url + "&cursor=" + encodeURIComponent(current.next_cursor),
-  );
-  qc.setQueryData<DirPage>(key, (prev) => mergeDirPages(prev, next));
-  return next.has_more;
+  return loadMoreDirPageWith(qc, apiBase, prefix, sort, includeSystem, getJSON);
 }
 
 /* Lightweight project summary (/summary): total file count, latest edit time,
@@ -299,6 +291,7 @@ export function applyDeltasToCachedBrowse(
   const staleDirKeys: (readonly unknown[])[] = [];
   const staleSummaryKeys: (readonly unknown[])[] = [];
   if (!deltas.length) return { staleDirKeys, staleSummaryKeys };
+  cancelDirLoads(qc, apiBase);
   for (const entry of qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] })) {
     const key = entry.queryKey;
     const old = qc.getQueryData<DirPage>(key);
@@ -330,6 +323,7 @@ export async function patchBrowseAndRevalidate(
   apiBase: string,
   deltas: ChangeFileDelta[] = [],
 ): Promise<void> {
+  cancelDirLoads(qc, apiBase);
   await Promise.all([
     qc.cancelQueries({ queryKey: ["dir", apiBase] }),
     qc.cancelQueries({ queryKey: ["summary", apiBase] }),
@@ -344,4 +338,5 @@ export async function patchBrowseAndRevalidate(
 /* The heat arithmetic itself is pure and lives in lib/heat.ts (unit-tested
    without React); re-exported here so import sites don't care. */
 export { applyDirPageDeltas, applyDirPageDeltasChecked, applySummaryDeltas, applySummaryDeltasChecked };
+export { cancelDirLoads, hasActiveDirLoads };
 export { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "../lib/heat";
