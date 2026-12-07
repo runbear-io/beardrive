@@ -228,7 +228,7 @@ func TestSec_Lifecycle_ARemovedMembersOtherGrantsAreAllRefused(t *testing.T) {
 		body              any
 	}{
 		{"read a file", "GET", base + "file?path=bob.md", nil},
-		{"list the tree", "GET", base + "tree", nil},
+		{"list dir", "GET", base + "dir", nil},
 		{"read history", "GET", base + "history?path=bob.md", nil},
 		{"read heat", "GET", base + "heat", nil},
 		{"list shares", "GET", base + "shares", nil},
@@ -463,7 +463,7 @@ func TestSec_Token_RevokingOneCredentialEndsExactlyThatOne(t *testing.T) {
 	for _, u := range []string{
 		"/api/auth/me",
 		"/api/p/" + p.ID + "/sync/pull?after_seq=0",
-		"/api/p/" + p.ID + "/tree",
+		"/api/p/" + p.ID + "/dir",
 		"/api/projects",
 	} {
 		if rec := bearer("GET", u, tok); rec.Code == 200 {
@@ -475,7 +475,7 @@ func TestSec_Token_RevokingOneCredentialEndsExactlyThatOne(t *testing.T) {
 	if rec := bearer("GET", "/api/auth/me", other); rec.Code != 200 {
 		t.Errorf("revoking one device token killed another: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"]); rec.Code != 200 {
+	if rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"]); rec.Code != 200 {
 		t.Errorf("revoking a device token killed the browser session: %d %s", rec.Code, rec.Body)
 	}
 }

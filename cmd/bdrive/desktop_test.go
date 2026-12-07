@@ -160,10 +160,10 @@ func TestDesktopServer(t *testing.T) {
 		t.Fatalf("project not named after folder: %s", body)
 	}
 
-	// Tree: current state with provenance from the journal.
-	code, body = get("/api/p/" + hubID + "/tree")
+	// Dir: current state with provenance from the journal.
+	code, body = get("/api/p/" + hubID + "/dir")
 	if code != 200 || !strings.Contains(body, "readme.md") || !strings.Contains(body, "snow@runbear.io") {
-		t.Fatalf("tree: %d %s", code, body)
+		t.Fatalf("dir: %d %s", code, body)
 	}
 
 	// File: latest content wins.

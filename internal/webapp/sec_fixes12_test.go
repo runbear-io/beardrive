@@ -114,7 +114,7 @@ func TestSec_Meta_ASecondHubProcessHonoursARevokedOrgMembership(t *testing.T) {
 
 	// Baseline: bob is a member and the server authorizes him. This is the
 	// authorized request the finding is a delta from.
-	if rec := doAs(t, f.h, "GET", "/api/p/"+f.proj.ID+"/tree", nil, f.cook["bob"]); rec.Code != 200 {
+	if rec := doAs(t, f.h, "GET", "/api/p/"+f.proj.ID+"/dir", nil, f.cook["bob"]); rec.Code != 200 {
 		t.Fatalf("fixture: member read should be 200, got %d %s", rec.Code, rec.Body)
 	}
 
@@ -135,7 +135,7 @@ func TestSec_Meta_ASecondHubProcessHonoursARevokedOrgMembership(t *testing.T) {
 	}
 
 	// Same request, same account, now offboarded. It must 403.
-	rec := doAs(t, f.h, "GET", "/api/p/"+f.proj.ID+"/tree", nil, f.cook["bob"])
+	rec := doAs(t, f.h, "GET", "/api/p/"+f.proj.ID+"/dir", nil, f.cook["bob"])
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("an offboarded account still reads the org's project: %d %s\n"+
 			"projectPerm resolves membership through OrgDB.Role, which answers from the byID map "+

@@ -447,7 +447,7 @@ func (s *Server) projectReq(ctx context.Context, id, level string) (*volume, *ht
 	if err != nil {
 		return nil, nil, Project{}, fmt.Errorf("no such project %q", id)
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "/api/p/"+url.PathEscape(id)+"/tree", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "/api/p/"+url.PathEscape(id)+"/dir", nil)
 	if err != nil {
 		return nil, nil, Project{}, err
 	}
@@ -458,19 +458,6 @@ func (s *Server) projectReq(ctx context.Context, id, level string) (*volume, *ht
 		return nil, nil, Project{}, fmt.Errorf("no such project %q", id)
 	}
 	return v, req, p, nil
-}
-
-// visibleIn is one project's files as this caller may see them.
-func (s *Server) visibleIn(ctx context.Context, id, level string) (map[string]FileInfo, *http.Request, error) {
-	v, req, _, err := s.projectReq(ctx, id, level)
-	if err != nil {
-		return nil, nil, err
-	}
-	snap, err := v.snapshot(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	return visibleFiles(snap.files, s.visibility(req)), req, nil
 }
 
 func (s *Server) projectOpReq(ctx context.Context, id, level string) (*volume, *http.Request, Project, *RemoteSource, error) {

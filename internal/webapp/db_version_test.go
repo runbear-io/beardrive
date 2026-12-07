@@ -163,7 +163,7 @@ func BenchmarkAuthorizedRequest(b *testing.B) {
 			}
 			srv := &Server{Projects: db, Dir: LocalDirectory{OrgDB: orgs}, Auth: auth}
 			id := db.List()[0].ID
-			req := httptest.NewRequest("GET", "/api/p/"+id+"/tree", nil)
+			req := httptest.NewRequest("GET", "/api/p/"+id+"/dir", nil)
 			b.Run(fmt.Sprintf("%s/%d", name, n), func(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					p, ok := srv.Projects.Get(id)

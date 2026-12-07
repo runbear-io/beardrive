@@ -42,7 +42,24 @@ func (s *Server) seedTemplate(ctx context.Context, projectID string, t templates
 	}
 
 	existing := map[string]bool{}
-	if snap, err := v.snapshot(ctx); err == nil {
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return err
+		}
+		var candidates []string
+		for _, f := range t.Files {
+			if clean, err := cleanUploadPath(f.Path); err == nil {
+				candidates = append(candidates, clean)
+			}
+		}
+		live, err := rs.ops.LiveFilesBatch(ctx, rs.project, candidates, pathFilter{})
+		if err != nil {
+			return err
+		}
+		for p := range live {
+			existing[p] = true
+		}
+	} else if snap, err := v.snapshot(ctx); err == nil {
 		for p := range snap.files {
 			existing[p] = true
 		}

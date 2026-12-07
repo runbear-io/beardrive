@@ -255,11 +255,11 @@ func TestSec_Leak_RealConfigPathKeepsSecretsOffTheWire(t *testing.T) {
 		{"admin /api/admin/policy", admin, base + "/api/admin/policy"},
 		{"admin /api/admin/pending", admin, base + "/api/admin/pending"},
 		{"admin project get", admin, base + "/api/projects/" + id},
-		{"admin tree", admin, base + "/api/p/" + id + "/tree"},
+		{"admin dir", admin, base + "/api/p/" + id + "/dir"},
 		{"missing file error", admin, base + "/api/p/" + id + "/file?path=nope.md"},
 		{"missing blob error", admin, base + "/api/p/" + id + "/blob?sha=" + strings.Repeat("a", 64)},
 		{"missing store object error", admin, base + "/api/p/" + id + "/store/object?key=blobs/" + strings.Repeat("b", 64)},
-		{"unknown project error", admin, base + "/api/p/00000000-0000-0000-0000-000000000000/tree"},
+		{"unknown project error", admin, base + "/api/p/00000000-0000-0000-0000-000000000000/dir"},
 		{"anonymous SPA shell", anon, base + "/"},
 		{"sign-in page", anon, base + "/auth/login"},
 	}

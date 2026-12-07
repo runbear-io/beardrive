@@ -35,16 +35,12 @@ func TestDirSourceServesFolder(t *testing.T) {
 		".git/config":    "noise",          // .git must be skipped
 	})
 
-	var root Node
-	if err := json.Unmarshal(get(t, h, "/api/tree").Body.Bytes(), &root); err != nil {
+	var page DirPage
+	if err := json.Unmarshal(get(t, h, "/api/dir").Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	names := []string{}
-	for _, n := range root.Children {
-		names = append(names, n.Name)
-	}
-	if len(root.Children) != 2 || root.Children[0].Name != "notes" || root.Children[1].Name != "README.md" {
-		t.Fatalf("tree children = %v, want [notes README.md]", names)
+	if len(page.Dirs) != 1 || page.Dirs[0].Name != "notes" || len(page.Files) != 1 || page.Files[0].Name != "README.md" {
+		t.Fatalf("dir = dirs:%v files:%v, want [notes] [README.md]", page.Dirs, page.Files)
 	}
 
 	rec := get(t, h, "/api/file?path=notes/plan.md")

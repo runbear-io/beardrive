@@ -123,7 +123,6 @@ func TestAppKeyReadsOnlyWhatItIsGranted(t *testing.T) {
 		}
 	}
 	for _, c := range []struct{ method, url string }{
-		{"GET", "/api/p/" + pid + "/tree"},
 		{"GET", "/api/p/" + pid + "/dir"},
 		{"GET", "/api/p/" + pid + "/search?q=plan"},
 		{"GET", "/api/p/" + pid + "/summary"},

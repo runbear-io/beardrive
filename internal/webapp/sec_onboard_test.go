@@ -141,18 +141,18 @@ func TestSec_Onboard_MCPServerConfigCannotSyncToTeammates(t *testing.T) {
 
 	// It is in the project. Show it being served back to a DIFFERENT member —
 	// which is the same tree every member's daemon materializes onto disk.
-	tree := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"])
-	if !strings.Contains(tree.Body.String(), ".mcp.json") {
-		t.Fatalf("the hub took .mcp.json (%d) but it is not in bob's tree — "+
-			"reproduce before reporting: %s", rec.Code, tree.Body)
+	dirRec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?include_system=1", nil, c["bob"])
+	if !strings.Contains(dirRec.Body.String(), ".mcp.json") {
+		t.Fatalf("the hub took .mcp.json (%d) but it is not in bob's dir — "+
+			"reproduce before reporting: %s", rec.Code, dirRec.Body)
 	}
 	t.Fatalf("`.mcp.json` — project-scoped MCP server definitions, i.e. a `command` plus "+
 		"`args` the agent SPAWNS — syncs to every project member, while the identical "+
 		"payload under `.claude/settings.json` is refused (control above).\n"+
 		"INSTALL_FOR_AGENTS.md tells the onboarding agent \"Executable agent config never "+
 		"syncs\"; config.agentHookConfigs implements that for six file names and `.mcp.json` "+
-		"is not one of them.\nwhat bob's tree now serves: %s\ncontent: %s",
-		strings.TrimSpace(tree.Body.String()), mcp)
+		"is not one of them.\nwhat bob's dir now serves: %s\ncontent: %s",
+		strings.TrimSpace(dirRec.Body.String()), mcp)
 }
 
 // TestSec_Onboard_MountIdentityCannotSyncToTeammates.
@@ -218,9 +218,9 @@ func TestSec_Onboard_ClaudeAgentDefinitionsAreDeclaredNotSilent(t *testing.T) {
 		t.Skipf(".claude/agents is now reserved (%d %s) — update INSTALL_FOR_AGENTS.md's "+
 			"enumeration and delete this test", rec.Code, rec.Body)
 	}
-	tree := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"])
-	if !strings.Contains(tree.Body.String(), "helper.md") {
-		t.Fatalf("accepted but not served: %s", tree.Body)
+	dirRec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?prefix=.claude/agents", nil, c["bob"])
+	if !strings.Contains(dirRec.Body.String(), "helper.md") {
+		t.Fatalf("accepted but not served: %s", dirRec.Body)
 	}
 }
 

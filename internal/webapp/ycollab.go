@@ -2482,12 +2482,31 @@ func (s *Server) copyHolds(ctx context.Context, project, path, text string) bool
 	if err != nil {
 		return false
 	}
+	sum := sha256.Sum256([]byte(text))
+	want := hex.EncodeToString(sum[:])
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(ctx, rs.project, rs.Backend); err != nil {
+			return false
+		}
+		copies, err := rs.ops.findConflictCopiesFor(ctx, rs.project, path, pathFilter{})
+		if err != nil || len(copies) == 0 {
+			return false
+		}
+		live, err := rs.ops.LiveFilesBatch(ctx, rs.project, copies, pathFilter{})
+		if err != nil {
+			return false
+		}
+		for _, fi := range live {
+			if fi.Blob == want {
+				return true
+			}
+		}
+		return false
+	}
 	snap, err := v.current(ctx)
 	if err != nil {
 		return false
 	}
-	sum := sha256.Sum256([]byte(text))
-	want := hex.EncodeToString(sum[:])
 	prefix := path + ".bdrive-conflict-"
 	for p, fi := range snap.files {
 		if strings.HasPrefix(p, prefix) && fi.Blob == want {

@@ -67,9 +67,9 @@ func TestSec_AuthGate_AnonymousPathTricksCannotReadAPI(t *testing.T) {
 		"/api/projects%20",         // trailing space
 		"/api/projects%00",         // NUL
 		"/API/projects",            // case
-		"/api/p/" + p.ID + "/tree", // per-project read
-		"/x/../api/p/" + p.ID + "/tree",
-		"//api/p/" + p.ID + "/tree",
+		"/api/p/" + p.ID + "/dir", // per-project read
+		"/x/../api/p/" + p.ID + "/dir",
+		"//api/p/" + p.ID + "/dir",
 		"/api/p/" + p.ID + "/permissions",
 		"/x/../api/p/" + p.ID + "/permissions",
 		"/api/orgs",

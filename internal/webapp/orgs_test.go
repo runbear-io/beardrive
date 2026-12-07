@@ -181,7 +181,7 @@ func TestOrgWallsProjectRoutes(t *testing.T) {
 		method, url string
 		body        any
 	}{
-		{"GET", base + "tree", nil},
+		{"GET", base + "dir", nil},
 		{"GET", base + "file?path=x.md", nil},
 		{"GET", base + "download?path=x.md", nil},
 		{"GET", base + "render?path=x.md", nil},
@@ -249,8 +249,8 @@ func TestOrgInviteFlow(t *testing.T) {
 	if rec := doAs(t, h, "POST", "/api/invites/"+inv.Token, nil, bob); rec.Code != 200 {
 		t.Fatalf("accept: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(t, h, "GET", "/api/p/"+pa.ID+"/tree", nil, bob); rec.Code != 200 {
-		t.Fatalf("tree after joining: %d %s", rec.Code, rec.Body)
+	if rec := doAs(t, h, "GET", "/api/p/"+pa.ID+"/dir", nil, bob); rec.Code != 200 {
+		t.Fatalf("dir after joining: %d %s", rec.Code, rec.Body)
 	}
 
 	// a bogus token doesn't

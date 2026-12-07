@@ -464,7 +464,6 @@ func TestCommentsS2DoNotLoadFullSnapshot(t *testing.T) {
 	}
 	v.mu.Lock()
 	v.snap = nil
-	v.snapSeq, v.snapRev = 0, 0
 	v.mu.Unlock()
 
 	th := postComment(t, h, p.ID, map[string]any{"path": "wiki/report.md", "body": "no full load"}, c["bob"])
@@ -653,6 +652,9 @@ func TestMoveIndexErrorFailsClosed(t *testing.T) {
 	if !ok || v == nil {
 		t.Fatal("missing volume")
 	}
+	if rs, ok := v.source.(*RemoteSource); ok {
+		rs.ops = nil // exercise the non-OpStore snapshot + placeThreads path directly
+	}
 	snap, err := v.current(context.Background())
 	if err != nil {
 		t.Fatalf("v.current: %v", err)
@@ -660,9 +662,6 @@ func TestMoveIndexErrorFailsClosed(t *testing.T) {
 	failSnap := &snapshot{
 		files:       snap.files,
 		movesLoader: func(context.Context) (moveIndex, error) { return nil, errors.New("db timeout") },
-	}
-	if rs, ok := v.source.(*RemoteSource); ok {
-		rs.ops = nil // exercise the snapshot + placeThreads comment path directly
 	}
 	v.mu.Lock()
 	v.snap = failSnap
@@ -684,7 +683,7 @@ func TestMoveIndexErrorFailsClosed(t *testing.T) {
 	}
 }
 
-func TestMoveIndexInvalidatedWhenSeqChangesWithoutFileMapChange(t *testing.T) {
+func TestShareBlockedWhenHistoricalDeletePrecedesNewerWrite(t *testing.T) {
 	h, srv, _, p, f := commentHub(t)
 	sh, err := srv.Shares.Create(p.ID, "wiki/report.md", "alice@x.io", 0)
 	if err != nil {
@@ -694,7 +693,7 @@ func TestMoveIndexInvalidatedWhenSeqChangesWithoutFileMapChange(t *testing.T) {
 	tFuture := time.Now().UTC().Add(10 * time.Minute)
 	f.putAt("dev1", "wiki/report.md", "replacement file content\n", tFuture)
 
-	// Hit GET /s/<token> so v.snap loads and caches snap1.movesLoaded == true.
+	// Hit GET /s/<token> on S2 directly (no full-project snapshot loaded).
 	srec1 := httptest.NewRecorder()
 	h.ServeHTTP(srec1, httptest.NewRequest(http.MethodGet, "/s/"+sh.Token, nil))
 	if srec1.Code != http.StatusOK {
@@ -702,7 +701,7 @@ func TestMoveIndexInvalidatedWhenSeqChangesWithoutFileMapChange(t *testing.T) {
 	}
 
 	// Arrive a historical delete between sh.CreatedAt and tFuture via another device.
-	// The live files map is unchanged (tFuture still wins), only seq/rev advances.
+	// The live file stays at wiki/report.md, while seq/rev advance.
 	tMid := tFuture.Add(-5 * time.Minute)
 	f.delAt("dev2", "wiki/report.md", tMid)
 
@@ -712,15 +711,14 @@ func TestMoveIndexInvalidatedWhenSeqChangesWithoutFileMapChange(t *testing.T) {
 	if v == nil {
 		t.Fatal("missing volume")
 	}
-	snap2, err := v.current(context.Background())
-	if err != nil {
-		t.Fatalf("v.current after historical del: %v", err)
-	}
-	if snap2.movesLoaded {
-		t.Fatal("installState copied stale movesLoaded=true after seq changed without file-map change")
+	v.mu.Lock()
+	snap := v.snap
+	v.mu.Unlock()
+	if snap != nil {
+		t.Fatalf("S2 share GET unexpectedly loaded full-project snapshot")
 	}
 
-	// followFile must now observe the intermediate delete and stop serving replacement content.
+	// SQL FollowFilesBatch must now observe the intermediate delete and stop serving replacement content.
 	srec2 := httptest.NewRecorder()
 	h.ServeHTTP(srec2, httptest.NewRequest(http.MethodGet, "/s/"+sh.Token, nil))
 	if srec2.Code == http.StatusOK {

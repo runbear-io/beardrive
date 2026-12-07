@@ -367,10 +367,8 @@ func resolveFolder(idx moveIndex, files map[string]FileInfo, dir string) (string
 }
 
 // handleResolve serves GET .../resolve?path= — "this address is empty, where
-// did it go?". The SPA calls it only on a miss (it decides a path is missing
-// from /tree alone and never fetches the file, so the canonical header on
-// /file would never reach the browser) and it is the only shape that covers
-// a moved folder, which has no content fetch to hang a header on.
+// did it go?". It answers redirects for moved files and moved folders (a moved
+// folder has no content fetch to carry a canonical redirect header on).
 func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("stat") == "1" {
 		s.handleResolveStat(v, w, r)

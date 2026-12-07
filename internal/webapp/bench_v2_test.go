@@ -124,19 +124,19 @@ func TestBenchV2_LargeProjectReadsAndMemory(t *testing.T) {
 	}
 
 	h := srv.Handler()
-	treeURL := "/api/p/" + p.ID + "/tree?slim=1"
+	dirURL := "/api/p/" + p.ID + "/dir?limit=200"
 	histURL := "/api/p/" + p.ID + "/history?path=" + targetPath + "&n=7"
 	fileURL := "/api/p/" + p.ID + "/file?path=" + targetPath
 	renderURL := "/api/p/" + p.ID + "/render?path=" + targetPath
 
 	// Trigger initial backfill once, then measure warm S2 operations.
 	bfStart := time.Now()
-	rec0 := get(t, h, treeURL)
+	rec0 := get(t, h, dirURL)
 	if rec0.Code != 200 {
-		t.Fatalf("warm tree: %d %s", rec0.Code, rec0.Body.String())
+		t.Fatalf("warm dir: %d %s", rec0.Code, rec0.Body.String())
 	}
 	bfDur := time.Since(bfStart)
-	treeBytes := rec0.Body.Len()
+	dirBytes := rec0.Body.Len()
 	etag := rec0.Header().Get("ETag")
 	if recH0 := get(t, h, histURL); recH0.Code != 200 {
 		t.Fatalf("warm history: %d %s", recH0.Code, recH0.Body.String())
@@ -188,22 +188,22 @@ func TestBenchV2_LargeProjectReadsAndMemory(t *testing.T) {
 			label, iters, p50, p95, maxD, allocKB, fnGets, fnLists)
 	}
 
-	measureWithSetup("tree_slim_304_steady", 10, nil, func(i int) {
-		req := httptest.NewRequest("GET", treeURL, nil)
+	measureWithSetup("dir_304_steady", 10, nil, func(i int) {
+		req := httptest.NewRequest("GET", dirURL, nil)
 		req.Header.Set("If-None-Match", etag)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotModified {
-			t.Fatalf("tree 304: %d", rec.Code)
+			t.Fatalf("dir 304: %d", rec.Code)
 		}
 	})
 
-	measureWithSetup("tree_slim_200_after_push", 10, func(i int) {
+	measureWithSetup("dir_200_after_push", 10, func(i int) {
 		pushTail(fmt.Sprintf("projects/dir-000/file-%05d.md", 1))
 	}, func(i int) {
-		rec := get(t, h, treeURL)
+		rec := get(t, h, dirURL)
 		if rec.Code != 200 {
-			t.Fatalf("tree after push: %d", rec.Code)
+			t.Fatalf("dir after push: %d", rec.Code)
 		}
 	})
 
@@ -242,8 +242,8 @@ func TestBenchV2_LargeProjectReadsAndMemory(t *testing.T) {
 		}
 	})
 
-	t.Logf("BENCHV2_2 dataset files=%d ops=%d moves=%d tree_json_bytes=%d initial_backfill_ms=%.1f",
-		numFiles, numOps, numMoves, treeBytes, bfDur.Seconds()*1000)
+	t.Logf("BENCHV2_2 dataset files=%d ops=%d moves=%d dir_json_bytes=%d initial_backfill_ms=%.1f",
+		numFiles, numOps, numMoves, dirBytes, bfDur.Seconds()*1000)
 }
 
 // Bench-V2-3: Full syncer.Session.Cycle over real httptest.NewServer + HTTP OpSyncer
@@ -671,7 +671,7 @@ func TestBenchV2_MultiInstancePostgresRYOWAndContention(t *testing.T) {
 		totalBatches.Load(), elapsedContend.Seconds()*1000, deadlocks.Load(), otherErrs.Load(), cp50, cp95,
 		ryowIters, staleReads, rp50, rp95, lAfter-lBefore)
 
-	// Part C: PG16 10,000-op project tree?slim=1 and history?path=...&n=7 read latency.
+	// Part C: PG16 10,000-op project dir and history?path=...&n=7 read latency.
 	pRead, _, err := db.GetOrCreate("pg-reads-10k", "")
 	if err != nil {
 		t.Fatal(err)
@@ -706,23 +706,23 @@ func TestBenchV2_MultiInstancePostgresRYOWAndContention(t *testing.T) {
 		}
 	}
 	_, hRead := mkHub("pg-hub-read")
-	pgTreeURL := "/api/p/" + pRead.ID + "/tree?slim=1"
+	pgDirURL := "/api/p/" + pRead.ID + "/dir?limit=200"
 	pgHistURL := "/api/p/" + pRead.ID + "/history?path=projects/incident/retro.md&n=7"
-	if rec := get(t, hRead, pgTreeURL); rec.Code != 200 {
-		t.Fatalf("pg warm tree: %d %s", rec.Code, rec.Body.String())
+	if rec := get(t, hRead, pgDirURL); rec.Code != 200 {
+		t.Fatalf("pg warm dir: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := get(t, hRead, pgHistURL); rec.Code != 200 {
 		t.Fatalf("pg warm hist: %d %s", rec.Code, rec.Body.String())
 	}
 
 	const pgReadIters = 20
-	var treeDurs, histDurs []time.Duration
+	var dirDurs, histDurs []time.Duration
 	for i := 0; i < pgReadIters; i++ {
 		rt := time.Now()
-		if rec := get(t, hRead, pgTreeURL); rec.Code != 200 {
-			t.Fatalf("pg tree read %d: %d", i, rec.Code)
+		if rec := get(t, hRead, pgDirURL); rec.Code != 200 {
+			t.Fatalf("pg dir read %d: %d", i, rec.Code)
 		}
-		treeDurs = append(treeDurs, time.Since(rt))
+		dirDurs = append(dirDurs, time.Since(rt))
 
 		rh := time.Now()
 		if rec := get(t, hRead, pgHistURL); rec.Code != 200 {
@@ -730,9 +730,9 @@ func TestBenchV2_MultiInstancePostgresRYOWAndContention(t *testing.T) {
 		}
 		histDurs = append(histDurs, time.Since(rh))
 	}
-	tp50, tp95, _ := benchStats(treeDurs)
+	tp50, tp95, _ := benchStats(dirDurs)
 	hp50, hp95, _ := benchStats(histDurs)
-	t.Logf("BENCHV2_5_PG_READS ops=10000 iters=%d pg_tree_slim_p50_ms=%.2f pg_tree_slim_p95_ms=%.2f pg_history_n7_p50_ms=%.2f pg_history_n7_p95_ms=%.2f",
+	t.Logf("BENCHV2_5_PG_READS ops=10000 iters=%d pg_dir_p50_ms=%.2f pg_dir_p95_ms=%.2f pg_history_n7_p50_ms=%.2f pg_history_n7_p95_ms=%.2f",
 		pgReadIters, tp50, tp95, hp50, hp95)
 }
 
@@ -766,11 +766,10 @@ func TestBenchV2_136kBrowse(t *testing.T) {
 		searchURL := base + "search?q=doc-0039"
 		summaryURL := base + "summary?paths=area-00/project-00/group-00/doc-0000.md,area-00/project-00&since=2026-11-30T00:00:00Z"
 		resolveURL := base + "resolve?stat=1&path=area-00/project-00/group-00/doc-0000.md&ancestors=1"
-		treeURL := base + "tree?slim=1"
 
 		// Warm up.
 		var rootETag string
-		for _, u := range []string{dirRootURL, dirLeafURL, searchURL, summaryURL, resolveURL, treeURL} {
+		for _, u := range []string{dirRootURL, dirLeafURL, searchURL, summaryURL, resolveURL} {
 			rec := get(t, h, u)
 			if rec.Code != 200 {
 				t.Fatalf("%s warm %s: %d %s", label, u, rec.Code, rec.Body)
@@ -801,9 +800,8 @@ func TestBenchV2_136kBrowse(t *testing.T) {
 		srch50, srch95, srchB := measure(searchURL, nil, 200)
 		sum50, sum95, sumB := measure(summaryURL, nil, 200)
 		res50, res95, resB := measure(resolveURL, nil, 200)
-		tree50, tree95, treeB := measure(treeURL, nil, 200)
 
-		t.Logf("BENCHV2_136K backend=%s files=%d dir_root_p50=%.2fms dir_root_p95=%.2fms dir_root_bytes=%d dir_304_p50=%.2fms dir_304_p95=%.2fms dir_leaf_p50=%.2fms dir_leaf_p95=%.2fms dir_leaf_bytes=%d search_p50=%.2fms search_p95=%.2fms search_bytes=%d summary_p50=%.2fms summary_p95=%.2fms summary_bytes=%d resolve_p50=%.2fms resolve_p95=%.2fms resolve_bytes=%d tree_slim_p50=%.2fms tree_slim_p95=%.2fms tree_slim_bytes=%d",
+		t.Logf("BENCHV2_136K backend=%s files=%d dir_root_p50=%.2fms dir_root_p95=%.2fms dir_root_bytes=%d dir_304_p50=%.2fms dir_304_p95=%.2fms dir_leaf_p50=%.2fms dir_leaf_p95=%.2fms dir_leaf_bytes=%d search_p50=%.2fms search_p95=%.2fms search_bytes=%d summary_p50=%.2fms summary_p95=%.2fms summary_bytes=%d resolve_p50=%.2fms resolve_p95=%.2fms resolve_bytes=%d",
 			label, totalFiles,
 			dRoot50, dRoot95, dRootB,
 			d304_50, d304_95,
@@ -811,7 +809,6 @@ func TestBenchV2_136kBrowse(t *testing.T) {
 			srch50, srch95, srchB,
 			sum50, sum95, sumB,
 			res50, res95, resB,
-			tree50, tree95, treeB,
 		)
 	}
 

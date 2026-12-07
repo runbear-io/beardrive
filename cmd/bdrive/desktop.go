@@ -102,7 +102,6 @@ var desktopRoutes = []struct {
 	// Browsing and history are the whole point of the app: they read this
 	// machine's working folder and volume store, and keep working offline.
 	{"GET /api/projects/{project}", routeLocal, "name and created come from mounts.json; the level is PermRead by design"},
-	{"GET /api/p/{project}/tree", routeLocal, "the local working folder"},
 	{"GET /api/p/{project}/dir", routeLocal, "paginated local directory listing over SQL/local store"},
 	{"GET /api/p/{project}/search", routeLocal, "local path search over SQL/local store"},
 	{"GET /api/p/{project}/summary", routeLocal, "local file counts and freshness summary"},

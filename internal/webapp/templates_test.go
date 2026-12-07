@@ -152,27 +152,41 @@ func TestConfigListsTemplates(t *testing.T) {
 	}
 }
 
-// treePaths is the set of file paths a project's tree lists.
+// treePaths returns the set of file paths listed under the project via paginated /dir.
 func treePaths(t *testing.T, h http.Handler, id string) map[string]bool {
 	t.Helper()
-	rec := do(t, h, "GET", "/api/p/"+id+"/tree", nil)
-	if rec.Code != 200 {
-		t.Fatalf("tree: %d %s", rec.Code, rec.Body)
-	}
-	var root Node
-	if err := json.Unmarshal(rec.Body.Bytes(), &root); err != nil {
-		t.Fatal(err)
-	}
 	out := map[string]bool{}
-	var walk func(*Node)
-	walk = func(n *Node) {
-		if !n.Dir && n.Path != "" {
-			out[n.Path] = true
-		}
-		for _, c := range n.Children {
-			walk(c)
+	var walk func(prefix string)
+	walk = func(prefix string) {
+		cursor := ""
+		for {
+			u := "/api/p/" + id + "/dir?limit=200"
+			if prefix != "" {
+				u += "&prefix=" + strings.TrimSuffix(prefix, "/")
+			}
+			if cursor != "" {
+				u += "&cursor=" + cursor
+			}
+			rec := do(t, h, "GET", u, nil)
+			if rec.Code != 200 {
+				t.Fatalf("dir %s: %d %s", u, rec.Code, rec.Body)
+			}
+			var page DirPage
+			if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range page.Files {
+				out[f.Path] = true
+			}
+			for _, d := range page.Dirs {
+				walk(d.Path)
+			}
+			if !page.HasMore || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
 		}
 	}
-	walk(&root)
+	walk("")
 	return out
 }

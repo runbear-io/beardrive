@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // getEnc is get() with an Accept-Encoding, since that is the whole subject
@@ -29,16 +30,15 @@ func getEnc(t *testing.T, h http.Handler, url, accept string) *httptest.Response
 }
 
 func TestJSONIsCompressedForClientsThatAskAndNotForOthers(t *testing.T) {
-	// The tree carries names, not contents, so the fixture has to be MANY
-	// files rather than big ones — which is also what the real payload is:
-	// 5,734 nodes of highly repetitive paths, timestamps and author strings.
+	// The listing carries names, not contents, so the fixture has to be MANY
+	// files rather than big ones — repetitive paths, timestamps and author strings.
 	files := map[string]string{}
 	for i := 0; i < 120; i++ {
 		files[fmt.Sprintf("areas/team/daily-meetings/2026-09/note-%03d.md", i)] = "x"
 	}
 	h := dirServer(t, files)
 
-	asked := getEnc(t, h, "/api/tree", "gzip, deflate, br")
+	asked := getEnc(t, h, "/api/dir?prefix=areas/team/daily-meetings/2026-09&limit=200", "gzip, deflate, br")
 	if got := asked.Header().Get("Content-Encoding"); got != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", got)
 	}
@@ -60,12 +60,12 @@ func TestJSONIsCompressedForClientsThatAskAndNotForOthers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gzip body did not read to completion (missing trailer?): %v", err)
 	}
-	var root Node
-	if err := json.Unmarshal(body, &root); err != nil {
-		t.Fatalf("decompressed body is not the tree: %v", err)
+	var page DirPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decompressed body is not DirPage: %v", err)
 	}
 
-	plain := getEnc(t, h, "/api/tree", "")
+	plain := getEnc(t, h, "/api/dir?prefix=areas/team/daily-meetings/2026-09&limit=200", "")
 	if got := plain.Header().Get("Content-Encoding"); got != "" {
 		t.Fatalf("Content-Encoding = %q for a client that did not ask", got)
 	}
@@ -73,8 +73,8 @@ func TestJSONIsCompressedForClientsThatAskAndNotForOthers(t *testing.T) {
 		t.Errorf("the two clients got different documents: raw %d, inflated %d",
 			plain.Body.Len(), len(body))
 	}
-	// A tree is repetitive enough that anything short of a large factor means
-	// the compressor is not really running. Production measures 11x.
+	// Repetitive enough that anything short of a large factor means
+	// the compressor is not really running.
 	if plain.Body.Len() < onTheWire*3 {
 		t.Errorf("raw %d vs %d on the wire — barely compressed",
 			plain.Body.Len(), onTheWire)
@@ -83,7 +83,7 @@ func TestJSONIsCompressedForClientsThatAskAndNotForOthers(t *testing.T) {
 
 func TestGzipIsRefusedByQZero(t *testing.T) {
 	h := dirServer(t, map[string]string{"a.md": "x"})
-	rec := getEnc(t, h, "/api/tree", "gzip;q=0, identity")
+	rec := getEnc(t, h, "/api/dir", "gzip;q=0, identity")
 	if got := rec.Header().Get("Content-Encoding"); got != "" {
 		t.Fatalf("Content-Encoding = %q, but the client refused gzip", got)
 	}
@@ -218,25 +218,25 @@ The tree revalidates instead of re-sending.
 	hashed to answer a 304. On a real project that is ~150 KB compressed
 	against 30 bytes, every time a reload or the safety-net refetch asks.
 */
-func TestTreeRevalidatesWithAnETag(t *testing.T) {
+func TestDirRevalidatesWithAnETag(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.md"), []byte("# A"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Source: &DirSource{Root: root}, Volume: "local", Refresh: 0}
+	s := &Server{Source: &DirSource{Root: root}, Volume: "local", Refresh: time.Minute}
 	h := s.Handler()
 
-	first := get(t, h, "/api/tree")
+	first := get(t, h, "/api/dir")
 	etag := first.Header().Get("ETag")
 	if etag == "" {
-		t.Fatal("no ETag on the tree")
+		t.Fatal("no ETag on /api/dir")
 	}
-	if cc := first.Header().Get("Cache-Control"); cc != "no-cache" {
-		t.Fatalf("Cache-Control = %q, want no-cache (revalidate, not reuse blindly)", cc)
+	if cc := first.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("Cache-Control = %q, want private, no-cache (revalidate, not reuse blindly)", cc)
 	}
 
 	rec := httptest.NewRecorder()
-	again := httptest.NewRequest("GET", "/api/tree", nil)
+	again := httptest.NewRequest("GET", "/api/dir", nil)
 	again.Header.Set("If-None-Match", etag)
 	h.ServeHTTP(rec, again)
 	if rec.Code != http.StatusNotModified {
@@ -246,20 +246,21 @@ func TestTreeRevalidatesWithAnETag(t *testing.T) {
 		t.Fatalf("304 carried %d bytes of body", rec.Body.Len())
 	}
 
-	// A change has to break the tag, or the client would hold a stale tree
+	// A change has to break the tag, or the client would hold a stale listing
 	// until something else invalidated it.
 	if err := os.WriteFile(filepath.Join(root, "b.md"), []byte("# B"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	s.single().invalidate()
 	rec = httptest.NewRecorder()
-	third := httptest.NewRequest("GET", "/api/tree", nil)
+	third := httptest.NewRequest("GET", "/api/dir", nil)
 	third.Header.Set("If-None-Match", etag)
 	h.ServeHTTP(rec, third)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d after a write, want 200", rec.Code)
 	}
 	if rec.Header().Get("ETag") == etag {
-		t.Fatal("the ETag did not move when the tree did")
+		t.Fatal("the ETag did not move when the directory changed")
 	}
 }
 
@@ -324,74 +325,6 @@ func TestRangeResponsesAreNotCompressed(t *testing.T) {
 	}
 }
 
-/*
-?slim=1 drops what the children chain already says.
-
-	Every node's path is its ancestors' names plus its own, so re-sending it
-	was 29% of this response and 22% of it even after gzip. Opt-in, because a
-	tab running a cached bundle still refetches this tree and a field it reads
-	vanishing underneath it would break every link on the page.
-*/
-func TestSlimTreeOmitsDerivablePaths(t *testing.T) {
-	files := map[string]string{}
-	for i := 0; i < 40; i++ {
-		files[fmt.Sprintf("areas/team/daily-meetings/2026-09/note-%02d.md", i)] = "x"
-	}
-	h := dirServer(t, files)
-
-	full := get(t, h, "/api/tree")
-	slim := get(t, h, "/api/tree?slim=1")
-	if slim.Code != http.StatusOK {
-		t.Fatalf("slim tree = %d", slim.Code)
-	}
-	if !strings.Contains(full.Body.String(), `"path"`) {
-		t.Fatal("the default response must still carry paths — older clients read them")
-	}
-	if strings.Contains(slim.Body.String(), `"path"`) {
-		t.Error("slim response still carries paths")
-	}
-	if slim.Body.Len() >= full.Body.Len() {
-		t.Errorf("slim %d bytes is not smaller than full %d", slim.Body.Len(), full.Body.Len())
-	}
-
-	// The names and the shape are untouched: the client rebuilds paths from
-	// exactly this, so anything missing here cannot be reconstructed.
-	var root Node
-	if err := json.Unmarshal(slim.Body.Bytes(), &root); err != nil {
-		t.Fatal(err)
-	}
-	var walk func(n *Node, prefix string) int
-	walk = func(n *Node, prefix string) int {
-		seen := 0
-		for _, c := range n.Children {
-			if c.Name == "" {
-				t.Error("a node with no name cannot have its path rebuilt")
-			}
-			p := c.Name
-			if prefix != "" {
-				p = prefix + "/" + c.Name
-			}
-			if c.Dir {
-				seen += walk(c, p)
-			} else {
-				seen++
-				if _, ok := files[p]; !ok {
-					t.Errorf("rebuilt path %q is not a file that was served", p)
-				}
-			}
-		}
-		return seen
-	}
-	if n := walk(&root, ""); n != len(files) {
-		t.Errorf("rebuilt %d files, served %d", n, len(files))
-	}
-
-	// And it still revalidates: the ETag is over what was actually sent.
-	if slim.Header().Get("ETag") == full.Header().Get("ETag") {
-		t.Error("slim and full share an ETag despite being different bodies")
-	}
-}
-
 func TestGzipResponses_AbortPanicSkipsEOFempTrailer(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h := gzipResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -399,7 +332,7 @@ func TestGzipResponses_AbortPanicSkipsEOFempTrailer(t *testing.T) {
 		_, _ = io.WriteString(w, `{"partial":true`)
 		panic(http.ErrAbortHandler)
 	}))
-	req := httptest.NewRequest(http.MethodGet, "/api/tree", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/dir", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 
 	var recovered any

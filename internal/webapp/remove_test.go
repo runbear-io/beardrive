@@ -32,8 +32,8 @@ func TestRemoveWritesDeleteOp(t *testing.T) {
 		t.Fatalf("remove response = %+v", out)
 	}
 
-	if rec := do(t, h, "GET", base+"tree", nil); strings.Contains(rec.Body.String(), "ideas.md") {
-		t.Fatalf("removed file still in the tree: %s", rec.Body)
+	if rec := do(t, h, "GET", base+"dir", nil); strings.Contains(rec.Body.String(), "ideas.md") {
+		t.Fatalf("removed file still in /dir: %s", rec.Body)
 	}
 	entries := historyOf(t, h, base, "ideas.md")
 	if len(entries) != 2 {

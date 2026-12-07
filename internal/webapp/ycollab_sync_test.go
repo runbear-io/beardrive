@@ -57,11 +57,21 @@ func roomText(s *Server, room string) string {
 func conflictTexts(t *testing.T, s *Server, id, path string) map[string]string {
 	t.Helper()
 	_, v, _ := s.projectVolume(id)
+	out := map[string]string{}
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		copies, err := rs.ops.findConflictCopiesFor(context.Background(), rs.project, path, pathFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range copies {
+			out[p] = get(t, s.Handler(), "/api/p/"+id+"/file?path="+p).Body.String()
+		}
+		return out
+	}
 	snap, err := v.current(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]string{}
 	for p := range snap.files {
 		if strings.HasPrefix(p, path+".bdrive-conflict-") {
 			out[p] = get(t, s.Handler(), "/api/p/"+id+"/file?path="+p).Body.String()
@@ -1572,7 +1582,7 @@ func TestCollabEightPeersMeetingNoteExitChaos(t *testing.T) {
 	if cc := conflictTexts(t, a, p.ID, path); len(cc) != 0 {
 		t.Fatalf("%d conflict copies: %v", len(cc), slices.Collect(maps.Keys(cc)))
 	}
-	for _, u := range []string{"/api/p/" + p.ID + "/tree", "/api/p/" + p.ID + "/history?prefix=areas/&n=1000"} {
+	for _, u := range []string{"/api/p/" + p.ID + "/dir", "/api/p/" + p.ID + "/history?prefix=areas/&n=1000"} {
 		for _, h := range []http.Handler{ha, hb} {
 			rec := read(h, agent, u)
 			if rec.Code != http.StatusOK {

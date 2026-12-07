@@ -544,7 +544,7 @@ func TestMergingAloneChangesNothingForOldClients(t *testing.T) {
 		"/api/p/" + p.ID + "/sync/pull?after_seq=0",
 		"/api/p/" + p.ID + "/store/list?prefix=blobs/",
 		"/api/p/" + p.ID + "/store/exists?key=blobs/" + strings.Repeat("a", 64),
-		"/api/p/" + p.ID + "/tree",
+		"/api/p/" + p.ID + "/dir",
 	} {
 		if rec := doAs(t, h, "GET", url, nil, c["bob"]); rec.Code != 200 {
 			t.Errorf("%s: %d %s — an old client broke on a hub with no folder rules", url, rec.Code, rec.Body)

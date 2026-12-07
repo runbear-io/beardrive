@@ -80,22 +80,25 @@ func TestSec_Folder_HiddenFolderIsNotReadableThroughAnyViewerDoor(t *testing.T) 
 	}
 }
 
-// The tree is the listing every other surface is navigated from: a hidden
+// The folder listing is the surface every other view navigates from: a hidden
 // folder must not appear in it at all, not even as an empty directory.
-func TestSec_Folder_HiddenFolderIsAbsentFromTheTree(t *testing.T) {
+func TestSec_Folder_HiddenFolderIsAbsentFromDir(t *testing.T) {
 	h, _, c, p, _ := hiddenHub(t)
-	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["bob"])
+	rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir", nil, c["bob"])
 	if rec.Code != 200 {
-		t.Fatalf("tree: %d %s", rec.Code, rec.Body)
+		t.Fatalf("dir: %d %s", rec.Code, rec.Body)
 	}
 	if strings.Contains(rec.Body.String(), "vault") || strings.Contains(rec.Body.String(), "secret.md") {
-		t.Fatalf("the tree named a hidden folder: %s", rec.Body)
+		t.Fatalf("dir named a hidden folder: %s", rec.Body)
 	}
-	if !strings.Contains(rec.Body.String(), "open.md") {
-		t.Fatalf("the tree lost a visible file: %s", rec.Body)
+	if body := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?prefix=notes", nil, c["bob"]).Body.String(); !strings.Contains(body, "open.md") {
+		t.Fatalf("dir lost a visible file: %s", body)
 	}
-	if body := doAs(t, h, "GET", "/api/p/"+p.ID+"/tree", nil, c["carol"]).Body.String(); !strings.Contains(body, "secret.md") {
-		t.Fatalf("carol, who is granted the folder, cannot see it in the tree: %s", body)
+	if body := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?prefix=vault", nil, c["bob"]).Body.String(); strings.Contains(body, "secret.md") {
+		t.Fatalf("bob read hidden folder listing: %s", body)
+	}
+	if body := doAs(t, h, "GET", "/api/p/"+p.ID+"/dir?prefix=vault", nil, c["carol"]).Body.String(); !strings.Contains(body, "secret.md") {
+		t.Fatalf("carol, who is granted the folder, cannot see it in dir: %s", body)
 	}
 }
 
