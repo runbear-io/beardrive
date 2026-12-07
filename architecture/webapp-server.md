@@ -42,8 +42,16 @@ classDiagram
         -grantSweepOnce sync.Once
         -routes what Handler registered
         -frameKey frame-token HMAC key, loaded from Root
+        -wikiLinkCache sync.Map (blob sha -> bool)
+        -wikiLinkCacheCount atomic.Int64
         +Handler() http.Handler
         +headBlob(ctx, volume, path) (sha, ok)
+        -handleDir() GET {prefix}dir, PermRead (paginated listing, 304 ETag)
+        -handleResolve() GET {prefix}resolve (?stat=1 extended status + ancestors)
+        -handleSearch() GET {prefix}search, PermRead (fzy-ranked SQL + DirSource search)
+        -handleSummary() GET {prefix}summary, PermRead (file_count, conflicts, fresh_dirs)
+        -handleInsights() GET /api/p/{project}/insights, PermRead (reads + staleness)
+        -handleRender() / -renderVersion() / -attachWikilinks() HTML + resolved wikilinks map
         -pathLocks sync.Map (one mutex per project+path)
         -comments *commentCache (comments.go)
         -collabMu sync.Mutex
@@ -75,7 +83,14 @@ classDiagram
     }
     note for gzipWriter "Everything the viewer serves went out raw to browsers that asked for gzip on every request: a 1.65 MB tree that is 148 KB compressed, a 1.34 MB script bundle that is 431 KB. Outermost in Handler, so it covers what authGate and the rate limiter write themselves. Content types are an ALLOWLIST — an unknown type is left alone rather than compressed hopefully, and everything already compressed is binary with a type of its own. What it refuses to touch is the interesting part. text/event-stream: excluded outright, and this implements Flush AND Unwrap, because a wrapper implementing neither is how live updates and co-editing died behind an analytics middleware once (refuseUnstreamable exists because of it). /store/*: skipped by PATH, not merely when a body is already encoded — syncer.pull skips a journal that did not grow and then resumes at a BYTE OFFSET, so a length meaning anything other than bytes-on-this-socket re-downloads forever. 206/Content-Range: skipped, since a range is an offset into the plaintext and http.FileServerFS answers ranges for the embedded assets. Content-Length: kept as X-Uncompressed-Length, because the file viewer decides too-large-to-render BEFORE reading the body (useBlob.ts) and compressing would have silently disarmed that."
     note for Server "writeJSONCached is writeJSON for a response worth revalidating rather than re-sending: tree and heat carry an ETag over the encoded bytes plus Cache-Control: no-cache, and answer If-None-Match with a bodiless 304. The body is still built and hashed to answer one — the saving is the transfer, not the work, and the work was already being done."
-    note for recordingMux "Exists for one caller: cmd/bdrive/desktop.go must classify every per-project route this hub serves, because a route it does not know falls through to local state and answers plausibly and WRONGLY. That has shipped twice. Recording beats parsing server.go: the per-project block builds eight patterns at runtime by concatenating a prefix, so a source scanner would silently miss exactly the routes it is meant to police."
+    class desktopRoutes {
+        <<cmd/bdrive/desktop.go>>
+        routeLocal: /dir, /search, /summary, /resolve
+        routeProxy: /insights
+    }
+    recordingMux ..> desktopRoutes : TestDesktopRoutesClassified classifies every {project} route
+    note for recordingMux "Exists for one caller: cmd/bdrive/desktop.go must classify every per-project route this hub serves, because a route it does not know falls through to local state and answers plausibly and WRONGLY. That has shipped twice. Recording beats parsing server.go: the per-project block builds patterns at runtime by concatenating a prefix, so a source scanner would silently miss exactly the routes it is meant to police."
+    note for Server "handleDir / handleResolve?stat=1 / handleSearch / handleSummary / handleInsights implement paginated browsing, rich path/NFC/case/move resolution, fzy-ranked search, freshness badges, and read-staleness insights with 3-mode parity across Hub S2 (OpStore), Desktop local volumes, and DirSource, while keeping /tree intact. handleRender, renderVersion, and POST {prefix}ycollab/sync?render=1 keep RenderMarkdown pure (shares untouched) and attach a permission-filtered wikilinks map via OpStore.ResolveWikilinks or snapshot paths; renderETag switches between w0 and w1-<vis>-<seq>-<rev> using Server.wikiLinkCache for pre-open 304 fast paths."
     note for Server "upload/content is CONDITIONAL when the caller asks. A browser sends If-Match carrying the sha its buffer was read at (the ETag the read already returned), and a mismatch is a 409 carrying the sha that replaced it — because the alternative, taking the body wholesale, is what two browsers holding different documents did to each other every few seconds when one of them lost the co-editing relay: six characters typed by one editor gone, no conflict copy, no warning. The relay is gone and those two browsers now share one document, so that particular divergence cannot recur — but this door still guards the file against every writer that never touches a CRDT at all: an agent, the CLI, a device syncing. A stale base carrying the SAME content is not a conflict, it is a late arrival, and answering it 409 made the editor park copies of text nobody disputed. Optional by design: a caller that sends no If-Match gets the old behaviour. MCP write (given a sha) and edit (always) send one, so the agent door and the editor share this one precondition and this one lock. The check and the write are serialized per path (lockPath), or both halves of a simultaneous save pass a check that the other invalidates and the second still erases the first; a lock holds one process, so on a journal-backed source the base also rides into appendOpsIf (commitBase). The sha reported back is READ BACK, never the content sha just uploaded: a DirSource identifies a file by mtime and size, so handing the caller what it sent would hand it a value the next comparison could never match, and every save after the first on `bdrive serve --dir` would be parked as a conflict copy."
     note for Server "Close publishes its caller context and cancels the process-lifetime collab context BEFORE snapshotting or taking leaseMu. Renewers, snapshot timers, writer waits and park retries capture the process context when created; OnLoad combines it with the request context. Explicit shutdown snapshots and lease release use the independent caller context, so a healthy tail is still written. Storage helpers carry the selected context through file reads, history/head, seed claims and upload CAS; an expired lease release leaves storage to expire by TTL."
     note for Server "ReportRead is the desktop's read seam, dead on a hub. The sidecar keeps no ReadLedger and answers the viewer routes locally, so a person reading in the Mac app reached no ledger at all while the same file in the web app counted. The hook hands each viewer read to the sidecar, which forwards it to the project's own hub as HUMAN traffic — routing it through the agent report route instead would have filed a person's browsing as a device's."
@@ -813,15 +828,30 @@ classDiagram
         8 MaxOpenConns, 2 MaxIdleConns, 45s Idle, 30m Lifetime
     }
     class OpStore {
-        <<opstore.go>>
+        <<opstore.go, opstore_browse.go>>
         -w, -r *sql.DB SQLite 1-conn writer + 4-conn query_only reader, Postgres shared caller-owned pool when !ownsDB
         -ownsDB bool
+        -dirsFlight singleflight.Group
+        +project_files nullable cols: parent_dir, base_fold, op_unix, op_nsec
+        +project_dirs(project, dir_path, parent_dir, direct_items, latest_unix, latest_nsec)
+        +project_seq.dirs_seq BIGINT DEFAULT -1
+        +partial indexes: idx_pfiles_live_parent, _mtime, _base_fold, _conflicts, _dir_nulls
         +OpenOpStore(driver, dsn)
         +OpenOpStoreWithDB(db, driver) ownsDB=false
         +SetMaxConns(writeMax, readMax) guarded when !ownsDB
         +HeartbeatRevision(...) SQL fallback for rollout_drain
+        +ListDirPage(ctx, project, prefix, limit, cursor, sort, includeSys, vis) DirPage
+        +ResolveStat(ctx, project, path, ancestors, sort, vis) ResolveStatResult
+        +ResolveForward(ctx, project, path) (to, ok, err)
+        +ResolveFolder(ctx, project, dir) (to, ok, err)
+        +SearchPaths(ctx, project, q, prefix, kind, limitDirs, limitFiles, nameOnly, vis) SearchResult
+        +Summary(ctx, project, paths, since, hasSince, vis) SummaryResult
+        +ResolveWikilinks(ctx, project, targets, vis) map
+        +ResolveWikilinksWithState(ctx, project, targets, vis) (map, seq, rev, err)
+        +Insights(ctx, project, scope, days, drill, hasDrill, mode, heat, vis, now) InsightsResponse
         +Close() leaves shared DB open when !ownsDB
     }
+    note for OpStore "project_dirs and nullable project_files dir columns stay in sync incrementally on CommitOps and via ensureDirsReady (backfillMissingDirFields + dirs_seq incremental/full catch-up outside project_seq FOR UPDATE) to survive mixed Deploy-A rollouts and deletes without scanning project_files per read."
     class DataIndex {
         <<dataindex.go>>
         -w, -r *sql.DB SQLite separate applier 2-conn and query_only 4-conn pools, Postgres shared caller-owned pool when !ownsDB, 2s statement timeout

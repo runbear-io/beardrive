@@ -174,7 +174,8 @@ type HistoryEntry struct {
 	Session string `json:"session,omitempty"`
 	// Seq is the op's sequence number in its device's journal: with
 	// device.id it names one op uniquely, which Time (whole seconds) cannot.
-	Seq int64 `json:"seq,omitempty"`
+	Seq  int64 `json:"seq,omitempty"`
+	Live bool  `json:"live"`
 }
 
 // histLess is the display order of the history feed: newest wall-clock time
@@ -421,6 +422,12 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		devs[from] = res
 	}
 	entries := make([]HistoryEntry, len(matched))
+	var liveFiles map[string]FileInfo
+	if len(matched) > 0 {
+		if snap, snapErr := v.snapshotWithReceipts(r.Context(), r.Header); snapErr == nil && snap != nil {
+			liveFiles = snap.files
+		}
+	}
 	for k, rawIdx := range matched {
 		i := int(rawIdx)
 		op, from := idx.opAt(i)
@@ -429,11 +436,12 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		if !res.registered && op.Device == from {
 			dev.Name = op.DeviceName // the journal's owner describing itself
 		}
+		_, live := liveFiles[op.Path]
 		entries[k] = HistoryEntry{
 			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: idx.kindAt(i),
 			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
-			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq,
+			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Live: live,
 		}
 	}
 	out := map[string]any{"entries": entries}

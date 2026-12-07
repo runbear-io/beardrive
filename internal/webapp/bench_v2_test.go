@@ -637,7 +637,7 @@ func TestBenchV2_MultiInstancePostgresRYOWAndContention(t *testing.T) {
 	mkHub := func(id string) (*Server, http.Handler) {
 		s := &Server{
 			Root: lcb, Projects: db, Ops: ops,
-			Device: Identity{ID: id, Name: id, Author: id + "@test"},
+			Device:  Identity{ID: id, Name: id, Author: id + "@test"},
 			Refresh: 60 * time.Second, Upload: UploadConfig{Enabled: true},
 		}
 		h := s.Handler()
@@ -734,4 +734,192 @@ func TestBenchV2_MultiInstancePostgresRYOWAndContention(t *testing.T) {
 	hp50, hp95, _ := benchStats(histDurs)
 	t.Logf("BENCHV2_5_PG_READS ops=10000 iters=%d pg_tree_slim_p50_ms=%.2f pg_tree_slim_p95_ms=%.2f pg_history_n7_p50_ms=%.2f pg_history_n7_p95_ms=%.2f",
 		pgReadIters, tp50, tp95, hp50, hp95)
+}
+
+func TestBenchV2_136kBrowse(t *testing.T) {
+	if os.Getenv("BDRIVE_RUN_BENCH") == "" {
+		t.Skip("set BDRIVE_RUN_BENCH=1 to run")
+	}
+
+	const totalFiles = 136000
+	const areas = 10
+	const projects = 20
+	const groups = 17
+	// 10 * 20 * 17 * 40 = 136,000 files
+	const filesPerGroup = 40
+	const measureIters = 15
+
+	benchPath := func(idx int) string {
+		gIdx := idx / filesPerGroup
+		f := idx % filesPerGroup
+		a := gIdx / (projects * groups)
+		rem := gIdx % (projects * groups)
+		p := rem / groups
+		g := rem % groups
+		return fmt.Sprintf("area-%02d/project-%02d/group-%02d/doc-%04d.md", a, p, g, f)
+	}
+
+	runServerBench := func(t *testing.T, label string, h http.Handler, base string) {
+		t.Helper()
+		dirRootURL := base + "dir"
+		dirLeafURL := base + "dir?prefix=area-00/project-00/group-00/&sort=recent"
+		searchURL := base + "search?q=doc-0039"
+		summaryURL := base + "summary?paths=area-00/project-00/group-00/doc-0000.md,area-00/project-00&since=2026-11-30T00:00:00Z"
+		resolveURL := base + "resolve?stat=1&path=area-00/project-00/group-00/doc-0000.md&ancestors=1"
+		treeURL := base + "tree?slim=1"
+
+		// Warm up.
+		var rootETag string
+		for _, u := range []string{dirRootURL, dirLeafURL, searchURL, summaryURL, resolveURL, treeURL} {
+			rec := get(t, h, u)
+			if rec.Code != 200 {
+				t.Fatalf("%s warm %s: %d %s", label, u, rec.Code, rec.Body)
+			}
+			if u == dirRootURL {
+				rootETag = rec.Header().Get("ETag")
+			}
+		}
+
+		measure := func(u string, headers map[string]string, wantCode int) (p50, p95 float64, bodyBytes int) {
+			durs := make([]time.Duration, 0, measureIters)
+			for i := 0; i < measureIters; i++ {
+				t0 := time.Now()
+				rec := secfixDo(t, h, "GET", u, nil, nil, headers)
+				durs = append(durs, time.Since(t0))
+				if rec.Code != wantCode {
+					t.Fatalf("%s %s iter %d: code=%d want=%d body=%s", label, u, i, rec.Code, wantCode, rec.Body)
+				}
+				bodyBytes = rec.Body.Len()
+			}
+			p50, p95, _ = benchStats(durs)
+			return p50, p95, bodyBytes
+		}
+
+		dRoot50, dRoot95, dRootB := measure(dirRootURL, nil, 200)
+		d304_50, d304_95, _ := measure(dirRootURL, map[string]string{"If-None-Match": rootETag}, 304)
+		dLeaf50, dLeaf95, dLeafB := measure(dirLeafURL, nil, 200)
+		srch50, srch95, srchB := measure(searchURL, nil, 200)
+		sum50, sum95, sumB := measure(summaryURL, nil, 200)
+		res50, res95, resB := measure(resolveURL, nil, 200)
+		tree50, tree95, treeB := measure(treeURL, nil, 200)
+
+		t.Logf("BENCHV2_136K backend=%s files=%d dir_root_p50=%.2fms dir_root_p95=%.2fms dir_root_bytes=%d dir_304_p50=%.2fms dir_304_p95=%.2fms dir_leaf_p50=%.2fms dir_leaf_p95=%.2fms dir_leaf_bytes=%d search_p50=%.2fms search_p95=%.2fms search_bytes=%d summary_p50=%.2fms summary_p95=%.2fms summary_bytes=%d resolve_p50=%.2fms resolve_p95=%.2fms resolve_bytes=%d tree_slim_p50=%.2fms tree_slim_p95=%.2fms tree_slim_bytes=%d",
+			label, totalFiles,
+			dRoot50, dRoot95, dRootB,
+			d304_50, d304_95,
+			dLeaf50, dLeaf95, dLeafB,
+			srch50, srch95, srchB,
+			sum50, sum95, sumB,
+			res50, res95, resB,
+			tree50, tree95, treeB,
+		)
+	}
+
+	runOpStoreBackendBench := func(t *testing.T, label, driver, dsn string) {
+		t.Helper()
+		ctx := context.Background()
+		ops, err := OpenOpStore(driver, dsn)
+		if err != nil {
+			t.Fatalf("%s OpenOpStore: %v", label, err)
+		}
+		t.Cleanup(func() { _ = ops.Close() })
+
+		root := t.TempDir()
+		be, err := remote.Open(ctx, "file://"+root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = be.Close() })
+		db, err := OpenProjectDB(filepath.Join(t.TempDir(), "projects.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _, err := db.GetOrCreate(fmt.Sprintf("bench-136k-%s-%d", label, time.Now().UnixNano()), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ops.EnsureBackfilled(ctx, p.ID, remote.Prefixed(be, p.ID)); err != nil {
+			t.Fatal(err)
+		}
+
+		seedT := time.Now()
+		baseT := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		sha := testSHA("136k")
+		const batchSize = 4000
+		var seq int64
+		for off := 0; off < totalFiles; off += batchSize {
+			end := min(off+batchSize, totalFiles)
+			chunk := make([]journal.Op, end-off)
+			for i := 0; i < len(chunk); i++ {
+				seq++
+				chunk[i] = journal.Op{
+					Seq: seq, Lamport: seq, Time: baseT.Add(time.Duration(off+i) * time.Millisecond),
+					Device: "seed", Author: "bench@test", Kind: journal.KindPut,
+					Path: benchPath(off + i), Blob: sha, Size: 64, Mode: 0o644,
+				}
+			}
+			if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+				Project: p.ID, JournalDev: "seed", Ops: chunk, MarkBackfil: true,
+			}); err != nil {
+				t.Fatalf("%s seed chunk %d: %v", label, off, err)
+			}
+		}
+		t.Logf("BENCHV2_136K_SEED backend=%s files=%d elapsed_ms=%.1f", label, totalFiles, time.Since(seedT).Seconds()*1000)
+
+		srv := &Server{
+			Root: be, Projects: db, Ops: ops,
+			Device:  Identity{ID: "bench-hub-" + label, Name: "Hub", Author: "bench@test"},
+			Refresh: 60 * time.Second, Upload: UploadConfig{Enabled: true},
+		}
+		h := srv.Handler()
+		t.Cleanup(func() { _ = srv.Close(context.Background()) })
+		runServerBench(t, label, h, "/api/p/"+p.ID+"/")
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		runOpStoreBackendBench(t, "sqlite", "sqlite", filepath.Join(t.TempDir(), "bench136k.db"))
+	})
+
+	if dsn := os.Getenv("BDRIVE_TEST_POSTGRES"); dsn != "" {
+		t.Run("pg16", func(t *testing.T) {
+			runOpStoreBackendBench(t, "pg16", "pgx", dsn)
+		})
+	}
+
+	t.Run("dirsource", func(t *testing.T) {
+		dirRoot := t.TempDir()
+		// Create directories first cleanly, then touch 136k files using parallel workers.
+		for a := 0; a < areas; a++ {
+			for p := 0; p < projects; p++ {
+				for g := 0; g < groups; g++ {
+					if err := os.MkdirAll(filepath.Join(dirRoot, fmt.Sprintf("area-%02d/project-%02d/group-%02d", a, p, g)), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		workers := min(runtime.GOMAXPROCS(0), 8)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= totalFiles {
+						return
+					}
+					if err := os.WriteFile(filepath.Join(dirRoot, filepath.FromSlash(benchPath(idx))), []byte("x"), 0o644); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		ds := &Server{Source: &DirSource{Root: dirRoot}, Volume: "local-136k", Refresh: 60 * time.Second}
+		dh := ds.Handler()
+		runServerBench(t, "dirsource", dh, "/api/")
+	})
 }

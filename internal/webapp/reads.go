@@ -940,7 +940,27 @@ func (s *Server) handleHeat(v *volume, w http.ResponseWriter, r *http.Request) {
 		if paths == nil {
 			paths = []string{} // an empty list, never a null the client must special-case
 		}
-		writeJSON(w, map[string]any{"paths": paths})
+		deleted := []string{}
+		if len(paths) > 0 {
+			if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+				if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err == nil {
+					if liveSet, err := rs.ops.ExistingLivePaths(r.Context(), rs.project, paths); err == nil {
+						for _, p := range paths {
+							if !liveSet[p] {
+								deleted = append(deleted, p)
+							}
+						}
+					}
+				}
+			} else if files, err := v.source.Files(r.Context()); err == nil {
+				for _, p := range paths {
+					if _, live := files[p]; !live {
+						deleted = append(deleted, p)
+					}
+				}
+			}
+		}
+		writeJSON(w, map[string]any{"paths": paths, "deleted": deleted})
 		return
 	}
 	days := 30

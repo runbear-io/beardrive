@@ -372,6 +372,10 @@ func resolveFolder(idx moveIndex, files map[string]FileInfo, dir string) (string
 // /file would never reach the browser) and it is the only shape that covers
 // a moved folder, which has no content fetch to hang a header on.
 func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("stat") == "1" {
+		s.handleResolveStat(v, w, r)
+		return
+	}
 	p := r.URL.Query().Get("path")
 	if p == "" {
 		http.Error(w, "missing ?path=", http.StatusBadRequest)
@@ -380,11 +384,6 @@ func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request
 	// Receipt-checked like lookup: a rename made through another hub process
 	// must resolve here before this process's refresh catches up.
 	w.Header().Add("Vary", receiptHeader)
-	snap, err := v.snapshotWithReceipts(r.Context(), r.Header)
-	if err != nil {
-		snapshotErr(w, err)
-		return
-	}
 	// This door does not go through lookup, so it needs the folder filter
 	// itself. A live path inside a hidden folder happens to 404 here already
 	// (this handler only answers about paths that MOVED), but a moved one does
@@ -395,6 +394,42 @@ func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request
 	// Both ends are checked. The source, because answering at all confirms
 	// that path once existed; the target, because it is what the answer names.
 	vis := s.visibility(r)
+	if rs, ok := v.source.(*RemoteSource); ok && rs.ops != nil {
+		if err := rs.ops.EnsureBackfilled(r.Context(), rs.project, rs.Backend); err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+		_, live, err := rs.ops.LiveFile(r.Context(), rs.project, p)
+		if err != nil {
+			storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+			return
+		}
+		if !live && vis.canRead(p) {
+			if to, ok, err := rs.ops.ResolveForward(r.Context(), rs.project, p); err != nil {
+				storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+				return
+			} else if ok && vis.canRead(to) {
+				writeJSON(w, map[string]string{"to": to, "kind": "file"})
+				return
+			}
+			if vis.canRead(strings.TrimSuffix(p, "/") + "/") {
+				if to, ok, err := rs.ops.ResolveFolder(r.Context(), rs.project, p); err != nil {
+					storageErr(w, http.StatusBadGateway, "content temporarily unavailable", err)
+					return
+				} else if ok && vis.canRead(strings.TrimSuffix(to, "/")+"/") {
+					writeJSON(w, map[string]string{"to": to, "kind": "folder"})
+					return
+				}
+			}
+		}
+		http.Error(w, "no such file: "+p, http.StatusNotFound)
+		return
+	}
+	snap, err := v.snapshotWithReceipts(r.Context(), r.Header)
+	if err != nil {
+		snapshotErr(w, err)
+		return
+	}
 	if _, live := snap.files[p]; !live && vis.canRead(p) {
 		moves, err := snap.moveIndex(r.Context())
 		if err != nil {
@@ -405,9 +440,11 @@ func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request
 			writeJSON(w, map[string]string{"to": to, "kind": "file"})
 			return
 		}
-		if to, ok := resolveFolder(moves, snap.files, p); ok && vis.canRead(to) {
-			writeJSON(w, map[string]string{"to": to, "kind": "folder"})
-			return
+		if vis.canRead(strings.TrimSuffix(p, "/") + "/") {
+			if to, ok := resolveFolder(moves, snap.files, p); ok && vis.canRead(strings.TrimSuffix(to, "/")+"/") {
+				writeJSON(w, map[string]string{"to": to, "kind": "folder"})
+				return
+			}
 		}
 	}
 	http.Error(w, "no such file: "+p, http.StatusNotFound)

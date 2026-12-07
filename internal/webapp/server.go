@@ -290,6 +290,10 @@ type Server struct {
 	arch       map[string]*archiveEntry
 	archClosed bool
 	bgWG       sync.WaitGroup
+
+	wikiLinkCache      sync.Map // blob SHA -> bool (whether rendered HTML has href="wiki:")
+	wikiLinkCacheCount atomic.Int64
+	testWikiHook       func(stage string) error
 }
 
 func (s *Server) requirePostgresOpStore() {
@@ -2303,6 +2307,9 @@ func (s *Server) Handler() http.Handler {
 		"/api/p/{project}/": proj,
 	} {
 		mux.HandleFunc("GET "+prefix+"tree", resolve(PermRead, s.handleTree))
+		mux.HandleFunc("GET "+prefix+"dir", resolve(PermRead, s.handleDir))
+		mux.HandleFunc("GET "+prefix+"search", resolve(PermRead, s.handleSearch))
+		mux.HandleFunc("GET "+prefix+"summary", resolve(PermRead, s.handleSummary))
 		mux.HandleFunc("GET "+prefix+"resolve", resolve(PermRead, s.handleResolve))
 		mux.HandleFunc("GET "+prefix+"file", resolve(PermRead, s.handleFile))
 		mux.HandleFunc("GET "+prefix+"download", resolve(PermRead, s.handleDownload))
@@ -2379,6 +2386,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/p/{project}/comments/{thread}", proj(PermRead, s.handleCommentUpdate))
 	mux.HandleFunc("DELETE /api/p/{project}/comments/{thread}", proj(PermRead, s.handleCommentDelete))
 	mux.HandleFunc("GET /api/p/{project}/heat", proj(PermRead, s.handleHeat))
+	mux.HandleFunc("GET /api/p/{project}/insights", proj(PermRead, s.handleInsights))
 	// Data queries read the index, never the files (dataapply.go). POST
 	// because a query is a JSON body, not a URL.
 	mux.HandleFunc("POST /api/p/{project}/data/query", proj(PermRead, s.handleDataQuery))
@@ -3112,24 +3120,23 @@ func (s *Server) lookup(v *volume, r *http.Request) (string, FileInfo, int, erro
 			return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 		}
 		if !found {
-			snap, err := v.snapshotForRequest(r)
-			if errors.Is(err, errReceiptUnavailable) {
-				return "", FileInfo{}, http.StatusServiceUnavailable, err
-			}
+			to, moved, err := rs.ops.ResolveForward(r.Context(), rs.project, p)
 			if err != nil {
-				log.Printf("beardrive: read project snapshot: %v", err)
+				log.Printf("beardrive: resolve forward %s: %v", p, err)
 				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
 			}
-			moves, err := snap.moveIndex(r.Context())
-			if err != nil {
-				log.Printf("beardrive: read move index: %v", err)
-				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
-			}
-			to, moved := resolveForward(moves, snap.files, p)
 			if !moved {
 				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
 			}
-			p, fi = to, snap.files[to]
+			tfi, tFound, err := rs.ops.LiveFile(r.Context(), rs.project, to)
+			if err != nil {
+				log.Printf("beardrive: read project file %s: %v", to, err)
+				return "", FileInfo{}, http.StatusBadGateway, fmt.Errorf("content temporarily unavailable")
+			}
+			if !tFound {
+				return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
+			}
+			p, fi = to, tfi
 		}
 		if !s.visibility(r).canRead(p) {
 			return "", FileInfo{}, http.StatusNotFound, fmt.Errorf("no such file: %s", p)
@@ -3321,13 +3328,34 @@ func (s *Server) handleDownload(v *volume, w http.ResponseWriter, r *http.Reques
 
 const renderVersion = "v1"
 
-func renderETag(path string, fi FileInfo) string {
+func renderETag(path string, fi FileInfo, wikiSuffix string) string {
+	if wikiSuffix == "" {
+		wikiSuffix = "w0"
+	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s",
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s",
 		renderVersion, path, fi.Blob, fi.Size, fi.Time.UTC().UnixNano(),
-		fi.Author, fi.User, fi.UserName, fi.Device)
+		fi.Author, fi.User, fi.UserName, fi.Device, wikiSuffix)
 	sum := h.Sum(nil)
 	return fmt.Sprintf(`"r-%x"`, sum[:12])
+}
+
+func renderWikiSuffixFromState(vis pathFilter, hasWiki bool, seq, rev int64) string {
+	if !hasWiki {
+		return "w0"
+	}
+	return fmt.Sprintf("w1-%s-%d-%d", vis.tag, seq, rev)
+}
+
+func (s *Server) renderWikiSuffix(ctx context.Context, v *volume, vis pathFilter, hasWiki bool) (string, bool) {
+	if !hasWiki {
+		return "w0", true
+	}
+	seq, rev, ok := s.renderStateToken(ctx, v, true)
+	if !ok {
+		return "", false
+	}
+	return renderWikiSuffixFromState(vis, true, seq, rev), true
 }
 
 const maxRenderBytes = 2 << 20
@@ -3411,11 +3439,19 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	etag := renderETag(p, fi)
-	w.Header().Set("ETag", etag)
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	vis := s.visibility(r)
+	if inm := r.Header.Get("If-None-Match"); inm != "" && fi.Blob != "" {
+		if raw, cached := s.wikiLinkCache.Load(fi.Blob); cached {
+			hasWiki, _ := raw.(bool)
+			if suffix, ok := s.renderWikiSuffix(r.Context(), v, vis, hasWiki); ok {
+				etag := renderETag(p, fi, suffix)
+				if etagMatches(inm, etag) {
+					w.Header().Set("ETag", etag)
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
 	}
 	rc, err := v.source.Open(r.Context(), p, fi)
 	if err != nil {
@@ -3438,6 +3474,19 @@ func (s *Server) handleRender(v *volume, w http.ResponseWriter, r *http.Request)
 			return
 		}
 		http.Error(w, fmt.Sprintf("render: %v", err), http.StatusInternalServerError)
+		return
+	}
+	hasWiki, seq, rev, resolvedOK := s.attachWikilinks(r.Context(), v, vis, fi.Blob, doc)
+	if hasWiki && !resolvedOK {
+		w.Header().Del("ETag")
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, doc)
+		return
+	}
+	etag := renderETag(p, fi, renderWikiSuffixFromState(vis, hasWiki, seq, rev))
+	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	writeJSON(w, doc)
@@ -3487,12 +3536,18 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	reqPath := r.URL.Query().Get("path")
 	psum := sha256.Sum256([]byte(reqPath))
-	etag := `"` + sha + `-render-` + hex.EncodeToString(psum[:6]) + `"`
-	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
-		if vis.hides() || vis.shaExists(r.Context(), rs, sha) {
-			setConditionalCacheHeaders(w, etag, "private, no-cache")
-			w.WriteHeader(http.StatusNotModified)
-			return
+	baseTag := sha + `-render-` + hex.EncodeToString(psum[:6])
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if raw, cached := s.wikiLinkCache.Load(sha); cached {
+			hasWiki, _ := raw.(bool)
+			if suffix, ok := s.renderWikiSuffix(r.Context(), v, vis, hasWiki); ok {
+				etag := `"` + baseTag + `-` + suffix + `"`
+				if etagMatches(inm, etag) && (vis.hides() || vis.shaExists(r.Context(), rs, sha)) {
+					setConditionalCacheHeaders(w, etag, "private, no-cache")
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
 		}
 	}
 	rc, err := rs.OpenBlob(r.Context(), sha)
@@ -3519,7 +3574,7 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 		return
 	}
 	doc := map[string]any{
-		"path": r.URL.Query().Get("path"), "html": html, "size": len(src), "sha": sha,
+		"path": reqPath, "html": html, "size": len(src), "sha": sha,
 	}
 	if len(pairs) > 0 {
 		doc["frontmatter"] = pairs
@@ -3530,7 +3585,19 @@ func (s *Server) renderVersion(v *volume, w http.ResponseWriter, r *http.Request
 	if f := renderFindings(src); len(f) > 0 {
 		doc["findings"] = f
 	}
+	hasWiki, seq, rev, resolvedOK := s.attachWikilinks(r.Context(), v, vis, sha, doc)
+	if hasWiki && !resolvedOK {
+		w.Header().Del("ETag")
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, doc)
+		return
+	}
+	etag := `"` + baseTag + `-` + renderWikiSuffixFromState(vis, hasWiki, seq, rev) + `"`
 	setConditionalCacheHeaders(w, etag, "private, no-cache")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) && (vis.hides() || vis.shaExists(r.Context(), rs, sha)) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	writeJSON(w, doc)
 }
 
