@@ -38,6 +38,12 @@ export type TreeRow =
   | { kind: "system"; parent: string; prefix: string; depth: number; count?: number; open: boolean }
   | { kind: "more"; parent: string; prefix: string; depth: number; remaining: number; includeSystem?: boolean };
 
+export function treeRowKey(r: TreeRow): string {
+  if (r.kind === "node") return r.path;
+  if (r.kind === "more" && r.includeSystem) return "more-sys:" + r.prefix;
+  return r.kind + ":" + r.prefix;
+}
+
 const tsOf = (s?: string) => (s ? Date.parse(s) || 0 : 0);
 
 // The folder a path lives in, with a trailing slash ("" at the root).

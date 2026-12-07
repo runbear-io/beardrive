@@ -8,6 +8,7 @@ import {
   buildDirRows,
   mergeDirPages,
   systemKey,
+  treeRowKey,
 } from "./treeview.ts";
 
 const dir = (path: string, item_count: number, time = "2026-01-01T00:00:00Z"): DirListDir => ({
@@ -286,4 +287,17 @@ test("buildDirRows emits includeSystem more row when sysDirPage has_more", () =>
     "node",
     { kind: "more", sys: true, depth: 1, rem: 1 },
   ]);
+  const keys = rows.map(treeRowKey);
+  assert.equal(new Set(keys).size, keys.length);
+
+  // When both normal dirPage and expanded sysDirPage have has_more, their "more" keys stay distinct.
+  const pagedBoth = buildDirRows({
+    dirPages: new Map([["", { ...root, has_more: true, next_cursor: "c1" }]]),
+    sysDirPages: new Map([["", sysRoot]]),
+    expanded: new Set(["\u0000sys:"]),
+  });
+  const bothKeys = pagedBoth.map(treeRowKey);
+  assert.equal(new Set(bothKeys).size, bothKeys.length);
+  assert.equal(bothKeys.includes("more:"), true);
+  assert.equal(bothKeys.includes("more-sys:"), true);
 });

@@ -20,7 +20,7 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { buildDirRows, parentOf, systemKey, type TreeOrder } from "../lib/treeview";
+import { buildDirRows, parentOf, systemKey, treeRowKey, type TreeOrder } from "../lib/treeview";
 import { registerFilterResults, resetFilterResults, setFilterSel, useSidebarSearch } from "../lib/sidebarSearch";
 import { requestSearch } from "../search";
 import { Marked } from "./Marked";
@@ -237,10 +237,7 @@ export function FileTree(props: {
     getScrollElement: () => scrollRef.current,
     estimateSize: () => (window.matchMedia("(max-width: 768px)").matches ? 44 : 28),
     overscan: 12,
-    getItemKey: (i) => {
-      const r = rows[i];
-      return r.kind === "node" ? r.path : r.kind + ":" + r.prefix;
-    },
+    getItemKey: (i) => treeRowKey(rows[i]),
   });
 
   // Keep the subject visible: when the selection changes (tree click, deep
