@@ -366,6 +366,7 @@ export function useProjectEvents(
           cancelAndReplayBrowse(deltas, hasValidReceipt, recordedReceipts);
         }
       } else {
+        cancelDirLoads(qc, apiBase);
         if (ev.type === "change" && !hasValidReceipt) {
           lastUnfencedDeltaAt = Date.now();
           if (!loadedBrowse || unfencedBrowseTimer) scheduleUnfencedBrowseRefetch();
