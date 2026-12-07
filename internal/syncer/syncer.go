@@ -1,6 +1,6 @@
 // Package syncer drives a volume's sync cycle:
 //
-//	re-derive the clock → scan → commit local ops → pull peer journals →
+//	re-derive the clock → scan → pull peer journals & own_max_seq → commit local ops →
 //	preserve conflicts → materialize merged state → push blobs + own journal
 //
 // The cycle opens by folding every op already in the volume's journal dir
@@ -9,9 +9,11 @@
 // none — so a device whose stored clock fell below the journals beside it
 // would stay there forever, and every op it wrote would lose replay.
 //
-// Scanning always happens before pulling, so local edits are committed to the
-// journal (and their content captured in the blob store) before any remote
-// state can overwrite the working folder. Concurrent edits resolve
+// Scanning always happens before pulling, so local edits have their blobs
+// captured before any remote state can overwrite the working folder. For remote
+// cycles commitLocal holds scanned ops across the pull so own_max_seq can
+// renumber them before appending to the local journal, then commits before
+// conflict checks and materialize run. Concurrent edits resolve
 // deterministically last-writer-wins; the losing local version is preserved
 // as a "<name>.bdrive-conflict-<device>-<time>" file that syncs like any other.
 //
@@ -815,11 +817,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		localOps = nil
 		return nil
 	}
-	if !joining {
-		// The normal path: journal local edits before the pull, so nothing
-		// remote can overwrite an edit that was never captured (see the package
-		// doc). A joining device holds its ops back for the length of the pull
-		// only — long enough to learn which paths the project already has.
+	if s.Backend == nil {
+		// Offline / store-only cycle: commit scanned local ops immediately.
+		// Remote cycles hold localOps across pullWithState (while their blobs
+		// are already in the store and before materialize touches the working
+		// folder) so PullOps own_max_seq can renumber localOps before appending.
 		if err := commitLocal(); err != nil {
 			return nil, err
 		}
@@ -950,8 +952,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			}
 			localOps = kept
 		}
+	}
+	if len(localOps) > 0 {
 		afterPullBase := max(s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
-		if mountJoining || afterPullBase > preScanSeqBase {
+		if (joining && mountJoining) || afterPullBase > preScanSeqBase {
 			for i := range localOps {
 				localOps[i].Seq = afterPullBase + int64(i) + 1
 			}

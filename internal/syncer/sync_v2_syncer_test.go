@@ -831,3 +831,60 @@ func TestSyncV2_RateLimitSurfacedWithoutOffline(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncV2_ExistingDeviceRenumbersLocalOpsAfterPullRaisesOwnMaxSeq(t *testing.T) {
+	base := sharedRemote(t)
+	var mu sync.Mutex
+	hubOwnMaxSeq := int64(0)
+	var pushedSeqs []int64
+
+	mb := &mockOpSyncBackend{
+		Backend: base,
+		pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+			mu.Lock()
+			oms := hubOwnMaxSeq
+			mu.Unlock()
+			return remote.PullOpsPage{NextSeq: afterSeq, OwnMaxSeq: oms}, nil
+		},
+		pushFn: func(device string, ops []journal.Op) (remote.PushOpsResult, error) {
+			mu.Lock()
+			for _, op := range ops {
+				pushedSeqs = append(pushedSeqs, op.Seq)
+			}
+			mu.Unlock()
+			return remote.PushOpsResult{Committed: len(ops), Seq: ops[len(ops)-1].Seq, Rev: 1}, nil
+		},
+	}
+
+	sess := newDevice(t, "dev-existing-renum", mb)
+	// Seed mount as an already-synced device (st.Lamport > 0, st.PushedOps = 1, cache present).
+	write(t, sess.Folder, "a.md", "first\n")
+	res1, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 1 error: %v", err)
+	}
+	if !res1.Pushed {
+		t.Fatalf("cycle 1 Pushed = false, want true")
+	}
+
+	// Simulate hub already holding higher own_max_seq for this same device (e.g. restored backup / another clone).
+	mu.Lock()
+	hubOwnMaxSeq = 10
+	pushedSeqs = nil
+	mu.Unlock()
+
+	write(t, sess.Folder, "b.md", "second\n")
+	res2, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 2 error: %v", err)
+	}
+	if res2.PushConflict || !res2.Pushed {
+		t.Fatalf("cycle 2 unexpected result: %+v", res2)
+	}
+	mu.Lock()
+	got := append([]int64(nil), pushedSeqs...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != 11 {
+		t.Fatalf("pushed Seq = %v, want [11] (renumbered above pull own_max_seq=10 even when joining=false)", got)
+	}
+}
