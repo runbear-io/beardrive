@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -561,8 +562,8 @@ type blockingStreamWriter struct {
 	blockOnce sync.Once
 }
 
-func (w *blockingStreamWriter) Header() http.Header         { return w.rec.Header() }
-func (w *blockingStreamWriter) WriteHeader(code int)        { w.rec.WriteHeader(code) }
+func (w *blockingStreamWriter) Header() http.Header  { return w.rec.Header() }
+func (w *blockingStreamWriter) WriteHeader(code int) { w.rec.WriteHeader(code) }
 func (w *blockingStreamWriter) Write(p []byte) (int, error) {
 	w.blockOnce.Do(func() {
 		close(w.started)
@@ -1588,7 +1589,7 @@ func TestS2VolumeInvalidateNonBlockingAndReceiptSnapSeq(t *testing.T) {
 	// subsequent snapshotCoveringFresh hits the cache without reloading.
 	ctx := context.Background()
 	res, err := ops.CommitOps(ctx, CommitOpsRequest{
-		Project: p.ID,
+		Project:    p.ID,
 		JournalDev: "dev-rc",
 		Ops: []journal.Op{{
 			Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-rc",
@@ -1704,10 +1705,10 @@ func TestS2TreeEarly304AndRebuildLoopUpdatesSnapSeq(t *testing.T) {
 
 type archiveBurstBackend struct {
 	remote.Backend
-	mu        sync.Mutex
-	putCount  atomic.Int64
-	putBlock  chan struct{}
-	inPut     chan struct{}
+	mu       sync.Mutex
+	putCount atomic.Int64
+	putBlock chan struct{}
+	inPut    chan struct{}
 }
 
 func (b *archiveBurstBackend) PutIf(ctx context.Context, key string, r io.Reader, size int64, expect remote.Version) (remote.Version, error) {
@@ -1868,10 +1869,10 @@ func TestUploadReusesTmpInDataIndex(t *testing.T) {
 
 type boundedSyncQuota struct {
 	UnlimitedQuota
-	mu          sync.Mutex
-	used        int64
-	cap         int64
-	holdFirst   bool
+	mu           sync.Mutex
+	used         int64
+	cap          int64
+	holdFirst    bool
 	firstEntered chan struct{}
 	releaseFirst chan struct{}
 }
@@ -1975,12 +1976,12 @@ func TestSyncPushConcurrentQuotaReservationsCannotOversubscribe(t *testing.T) {
 
 type abaCheckQuota struct {
 	UnlimitedQuota
-	mu           sync.Mutex
-	used         int64
-	cap          int64
-	checkCount   atomic.Int32
-	bEntered     chan struct{}
-	bRelease     chan struct{}
+	mu         sync.Mutex
+	used       int64
+	cap        int64
+	checkCount atomic.Int32
+	bEntered   chan struct{}
+	bRelease   chan struct{}
 }
 
 func (q *abaCheckQuota) CheckWrite(_ string, addedBytes int64) error {
@@ -2066,12 +2067,12 @@ func TestSyncPushReserveGenStopsABARace(t *testing.T) {
 
 type syncPushRaceQuota struct {
 	UnlimitedQuota
-	mu         sync.Mutex
-	used       int64
-	cap        int64
-	bEntered   chan struct{}
-	enterOnce  sync.Once
-	bRelease   chan struct{}
+	mu        sync.Mutex
+	used      int64
+	cap       int64
+	bEntered  chan struct{}
+	enterOnce sync.Once
+	bRelease  chan struct{}
 }
 
 func (q *syncPushRaceQuota) CheckWrite(_ string, addedBytes int64) error {
@@ -2497,16 +2498,16 @@ func TestTree_304WithReceiptFastPathAndLazyMoves(t *testing.T) {
 
 func TestTree_BuildTreeZeroAllocOrderParity(t *testing.T) {
 	files := map[string]FileInfo{
-		"readme.md":        {Size: 1},
-		"README.md":        {Size: 2},
-		"b/file.md":        {Size: 3},
-		"A/nested/z.md":    {Size: 4},
-		"A/nested/a.md":    {Size: 5},
-		"A/top.md":         {Size: 6},
-		"a-file.md":        {Size: 7},
-		"docs/한글-가.md":    {Size: 8},
-		"docs/한글-나.md":    {Size: 9},
-		"docs/Ascii.md":    {Size: 10},
+		"readme.md":     {Size: 1},
+		"README.md":     {Size: 2},
+		"b/file.md":     {Size: 3},
+		"A/nested/z.md": {Size: 4},
+		"A/nested/a.md": {Size: 5},
+		"A/top.md":      {Size: 6},
+		"a-file.md":     {Size: 7},
+		"docs/한글-가.md":  {Size: 8},
+		"docs/한글-나.md":  {Size: 9},
+		"docs/Ascii.md": {Size: 10},
 	}
 	slim := buildTree(files, true)
 	if slim.Children[0].Name != "A" || !slim.Children[0].Dir || slim.Children[0].Path != "" {
@@ -2518,5 +2519,123 @@ func TestTree_BuildTreeZeroAllocOrderParity(t *testing.T) {
 	full := buildTree(files, false)
 	if full.Children[0].Path != "A" || full.Children[0].Children[0].Path != "A/nested" {
 		t.Fatalf("full paths missing: %+v", full.Children[0])
+	}
+}
+
+func TestSyncV2_PullIncludesOwnMaxSeq(t *testing.T) {
+	h, _, c, p := permHub(t)
+	aliceDev := "alice-maxseq"
+	bobDev := "bob-maxseq"
+	secRegisterDevice(t, h, p.ID, c["alice"], aliceDev, "Alice Box", "darwin")
+	secRegisterDevice(t, h, p.ID, c["bob"], bobDev, "Bob Box", "linux")
+
+	pullWithDev := func(dev string, cookie *http.Cookie, afterSeq int64) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/p/%s/sync/pull?after_seq=%d&limit=100", p.ID, afterSeq), nil)
+		if dev != "" {
+			req.Header.Set("X-Bdrive-Device", dev)
+		}
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pull (%s): %d %s", dev, rec.Code, rec.Body)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode pull JSON: %v", err)
+		}
+		return out
+	}
+
+	// Before any push, own_max_seq is explicitly 0 when device is identified.
+	initial := pullWithDev(aliceDev, c["alice"], 0)
+	if v, ok := initial["own_max_seq"]; !ok || v != float64(0) {
+		t.Fatalf("initial own_max_seq = %v (present=%v), want 0", v, ok)
+	}
+
+	// Without X-Bdrive-Device, own_max_seq is omitted.
+	noDev := pullWithDev("", c["alice"], 0)
+	if _, ok := noDev["own_max_seq"]; ok {
+		t.Fatalf("expected own_max_seq omitted without X-Bdrive-Device, got %v", noDev["own_max_seq"])
+	}
+
+	// Alice pushes seq 1..3.
+	now := time.Now().UTC()
+	sha := secfx4Sha("hello")
+	body, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{
+		{Seq: 1, Lamport: 1, Time: now, Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "a.md", Blob: sha, Size: 5},
+		{Seq: 2, Lamport: 2, Time: now.Add(time.Second), Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "b.md", Blob: sha, Size: 5},
+		{Seq: 3, Lamport: 3, Time: now.Add(2 * time.Second), Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "c.md", Blob: sha, Size: 5},
+	}})
+	if rec := pushSyncRaw(t, h, p.ID, aliceDev, body, c["alice"]); rec.Code != http.StatusOK {
+		t.Fatalf("push: %d %s", rec.Code, rec.Body)
+	}
+
+	// Pulling past all ops still reports own_max_seq=3 for aliceDev.
+	after := pullWithDev(aliceDev, c["alice"], 10)
+	if v, ok := after["own_max_seq"]; !ok || v != float64(3) {
+		t.Fatalf("after push own_max_seq = %v (present=%v), want 3", v, ok)
+	}
+
+	// Bob probing Alice's device ID must not receive Alice's own_max_seq.
+	bobProbe := pullWithDev(aliceDev, c["bob"], 0)
+	if _, ok := bobProbe["own_max_seq"]; ok {
+		t.Fatalf("bob probing alice device got own_max_seq=%v", bobProbe["own_max_seq"])
+	}
+}
+
+func TestSyncV2_PushRedefinesOpEmitsDiagnosticLog(t *testing.T) {
+	h, _, c, p := permHub(t)
+	aliceDev := "alice-diag"
+	secRegisterDevice(t, h, p.ID, c["alice"], aliceDev, "Alice Box", "darwin")
+
+	now := time.Now().UTC()
+	sha1 := secfx4Sha("v1")
+	sha2 := secfx4Sha("v2-secret-content")
+	body, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{
+		{Seq: 1, Lamport: 1, Time: now, Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "secret-file.md", Blob: sha1, Size: 2},
+		{Seq: 2, Lamport: 2, Time: now.Add(time.Second), Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "secret-file.md", Blob: sha1, Size: 2},
+	}})
+	if rec := pushSyncRaw(t, h, p.ID, aliceDev, body, c["alice"]); rec.Code != http.StatusOK {
+		t.Fatalf("initial push: %d %s", rec.Code, rec.Body)
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	redefBody, _ := json.Marshal(syncPushRequest{Ops: []journal.Op{
+		{Seq: 2, Lamport: 5, Time: now.Add(2 * time.Second), Device: aliceDev, User: "alice@x.io", Kind: journal.KindPut, Path: "secret-file.md", Blob: sha2, Size: 17},
+	}})
+	req := httptest.NewRequest(http.MethodPost, "/api/p/"+p.ID+"/sync/push", bytes.NewReader(redefBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Bdrive-Device", aliceDev)
+	req.Header.Set("X-Bdrive-Device-Name", "Alice Box")
+	req.Header.Set("X-Bdrive-Os", "darwin/arm64")
+	req.Header.Set(remote.ClientVersionHeader, "0.21.0\nforged")
+	req.AddCookie(c["alice"])
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("redefine push = %d %s, want 409", rec.Code, rec.Body)
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{
+		"sync_push 409 redefines_op:",
+		"project=" + p.ID,
+		"journal_dev=" + aliceDev,
+		`client_ver="0.21.0forged"`,
+		"conflict_seq=2",
+		"op_count=1",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("409 log %q missing %q", logged, want)
+		}
+	}
+	if strings.Contains(logged, "secret-file.md") || strings.Contains(logged, sha2) {
+		t.Fatalf("409 log leaked path/blob content: %q", logged)
 	}
 }

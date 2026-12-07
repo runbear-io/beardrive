@@ -1262,6 +1262,10 @@ type fakeHub struct {
 	streams               []chan struct{}
 	dead                  bool
 	conflictPushes        bool
+	status426             bool
+	status429             bool
+	failList              bool
+	retryAfter            string
 
 	// objects are peer journals and blobs the hub serves; failBlobs refuses
 	// that many blob GETs before serving any.
@@ -1284,6 +1288,10 @@ func newFakeHub(t *testing.T) *fakeHub {
 	mux.HandleFunc("/api/p/{project}/store/list", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		h.lists++
+		s426 := h.status426
+		s429 := h.status429
+		failList := h.failList
+		ra := h.retryAfter
 		prefix := r.URL.Query().Get("prefix")
 		objs := []map[string]any{}
 		for k, v := range h.objects {
@@ -1292,6 +1300,21 @@ func newFakeHub(t *testing.T) *fakeHub {
 			}
 		}
 		h.mu.Unlock()
+		if s426 {
+			http.Error(w, "upgrade required", http.StatusUpgradeRequired)
+			return
+		}
+		if s429 {
+			if ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		if failList {
+			http.Error(w, "backend down", http.StatusBadGateway)
+			return
+		}
 		writeJSON(w, map[string]any{"objects": objs})
 	})
 
@@ -1501,4 +1524,151 @@ func TestDaemon_PushConflictBacksOffWithoutKillingSSE(t *testing.T) {
 	if evs2 != 1 {
 		t.Fatalf("daemon closed/re-dialed SSE stream on 409: events=%d, want 1", evs2)
 	}
+}
+
+func TestDaemon_PushConflictFailClosedUnparksOnLocalEditAndPullsPeers(t *testing.T) {
+	hub := newFakeHub(t)
+	hub.mu.Lock()
+	hub.conflictPushes = true
+	hub.mu.Unlock()
+	m := watchMount(t, hub)
+	done := watchRun(t, m)
+	defer watchStop(t, m, done)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		hub.mu.Lock()
+		puts, evs := hub.puts, hub.events
+		hub.mu.Unlock()
+		if puts >= 1 && evs >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Publish a peer journal + blob while parked; daemon must keep pulling cleanly
+	// without retrying the parked 409 push.
+	peerBody := []byte("from peer while parked\n")
+	peerSum := sha256.Sum256(peerBody)
+	peerBlob := hex.EncodeToString(peerSum[:])
+	peerLine, err := json.Marshal(journal.Op{
+		Device: "peer-park", Seq: 1, Lamport: 10, Time: time.Now().UTC(),
+		Kind: journal.KindPut, Path: "peer-parked.md", Blob: peerBlob,
+		Size: int64(len(peerBody)), Mode: 0o644,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.mu.Lock()
+	hub.objects["blobs/"+peerBlob] = peerBody
+	hub.objects["journal/peer-park.jsonl"] = append(peerLine, '\n')
+	hub.mu.Unlock()
+
+	// Wait past a couple of remote ticks; peer file should materialize and puts stays 1.
+	deadline = time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, err := os.ReadFile(filepath.Join(m.folder, "peer-parked.md")); err == nil && string(got) == string(peerBody) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got, err := os.ReadFile(filepath.Join(m.folder, "peer-parked.md")); err != nil || string(got) != string(peerBody) {
+		t.Fatalf("peer file not pulled while push parked: %q err=%v", got, err)
+	}
+	hub.mu.Lock()
+	putsBeforeEdit, evsBeforeEdit := hub.puts, hub.events
+	hub.mu.Unlock()
+	if putsBeforeEdit != 1 || evsBeforeEdit != 1 {
+		t.Fatalf("before local edit: puts=%d events=%d, want 1 and 1", putsBeforeEdit, evsBeforeEdit)
+	}
+
+	// A new local edit changes local unpushed ops, so the daemon unparks and retries push.
+	hub.mu.Lock()
+	hub.conflictPushes = false
+	hub.mu.Unlock()
+	if err := os.WriteFile(filepath.Join(m.folder, "new-local.md"), []byte("unpark\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(m.volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := config.LoadDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ops, oErr := st.DeviceOps(dev.ID)
+		syncSt, sErr := st.LoadSync()
+		if oErr == nil && sErr == nil && syncSt.Access == store.AccessOK && syncSt.PushedOps == int64(len(ops)) && len(ops) >= 2 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	syncSt, _ := st.LoadSync()
+	t.Fatalf("daemon did not unpark and push after new local edit: syncState=%+v", syncSt)
+}
+
+func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
+	t.Run("426-upgrade-required", func(t *testing.T) {
+		hub := newFakeHub(t)
+		hub.mu.Lock()
+		hub.status426 = true
+		hub.mu.Unlock()
+		m := watchMount(t, hub)
+		done := watchRun(t, m)
+		defer watchStop(t, m, done)
+
+		time.Sleep(1200 * time.Millisecond)
+		hub.mu.Lock()
+		lists, events := hub.lists, hub.events
+		hub.mu.Unlock()
+		if events != 1 {
+			t.Fatalf("426 tore down and re-dialed SSE stream: events=%d, want 1", events)
+		}
+		if lists > 2 {
+			t.Fatalf("426 hammered store/list without backoff: lists=%d, want <=2", lists)
+		}
+	})
+
+	t.Run("429-rate-limited", func(t *testing.T) {
+		hub := newFakeHub(t)
+		hub.mu.Lock()
+		hub.status429 = true
+		hub.retryAfter = "5"
+		hub.mu.Unlock()
+		m := watchMount(t, hub)
+		done := watchRun(t, m)
+		defer watchStop(t, m, done)
+
+		time.Sleep(1200 * time.Millisecond)
+		hub.mu.Lock()
+		lists, events := hub.lists, hub.events
+		hub.mu.Unlock()
+		if events != 1 {
+			t.Fatalf("429 tore down and re-dialed SSE stream: events=%d, want 1", events)
+		}
+		if lists > 2 {
+			t.Fatalf("429 hammered store/list during Retry-After: lists=%d, want <=2", lists)
+		}
+	})
+
+	t.Run("offline-sets-watch-backoff", func(t *testing.T) {
+		hub := newFakeHub(t)
+		hub.mu.Lock()
+		hub.failList = true
+		hub.mu.Unlock()
+		m := watchMount(t, hub)
+		done := watchRun(t, m)
+		defer watchStop(t, m, done)
+
+		time.Sleep(1200 * time.Millisecond)
+		hub.mu.Lock()
+		events := hub.events
+		hub.mu.Unlock()
+		if events > 1 {
+			t.Fatalf("offline churned /events without watchRetry backoff: events=%d, want <=1", events)
+		}
+	})
 }

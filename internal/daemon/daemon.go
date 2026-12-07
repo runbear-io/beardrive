@@ -2004,8 +2004,13 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 	var lastBlobGC time.Time
 	var lastToken string
 	lastAccess := store.AccessOK
-	var pushConflictUntil time.Time
-	var pushConflictStep int
+	var pushConflictParked bool
+	var parkedConflictOps int64
+	var parkedConflictMaxSeq int64
+	var parkedConflictPushed int64
+	var remoteBackoffUntil time.Time
+	var upgradeStep int
+	var upgradeLogged bool
 	var watch <-chan struct{}
 	var watchCancel context.CancelFunc
 	vouch := newPulledVouch(volDir)
@@ -2151,6 +2156,9 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			stopWatch() // the stream carries the old credential
 			lastToken = settings.Token
 			lastRemote = time.Time{}
+			remoteBackoffUntil = time.Time{}
+			upgradeStep = 0
+			upgradeLogged = false
 		}
 
 		// Keep local safety scans independent from remote polling. A healthy
@@ -2188,7 +2196,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		now := localWatchNow()
 		fallbackDue := !localWatchHealthy &&
 			(lastFullScan.IsZero() || now.Sub(lastFullScan) >= fallbackScanEvery || forceFull)
-		doRemote := proj.Remote != "" && time.Since(lastRemote) >= remotePollEvery
+		doRemote := proj.Remote != "" && time.Since(lastRemote) >= remotePollEvery && !time.Now().Before(remoteBackoffUntil)
 		if fallbackDue {
 			forceFull = true
 		} else if localWatchHealthy &&
@@ -2222,7 +2230,13 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 					// Quietly: an older hub answers 404 here forever, and this
 					// must not become a log line every 30s for a daemon that
 					// is otherwise working perfectly.
-					nextWatch = time.Now().Add(watchRetry)
+					retryAfter := watchRetry
+					if ra, ok := remote.RateLimitRetryAfter(err); ok && ra > retryAfter {
+						retryAfter = ra
+					} else if errors.Is(err, remote.ErrUpgradeRequired) {
+						retryAfter = maxDuration(watchRetry, 15*time.Minute)
+					}
+					nextWatch = time.Now().Add(retryAfter)
 				} else {
 					// The vouch is withdrawn as each announcement is read, not when
 					// the loop below gets to it: a hook taking the volume lock in
@@ -2305,6 +2319,17 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			if r.PushRetryAfter > res.PushRetryAfter {
 				res.PushRetryAfter = r.PushRetryAfter
 			}
+			res.RateLimited = res.RateLimited || r.RateLimited
+			if res.RateLimitErr == nil {
+				res.RateLimitErr = r.RateLimitErr
+			}
+			if r.RateLimitRetryAfter > res.RateLimitRetryAfter {
+				res.RateLimitRetryAfter = r.RateLimitRetryAfter
+			}
+			res.UpgradeRequired = res.UpgradeRequired || r.UpgradeRequired
+			if res.UpgradeErr == nil {
+				res.UpgradeErr = r.UpgradeErr
+			}
 		}
 
 		// A full discovery consumes the current fence too: those events are
@@ -2331,7 +2356,27 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		retryHints := make(map[string]*syncer.ScanHint)
 		newRetriedOnce := make(map[string]bool)
 		cyclePanicked := false
-		skipPush := !pushConflictUntil.IsZero() && time.Now().Before(pushConflictUntil)
+		skipPush := false
+		if syncSt, sErr := st.LoadSync(); sErr == nil {
+			if syncSt.Access == store.AccessConflict && syncSt.ConflictOpCount > 0 {
+				curOps, oErr := st.OwnOpCount(dev.ID)
+				curMaxSeq, mErr := st.OwnMaxSeq(dev.ID)
+				if oErr == nil && mErr == nil && int64(curOps) > syncSt.PushedOps &&
+					int64(curOps) == syncSt.ConflictOpCount &&
+					(!pushConflictParked || (int64(curOps) == parkedConflictOps && curMaxSeq == parkedConflictMaxSeq && syncSt.PushedOps == parkedConflictPushed)) {
+					pushConflictParked = true
+					parkedConflictOps = int64(curOps)
+					parkedConflictMaxSeq = curMaxSeq
+					parkedConflictPushed = syncSt.PushedOps
+					skipPush = true
+					lastAccess = store.AccessConflict
+				} else if pushConflictParked && ((oErr == nil && int64(curOps) != parkedConflictOps) || (mErr == nil && curMaxSeq != parkedConflictMaxSeq) || syncSt.PushedOps != parkedConflictPushed || int64(curOps) <= syncSt.PushedOps) {
+					pushConflictParked = false
+				}
+			} else {
+				pushConflictParked = false
+			}
+		}
 		for i, target := range targets {
 			if i > 0 && ctx.Err() != nil {
 				break
@@ -2485,8 +2530,10 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		}
 
 		if res.Pushed && !res.PushConflict {
-			pushConflictUntil = time.Time{}
-			pushConflictStep = 0
+			pushConflictParked = false
+			parkedConflictOps = 0
+			parkedConflictMaxSeq = 0
+			parkedConflictPushed = 0
 		}
 
 		switch {
@@ -2516,33 +2563,44 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			lastRemote = time.Now()
 		case res.PushConflict:
 			if lastAccess != store.AccessConflict {
-				logger.Printf("journal conflict on push, pulling only and backing off push retries (%v)", res.PushConflictErr)
+				logger.Printf("journal conflict on push, pulling only; push parked until local journal changes or 'bdrive sync' runs (%v)", res.PushConflictErr)
 				lastAccess = store.AccessConflict
 			}
-			floor := res.PushRetryAfter
-			if floor < time.Minute {
-				floor = time.Minute
+			if curOps, oErr := st.OwnOpCount(dev.ID); oErr == nil {
+				parkedConflictOps = int64(curOps)
 			}
-			backoff := floor << min(pushConflictStep, 4)
-			maxCap := 10 * time.Minute
-			if floor > maxCap {
-				maxCap = floor
+			if curMaxSeq, mErr := st.OwnMaxSeq(dev.ID); mErr == nil {
+				parkedConflictMaxSeq = curMaxSeq
 			}
-			if backoff > maxCap {
-				backoff = maxCap
+			if syncSt, sErr := st.LoadSync(); sErr == nil {
+				parkedConflictPushed = syncSt.PushedOps
 			}
-			pushConflictStep++
-			pushConflictUntil = time.Now().Add(backoff)
+			pushConflictParked = true
 			// Keep the backend and SSE watch stream open so remote pulls keep flowing.
 			lastRemote = time.Now()
-		case res.UpgradeRequired:
-			logger.Printf("hub requires newer bdrive CLI (run `brew upgrade beardrive`): %v", res.UpgradeErr)
-			if be != nil {
-				be.Close()
-				be = nil
+		case res.RateLimited:
+			delay := res.RateLimitRetryAfter
+			if delay < time.Second {
+				delay = watchRetry
 			}
-			stopWatch()
+			if delay > time.Hour {
+				delay = time.Hour
+			}
+			remoteBackoffUntil = time.Now().Add(delay)
 			lastRemote = time.Now()
+			logger.Printf("hub rate-limited (429), backing off remote sync for %s: %v", delay, res.RateLimitErr)
+		case res.UpgradeRequired:
+			delay := watchRetry << min(upgradeStep, 4)
+			if delay > time.Hour {
+				delay = time.Hour
+			}
+			upgradeStep++
+			remoteBackoffUntil = time.Now().Add(delay)
+			lastRemote = time.Now()
+			if !upgradeLogged {
+				logger.Printf("hub requires newer bdrive CLI (run `brew upgrade beardrive`), backing off remote sync for %s: %v", delay, res.UpgradeErr)
+				upgradeLogged = true
+			}
 		case res.Offline:
 			logger.Printf("offline, will retry: %v", res.OfflineErr)
 			if be != nil {
@@ -2550,8 +2608,14 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				be = nil
 			}
 			stopWatch() // its connection is to the host we just failed to reach
+			nextWatch = time.Now().Add(watchRetry)
 			lastRemote = time.Now()
 		default:
+			if doRemote {
+				remoteBackoffUntil = time.Time{}
+				upgradeStep = 0
+				upgradeLogged = false
+			}
 			// "access restored" is a claim about the hub, and a local-only tick
 			// never asked it one. Announcing it there is what made a refused
 			// device alternate between this line and the read-only one every few
@@ -2559,8 +2623,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			// cleared the flag, and the next remote pass set it again.
 			if doRemote && lastAccess != store.AccessOK && !(lastAccess == store.AccessConflict && skipPush) {
 				if lastAccess == store.AccessConflict {
-					pushConflictUntil = time.Time{}
-					pushConflictStep = 0
+					pushConflictParked = false
 				}
 				logger.Printf("access restored; syncing normally")
 				lastAccess = store.AccessOK
@@ -2572,7 +2635,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 			if doRemote {
 				lastRemote = time.Now()
 			}
-			if res.LocalOps > 0 && !doRemote && !remoteFailed && proj.Remote != "" {
+			if res.LocalOps > 0 && (!doRemote || skipPush) && !remoteFailed && !time.Now().Before(remoteBackoffUntil) && proj.Remote != "" {
 				lastRemote = time.Time{} // push local edits on the next cycle
 				continue
 			}

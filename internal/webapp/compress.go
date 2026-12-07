@@ -65,6 +65,7 @@ func gzipResponses(h http.Handler) http.Handler {
 		   to. */
 		if isUpgrade(r) ||
 			strings.Contains(r.URL.Path, "/store/") ||
+			strings.HasSuffix(r.URL.Path, "/events") ||
 			!acceptsGzip(r.Header.Get("Accept-Encoding")) {
 			h.ServeHTTP(w, r)
 			return
@@ -229,6 +230,18 @@ func (g *flushingGzipWriter) Flush() {
 		_ = g.gz.Flush()
 	}
 	g.ResponseWriter.(http.Flusher).Flush()
+}
+
+// FlushError flushes any buffered gzip frame and delegates to the underlying
+// ResponseWriter via http.ResponseController so broken-pipe flush errors are
+// never swallowed.
+func (g *flushingGzipWriter) FlushError() error {
+	if g.gz != nil {
+		if err := g.gz.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(g.ResponseWriter).Flush()
 }
 
 // Unwrap is what http.ResponseController and refuseUnstreamable walk, so a

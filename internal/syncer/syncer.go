@@ -139,6 +139,9 @@ type Session struct {
 	// contents the scan must never journal (see scan).
 	quarantine      map[string][]string
 	quarantineDirty bool
+
+	// ownMaxSeq tracks the highest dev_seq the hub reported for this device.
+	ownMaxSeq int64
 }
 
 // conflictMarker is in the name of every conflict copy (conflictName).
@@ -418,15 +421,18 @@ type Result struct {
 	// but could not stat, readlink, or hash this cycle. The daemon re-queues
 	// them into nextHints so a consumed watcher event is retried on the next
 	// tick instead of waiting for the safety full scan.
-	RetryPaths []string
-	ReadOnly        bool // the hub refused our push: pull-only from here
-	NoAccess        bool // the hub refused our pull: sync paused, nothing touched
-	AccessErr       error
-	PushConflict    bool // the hub rejected our push with 409 Conflict: keep pulling, back off pushes
-	PushConflictErr error
-	PushRetryAfter  time.Duration
-	UpgradeRequired bool // hub returned 426 Upgrade Required (brew upgrade beardrive)
-	UpgradeErr      error
+	RetryPaths          []string
+	ReadOnly            bool // the hub refused our push: pull-only from here
+	NoAccess            bool // the hub refused our pull: sync paused, nothing touched
+	AccessErr           error
+	PushConflict        bool // the hub rejected our push with 409 Conflict: keep pulling, park pushes
+	PushConflictErr     error
+	PushRetryAfter      time.Duration
+	RateLimited         bool // the hub returned 429 Too Many Requests: keep stream, back off remote sync
+	RateLimitErr        error
+	RateLimitRetryAfter time.Duration
+	UpgradeRequired     bool // hub returned 426 Upgrade Required (brew upgrade beardrive)
+	UpgradeErr          error
 }
 
 // accessReason renders a hub refusal as the sentence a person can act on. The
@@ -455,6 +461,19 @@ func accessReason(err error) string {
 	}
 	if len([]rune(msg)) > 300 || !journal.SafeText(msg) {
 		return ""
+	}
+	return msg
+}
+
+func conflictAccessReason(err error) string {
+	const guidance = "push paused (409 conflict); pulling continues — run 'bdrive sync' to retry"
+	msg := accessReason(err)
+	if msg == "" {
+		return guidance
+	}
+	combined := msg + " — push paused; pulling continues — run 'bdrive sync' to retry"
+	if len([]rune(combined)) <= 300 && journal.SafeText(combined) {
+		return combined
 	}
 	return msg
 }
@@ -569,6 +588,17 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	if err != nil {
 		return nil, fmt.Errorf("read own journal: %w", err)
 	}
+	ownMaxLocalSeq, err := s.Store.OwnMaxSeq(s.Device.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read own journal: %w", err)
+	}
+	if st.OwnMaxSeq > s.ownMaxSeq {
+		s.ownMaxSeq = st.OwnMaxSeq
+	} else if s.ownMaxSeq > st.OwnMaxSeq {
+		st.OwnMaxSeq = s.ownMaxSeq
+	}
+	seqBase := max(s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
+	preScanSeqBase := seqBase
 	fold, err := s.Store.ReplayFold()
 	opsErr := err
 	var existingState map[string]journal.FileState
@@ -756,7 +786,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.ScanFull = hint.Full
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
-	localOps, retryPaths, err := s.scan(cache, &st, int64(myOpCount), filter, sec, hint, canUseFastScan)
+	localOps, retryPaths, err := s.scan(cache, &st, seqBase, filter, sec, hint, canUseFastScan)
 	res.ScanDuration = time.Since(scanStart)
 	if err != nil {
 		return nil, fmt.Errorf("scan: %w", err)
@@ -776,6 +806,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			return fmt.Errorf("append journal: %w", err)
 		}
 		myOpCount += len(localOps)
+		seqBase += int64(len(localOps))
+		if lastSeq := localOps[len(localOps)-1].Seq; lastSeq > ownMaxLocalSeq {
+			ownMaxLocalSeq = lastSeq
+		}
+		seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
 		res.LocalOps = len(localOps)
 		localOps = nil
 		return nil
@@ -833,6 +868,14 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				return nil, cerr
 			}
 			return res, s.finish(cache, st, loadedSync, sec, s.cacheDirty)
+		case errors.Is(err, remote.ErrRateLimited):
+			res.RateLimited, res.RateLimitErr = true, err
+			if ra, ok := remote.RateLimitRetryAfter(err); ok {
+				res.RateLimitRetryAfter = ra
+			} else {
+				res.RateLimitRetryAfter = time.Minute
+			}
+			blocked = true
 		case errors.Is(err, remote.ErrUpgradeRequired):
 			res.UpgradeRequired, res.UpgradeErr = true, err
 			if cerr := commitLocal(); cerr != nil {
@@ -853,6 +896,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			res.OfflineErr = err
 			blocked = true
 		}
+		if st.OwnMaxSeq > s.ownMaxSeq {
+			s.ownMaxSeq = st.OwnMaxSeq
+		}
+		seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
 	}
 
 	// 1b. Adoption. A device joining a project it has never synced is not
@@ -902,16 +949,19 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				kept = append(kept, op)
 			}
 			localOps = kept
-			if mountJoining {
-				for i := range localOps {
-					localOps[i].Seq = int64(myOpCount + i + 1)
-				}
+		}
+		afterPullBase := max(s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
+		if mountJoining || afterPullBase > preScanSeqBase {
+			for i := range localOps {
+				localOps[i].Seq = afterPullBase + int64(i) + 1
 			}
+			seqBase = afterPullBase
 		}
 	}
 	if err := commitLocal(); err != nil {
 		return nil, err
 	}
+	seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
 
 	fold, err = s.Store.ReplayFold()
 	if err != nil {
@@ -925,7 +975,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		if err != nil {
 			return nil, fmt.Errorf("read own journal: %w", err)
 		}
-		conflictOps, err := s.conflictCopiesWithState(unpushedOps, int64(myOpCount), pulled, &st, nil, target)
+		conflictOps, err := s.conflictCopiesWithState(unpushedOps, seqBase, pulled, &st, nil, target)
 		if err != nil {
 			return nil, err
 		}
@@ -934,6 +984,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				return nil, fmt.Errorf("append conflict ops: %w", err)
 			}
 			myOpCount += len(conflictOps)
+			seqBase += int64(len(conflictOps))
+			if lastSeq := conflictOps[len(conflictOps)-1].Seq; lastSeq > seqBase {
+				seqBase = lastSeq
+			}
 			fold, err = s.Store.ReplayFold()
 			if err != nil {
 				return nil, fmt.Errorf("read journals: %w", err)
@@ -979,7 +1033,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				continue
 			}
 			op.Device, op.DeviceName, op.Author = s.Device.ID, s.Device.Name, s.Device.Author
-			op.Seq = int64(myOpCount) + int64(len(readopt)) + 1
+			op.Seq = seqBase + int64(len(readopt)) + 1
 			op.Note = reassertNote
 			readopt = append(readopt, op)
 		}
@@ -988,6 +1042,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				return nil, fmt.Errorf("append re-asserted ops: %w", err)
 			}
 			myOpCount += len(readopt)
+			seqBase += int64(len(readopt))
 			fold, err = s.Store.ReplayFold()
 			if err != nil {
 				return nil, fmt.Errorf("read journals: %w", err)
@@ -1079,7 +1134,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 
 	// 4b. Prune: remove from the hub what the shared rules now exclude.
 	if s.Prune {
-		pruneOps, err := s.pruneOps(target, &st, int64(myOpCount))
+		pruneOps, err := s.pruneOps(target, &st, seqBase)
 		if err != nil {
 			return nil, err
 		}
@@ -1088,6 +1143,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 				return nil, fmt.Errorf("append prune ops: %w", err)
 			}
 			myOpCount += len(pruneOps)
+			seqBase += int64(len(pruneOps))
 			res.Pruned = len(pruneOps)
 		}
 	}
@@ -1109,7 +1165,15 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		switch err := s.push(ctx, myOps, &st); {
 		case err == nil:
 			res.Pushed = true
-			st.Access, st.AccessReason = store.AccessOK, ""
+			for _, op := range myOps {
+				if op.Seq > st.OwnMaxSeq {
+					st.OwnMaxSeq = op.Seq
+				}
+			}
+			if st.OwnMaxSeq > s.ownMaxSeq {
+				s.ownMaxSeq = st.OwnMaxSeq
+			}
+			st.Access, st.AccessReason, st.ConflictOpCount = store.AccessOK, "", 0
 		case errors.Is(err, remote.ErrForbidden):
 			// Read-only on this project: pull and materialize already ran, so
 			// pull-only is the steady state. Our own ops stay in the local
@@ -1117,18 +1181,30 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			// attempted once per remote interval (no hot loop, and a re-grant
 			// self-heals).
 			res.ReadOnly, res.AccessErr = true, err
-			st.Access, st.AccessReason = store.AccessReadOnly, accessReason(err)
+			st.Access, st.AccessReason, st.ConflictOpCount = store.AccessReadOnly, accessReason(err), 0
 		case errors.Is(err, remote.ErrConflict):
 			// Append-only / journal conflict on push: pull and materialize already
 			// ran cleanly, so keep the session online (pulls and SSE keep flowing)
-			// and let the daemon back off push retries without wedging Offline.
+			// and fail closed by parking push retries for this unchanged local head.
 			res.PushConflict, res.PushConflictErr = true, err
 			if ra, ok := remote.ConflictRetryAfter(err); ok {
 				res.PushRetryAfter = ra
 			} else {
 				res.PushRetryAfter = time.Minute
 			}
-			st.Access, st.AccessReason = store.AccessConflict, accessReason(err)
+			st.Access = store.AccessConflict
+			st.AccessReason = conflictAccessReason(err)
+			st.ConflictOpCount = int64(myOpCount)
+		case errors.Is(err, remote.ErrRateLimited):
+			res.RateLimited, res.RateLimitErr = true, err
+			if ra, ok := remote.RateLimitRetryAfter(err); ok {
+				if ra > res.RateLimitRetryAfter {
+					res.RateLimitRetryAfter = ra
+				}
+			} else if res.RateLimitRetryAfter == 0 {
+				res.RateLimitRetryAfter = time.Minute
+			}
+			blocked = true
 		case errors.Is(err, remote.ErrUpgradeRequired):
 			res.UpgradeRequired, res.UpgradeErr = true, err
 			blocked = true
@@ -1137,6 +1213,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			res.OfflineErr = err
 			blocked = true
 		}
+		if st.OwnMaxSeq > s.ownMaxSeq {
+			s.ownMaxSeq = st.OwnMaxSeq
+		}
+		seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, int64(myOpCount))
 	}
 
 	// 6. Drain the agent read spool to the hub (read heatmap telemetry).
@@ -2001,6 +2081,12 @@ func (s *Session) pullOpSyncer(ctx context.Context, osync remote.OpSyncer, st *s
 		if err != nil {
 			return nil, nil, err
 		}
+		if page.OwnMaxSeq > st.OwnMaxSeq {
+			st.OwnMaxSeq = page.OwnMaxSeq
+		}
+		if page.OwnMaxSeq > s.ownMaxSeq {
+			s.ownMaxSeq = page.OwnMaxSeq
+		}
 		if page.ScopeTag != curTag {
 			if tagInitialized {
 				if err := restartScope(page.ScopeTag); err != nil {
@@ -2396,7 +2482,13 @@ func (s *Session) conflictCopies(myOps []journal.Op, pushed int64, pulled []jour
 		pushed = int64(len(myOps))
 	}
 	unpushed := myOps[pushed:]
-	return s.conflictCopiesWithState(unpushed, int64(len(myOps)), pulled, st, all, journal.Replay(all))
+	seqBase := max(s.ownMaxSeq, int64(len(myOps)))
+	for _, op := range myOps {
+		if op.Seq > seqBase {
+			seqBase = op.Seq
+		}
+	}
+	return s.conflictCopiesWithState(unpushed, seqBase, pulled, st, all, journal.Replay(all))
 }
 
 func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int64, pulled []journal.Op, st *store.SyncState, all []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {

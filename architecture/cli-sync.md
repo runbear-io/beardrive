@@ -82,12 +82,16 @@ classDiagram
         +Inbound []store.InboundEvent
         +Pushed +Offline +OfflineErr
         +ReadOnly +NoAccess +AccessErr
+        +PushConflict +PushConflictErr +PushRetryAfter
+        +RateLimited +RateLimitErr +RateLimitRetryAfter
+        +UpgradeRequired +UpgradeErr
         +Reason() string
     }
     note for Result "Adopted counts the paths a JOINING device gave to the project (Cycle step 1b). A first cycle is a join, not an edit: a local file at a path the project already holds is demoted to lamport 0 (adoptNote), so the project's version wins on every device and no conflict copy is made — the local content stays journaled and pushed, which is what bdrive restore reads"
     note for Result "Inbound names the paths this cycle applied on a peer's behalf — what firePostSync hands the post_sync command as JSON on stdin. Empty on a scan-and-push cycle, which is why a local-edit-only cycle fires nothing"
     note for Result "Reverted names paths under a READ-ONLY FOLDER whose local edit this cycle put back from the hub, with the user's own version kept beside the file. Not a conflict: no op was written and no peer will ever see it, so it is a refusal, and bdrive sync names the files rather than counting them"
-    note for Result "Offline / ReadOnly / NoAccess are three different answers: unreachable (retry all), push refused (pull-only), pull refused (pause, touch nothing)"
+    note for Result "Offline / ReadOnly / PushConflict / RateLimited / UpgradeRequired / NoAccess are distinct outcomes: unreachable (Offline: retry + back off watch dial), push refused (ReadOnly: pull-only), journal conflict (PushConflict: 409 fail-closed push parking while pulling continues), rate limit (RateLimited: 429 Retry-After backoff keeping stream open), client too old (UpgradeRequired: 426 exponential backoff without stream churn), pull refused (NoAccess: pause, touch nothing)."
+    note for Session "seqBase across all five op-minting sites (scan, mountJoining, conflictCopiesWithState, readopt, pruneOps) derives from max(ownMaxSeq, ownMaxLocalSeq, myOpCount) using store.OwnMaxSeq and /sync/pull own_max_seq, while st.PushedOps remains the 0-based count of local ops already pushed."
     note for Result "Reason() is accessReason(AccessErr): the hub's own sentence for a refusal, minus the wrapper chain, dropped unless it passes journal.SafeText. 'read-only' summarizes the STATUS CODE — the sentence is the only thing that tells a device-registration 403 from a project the user really is a reader on"
 
     class Filter {
@@ -106,7 +110,7 @@ classDiagram
     class SyncState {
         +string Remote
         +string Device
-        +Lamport +PushedOps +Access
+        +Lamport +PushedOps +AfterSeq +OwnMaxSeq +ConflictOpCount +Access
         +AccessReason
         +IgnoreAccepted +IgnorePulled
         +ReadOnly +Denied +ScopeTag
@@ -245,7 +249,7 @@ classDiagram
         +Put +Get +List +Exists +Close
         +ErrForbidden sentinel
     }
-    note for Backend "internal/remote — client devices use the https:// hub backend (token from BDRIVE_TOKEN / settings.json); a hub 403 wraps ErrForbidden, which is what Result turns into ReadOnly/NoAccess instead of Offline"
+    note for Backend "internal/remote — client devices use the https:// hub backend (token from BDRIVE_TOKEN / settings.json); httpError maps 403 -> ErrForbidden, 409 -> ConflictError (ErrConflict + Retry-After), 429 -> RateLimitError (ErrRateLimited + Retry-After), and 426 -> ErrUpgradeRequired. Watch skips presence and comments SSE frames so only file/scope changes wake the sync daemon."
 
     class merge {
         <<internal/syncer, merge.go>>
@@ -300,7 +304,7 @@ classDiagram
     ScanHint ..> localFolderWatcher : batch source
     note for Session "Concurrent edits to different parts of one text file MERGE now instead of forking. conflictCopies tries a three-way merge first (merge.go): the common ancestor is the greatest op for that path ordered before BOTH sides, which the journal already holds. It declines far more than it resolves — no ancestor, non-UTF-8 or NUL, over 4 MiB, an unreadable blob, or two different rewrites of the same words all fall through to exactly the conflict copy that existed before, because a machine guessing between two rewrites of one sentence is how people lose work quietly. Only non-overlapping hunks (or, within one line, non-overlapping words) are ever taken, and every tie is broken by content, which makes merge(base,a,b) equal merge(base,b,a) — the property that lets two devices each observe the same concurrency and merge independently without pushing different blobs. Result.Merged is counted apart from Result.Conflicts: a merge is work the machine finished, a conflict is work it handed back. An EMPTY version never forks and never keeps a path: an empty loser is not preserved at all, and content that lost to an empty winner is put back at the real path (keptOverEmptyNote, counted as Merged) — a truncated save or a failed read written back is almost never an edit anyone meant, and a copy beside an empty file leaves the reader the empty one"
 
-    note for volumeWorker "remote.Watcher wakes a remote cycle when a peer pushes, reducing arrival latency from about 10s to 1s. A live stream stretches polling to remoteInterval x watchedPollFactor (5m by default); losing it restores remoteInterval on the next tick. Token changes and offline cycles drop the stream. Failed or ended dials back off for watchRetry (1m), including an older hub's 404. Periodic polling still bounds silent stream failure."
+    note for volumeWorker "remote.Watcher wakes a remote cycle when a peer pushes, reducing arrival latency from about 10s to 1s. A live stream stretches polling to remoteInterval x watchedPollFactor (5m by default); losing it restores remoteInterval on the next tick. Token changes and offline cycles drop the stream (offline sets nextWatch = watchRetry so /events does not churn every 10s). Failed or ended dials back off for watchRetry (1m, or Retry-After on 429 / 15m on 426), including an older hub's 404. 409 PushConflict parks push retries fail-closed for the unchanged local ConflictOpCount/head (unparking only when local unpushed ops change or manual bdrive sync runs) while keeping SSE and pulls flowing. 429 RateLimited and 426 UpgradeRequired apply remote backoff without tearing down the backend or Watch stream. Periodic polling still bounds silent stream failure."
     class pulledVouch {
         -[]string mounts
         -remote.StreamLiveness stream

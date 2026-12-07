@@ -135,14 +135,14 @@ func foldOpsInto(f *deviceFold, ops []journal.Op) {
 				f.MonotonicDevice = "*"
 			} else {
 				f.MonotonicDevice = op.Device
-				f.MaxSeq = op.Seq
 			}
 		} else if f.MonotonicDevice != "*" {
 			if op.Device != f.MonotonicDevice || op.Seq <= f.MaxSeq {
 				f.MonotonicDevice = "*"
-			} else {
-				f.MaxSeq = op.Seq
 			}
+		}
+		if op.Seq > f.MaxSeq {
+			f.MaxSeq = op.Seq
 		}
 		f.OpCount++
 		if op.Lamport > 0 && op.Lamport <= journal.MaxValidLamport && op.Lamport > f.MaxValidLamport {
@@ -609,6 +609,30 @@ func (s *Store) OwnOpCount(device string) (int, error) {
 	n := f.OpCount
 	s.mu.Unlock()
 	return n, nil
+}
+
+// OwnMaxSeq returns the highest Seq recorded in device's local journal.
+func (s *Store) OwnMaxSeq(device string) (int64, error) {
+	f, e := s.getOrLoadDeviceFold(device)
+	if e != nil {
+		return 0, e
+	}
+	s.mu.Lock()
+	maxSeq := f.MaxSeq
+	mono := f.MonotonicDevice
+	s.mu.Unlock()
+	if mono == "*" {
+		ops, err := s.DeviceOps(device)
+		if err != nil {
+			return 0, err
+		}
+		for _, op := range ops {
+			if op.Seq > maxSeq {
+				maxSeq = op.Seq
+			}
+		}
+	}
+	return maxSeq, nil
 }
 
 func (s *Store) OwnOpsFrom(device string, startIdx int64) ([]journal.Op, error) {
@@ -1123,7 +1147,7 @@ func (s *Store) SaveChangedFoldsLocked() {
 }
 
 func SyncStateEqual(a, b SyncState) bool {
-	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied)
+	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.OwnMaxSeq == b.OwnMaxSeq && a.ConflictOpCount == b.ConflictOpCount && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied)
 }
 func CloneSyncState(st SyncState) SyncState {
 	st.ReadOnly = slices.Clone(st.ReadOnly)

@@ -385,7 +385,7 @@ func statusCmd() *cobra.Command {
 					case store.AccessReadOnly:
 						fmt.Printf("  access:   read-only (pull only) — %d local change(s) stay on this device\n", pending)
 					case store.AccessConflict:
-						fmt.Printf("  access:   push conflict (pull only, retrying push) — %d local change(s) stay on this device\n", pending)
+						fmt.Printf("  access:   push conflict (pull only, push paused — run 'bdrive sync' to retry) — %d local change(s) stay on this device\n", pending)
 					case store.AccessNone:
 						fmt.Printf("  access:   no access to this project — sync paused\n")
 					}

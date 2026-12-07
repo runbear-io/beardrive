@@ -512,14 +512,16 @@ func TestHTTPBackendScopeCacheAndInvalidations(t *testing.T) {
 		t.Fatalf("scopeCalls under live stream = %d, want 3", scopeCalls.Load())
 	}
 
-	// Another "change" or "presence" frame keeps the cache valid.
+	// Another "presence" or "comments" frame keeps the cache valid and does not wake Watch.
 	frameCh <- `{"type":"presence","people":[]}`
+	frameCh <- `{"type":"comments","comment_rev":2}`
+	frameCh <- `{"type":"change","paths":["b.md"]}`
 	<-ch
 	if _, err := b.Scope(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if scopeCalls.Load() != 3 {
-		t.Fatalf("scopeCalls after presence = %d, want 3", scopeCalls.Load())
+		t.Fatalf("scopeCalls after presence/comments/change = %d, want 3", scopeCalls.Load())
 	}
 
 	// "scope" frame invalidates cache.
@@ -606,5 +608,98 @@ func TestHubConflictIsSentinelWithRetryAfter(t *testing.T) {
 	err = ap.AppendJournal(ctx, JournalAppendRequest{Device: "dev-1", PrevSize: 10, PrevSHA256: "abc", Data: []byte("{}\n")})
 	if !errors.Is(err, ErrJournalPrefixMismatch) || errors.Is(err, ErrConflict) {
 		t.Fatalf("AppendJournal 409 = %v, want ErrJournalPrefixMismatch (not ErrConflict)", err)
+	}
+}
+
+func TestHTTPBackendWatchIgnoresPresenceAndCommentsFrames(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	t.Setenv("BDRIVE_TOKEN", "token")
+	send := make(chan string, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		for frame := range send {
+			_, _ = w.Write([]byte(frame))
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer ts.Close()
+	defer close(send)
+
+	b, err := newHTTPBackend(ts.URL + "/p/p-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	var announced atomic.Int32
+	b.OnAnnounce(func() { announced.Add(1) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	events, err := b.Watch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send <- "data: {\"type\":\"presence\",\"people\":[]}\n\n"
+	send <- "data: {\"type\":\"comments\",\"comment_rev\":1}\n\n"
+	select {
+	case <-events:
+		t.Fatal("Watch emitted wakeup for presence/comments frame")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := announced.Load(); got != 0 {
+		t.Fatalf("OnAnnounce called %d times for presence/comments, want 0", got)
+	}
+	if b.StreamFrame().IsZero() {
+		t.Fatal("StreamFrame should record liveness on presence/comments frames")
+	}
+
+	send <- "data: {\"type\":\"change\",\"paths\":[\"a.md\"]}\n\n"
+	select {
+	case <-events:
+	case <-ctx.Done():
+		t.Fatal("Watch did not wake on change frame")
+	}
+	if got := announced.Load(); got != 1 {
+		t.Fatalf("OnAnnounce = %d after change, want 1", got)
+	}
+}
+
+func TestHubRateLimitIsSentinelWithRetryAfter(t *testing.T) {
+	var retryHdr atomic.Value
+	retryHdr.Store("25")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h, _ := retryHdr.Load().(string); h != "" {
+			w.Header().Set("Retry-After", h)
+		}
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+
+	be, err := Open(context.Background(), ts.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	osync := be.(OpSyncer)
+	ctx := context.Background()
+
+	_, err = osync.PullOps(ctx, 0, 10)
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("PullOps 429 error = %v, want ErrRateLimited", err)
+	}
+	if ra, ok := RateLimitRetryAfter(err); !ok || ra != 25*time.Second {
+		t.Fatalf("RateLimitRetryAfter = (%v, %v), want (25s, true)", ra, ok)
+	}
+
+	// Missing or invalid Retry-After defaults to 60s.
+	retryHdr.Store("bad-header")
+	_, err = osync.PushOps(ctx, "dev-1", nil)
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("PushOps 429 error = %v, want ErrRateLimited", err)
+	}
+	if ra, ok := RateLimitRetryAfter(err); !ok || ra != 60*time.Second {
+		t.Fatalf("default RateLimitRetryAfter = (%v, %v), want (60s, true)", ra, ok)
 	}
 }
