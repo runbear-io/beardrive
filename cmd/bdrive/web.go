@@ -560,8 +560,15 @@ credentials); otherwise it is relayed through this server.`,
 // live co-editing room back before exiting. Cloud Run sends SIGKILL ten
 // seconds after SIGTERM; a Go process with no handler exits at once, which
 // used to drop whatever the rooms held since their last snapshot.
+func newHubHTTPServer(addr string, handler http.Handler) *http.Server {
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	p.SetUnencryptedHTTP2(true)
+	return &http.Server{Addr: addr, Handler: handler, Protocols: p}
+}
+
 func serveUntilSignalled(srv *webapp.Server, addr string) error {
-	hs := &http.Server{Addr: addr, Handler: srv.Handler()}
+	hs := newHubHTTPServer(addr, srv.Handler())
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

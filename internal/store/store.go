@@ -570,12 +570,14 @@ const (
 )
 
 type SyncState struct {
-	Device    string `json:"device,omitempty"`
-	Remote    string `json:"remote,omitempty"`
-	Lamport   int64  `json:"lamport"`
-	PushedOps int64  `json:"pushed_ops"`          // how many of our own ops the remote has
-	AfterSeq  int64  `json:"after_seq,omitempty"` // server_seq cursor for /sync/pull
-	Access    string `json:"access,omitempty"`    // "", "read-only", or "no-access"
+	Device          string `json:"device,omitempty"`
+	Remote          string `json:"remote,omitempty"`
+	Lamport         int64  `json:"lamport"`
+	PushedOps       int64  `json:"pushed_ops"`                  // how many of our own ops the remote has
+	AfterSeq        int64  `json:"after_seq,omitempty"`         // server_seq cursor for /sync/pull
+	OwnMaxSeq       int64  `json:"own_max_seq,omitempty"`       // highest dev_seq hub reports for this device
+	ConflictOpCount int64  `json:"conflict_op_count,omitempty"` // local op count when push hit 409 conflict
+	Access          string `json:"access,omitempty"`            // "", "read-only", "conflict", or "no-access"
 	// AccessReason is the hub's own words for the last refusal. Without it every
 	// 403 renders as the same "read-only (pull only)" line, and the hub's most
 	// actionable answer — "this device is not registered to your account on this

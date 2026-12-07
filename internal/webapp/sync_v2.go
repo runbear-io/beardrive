@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -248,6 +249,17 @@ func (s *Server) commitAndPublishSyncOps(v *volume, rs *RemoteSource, w http.Res
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "a journal is append-only; this body drops ops the hub already holds", http.StatusConflict)
 		case errors.Is(err, errRedefinesOp):
+			ver := trimText(r.Header.Get(remote.ClientVersionHeader), 64)
+			if !journal.SafeText(ver) {
+				ver = ""
+			}
+			var re *redefinesOpError
+			conflictSeq := int64(0)
+			if errors.As(err, &re) {
+				conflictSeq = re.seq
+			}
+			log.Printf("sync_push 409 redefines_op: project=%s journal_dev=%s client_ver=%q conflict_seq=%d op_count=%d",
+				trimText(project, 64), trimText(dev, 64), ver, conflictSeq, len(ops))
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "a journal is append-only; this push redefines committed ops", http.StatusConflict)
 		case errors.Is(err, errInvalidOp):
@@ -390,10 +402,24 @@ func (s *Server) handleSyncPull(v *volume, w http.ResponseWriter, r *http.Reques
 	if ops == nil {
 		ops = []journal.Op{}
 	}
-	writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"ops":       ops,
 		"next_seq":  res.NextSeq,
 		"has_more":  res.HasMore,
 		"scope_tag": tag,
-	})
+	}
+	dev := deviceID(r)
+	if validDeviceID(dev) && s.ownsDevice(r, dev) && (s.Device.ID == "" || dev != canonDeviceID(s.Device.ID)) {
+		maxSeq, _, _, found, herr := opsStore.JournalHead(r.Context(), project, dev)
+		if herr != nil {
+			storageErr(w, http.StatusBadGateway, "could not read device journal head", herr)
+			return
+		}
+		var ownMaxSeq int64
+		if found {
+			ownMaxSeq = maxSeq
+		}
+		resp["own_max_seq"] = ownMaxSeq
+	}
+	writeJSON(w, resp)
 }

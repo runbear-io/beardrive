@@ -65,6 +65,38 @@ func ConflictRetryAfter(err error) (time.Duration, bool) {
 	return 0, false
 }
 
+// ErrRateLimited marks a hub rate-limit response (HTTP 429 Too Many Requests).
+var ErrRateLimited = errors.New("rate limited")
+
+// RateLimitError wraps a 429 Too Many Requests response with a server-advised retry delay.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *RateLimitError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s", ErrRateLimited, e.Err)
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *RateLimitError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrRateLimited, e.Err}
+	}
+	return []error{ErrRateLimited}
+}
+
+// RateLimitRetryAfter extracts any Retry-After delay attached to an ErrRateLimited error.
+func RateLimitRetryAfter(err error) (time.Duration, bool) {
+	var re *RateLimitError
+	if errors.As(err, &re) && re.RetryAfter > 0 {
+		return re.RetryAfter, true
+	}
+	return 0, false
+}
+
 type Object struct {
 	Key  string
 	Size int64
@@ -197,10 +229,11 @@ type PushOpsResult struct {
 
 // PullOpsPage holds one paginated batch of ops returned by /sync/pull.
 type PullOpsPage struct {
-	Ops      []journal.Op `json:"ops"`
-	NextSeq  int64        `json:"next_seq"`
-	HasMore  bool         `json:"has_more"`
-	ScopeTag string       `json:"scope_tag"`
+	Ops       []journal.Op `json:"ops"`
+	NextSeq   int64        `json:"next_seq"`
+	HasMore   bool         `json:"has_more"`
+	ScopeTag  string       `json:"scope_tag"`
+	OwnMaxSeq int64        `json:"own_max_seq,omitempty"`
 }
 
 // OpSyncer replaces whole-journal object reads and writes with paginated

@@ -135,14 +135,14 @@ func foldOpsInto(f *deviceFold, ops []journal.Op) {
 				f.MonotonicDevice = "*"
 			} else {
 				f.MonotonicDevice = op.Device
-				f.MaxSeq = op.Seq
 			}
 		} else if f.MonotonicDevice != "*" {
 			if op.Device != f.MonotonicDevice || op.Seq <= f.MaxSeq {
 				f.MonotonicDevice = "*"
-			} else {
-				f.MaxSeq = op.Seq
 			}
+		}
+		if op.Seq > f.MaxSeq {
+			f.MaxSeq = op.Seq
 		}
 		f.OpCount++
 		if op.Lamport > 0 && op.Lamport <= journal.MaxValidLamport && op.Lamport > f.MaxValidLamport {
@@ -487,6 +487,136 @@ func (s *Store) AppendOps(device string, ops []journal.Op) error {
 	return nil
 }
 
+// RebaseUnpushedOps renumbers unpushed ops in device's local journal above
+// max(seqBase, max(pushed.Seq)) when a concurrent pull reveals the hub already
+// holds higher sequences for this device. Already-pushed prefix bytes remain
+// bit-for-bit intact; returns changed=false with zero disk writes when all
+// unpushed ops are already strictly above the floor.
+func (s *Store) RebaseUnpushedOps(device string, pushedOps, seqBase int64) (int64, bool, error) {
+	ops, err := s.DeviceOps(device)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(ops) == 0 {
+		return 0, false, nil
+	}
+	if pushedOps < 0 {
+		pushedOps = 0
+	}
+	if pushedOps >= int64(len(ops)) {
+		var maxExisting int64
+		for _, op := range ops {
+			if op.Seq > maxExisting {
+				maxExisting = op.Seq
+			}
+		}
+		return maxExisting, false, nil
+	}
+
+	floor := seqBase
+	for _, op := range ops[:pushedOps] {
+		if op.Seq > floor {
+			floor = op.Seq
+		}
+	}
+	cur := floor
+	needsRebase := false
+	maxSeq := cur
+	for i := int(pushedOps); i < len(ops); i++ {
+		if ops[i].Seq <= cur {
+			needsRebase = true
+			break
+		}
+		cur = ops[i].Seq
+		if cur > maxSeq {
+			maxSeq = cur
+		}
+	}
+	if !needsRebase {
+		return maxSeq, false, nil
+	}
+
+	for i := int(pushedOps); i < len(ops); i++ {
+		ops[i].Seq = floor + int64(i-int(pushedOps)) + 1
+	}
+	tailData, err := journal.Marshal(ops[pushedOps:])
+	if err != nil {
+		return 0, false, err
+	}
+
+	lp := s.JournalPath(device)
+	var prefix []byte
+	if pushedOps > 0 {
+		if off, _, ok := s.JournalPrefixAt(device, pushedOps); ok && off > 0 {
+			f, oerr := os.Open(lp)
+			if oerr == nil {
+				buf := make([]byte, off)
+				_, rerr := io.ReadFull(f, buf)
+				_ = f.Close()
+				if rerr == nil {
+					prefix = buf
+				}
+			}
+		}
+		if prefix == nil {
+			prefix, err = journal.Marshal(ops[:pushedOps])
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if len(prefix) > 0 && prefix[len(prefix)-1] != '\n' {
+			prefix = append(prefix, '\n')
+		}
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(lp), ".bdrive-tmp-")
+	if err != nil {
+		return 0, false, err
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpName) }
+	if len(prefix) > 0 {
+		if _, err := tmp.Write(prefix); err != nil {
+			_ = tmp.Close()
+			cleanupTmp()
+			return 0, false, err
+		}
+	}
+	if len(tailData) > 0 {
+		if _, err := tmp.Write(tailData); err != nil {
+			_ = tmp.Close()
+			cleanupTmp()
+			return 0, false, err
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return 0, false, err
+	}
+	if err := os.Rename(tmpName, lp); err != nil {
+		cleanupTmp()
+		return 0, false, err
+	}
+
+	s.mu.Lock()
+	delete(s.folds, device)
+	delete(s.prefixCache, device)
+	s.cachedFoldOK = false
+	_ = os.Remove(s.foldPath(device))
+	s.mu.Unlock()
+	return ops[len(ops)-1].Seq, true, nil
+}
+
 func countValidOps(ops []journal.Op) int {
 	n := 0
 	for _, op := range ops {
@@ -609,6 +739,30 @@ func (s *Store) OwnOpCount(device string) (int, error) {
 	n := f.OpCount
 	s.mu.Unlock()
 	return n, nil
+}
+
+// OwnMaxSeq returns the highest Seq recorded in device's local journal.
+func (s *Store) OwnMaxSeq(device string) (int64, error) {
+	f, e := s.getOrLoadDeviceFold(device)
+	if e != nil {
+		return 0, e
+	}
+	s.mu.Lock()
+	maxSeq := f.MaxSeq
+	mono := f.MonotonicDevice
+	s.mu.Unlock()
+	if mono == "*" {
+		ops, err := s.DeviceOps(device)
+		if err != nil {
+			return 0, err
+		}
+		for _, op := range ops {
+			if op.Seq > maxSeq {
+				maxSeq = op.Seq
+			}
+		}
+	}
+	return maxSeq, nil
 }
 
 func (s *Store) OwnOpsFrom(device string, startIdx int64) ([]journal.Op, error) {
@@ -1123,7 +1277,7 @@ func (s *Store) SaveChangedFoldsLocked() {
 }
 
 func SyncStateEqual(a, b SyncState) bool {
-	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied)
+	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.OwnMaxSeq == b.OwnMaxSeq && a.ConflictOpCount == b.ConflictOpCount && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied)
 }
 func CloneSyncState(st SyncState) SyncState {
 	st.ReadOnly = slices.Clone(st.ReadOnly)

@@ -680,4 +680,279 @@ func TestSyncV2_PushConflictStaysOnlineAndSupportsSkipPush(t *testing.T) {
 	if res3.PushConflict || res3.Offline || !res3.ScanFull || pushCalls.Load() != 1 {
 		t.Fatalf("cycle 3 res=%+v pushCalls=%d, want Full scan with skipped push", res3, pushCalls.Load())
 	}
+	if st1.ConflictOpCount != 1 {
+		t.Fatalf("ConflictOpCount = %d, want 1", st1.ConflictOpCount)
+	}
+	if !strings.Contains(st1.AccessReason, "bdrive sync") {
+		t.Fatalf("AccessReason = %q, want actionable guidance naming 'bdrive sync'", st1.AccessReason)
+	}
+}
+
+func TestSyncV2_SeqBaseUsesOwnMaxSeqAcrossAllSites(t *testing.T) {
+	base := sharedRemote(t)
+	var hubOwnMax atomic.Int64
+	hubOwnMax.Store(50)
+	var mu sync.Mutex
+	var pushedBatches [][]journal.Op
+
+	mb := &mockOpSyncBackend{
+		Backend: base,
+		pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+			return remote.PullOpsPage{NextSeq: afterSeq, OwnMaxSeq: hubOwnMax.Load()}, nil
+		},
+		pushFn: func(device string, batch []journal.Op) (remote.PushOpsResult, error) {
+			mu.Lock()
+			pushedBatches = append(pushedBatches, append([]journal.Op(nil), batch...))
+			mu.Unlock()
+			var maxS int64
+			for _, op := range batch {
+				if op.Seq > maxS {
+					maxS = op.Seq
+				}
+			}
+			if maxS > hubOwnMax.Load() {
+				hubOwnMax.Store(maxS)
+			}
+			return remote.PushOpsResult{Committed: len(batch), Seq: maxS}, nil
+		},
+	}
+
+	// 1. Fresh deviceJoining store: scan runs before pull, then pull reports OwnMaxSeq=50,
+	// so local op must be renumbered to 51 before commit/push while PushedOps tracks op count (1).
+	sess := newDevice(t, "dev-seqbase", mb)
+	write(t, sess.Folder, "first.md", "hello")
+	res1, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 1 err = %v", err)
+	}
+	if !res1.Pushed {
+		t.Fatalf("cycle 1 did not push: %+v", res1)
+	}
+	st1, err := sess.Store.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.PushedOps != 1 || st1.OwnMaxSeq != 51 {
+		t.Fatalf("st1 = %+v, want PushedOps=1 OwnMaxSeq=51", st1)
+	}
+	mu.Lock()
+	if len(pushedBatches) != 1 || len(pushedBatches[0]) != 1 || pushedBatches[0][0].Seq != 51 {
+		t.Fatalf("cycle 1 pushed = %+v, want single op with Seq=51", pushedBatches)
+	}
+	mu.Unlock()
+
+	// 2. Hub OwnMaxSeq jumps (e.g. another session/mount or prior state) to 100, and a
+	// prune cycle runs: cycle 2 pulls OwnMaxSeq=100, then cycle 3 scan + pruneOps must start past 100
+	// while PushedOps stays exact count.
+	hubOwnMax.Store(100)
+	write(t, sess.Folder, "second.md", "v1")
+	res2, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 2 err = %v", err)
+	}
+	if !res2.Pushed {
+		t.Fatalf("cycle 2 did not push: %+v", res2)
+	}
+	write(t, sess.Folder, ".bdriveignore", "first.md\n")
+	sess.Prune = true
+	res3, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 3 (prune) err = %v", err)
+	}
+	if !res3.Pushed || res3.Pruned != 1 {
+		t.Fatalf("cycle 3 did not push/prune: %+v", res3)
+	}
+	myOps, err := sess.Store.DeviceOps("dev-seqbase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(myOps); i++ {
+		if myOps[i].Seq <= myOps[i-1].Seq {
+			t.Fatalf("non-increasing local op Seq: [%d]=%d <= [%d]=%d", i, myOps[i].Seq, i-1, myOps[i-1].Seq)
+		}
+	}
+	if myOps[len(myOps)-1].Seq <= 100 {
+		t.Fatalf("op after hub OwnMaxSeq=100 got Seq=%d, want > 100", myOps[len(myOps)-1].Seq)
+	}
+	st3, _ := sess.Store.LoadSync()
+	if st3.PushedOps != int64(len(myOps)) {
+		t.Fatalf("PushedOps = %d, want %d (exact local op count)", st3.PushedOps, len(myOps))
+	}
+}
+
+func TestSyncV2_RateLimitSurfacedWithoutOffline(t *testing.T) {
+	t.Run("pull-429", func(t *testing.T) {
+		base := sharedRemote(t)
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				return remote.PullOpsPage{}, &remote.RateLimitError{
+					RetryAfter: 37 * time.Second,
+					Err:        errors.New("server: 429 Too Many Requests"),
+				}
+			},
+		}
+		sess := newDevice(t, "dev-pull-429", mb)
+		res, err := sess.Cycle(context.Background())
+		if err != nil {
+			t.Fatalf("Cycle returned error: %v", err)
+		}
+		if !res.RateLimited || res.Offline || res.RateLimitRetryAfter != 37*time.Second {
+			t.Fatalf("unexpected pull 429 result: %+v", res)
+		}
+	})
+
+	t.Run("push-429", func(t *testing.T) {
+		base := sharedRemote(t)
+		mb := &mockOpSyncBackend{
+			Backend: base,
+			pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+				return remote.PullOpsPage{NextSeq: afterSeq}, nil
+			},
+			pushFn: func(device string, ops []journal.Op) (remote.PushOpsResult, error) {
+				return remote.PushOpsResult{}, &remote.RateLimitError{
+					RetryAfter: 45 * time.Second,
+					Err:        errors.New("server: 429 Too Many Requests"),
+				}
+			},
+		}
+		sess := newDevice(t, "dev-push-429", mb)
+		write(t, sess.Folder, "note.md", "local change")
+		res, err := sess.Cycle(context.Background())
+		if err != nil {
+			t.Fatalf("Cycle returned error: %v", err)
+		}
+		if !res.RateLimited || res.Offline || res.RateLimitRetryAfter != 45*time.Second {
+			t.Fatalf("unexpected push 429 result: %+v", res)
+		}
+		st, _ := sess.Store.LoadSync()
+		if st.Access != store.AccessOK {
+			t.Fatalf("429 mutated st.Access to %q, want empty", st.Access)
+		}
+	})
+}
+
+func TestSyncV2_ExistingDeviceRenumbersLocalOpsAfterPullRaisesOwnMaxSeq(t *testing.T) {
+	base := sharedRemote(t)
+	var mu sync.Mutex
+	hubOwnMaxSeq := int64(0)
+	var pushedSeqs []int64
+
+	mb := &mockOpSyncBackend{
+		Backend: base,
+		pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+			mu.Lock()
+			oms := hubOwnMaxSeq
+			mu.Unlock()
+			return remote.PullOpsPage{NextSeq: afterSeq, OwnMaxSeq: oms}, nil
+		},
+		pushFn: func(device string, ops []journal.Op) (remote.PushOpsResult, error) {
+			mu.Lock()
+			for _, op := range ops {
+				pushedSeqs = append(pushedSeqs, op.Seq)
+			}
+			mu.Unlock()
+			return remote.PushOpsResult{Committed: len(ops), Seq: ops[len(ops)-1].Seq, Rev: 1}, nil
+		},
+	}
+
+	sess := newDevice(t, "dev-existing-renum", mb)
+	// Seed mount as an already-synced device (st.Lamport > 0, st.PushedOps = 1, cache present).
+	write(t, sess.Folder, "a.md", "first\n")
+	res1, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 1 error: %v", err)
+	}
+	if !res1.Pushed {
+		t.Fatalf("cycle 1 Pushed = false, want true")
+	}
+
+	// Simulate hub already holding higher own_max_seq for this same device (e.g. restored backup / another clone).
+	mu.Lock()
+	hubOwnMaxSeq = 10
+	pushedSeqs = nil
+	mu.Unlock()
+
+	write(t, sess.Folder, "b.md", "second\n")
+	res2, err := sess.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle 2 error: %v", err)
+	}
+	if res2.PushConflict || !res2.Pushed {
+		t.Fatalf("cycle 2 unexpected result: %+v", res2)
+	}
+	mu.Lock()
+	got := append([]int64(nil), pushedSeqs...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != 11 {
+		t.Fatalf("pushed Seq = %v, want [11] (renumbered above pull own_max_seq=10 even when joining=false)", got)
+	}
+}
+
+func TestSyncV2_PartialPullOwnMaxSeqRenumbersBeforeEarlyReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		page2Fn func() error
+	}{
+		{name: "forbidden", page2Fn: func() error { return remote.ErrForbidden }},
+		{name: "upgrade-required", page2Fn: func() error { return remote.ErrUpgradeRequired }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := sharedRemote(t)
+			sha1, sz1 := putMockBlob(t, base, "peer page 1\n")
+			t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+			var mu sync.Mutex
+			multiPage := false
+			mb := &mockOpSyncBackend{
+				Backend: base,
+				pullFn: func(afterSeq int64, limit int) (remote.PullOpsPage, error) {
+					mu.Lock()
+					mp := multiPage
+					mu.Unlock()
+					if !mp {
+						return remote.PullOpsPage{NextSeq: afterSeq}, nil
+					}
+					if afterSeq == 0 {
+						return remote.PullOpsPage{
+							Ops: []journal.Op{{
+								Seq: 1, Lamport: 1, Time: t0, Device: "peer-1", Author: "alice@x.io",
+								Kind: journal.KindPut, Path: "peer.md", Blob: sha1, Size: sz1,
+							}},
+							NextSeq:   1,
+							HasMore:   true,
+							OwnMaxSeq: 15,
+						}, nil
+					}
+					return remote.PullOpsPage{}, tc.page2Fn()
+				},
+			}
+
+			sess := newDevice(t, "dev-partial-early", mb)
+			write(t, sess.Folder, "init.md", "initial\n")
+			if res, err := sess.Cycle(context.Background()); err != nil || !res.Pushed {
+				t.Fatalf("seed cycle: res=%+v err=%v", res, err)
+			}
+
+			mu.Lock()
+			multiPage = true
+			mu.Unlock()
+
+			write(t, sess.Folder, "local.md", "offline edit before error\n")
+			res2, err := sess.Cycle(context.Background())
+			if err != nil {
+				t.Fatalf("cycle 2 error: %v", err)
+			}
+			if !res2.NoAccess && !res2.UpgradeRequired {
+				t.Fatalf("expected early-return refusal result, got %+v", res2)
+			}
+			committed, err := sess.Store.OwnOpsFrom(sess.Device.ID, 1)
+			if err != nil {
+				t.Fatalf("OwnOpsFrom: %v", err)
+			}
+			if len(committed) != 1 || committed[0].Seq != 16 {
+				t.Fatalf("early-return committed ops = %+v, want 1 op renumbered to Seq=16", committed)
+			}
+		})
+	}
 }

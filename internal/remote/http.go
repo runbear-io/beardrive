@@ -361,8 +361,32 @@ func (b *httpBackend) syncEndpoint(name string, q url.Values) string {
 	return s
 }
 
+func parseRetryAfter(resp *http.Response, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if raw == "" {
+		return fallback
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > time.Hour {
+			d = time.Hour
+		}
+		return d
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			if d > time.Hour {
+				d = time.Hour
+			}
+			return d
+		}
+	}
+	return fallback
+}
+
 // httpError turns a non-2xx response into an error carrying the server's
-// message. A 403 additionally wraps ErrForbidden; a 426 wraps ErrUpgradeRequired.
+// message. A 403 additionally wraps ErrForbidden; a 409 wraps ErrConflict;
+// a 429 wraps ErrRateLimited; a 426 wraps ErrUpgradeRequired.
 func httpError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	err := fmt.Errorf("server: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
@@ -370,17 +394,9 @@ func httpError(resp *http.Response) error {
 	case http.StatusForbidden:
 		return fmt.Errorf("%w: %w", ErrForbidden, err)
 	case http.StatusConflict:
-		ra := 60 * time.Second
-		if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
-			if secs, perr := strconv.Atoi(raw); perr == nil && secs > 0 {
-				d := time.Duration(secs) * time.Second
-				if d > time.Hour {
-					d = time.Hour
-				}
-				ra = d
-			}
-		}
-		return &ConflictError{RetryAfter: ra, Err: err}
+		return &ConflictError{RetryAfter: parseRetryAfter(resp, 60*time.Second), Err: err}
+	case http.StatusTooManyRequests:
+		return &RateLimitError{RetryAfter: parseRetryAfter(resp, 60*time.Second), Err: err}
 	case http.StatusUpgradeRequired:
 		return fmt.Errorf("%w: %w", ErrUpgradeRequired, err)
 	}
@@ -975,6 +991,11 @@ func (b *httpBackend) Watch(ctx context.Context) (<-chan struct{}, error) {
 			}
 			if json.Unmarshal(payload, &ev) != nil || (ev.Type != "change" && ev.Type != "presence" && ev.Type != "comments") {
 				b.invalidateScope()
+			}
+			// Browser-only presence and comment frames do not change synced files
+			// or journals; skipping wakeup avoids needless daemon remote syncs.
+			if ev.Type == "presence" || ev.Type == "comments" {
+				continue
 			}
 			if f := b.onAnnounce.Load(); f != nil {
 				(*f)()

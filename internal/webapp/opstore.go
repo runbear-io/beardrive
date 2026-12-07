@@ -38,6 +38,13 @@ var (
 	errDirtyLeaseBusy = errors.New("dirty data queue lease held by another worker")
 )
 
+type redefinesOpError struct {
+	seq int64
+}
+
+func (e *redefinesOpError) Error() string { return errRedefinesOp.Error() }
+func (e *redefinesOpError) Unwrap() error { return errRedefinesOp }
+
 type backfillCall struct {
 	done chan struct{}
 	err  error
@@ -1144,7 +1151,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		for _, op := range ops {
 			if prev, dup := batchSeen[op.Seq]; dup {
 				if req.Base == nil && !sameReplayOp(prev, op) {
-					return CommitOpsResult{}, errRedefinesOp
+					return CommitOpsResult{}, &redefinesOpError{seq: op.Seq}
 				}
 				continue
 			}
@@ -1226,7 +1233,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 			for _, op := range ops {
 				if prev, dup := seen[op.Seq]; dup {
 					if !sameReplayOp(prev, op) {
-						return CommitOpsResult{}, errRedefinesOp
+						return CommitOpsResult{}, &redefinesOpError{seq: op.Seq}
 					}
 					continue
 				}
@@ -1259,7 +1266,7 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		for _, op := range remaining {
 			if existing, found := dbExisting[op.Seq]; found {
 				if !sameReplayOp(existing, op) {
-					return CommitOpsResult{}, errRedefinesOp
+					return CommitOpsResult{}, &redefinesOpError{seq: op.Seq}
 				}
 				skipped++
 				txMatched++
@@ -1711,7 +1718,7 @@ func (s *OpStore) precheckCommitSlots(ctx context.Context, project, jdev string,
 				}
 				if !sameReplayOp(op, bop) {
 					rows.Close()
-					return nil, false, errRedefinesOp
+					return nil, false, &redefinesOpError{seq: op.Seq}
 				}
 				matched[op.Seq] = true
 			}
@@ -1737,7 +1744,7 @@ func (s *OpStore) precheckCommitSlots(ctx context.Context, project, jdev string,
 	}
 	for sq, ex := range existing {
 		if !sameReplayOp(ex, batchSeen[sq]) {
-			return nil, false, errRedefinesOp
+			return nil, false, &redefinesOpError{seq: sq}
 		}
 		matched[sq] = true
 	}

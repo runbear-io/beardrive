@@ -81,13 +81,55 @@ func TestJournalAndState(t *testing.T) {
 	// SyncState holding a slice can no longer be compared with !=, and the
 	// scope a device is holding is exactly the field a silent drop would
 	// widen back to "everything is writable".
-	st := SyncState{Lamport: 7, PushedOps: 3, ReadOnly: []string{"locked/"}, ScopeTag: "t1"}
+	st := SyncState{Lamport: 7, PushedOps: 3, OwnMaxSeq: 12, ConflictOpCount: 4, ReadOnly: []string{"locked/"}, ScopeTag: "t1"}
 	if err := s.SaveSync(st); err != nil {
 		t.Fatal(err)
 	}
 	gotSt, err := s.LoadSync()
 	if err != nil || !reflect.DeepEqual(gotSt, st) {
 		t.Fatalf("sync state roundtrip: %v %v", gotSt, err)
+	}
+	if !SyncStateEqual(st, gotSt) {
+		t.Fatal("SyncStateEqual returned false for identical SyncStates")
+	}
+	diff := st
+	diff.OwnMaxSeq = 13
+	if SyncStateEqual(st, diff) {
+		t.Fatal("SyncStateEqual ignored OwnMaxSeq change")
+	}
+	diff2 := st
+	diff2.ConflictOpCount = 5
+	if SyncStateEqual(st, diff2) {
+		t.Fatal("SyncStateEqual ignored ConflictOpCount change")
+	}
+}
+
+func TestOwnMaxSeqHandlesSparseAndNonMonotonicOps(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if maxSeq, err := s.OwnMaxSeq("dev-x"); err != nil || maxSeq != 0 {
+		t.Fatalf("empty OwnMaxSeq = (%d, %v), want (0, nil)", maxSeq, err)
+	}
+	if err := s.AppendOps("dev-x", []journal.Op{
+		{Seq: 10, Lamport: 1, Device: "dev-x", Kind: journal.KindPut, Path: "a.md", Blob: strings.Repeat("a", 64)},
+		{Seq: 25, Lamport: 2, Device: "dev-x", Kind: journal.KindPut, Path: "b.md", Blob: strings.Repeat("b", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if maxSeq, err := s.OwnMaxSeq("dev-x"); err != nil || maxSeq != 25 {
+		t.Fatalf("sparse OwnMaxSeq = (%d, %v), want (25, nil)", maxSeq, err)
+	}
+	// Non-monotonic append must still track the highest Seq.
+	if err := s.AppendOps("dev-x", []journal.Op{
+		{Seq: 5, Lamport: 3, Device: "dev-x", Kind: journal.KindPut, Path: "c.md", Blob: strings.Repeat("c", 64)},
+		{Seq: 30, Lamport: 4, Device: "dev-x", Kind: journal.KindPut, Path: "d.md", Blob: strings.Repeat("d", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if maxSeq, err := s.OwnMaxSeq("dev-x"); err != nil || maxSeq != 30 {
+		t.Fatalf("non-monotonic OwnMaxSeq = (%d, %v), want (30, nil)", maxSeq, err)
 	}
 }
 
