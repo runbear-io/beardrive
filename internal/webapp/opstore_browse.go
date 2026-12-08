@@ -3936,8 +3936,8 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 
 		if !vis.hides() {
 			rows, err := s.r.QueryContext(ctx,
-				s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?)) ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT ?`),
-				project, sinceUnix, sinceUnix, sinceNsec, freshCap+1,
+				s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND op_unix >= ? AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?)) ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT ?`),
+				project, sinceUnix, sinceUnix, sinceUnix, sinceNsec, freshCap+1,
 			)
 			if err != nil {
 				return out, err
@@ -3973,8 +3973,8 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 
 			for !stop {
 				var b strings.Builder
-				args := []any{project, sinceUnix, sinceUnix, sinceNsec}
-				b.WriteString(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?))`)
+				args := []any{project, sinceUnix, sinceUnix, sinceUnix, sinceNsec}
+				b.WriteString(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND op_unix >= ? AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?))`)
 				if hasCur {
 					b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND path > ?))))`)
 					args = append(args, curUnix, curUnix, curNsec, curNsec, curPathKey)
@@ -4720,7 +4720,10 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 		if cleanScope != "" {
 			appendPathScopeSQL(&b, &args, cleanScope)
 		}
-		appendVisiblePathSQL(&b, &args, "path", vis)
+		if vis.hides() {
+			appendExcludeRawPathSQL(&b, &args)
+			appendVisiblePathSQL(&b, &args, "path", vis)
+		}
 		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
 		if err != nil {
 			return out, err
@@ -4744,11 +4747,13 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 		}
 		rows.Close()
 		if vis.hides() {
-			if raws, rerr := s.listRawLiveFiles(ctx, project, vis); rerr == nil {
-				for _, r := range raws {
-					if inScope(r.path) {
-						processFile(r.path, r.fi.Time)
-					}
+			raws, rerr := s.listRawLiveFiles(ctx, project, vis)
+			if rerr != nil {
+				return out, rerr
+			}
+			for _, r := range raws {
+				if inScope(r.path) {
+					processFile(r.path, r.fi.Time)
 				}
 			}
 		}

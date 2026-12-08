@@ -439,12 +439,15 @@ func TestParity_InsightsVisibilityReadsByFolderAndAllDays(t *testing.T) {
 		{Seq: 5, Lamport: 5, Time: now.Add(-20 * 24 * time.Hour), Device: "d1", Kind: journal.KindPut, Path: "gone/old.md", Blob: testSHA("4"), Size: 10, Mode: 0o644},
 		{Seq: 6, Lamport: 6, Time: now.Add(-2 * 24 * time.Hour), Device: "d1", Kind: journal.KindDelete, Path: "gone/old.md"},
 		{Seq: 7, Lamport: 7, Time: now.Add(-10 * 24 * time.Hour), Device: "d1", Kind: journal.KindPut, Path: "secret/hidden.md", Blob: testSHA("5"), Size: 10, Mode: 0o644},
+		{Seq: 8, Lamport: 8, Time: now.Add(-10 * 24 * time.Hour), Device: "d1", Kind: journal.KindPut, Path: "open/raw\xff_vis.md", Blob: testSHA("6"), Size: 10, Mode: 0o644},
+		{Seq: 9, Lamport: 9, Time: now.Add(-40 * 24 * time.Hour), Device: "d1", Kind: journal.KindPut, Path: "open/unread2.md", Blob: testSHA("7"), Size: 10, Mode: 0o644},
 	}
 	seedReads := func(rl *ReadLedger, projID string, _ time.Time) {
 		for _, actor := range []string{"alice@x.io", "carol@x.io", "dave@x.io"} {
 			rl.Record(projID, "open/live.md", "human", actor)
 		}
 		rl.Record(projID, "open/old_del.md", "agent", "bot")
+		rl.Record(projID, "open/raw\xff_vis.md", "human", "bob@x.io")
 		rl.Record(projID, "gone/old.md", "human", "alice@x.io")
 		rl.Record(projID, "secret/hidden.md", "human", "alice@x.io")
 	}
@@ -501,17 +504,21 @@ func TestParity_InsightsVisibilityReadsByFolderAndAllDays(t *testing.T) {
 				t.Fatalf("%s orphan leaked restricted path: %+v", driver, o)
 			}
 		}
-		// INV-13: reads_by_folder must contain "open" with 4 reads (3 live + 1 deleted inside live folder), and MUST NOT contain deleted root "gone"!
-		if len(res.ReadsByFolder) != 1 || res.ReadsByFolder[0].Name != "open" || res.ReadsByFolder[0].Reads != 4 {
-			t.Fatalf("%s reads_by_folder = %+v, want [{open 4 ...}]", driver, res.ReadsByFolder)
+		// Raw non-UTF-8 visible file must be counted ONCE, not twice (open has 4 live visible files: live.md, unread.md, unread2.md, raw*_vis.md).
+		if res.TotalFiles == nil || *res.TotalFiles != 4 {
+			t.Fatalf("%s total_files = %v, want 4 (no raw double-count)", driver, res.TotalFiles)
 		}
-		// INV-15: Treemap "open" has 1 read file (10d) + 1 unread file (40d); all_days >= 39 while days ~ 10!
+		// INV-13: reads_by_folder must contain "open" with 5 reads (3 live.md + 1 old_del.md + 1 raw*_vis.md), NOT deleted root "gone"!
+		if len(res.ReadsByFolder) != 1 || res.ReadsByFolder[0].Name != "open" || res.ReadsByFolder[0].Reads != 5 {
+			t.Fatalf("%s reads_by_folder = %+v, want [{open 5 ...}]", driver, res.ReadsByFolder)
+		}
+		// INV-15: Treemap "open" has 2 read live files (-10d, reads=4) + 2 unread live files (-40d); sorted allDays=[10,10,40,40] -> median [4/2]=40, readDays=[10,10] -> median 10!
 		if len(*res.TreemapFolders) != 1 || (*res.TreemapFolders)[0].Key != "open" {
 			t.Fatalf("%s treemap = %+v", driver, *res.TreemapFolders)
 		}
 		tm := (*res.TreemapFolders)[0]
-		if tm.Days < 9 || tm.Days > 11 || tm.AllDays < 39 || tm.AllDays > 41 {
-			t.Fatalf("%s open days=%v all_days=%v, want ~10 and ~40", driver, tm.Days, tm.AllDays)
+		if tm.FileCount != 4 || tm.Reads != 4 || tm.Days < 9 || tm.Days > 11 || tm.AllDays < 39 || tm.AllDays > 41 {
+			t.Fatalf("%s open metrics = %+v, want count=4 reads=4 days~10 all_days~40", driver, tm)
 		}
 	})
 }
@@ -578,6 +585,17 @@ func TestParity_SearchLargeRecallExcludeConflictsAndUnified(t *testing.T) {
 		doGetJSON(t, h, "/api/p/"+projID+"/search?q=orphan_unique", &sWithConf)
 		if len(sNoConf.Files) != 0 || len(sWithConf.Files) != 1 {
 			t.Fatalf("%s exclude_conflicts mismatch: noConf=%+v withConf=%+v", driver, sNoConf.Files, sWithConf.Files)
+		}
+
+		// 5. pool=unified returns mixed dir+file hits bounded by limit_dirs/limit_files, and typo 1-char-drop recalls exact_npte.
+		var sUnified, sTypo SearchResult
+		doGetJSON(t, h, "/api/p/"+projID+"/search?q=ExactDir&pool=unified&limit_dirs=1&limit_files=1", &sUnified)
+		if len(sUnified.Dirs) != 1 || len(sUnified.Files) != 1 || sUnified.Dirs[0].Path != "ExactDir" || sUnified.Files[0].Path != "ExactDir/item.md" {
+			t.Fatalf("%s pool=unified mixed ranking mismatch: dirs=%+v files=%+v", driver, sUnified.Dirs, sUnified.Files)
+		}
+		doGetJSON(t, h, "/api/p/"+projID+"/search?q=exact_npte", &sTypo)
+		if len(sTypo.Files) == 0 || sTypo.Files[0].Path != "zzz/exact_note.md" || !sTypo.Files[0].Typo {
+			t.Fatalf("%s 5+ rune typo pass missed zzz/exact_note.md: %+v", driver, sTypo.Files)
 		}
 	})
 }
@@ -655,6 +673,26 @@ func TestParity_WikilinkEntitiesResolveStatVaryAndDrillCap(t *testing.T) {
 		doGetJSON(t, h, "/api/p/"+projID+"/insights?mode=full&drill=big", &ins)
 		if ins.DrillFiles == nil || len(*ins.DrillFiles) != insightsDrillCap || !ins.DrillTruncated {
 			t.Fatalf("%s drill cap mismatch: len=%v truncated=%v", driver, ins.DrillFiles, ins.DrillTruncated)
+		}
+	})
+
+	// INV-36: nfc_ambiguous dir+file collision & seenNFC deduplication (dir before file, unique paths).
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	dirMixed := "c\u00e9a\u0300"     // NFC + NFD
+	fileMixed := "ce\u0301\u00e0"    // NFD + NFC
+	queryNFC := norm.NFC.String(dirMixed) // "c\u00e9\u00e0"
+	nfcOps := []journal.Op{
+		{Seq: 1, Lamport: 1, Time: t0, Device: "d1", Kind: journal.KindPut, Path: dirMixed + "/sub.md", Blob: testSHA("d"), Size: 1, Mode: 0o644},
+		{Seq: 2, Lamport: 2, Time: t0, Device: "d1", Kind: journal.KindPut, Path: fileMixed, Blob: testSHA("f1"), Size: 1, Mode: 0o644},
+	}
+	forEachBrowseBackendHTTP(t, nfcOps, nil, func(t *testing.T, driver string, h http.Handler, projID string, _ *Server) {
+		var rs ResolveStatResult
+		doGetJSON(t, h, "/api/p/"+projID+"/resolve?stat=1&path="+url.QueryEscape(queryNFC), &rs)
+		if rs.Kind != "nfc_ambiguous" || len(rs.NFCTwins) != 2 {
+			t.Fatalf("%s nfc_ambiguous mismatch: %+v", driver, rs)
+		}
+		if rs.NFCTwins[0].Kind != "dir" || rs.NFCTwins[0].Path != dirMixed || rs.NFCTwins[1].Kind != "file" || rs.NFCTwins[1].Path != fileMixed {
+			t.Fatalf("%s NFCTwins dir-first order mismatch: %+v", driver, rs.NFCTwins)
 		}
 	})
 }

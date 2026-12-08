@@ -290,7 +290,7 @@ func proxyInsightsOrLocal(localHandler http.Handler) http.HandlerFunc {
 		buf := &bufferedResponseWriter{}
 		proxyProject(buf, r)
 		switch buf.status {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusInternalServerError, http.StatusNotFound:
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInternalServerError, http.StatusNotFound:
 			localHandler.ServeHTTP(w, r)
 			return
 		}
