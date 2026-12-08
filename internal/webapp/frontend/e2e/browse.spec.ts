@@ -419,13 +419,13 @@ test("html file renders as a page in a sandboxed iframe", async ({ page }) => {
   await page.goto(`/${pid}/pages/hello.html`);
   const frame = page.locator("#content iframe.htmlview");
   await expect(frame).toBeVisible();
-  await expect(frame).toHaveAttribute("sandbox", "allow-scripts allow-downloads");
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts allow-downloads allow-modals");
   await expect(page.frameLocator("#content iframe.htmlview").locator("#t")).toHaveText(
     "Hello from HTML",
   );
   // Server-side wall: inline HTML carries the sandbox CSP (same as /s/*).
   const res = await page.request.get(`/api/p/${pid}/file?path=${encodeURIComponent("pages/hello.html")}`);
-  expect(res.headers()["content-security-policy"]).toBe("sandbox allow-scripts allow-downloads");
+  expect(res.headers()["content-security-policy"]).toBe("sandbox allow-scripts allow-downloads allow-modals");
 });
 
 // A generated report links its screenshots as siblings (src="shot.png"). The
@@ -474,6 +474,39 @@ test("an html page's own download button saves a file", async ({ page }) => {
   const download = page.waitForEvent("download");
   await page.frameLocator("#content iframe.htmlview").locator("#dl").click();
   expect((await download).suggestedFilename()).toBe("export.csv");
+});
+
+// A report's "Export / Print" and "Clear the table?" buttons. Without
+// allow-modals on both the iframe and the CSP the browser ignores print() and
+// confirm() and only says so in the console, so the buttons did nothing.
+test("an html page's own print and confirm buttons reach the browser", async ({ page }) => {
+  await login(page);
+  const pid = await wikiId(page);
+  const html =
+    "<button id='pr' onclick='window.print()'>Print</button>" +
+    "<button id='clr' onclick=\"if(confirm('Clear the table?'))document.getElementById('cell').textContent=''\">Clear</button>" +
+    "<span id='cell'>filled</span>";
+  await page.request.put(
+    `/api/p/${pid}/upload/content?path=${encodeURIComponent("pages/modals.html")}`,
+    { data: html },
+  );
+  const ignored: string[] = [];
+  page.on("console", (m) => {
+    if (/Ignored call to '(print|confirm)\(\)'/.test(m.text())) ignored.push(m.text());
+  });
+  const asked: string[] = [];
+  page.on("dialog", (d) => {
+    asked.push(d.message());
+    void d.accept();
+  });
+  await page.goto(`/${pid}/pages/modals.html`);
+  const frame = page.frameLocator("#content iframe.htmlview");
+  await frame.locator("#clr").click();
+  await expect(frame.locator("#cell")).toHaveText("");
+  expect(asked).toEqual(["Clear the table?"]);
+  await frame.locator("#pr").click();
+  await page.waitForTimeout(500);
+  expect(ignored).toEqual([]);
 });
 
 test("missing path gets the not-found view; Check again finds a late upload", async ({ page }) => {

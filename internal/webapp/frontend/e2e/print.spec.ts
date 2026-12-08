@@ -118,8 +118,8 @@ test("html opens a top-level print view that prints itself", async ({ page }) =>
   expect(await page.evaluate(() => (window as unknown as { __printed: number }).__printed)).toBe(0);
 
   // The URL the button builds is the one the server honours: the document's
-  // own bytes, then the script that opens the dialog, inside a sandbox that
-  // gained allow-modals and nothing else.
+  // own bytes, then the script that opens the dialog, inside the same sandbox
+  // as the in-app render.
   const res = await page.request.get(href!);
   expect(res.headers()["content-security-policy"]).toBe("sandbox allow-scripts allow-downloads allow-modals");
   const body = await res.text();

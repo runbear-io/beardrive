@@ -3347,7 +3347,13 @@ func sandboxInline(w http.ResponseWriter, ct string) {
 // The app's iframe (FileView.tsx's HtmlView) carries the same flags; a
 // browser applies the intersection, so dropping it from either side would
 // block downloads again.
-const inlineSandbox = "sandbox allow-scripts allow-downloads"
+//
+// allow-modals lets the page call print(), alert(), confirm() and prompt().
+// Reports carry "Export / Print" and "Clear the table?" buttons, and without
+// it the browser ignores those calls silently. It reaches no data: a dialog
+// is drawn by the browser, and a confirm() answer goes back only to the page
+// that asked.
+const inlineSandbox = "sandbox allow-scripts allow-downloads allow-modals"
 
 // printSuffix is appended to an HTML print view so the document opens the
 // browser's print dialog itself. Nothing else can open it: the app shell
@@ -3359,11 +3365,10 @@ const inlineSandbox = "sandbox allow-scripts allow-downloads"
 const printSuffix = "<script>addEventListener('load',function(){print()})</script>"
 
 // printView reports whether this request asked for the self-printing variant
-// of an inline render, and if so relaxes the sandbox by exactly one flag.
-// allow-modals is what a sandboxed document needs to call print() at all (the
-// same flag that gates alert/confirm). allow-same-origin stays OFF, so the
-// document is still opaque: it can no more reach the API or the reader's
-// session cookie than the iframe render it replaces.
+// of an inline render. It runs under the same sandbox as the iframe render:
+// inlineSandbox already carries allow-modals, which print() needs, and
+// allow-same-origin stays OFF, so the document can no more reach the API or
+// the reader's session cookie than the iframe render it replaces.
 //
 // text/html only. The suffix is appended AFTER the stored bytes, which HTML's
 // parser accepts and application/xhtml+xml — parsed as XML, where trailing
@@ -3382,7 +3387,7 @@ func printView(w http.ResponseWriter, r *http.Request, ct string, inline bool) b
 	if !isPrintView(r, ct, inline) {
 		return false
 	}
-	w.Header().Set("Content-Security-Policy", inlineSandbox+" allow-modals")
+	w.Header().Set("Content-Security-Policy", inlineSandbox)
 	return true
 }
 
