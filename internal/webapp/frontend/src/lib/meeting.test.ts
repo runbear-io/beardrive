@@ -126,8 +126,41 @@ test("collectCarryOverFiles traverses all subdirs and cursor pages without early
     }
     return null;
   };
-  const all = await collectCarryOverFiles(root, fake);
+  const all = await collectCarryOverFiles(root, fake, 200, root + "2026-12/2026-12-07.md");
   assert.equal(previousNote(root + "2026-12/2026-12-07.md", all), root + "2026-12/nested/2026-12-06.md");
+});
+
+test("collectCarryOverFiles traverses 24 months newest-first and prunes older months in <= 3 requests (INV-26)", async () => {
+  const root = "areas/daily-meetings/";
+  const calls: string[] = [];
+  const fake = async (prefix: string) => {
+    calls.push(prefix);
+    if (prefix === root) {
+      return {
+        files: [],
+        dirs: Array.from({ length: 24 }, (_, i) => {
+          const y = 2025 + Math.floor(i / 12);
+          const m = String((i % 12) + 1).padStart(2, "0");
+          return { path: `${root}${y}-${m}` };
+        }).concat([{ path: `${root}weekly` }]),
+      };
+    }
+    if (prefix === `${root}2026-11/`) {
+      return { files: [{ path: `${root}2026-11/2026-11-30.md` }], dirs: [] };
+    }
+    if (prefix === `${root}weekly/`) {
+      return { files: [{ path: `${root}weekly/notes.md` }], dirs: [] };
+    }
+    if (prefix === `${root}2026-12/`) {
+      return { files: [{ path: `${root}2026-12/2026-12-01.md` }], dirs: [] };
+    }
+    return { files: [], dirs: [] };
+  };
+  const all = await collectCarryOverFiles(root, fake, 200, `${root}2026-12/2026-12-01.md`);
+  assert.equal(previousNote(`${root}2026-12/2026-12-01.md`, all), `${root}2026-11/2026-11-30.md`);
+  // Root + 2026-12 + 2026-11 + weekly (non-month kept) => older 22 months pruned!
+  assert.equal(calls.length, 4);
+  assert.equal(calls.includes(`${root}2025-01/`), false);
 });
 
 test("sharpShrink mirrors the hub", () => {

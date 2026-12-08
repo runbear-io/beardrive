@@ -3,17 +3,18 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
 import { getJSON, postJSON, putText } from "../api/http";
-import type { ChangeFileDelta, DirListFile, Project, ResolveStatResult, ServerConfig, UndoPlan } from "../api/types";
+import type { DirListDir, DirPage, Project, ResolveStatResult, ServerConfig, UndoPlan } from "../api/types";
 import {
-  loadMoreDirPage,
-  patchBrowseAndRevalidate,
-  useDirPage,
-  useDirTreeQueries,
+  resolveStatQueryKey,
+  revalidateBrowsePaths,
+  useDirInfinite,
   useHeat,
   useHomeInsights,
+  usePathLiveness,
+  useProjectSummary,
   useResolveStat,
-  useSummary,
 } from "../hooks/useBrowse";
+import { DirInfiniteLoader, dirSlotKey, useDirTreeRegistry } from "../components/DirInfiniteLoader";
 import { useProjectEvents } from "../hooks/useProjectEvents";
 import { usePresence } from "../hooks/usePresence";
 import { PresenceBar } from "../components/PresenceBar";
@@ -22,7 +23,7 @@ import { useFolders, useShares } from "../hooks/useHub";
 import { ruleFor } from "../lib/folders";
 import { urlForPath, urlForView, withoutFull, type Route } from "../router";
 import { currentNavType, navigate, useLocationPath } from "../nav";
-import { CSV_EXT, HTML_EXT, IMG_EXT, MD_EXT, PDF_EXT, TEXT_EXT, copyText, headingSlug } from "../util";
+import { CSV_EXT, HTML_EXT, IMG_EXT, MD_EXT, PDF_EXT, copyText, headingSlug } from "../util";
 import { toast } from "../toast";
 import { modalConfirm, modalPrompt } from "../modal";
 import { onSearchRequest } from "../search";
@@ -31,9 +32,10 @@ import { FileTree, TreeFilter, type TreeActions } from "../components/FileTree";
 import { Pinned, PinnedRail } from "../components/Pinned";
 import { SidebarSearch } from "../components/ProjectNav";
 import { useOpenCommentCounts } from "../hooks/useSidebar";
-import { markAllSeen, noteLeaving, pinsOf, setTreeOrder, togglePin, usePins, useTreeOrder, useVisitBaseline } from "../lib/visits";
+import { consumeActivityBootMark, markAllSeen, noteLeaving, pinsOf, setTreeOrder, togglePin, usePins, useTreeOrder, useVisitBaseline } from "../lib/visits";
 import { clearFilter, useSidebarSearch } from "../lib/sidebarSearch";
-import { ancestorPrefixesOf, type TreeOrder } from "../lib/treeview";
+import { lookupCachedDirEntry, resolveRouteTarget } from "../lib/routeTarget";
+import { parentOf, type TreeOrder } from "../lib/treeview";
 import { Breadcrumbs } from "../components/Breadcrumbs";
 import { FolderListing } from "../components/FolderListing";
 import { FileSkeleton, FileView, prefetchEditText, prefetchFile, preloadEditorForPath, preloadTextEditor, preloadVisualEditor, renderQuery } from "../components/FileView";
@@ -95,7 +97,8 @@ export default function Browser(props: {
     () => [...recents.map((r) => r.path), ...pins],
     [recents, pins],
   );
-  const summary = useSummary(apiBase, since, summaryPaths, live);
+  const summary = useProjectSummary(apiBase, since, live);
+  const livenessFiles = usePathLiveness(apiBase, summaryPaths, live && summaryPaths.length > 0);
 
   // Live updates on top of the queries above: a teammate's change updates
   // what it touched as it happens.
@@ -119,7 +122,11 @@ export default function Browser(props: {
   const devices = useInsightsDevices(apiBase, insightsOpen);
   const homeInsights = useHomeInsights(apiBase, isHome && live);
   useEffect(() => {
-    if (insightsOpen || isHome) qc.invalidateQueries({ queryKey: ["heat", apiBase] });
+    if (insightsOpen || isHome) {
+      qc.invalidateQueries({ queryKey: ["heat", apiBase] });
+      qc.invalidateQueries({ queryKey: ["insights", apiBase] });
+      qc.invalidateQueries({ queryKey: ["heatDevices", apiBase] });
+    }
   }, [insightsOpen, isHome, apiBase, qc]);
 
   const path = route.path;
@@ -129,67 +136,11 @@ export default function Browser(props: {
   // page is the target — the tree highlights it, not a menu item.
   const treePath = path || (route.view === "dashboard" || route.view === "history" ? route.viewTarget || "" : "");
   const statQ = useResolveStat(apiBase, treePath, treeOrder, true, live && !!treePath);
-  const stat = path ? statQ.data : undefined;
-  const statLoaded = !path || stat !== undefined;
+  const stat = statQ.data;
 
-  const isDir = !!path && stat?.kind === "dir";
-  // A file only counts as one when /resolve?stat=1 confirms it — a missing
-  // path gets the not-found view, not a broken file view. A pinned version
-  // (?v=) is the exception: it names exact bytes, which outlive the file.
-  const isFile =
-    !!path &&
-    (stat?.kind === "file" ||
-      stat?.kind === "symlink" ||
-      (!!version && !isDir && stat?.kind !== "nfc_redirect" && stat?.kind !== "nfc_ambiguous"));
-  // Allow cold file routes (Markdown, text, CSV, or pinned ?v=) to paint
-  // immediately without blocking on /resolve?stat=1; corrected smoothly once stat lands.
-  const speculativeFile =
-    !statLoaded && !!path && !route.view && !route.editing && (!!version || MD_EXT.test(path) || TEXT_EXT.test(path) || CSV_EXT.test(path));
-
-  const nfcTwin =
-    stat?.kind === "nfc_redirect" && stat.canonical_path
-      ? { path: stat.canonical_path, kind: stat.target_kind ?? ("file" as const) }
-      : undefined;
-  const ambiguousNfcTwins = stat?.kind === "nfc_ambiguous" ? stat.nfc_twins : undefined;
-  const isMissing = !!path && stat?.kind === "missing" && !version;
-  const conflictCopies = stat?.conflict_copies ?? [];
-  const originalExists = !!stat?.original_exists;
-  const statFileEntry = stat && !isDir ? (stat.entry as DirListFile | undefined) : undefined;
-  const fileSymlink =
-    stat?.kind === "symlink" && statFileEntry?.link
-      ? { target: statFileEntry.link, inProject: !!stat.link_in_project }
-      : undefined;
-  const fileSize = statFileEntry?.size;
-
-  useEffect(() => {
-    if (!nfcTwin) return;
-    navigate(
-      urlForPath(nfcTwin.path, project?.id, version, route.full, nfcTwin.kind === "file" && route.editing) + window.location.hash,
-      { replace: true },
-    );
-  }, [nfcTwin, project?.id, version, route.full, route.editing]);
-  const listingShowing = isDir && !route.view;
-  // Home's "Jump back in": the current version of a file, opened in a project.
-  useEffect(() => {
-    if (hub && project && isFile && !version) noteOpened(project.id, path);
-  }, [hub, project, isFile, path, version]);
-  // A markdown address does not need /resolve?stat=1 to start fetching its content.
-  useEffect(() => {
-    if ((!hub || project) && !statLoaded && path && !route.view && MD_EXT.test(path)) qc.prefetchQuery(renderQuery(apiBase, path, version));
-  }, [hub, project, statLoaded, path, route.view, version, apiBase, qc]);
-
-  /* ---- an address whose file moved ---- */
-  const [movedFrom, setMovedFrom] = useState<{ from: string; to: string } | null>(null);
-  useEffect(() => {
-    if (!path || stat?.kind !== "moved" || !stat.moved_to) return;
-    setMovedFrom({ from: path, to: stat.moved_to });
-    navigate(urlForPath(stat.moved_to, project?.id, undefined, route.full, route.editing), {
-      replace: true,
-    });
-  }, [path, stat?.kind, stat?.moved_to, project?.id, route.full, route.editing]);
-
-  /* ---- tree expansion ---- */
+  /* ---- tree expansion & infinite loaders ---- */
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [fullExpanded, setFullExpanded] = useState<Set<string>>(() => new Set());
   const dirPrefixes = useMemo(() => {
     const out = [""];
     for (const k of expanded) {
@@ -207,28 +158,139 @@ export default function Browser(props: {
     }
     return out;
   }, [expanded]);
-  const { dirPages, sysDirPages } = useDirTreeQueries(apiBase, dirPrefixes, sysPrefixes, treeOrder, live);
+  const { slots, onReport: onSlotReport, onRemove: onSlotRemove } = useDirTreeRegistry();
+  const { dirPages, sysDirPages, previewPrefixes, loadingSlots } = useMemo(() => {
+    const dp = new Map<string, DirPage>();
+    const sp = new Map<string, DirPage>();
+    const pp = new Set<string>();
+    const ls = new Set<string>();
+    for (const s of slots.values()) {
+      if (s.system === "only") {
+        if (s.page) sp.set(s.prefix, s.page);
+      } else {
+        if (s.page) dp.set(s.prefix, s.page);
+        if (s.mode === "preview") pp.add(s.prefix);
+      }
+      if (s.isFetchingNextPage || s.isPlaceholderPromoting) ls.add(s.key);
+    }
+    return { dirPages: dp, sysDirPages: sp, previewPrefixes: pp, loadingSlots: ls };
+  }, [slots]);
+
+  const cachedRouteEntry = useMemo(
+    () => (path && !route.view ? lookupCachedDirEntry(dirPages, path) : undefined),
+    [dirPages, path, route.view],
+  );
+  const cachedTreeEntry = useMemo(
+    () => (treePath ? lookupCachedDirEntry(dirPages, treePath) : undefined),
+    [dirPages, treePath],
+  );
+  const routeState = useMemo(
+    () =>
+      resolveRouteTarget({
+        route,
+        stat,
+        statError: !!treePath && statQ.isError,
+        cached: cachedRouteEntry,
+        treeCached: cachedTreeEntry,
+      }),
+    [route, stat, treePath, statQ.isError, cachedRouteEntry, cachedTreeEntry],
+  );
+  const { content, tree } = routeState;
+  const isDir = content.isDir;
+  const isLiveFile = content.isLiveFile;
+  const isFileSurface = content.isFileSurface;
+  const statLoaded = content.statLoaded;
+  const speculativeFile = content.kind === "loading" && content.speculativeFile;
+
+  const nfcTwin =
+    content.kind === "nfc-redirect"
+      ? { path: content.canonicalPath, kind: content.targetKind }
+      : undefined;
+  const ambiguousNfcTwins = content.kind === "nfc-ambiguous" ? content.twins : undefined;
+  const isMissing = content.kind === "missing";
+  const conflictCopies = content.kind === "file" ? content.conflictCopies : [];
+  const originalExists = content.kind === "file" ? content.originalExists : undefined;
+  const fileSymlink = content.kind === "file" ? content.symlink : undefined;
+  const fileSize =
+    content.kind === "file" || content.kind === "pinned-version" ? content.fileSize : undefined;
+
+  useEffect(() => {
+    if (!nfcTwin) return;
+    navigate(
+      urlForPath(nfcTwin.path, project?.id, version, route.full, nfcTwin.kind === "file" && route.editing) + window.location.hash,
+      { replace: true },
+    );
+  }, [nfcTwin, project?.id, version, route.full, route.editing]);
+  const listingShowing = isDir && !route.view;
+  // Home's "Jump back in": the current version of a file, opened in a project.
+  useEffect(() => {
+    if (hub && project && isLiveFile && !version) noteOpened(project.id, path);
+  }, [hub, project, isLiveFile, path, version]);
+  // A markdown address does not need /resolve?stat=1 to start fetching its content.
+  useEffect(() => {
+    if ((!hub || project) && !statLoaded && path && !route.view && MD_EXT.test(path)) qc.prefetchQuery(renderQuery(apiBase, path, version));
+  }, [hub, project, statLoaded, path, route.view, version, apiBase, qc]);
+
+  /* ---- an address whose file moved ---- */
+  const [movedFrom, setMovedFrom] = useState<{ from: string; to: string } | null>(null);
+  useEffect(() => {
+    if (!path || content.kind !== "moved") return;
+    setMovedFrom({ from: path, to: content.movedTo });
+    navigate(urlForPath(content.movedTo, project?.id, undefined, route.full, route.editing), {
+      replace: true,
+    });
+  }, [path, content, project?.id, route.full, route.editing]);
+
   const rootDir = dirPages.get("");
+  // Wait for cold /resolve?stat=1&ancestors=1 before mounting root/ancestor /dir queries (INV-29).
+  const dirLoaderEnabled = live && (!treePath || !statQ.isPending || !!rootDir || !!cachedTreeEntry);
   const listingPrefix = isDir ? path + "/" : "";
-  const folderListingPage = useDirPage(apiBase, listingPrefix, "name", false, live && isDir);
-  const rootListingPage = useDirPage(apiBase, "", "name", false, live && isHome);
-  const [loadingMore, setLoadingMore] = useState<Set<string>>(() => new Set());
+  const folderListing = useDirInfinite(
+    apiBase,
+    listingPrefix,
+    "name",
+    { system: "include", foldConflicts: false, mode: "full" },
+    live && isDir,
+    dirPages.get(listingPrefix),
+  );
+  const hasRootConflict = (summary?.conflicts ?? []).some((c) => !parentOf(c.path));
+  const needsRootInclude = !!rootDir && (rootDir.has_system || rootDir.has_more || hasRootConflict);
+  const rootListing = useDirInfinite(
+    apiBase,
+    "",
+    "name",
+    { system: "include", foldConflicts: false, mode: "full" },
+    live && isHome && needsRootInclude,
+    rootDir,
+  );
+  const folderListingPage = folderListing.page;
+  const rootListingPage = needsRootInclude ? rootListing.page : rootDir;
+  const ancestorEntries = useMemo(() => {
+    const m = new Map<string, DirListDir>();
+    for (const e of stat?.ancestor_entries ?? []) m.set(e.path, e);
+    return m;
+  }, [stat?.ancestor_entries]);
+
   const onLoadMore = useCallback(
-    async (prefix: string, orderOverride?: TreeOrder, includeSystem = false) => {
-      const ord = orderOverride ?? treeOrder;
-      const key = (includeSystem ? "sys:" : "") + prefix;
-      setLoadingMore((s) => new Set(s).add(key));
-      try {
-        await loadMoreDirPage(qc, apiBase, prefix, ord, includeSystem);
-      } finally {
-        setLoadingMore((s) => {
+    async (prefix: string, _orderOverride?: TreeOrder, includeSystem = false) => {
+      if (includeSystem) {
+        const snap = slots.get(dirSlotKey(prefix, "only"));
+        if (snap && snap.hasNextPage && !snap.isFetchingNextPage) await snap.fetchNextPage();
+        return;
+      }
+      if (prefix && !fullExpanded.has(prefix)) {
+        setFullExpanded((s) => {
+          if (s.has(prefix)) return s;
           const next = new Set(s);
-          next.delete(key);
+          next.add(prefix);
           return next;
         });
+        return;
       }
+      const snap = slots.get(dirSlotKey(prefix, "exclude"));
+      if (snap && snap.hasNextPage && !snap.isFetchingNextPage) await snap.fetchNextPage();
     },
-    [qc, apiBase, treeOrder],
+    [slots, fullExpanded],
   );
   const firstLoad = useRef(true);
   useEffect(() => {
@@ -241,17 +303,20 @@ export default function Browser(props: {
     }
   }, [rootDir]);
   useEffect(() => {
-    // Opening any path (tree click, palette, wikilink, deep link — or a
-    // scoped dashboard/history view of it) unfolds the way to it; a selected
-    // folder itself opens too.
-    if (!treePath) return;
+    // Expand validated ancestors/targets (including System files groups) without polluting 404s.
+    if (!tree.expandPaths.length) return;
     setExpanded((s) => {
       const next = new Set(s);
-      for (const a of ancestorPrefixesOf(treePath)) next.add(a.slice(0, -1));
-      if (statQ.data?.kind === "dir") next.add(treePath);
-      return next;
+      let changed = false;
+      for (const k of tree.expandPaths) {
+        if (!next.has(k)) {
+          next.add(k);
+          changed = true;
+        }
+      }
+      return changed ? next : s;
     });
-  }, [treePath, statQ.data?.kind]);
+  }, [tree.expandPaths]);
   const onToggle = useCallback((p: string) => {
     setExpanded((s) => {
       const next = new Set(s);
@@ -399,51 +464,27 @@ export default function Browser(props: {
   // links, which the dialog says in its own words. On desktop project.perm
   // carries the hub's answer for this account (HubApp resolves it from the
   // proxied /permissions), so this same gate is accurate there too.
-  const canShare = !panel && hub && !!project && (isFile || isDir) && atLeast(project.perm, "write");
+  const canShare = !panel && hub && !!project && (isLiveFile || isDir) && atLeast(project.perm, "write");
 
-  // Editing needs write, a real file, and the CURRENT version: editing a
-  // pinned ?v= would journal a new put built on an old body, silently
-  // discarding whatever happened since. Read-only members get no button
-  // rather than a button that 403s — the same rule Share follows.
-  // Editing is gated per FOLDER, not just per project: upload/content now
-  // runs writablePath server-side, so a project-level check alone would show
-  // an Edit button on a read-only folder that 403s on the first save — the
-  // "button that 403s" Share deliberately avoids. FolderRule.me is the hub's
-  // own answer for this account, so this reads its decision rather than
-  // recomputing one.
   const folderPerm = (p: string): string | undefined =>
     ruleFor(folderRules, p)?.me;
   const canEdit =
     !panel &&
-    isFile &&
+    isLiveFile &&
     !version &&
     (!hub ||
       (!!project &&
         atLeast(folderPerm(path) ?? project.perm, "write")));
-  // Edit mode is the URL (/<project-id>/edit/<path>), not component state.
-  //
-  // That is what makes it shareable: everyone editing one file is in the same
-  // co-editing room, so pasting this URL to a teammate drops them into the
-  // session rather than onto a read-only page they then have to find the Edit
-  // button on. It also buys the things a URL always buys — reload stays in
-  // the editor, Back leaves it, and the tab title says Editing.
-  //
-  // Leaving the file or pinning a version leaves edit mode with it, the same
-  // as before: openPath builds a plain file URL, and canEdit is false for a
-  // ?v= version, so the editor never opens on bytes it would overwrite.
   const editing = !!route.editing && canEdit;
-  // Someone who can edit what they are reading may well press Edit, and the
-  // editor is a separate download: fetch it once the page has settled — at
-  // once when the page IS the editor. Only the chunk this file edits with.
   useEffect(() => {
-    if (!canEdit || !isFile) return;
+    if (!canEdit || !isLiveFile) return;
     if (editing) {
       preloadEditorForPath(path);
       return;
     }
     const idle = window.requestIdleCallback ?? ((cb: () => void) => window.setTimeout(cb, 1500));
     idle(() => preloadEditorForPath(path));
-  }, [canEdit, isFile, editing, path]);
+  }, [canEdit, isLiveFile, editing, path]);
   // HTML edits as its rendered page by default; this is the way down to its
   // markup. Only meaningful for HTML — every other type has one surface.
   const [editSource, setEditSource] = useState(false);
@@ -471,7 +512,7 @@ export default function Browser(props: {
      "a hub that keeps them, on the current version of a file being read".
      Not on a pinned ?v=: a comment there would quote bytes the file no
      longer has. Not while editing: the editor owns selection then. */
-  const commentsOn = !panel && hub && !!project && !!config.comments && (isFile || speculativeFile) && !version && !route.editing;
+  const commentsOn = !panel && hub && !!project && !!config.comments && (isLiveFile || speculativeFile) && !version && !route.editing;
   const { data: threads } = useComments(apiBase, path, commentsOn);
   const fileThreads = useMemo(() => threads || [], [threads]);
   const openThreads = fileThreads.filter((t) => !t.resolved).length;
@@ -584,7 +625,7 @@ export default function Browser(props: {
     () => void qc.invalidateQueries({ queryKey: ["shares", project?.id] }),
     [qc, project?.id],
   );
-  const fileShares = isFile ? (shares || []).filter((s) => s.path === path) : [];
+  const fileShares = isLiveFile ? (shares || []).filter((s) => s.path === path) : [];
   // Desktop only: each mount's hub base URL, for "Copy web link". Hub and
   // desktop use identical route paths (projects are keyed by hub id), so the
   // teammate-shareable URL is just the hub origin + the current pathname.
@@ -604,10 +645,8 @@ export default function Browser(props: {
   const canHistory = !panel && hub && !!project;
   // Fullscreen is a file-page control: a folder listing and the view routes
   // have no content the chrome is in the way of.
-  const canFull = !panel && isFile && !route.view;
-  // Browser upload is deliberately absent (for now): content enters through
-  // local sync only; the web app is a read/share/history surface.
-  const canDownload = !panel && isFile;
+  const canFull = !panel && isFileSurface && content.kind !== "loading" && !route.view;
+  const canDownload = !panel && isFileSurface && content.kind !== "loading";
   // Stated as exclusions rather than an allowlist, so a file with no
   // extension or an unknown one — the sniffed-as-text case the viewer
   // already renders as text — still offers Copy. Images, PDFs and the HTML
@@ -620,7 +659,7 @@ export default function Browser(props: {
   // DOM, so printing an open editor would silently drop most of a long file.
   // Reading is the mode you print from; Done is one click away.
   const canPrint = canDownload && !PDF_EXT.test(path) && !editing;
-  const canMore = !panel && (isFile || (hub && !!project && isDir));
+  const canMore = !panel && ((content.kind !== "loading" && isFileSurface) || (hub && !!project && isDir));
   // Downloading while a version is open gives you THAT version — the ⋯ menu
   // offering the current bytes under a page framed as historical was half of
   // what made old versions unreachable.
@@ -710,7 +749,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "put", sha, time: new Date().toISOString() }]);
+        await revalidateBrowsePaths(qc, apiBase, [p]);
         // Reset, not just invalidated: an invalidated query keeps painting
         // its old data while it refetches, which showed the overwritten
         // version for a moment on opening the file after a restore.
@@ -750,7 +789,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "delete" }]);
+        await revalidateBrowsePaths(qc, apiBase, [p]);
         qc.invalidateQueries({ queryKey: ["render", apiBase, p] });
         qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, p)] });
         toast("Removed " + p + " — it syncs to every device like any other change.");
@@ -843,14 +882,7 @@ export default function Browser(props: {
         qc.invalidateQueries({ queryKey: ["history", apiBase] });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        const nowIso = new Date().toISOString();
-        const deltas: ChangeFileDelta[] =
-          done.undone.length <= 16
-            ? done.undone.map((a) =>
-                a.action === "remove" ? { path: a.path, op: "delete" } : { path: a.path, op: "put", time: nowIso },
-              )
-            : [];
-        await patchBrowseAndRevalidate(qc, apiBase, deltas);
+        await revalidateBrowsePaths(qc, apiBase, done.undone.map((a) => a.path));
         for (const a of done.undone) {
           qc.invalidateQueries({ queryKey: ["render", apiBase, a.path] });
           qc.invalidateQueries({ queryKey: ["text", fileURLFor(apiBase, a.path)] });
@@ -920,7 +952,7 @@ export default function Browser(props: {
       // action, so they must agree on folders and on who is offered it.
       if (canShare) act("share", "Share", shareNow);
       act("hist", "History", historyNow);
-      if (isFile) act("download", "Download", () => downloadRef.current?.click());
+      if (canDownload) act("download", "Download", () => downloadRef.current?.click());
       if (canPrint) act("printer", "Print", printNow);
       if (canCopy) act("copy", "Copy", copyNow);
     }
@@ -935,10 +967,10 @@ export default function Browser(props: {
       add({ icon: "power", label: "Sign out", kind: "action", group: "Account", run: () => (window.location.href = "/auth/logout") });
     }
     return items;
-  }, [hub, project, path, isFile, canShare, canCopy, canPrint, config.auth?.enabled, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow]);
+  }, [hub, project, path, canDownload, canShare, canCopy, canPrint, config.auth?.enabled, props.projects, props.onClosePanel, shareNow, copyNow, printNow, historyNow]);
   const paletteRecent = useMemo(
-    () => liveRecents(recents, summary?.files).map((r) => r.path).filter((p) => p !== path),
-    [recents, summary, path],
+    () => liveRecents(recents, livenessFiles).map((r) => r.path).filter((p) => p !== path),
+    [recents, livenessFiles, path],
   );
 
   /* ---- sidebar: last visit, pins, filter mode, row actions ---- */
@@ -953,12 +985,16 @@ export default function Browser(props: {
   }, [pid]);
   const activityOpen = route.view === "history" && !route.viewTarget;
   useEffect(() => {
-    if (pid && activityOpen) markAllSeen(pid);
-  }, [pid, activityOpen]);
+    if (pid && activityOpen && !consumeActivityBootMark(pid)) {
+      markAllSeen(pid);
+      void qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
+    }
+  }, [pid, activityOpen, apiBase, qc]);
   const commentCounts = useOpenCommentCounts(apiBase, !!pid && !!config.comments && pins.length > 0);
   const conflictsByPath = useMemo(() => {
     const m = new Map<string, number>();
     for (const c of summary?.conflicts ?? []) {
+      if (c.original_live === false) continue;
       m.set(c.original, (m.get(c.original) ?? 0) + 1);
     }
     return m;
@@ -969,10 +1005,10 @@ export default function Browser(props: {
   );
   const pinExists = useCallback(
     (p: string) => {
-      if (!summary?.files || !Object.hasOwn(summary.files, p)) return true;
-      return summary.files[p].live;
+      if (!livenessFiles || !Object.hasOwn(livenessFiles, p)) return true;
+      return livenessFiles[p].live;
     },
-    [summary],
+    [livenessFiles],
   );
   const { query: filterQuery } = useSidebarSearch();
   useEffect(() => clearFilter, []);
@@ -1037,16 +1073,21 @@ export default function Browser(props: {
           false,
           true,
         );
-        await patchBrowseAndRevalidate(qc, apiBase, [{ path: p, op: "put", size: 0, time: new Date().toISOString() }]);
+        const nowIso = new Date().toISOString();
+        await revalidateBrowsePaths(qc, apiBase, [p]);
         const seeded: BlobText = res.sha ? { kind: "text", text: "", sha: res.sha } : { kind: "text", text: "" };
         qc.setQueryData(textQueryOptions(fileURLFor(apiBase, p)).queryKey, seeded);
+        qc.setQueryData<ResolveStatResult>(resolveStatQueryKey(apiBase, p, treeOrder, true), {
+          kind: "file",
+          entry: { name, path: p, size: 0, time: nowIso },
+        });
         navigate(urlForPath(p, project?.id, undefined, false, true));
         closeSidebarOnMobile();
       } catch (err) {
         toast("Could not create " + p + ": " + (err as Error).message, true);
       }
     },
-    [apiBase, project?.id, qc, route.full],
+    [apiBase, project?.id, qc, route.full, treeOrder],
   );
   // A file row the pointer rests on is likely the next page: start its reads,
   // and on a press the editor chunk too for someone who could edit it.
@@ -1107,10 +1148,10 @@ export default function Browser(props: {
   const isFolderFn = useCallback(
     (p: string) => {
       if (!p) return true;
-      if (p === treePath && statQ.data) return statQ.data.kind === "dir";
+      if (p === treePath && tree.targetKind !== "pending") return tree.keepIsDir;
       return dirPages.has(p + "/");
     },
-    [treePath, statQ.data, dirPages],
+    [treePath, tree.targetKind, tree.keepIsDir, dirPages],
   );
   // One column decision per route (see <Page> in shell.tsx). File views also
   // carry the markdown typography class, which used to sit on #content itself
@@ -1144,6 +1185,7 @@ export default function Browser(props: {
         apiBase={apiBase}
         target={route.viewTarget || ""}
         isFolder={isFolderFn}
+        enabled={!route.viewTarget || tree.targetKind !== "pending" || statQ.isError}
         projectId={project?.id}
         onOpen={openPath}
         onMeta={setMeta}
@@ -1158,7 +1200,7 @@ export default function Browser(props: {
       />
     );
   } else if (path) {
-    if ((!statLoaded && !speculativeFile) || nfcTwin || stat?.kind === "moved") {
+    if ((content.kind === "loading" && !speculativeFile) || nfcTwin || content.kind === "moved") {
       view = MD_EXT.test(path) ? <FileSkeleton /> : <div className="empty">Loading…</div>;
     } else if (ambiguousNfcTwins) {
       const unicodeForm = (s: string) =>
@@ -1216,15 +1258,14 @@ export default function Browser(props: {
           title={path.split("/").pop() || path}
           path={path}
           dirPage={folderListingPage}
-          conflicts={summary?.conflicts}
           heatMap={heatMap}
           folders={folderRules}
           hub={hub && !!project}
           apiBase={apiBase}
           onOpen={openPath}
           onFullHistory={openHistory}
-          onLoadMore={() => void onLoadMore(listingPrefix, "name")}
-          loadingMore={loadingMore.has(listingPrefix)}
+          onLoadMore={() => void folderListing.fetchNextPage()}
+          loadingMore={folderListing.isFetchingNextPage}
           onRendered={onRendered}
           onPrefetch={prefetchRow}
         />
@@ -1240,7 +1281,7 @@ export default function Browser(props: {
       const conflict = parseConflict(path);
       view = (
         <>
-          {version && (
+          {version && content.kind === "pinned-version" && (
             <VersionBanner
               apiBase={apiBase}
               path={path}
@@ -1250,7 +1291,7 @@ export default function Browser(props: {
                 canRestore && atLeast(folderPerm(path) ?? project?.perm, "write")
                   ? () => {
                       const here = window.location.pathname + window.location.search;
-                      void onRestore(path, version, !isFile).then((ok) => {
+                      void onRestore(path, version, content.recreates).then((ok) => {
                         if (ok && window.location.pathname + window.location.search === here) {
                           openPath(path);
                         }
@@ -1277,6 +1318,7 @@ export default function Browser(props: {
               conflictPath={path}
               canEdit={canEdit}
               onResolved={(target) => openPath(target)}
+              originalExists={originalExists}
               originalHref={originalExists ? () => openPath(conflict.original) : undefined}
             />
           )}
@@ -1330,6 +1372,7 @@ export default function Browser(props: {
       <Home
         project={project!}
         summary={summary}
+        livenessFiles={livenessFiles}
         rootDir={rootListingPage}
         homeInsights={homeInsights}
         heatMap={heatMap}
@@ -1339,8 +1382,8 @@ export default function Browser(props: {
         existing={route.connect === "existing"}
         onOpen={openPath}
         onFullHistory={openHistory}
-        onLoadMoreRoot={() => void onLoadMore("", "name")}
-        loadingMoreRoot={loadingMore.has("")}
+        onLoadMoreRoot={needsRootInclude ? () => void rootListing.fetchNextPage() : () => void onLoadMore("", "name")}
+        loadingMoreRoot={needsRootInclude ? rootListing.isFetchingNextPage : loadingSlots.has("")}
         onRendered={onRendered}
       />
     );
@@ -1373,7 +1416,7 @@ export default function Browser(props: {
   ) : path ? (
     <>
       <Breadcrumbs path={path} onOpenFolder={openPath} />
-      {hub && isFile && !version && !editing && (
+      {hub && isLiveFile && !version && !editing && (
         <span className="sync-pill" title="This file is on the hub and syncing to every device">
           Synced
         </span>
@@ -1422,7 +1465,7 @@ export default function Browser(props: {
               {openThreads > 0 && <span className="cm-count">{openThreads}</span>}
             </Button>
           )}
-          {canHistory && (isFile || (!path && !route.view)) && (
+          {canHistory && (isLiveFile || (!path && !route.view)) && (
             <Button id="history-btn" variant="toolbar" className="ghost" title="History" aria-label="History" onClick={historyNow}>
               <Icon name="hist" /> <span className="lbl">History</span>
             </Button>
@@ -1668,6 +1711,8 @@ export default function Browser(props: {
                 <FileTree
                   dirPages={dirPages}
                   sysDirPages={sysDirPages}
+                  previewPrefixes={previewPrefixes}
+                  ancestorEntries={ancestorEntries}
                   summary={summary}
                   expanded={expanded}
                   onToggle={onToggle}
@@ -1675,12 +1720,41 @@ export default function Browser(props: {
                   listingShowing={listingShowing}
                   restricted={restrictedDirs}
                   order={treeOrder}
-                  keepEntry={stat?.entry}
-                  keepIsDir={isDir}
+                  keepPath={tree.keep}
+                  keepEntry={tree.keepEntry}
+                  keepIsDir={tree.keepIsDir}
                   onLoadMore={(prefix, includeSystem) => void onLoadMore(prefix, undefined, includeSystem)}
-                  loadingMore={loadingMore}
+                  loadingSlots={loadingSlots}
                   actions={treeActions}
                 />
+                {dirPrefixes.map((p) => (
+                  <DirInfiniteLoader
+                    key={p + ":" + (p === "" || fullExpanded.has(p) ? "full" : "preview")}
+                    apiBase={apiBase}
+                    prefix={p}
+                    sort={treeOrder}
+                    system="exclude"
+                    foldConflicts
+                    mode={p === "" || fullExpanded.has(p) ? "full" : "preview"}
+                    enabled={dirLoaderEnabled}
+                    onReport={onSlotReport}
+                    onRemove={onSlotRemove}
+                  />
+                ))}
+                {sysPrefixes.map((p) => (
+                  <DirInfiniteLoader
+                    key={"sys:" + p}
+                    apiBase={apiBase}
+                    prefix={p}
+                    sort={treeOrder}
+                    system="only"
+                    foldConflicts
+                    mode="full"
+                    enabled={dirLoaderEnabled}
+                    onReport={onSlotReport}
+                    onRemove={onSlotRemove}
+                  />
+                ))}
               </>
             )}
           </>
@@ -1703,7 +1777,7 @@ export default function Browser(props: {
           className={pageClass}
           style={pageWidth === "read" && readWidth !== null ? ({ "--page-read": readWidth + "px" } as CSSProperties) : undefined}
         >
-          {!panel && isFile && (
+          {!panel && isLiveFile && (
             <ShareBanner
               shares={fileShares}
               canRevoke={!!project && atLeast(project.perm, "write")}

@@ -68,11 +68,29 @@ export function noteLeaving(pid: string) {
 
 // The reader looked at everything (opened Activity): both the stored marker
 // and this session's baseline move to now.
-export function markAllSeen(pid: string) {
+const bootActivityMark = new Map<string, number>();
+
+export function markAllSeen(pid: string): number {
   const now = Date.now();
   baselines.set(pid, now);
   write(VISIT_KEY(pid), String(now));
   emit();
+  return now;
+}
+
+// Records the Activity mark during URL boot prefetch so the initial Browser
+// mount does not bump `since` a second time a few milliseconds later.
+export function markActivityBootSeen(pid: string): number {
+  const now = markAllSeen(pid);
+  bootActivityMark.set(pid, now);
+  return now;
+}
+
+export function consumeActivityBootMark(pid: string): boolean {
+  const markedAt = bootActivityMark.get(pid);
+  if (markedAt === undefined) return false;
+  bootActivityMark.delete(pid);
+  return Date.now() - markedAt < 5_000;
 }
 
 export function useVisitBaseline(pid: string | undefined): number {

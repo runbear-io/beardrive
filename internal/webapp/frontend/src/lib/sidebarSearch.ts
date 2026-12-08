@@ -47,13 +47,13 @@ export function registerFilterResults(n: number, fn: ((i: number) => void) | nul
   count = n;
   activate = fn;
   ready = isReady;
-  if (isReady && state.sel >= n) {
+  if (isReady && n > 0 && state.sel >= n) {
     const clamped = Math.max(0, n - 1);
     if (clamped !== state.sel) set({ ...state, sel: clamped });
   }
   if (isReady && pendingEnter && fn) {
     pendingEnter = false;
-    fn(state.sel);
+    fn(Math.min(state.sel, Math.max(0, n - 1)));
   }
 }
 
@@ -66,21 +66,22 @@ export function resetFilterResults() {
 
 export function moveFilterSel(delta: number) {
   pendingEnter = false;
-  if (!ready || count === 0) return;
+  if (count <= 0) return;
   set({ ...state, sel: (state.sel + delta + count) % count });
 }
 
 export function setFilterSel(i: number) {
   pendingEnter = false;
-  if (!ready) return;
-  if (i !== state.sel) set({ ...state, sel: i });
+  if (count <= 0) return;
+  const clamped = Math.max(0, Math.min(i, count - 1));
+  if (clamped !== state.sel) set({ ...state, sel: clamped });
 }
 
 export function activateFilterSel() {
-  if (!ready) {
+  if (!ready || !activate) {
     pendingEnter = true;
     return;
   }
   pendingEnter = false;
-  activate?.(state.sel);
+  activate(state.sel);
 }

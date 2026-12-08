@@ -189,6 +189,23 @@ export const STALE_DAYS = 30; // ≥ this many days since last write = stale
 
 export const isDanger = (reads: number, days: number) => reads >= HOT_READS && days >= STALE_DAYS;
 
+export function weightedMedian(items: readonly { value: number; weight: number }[]): number {
+  const valid = items
+    .map((x) => ({ value: x.value, weight: Math.max(1, x.weight) }))
+    .filter((x) => Number.isFinite(x.value))
+    .sort((a, b) => a.value - b.value);
+  if (valid.length === 0) return 0;
+  let total = 0;
+  for (const x of valid) total += x.weight;
+  const target = total / 2;
+  let acc = 0;
+  for (const x of valid) {
+    acc += x.weight;
+    if (acc >= target) return x.value;
+  }
+  return valid[valid.length - 1].value;
+}
+
 /* Days since an ISO timestamp, or null when there is none to measure from.
    Null rather than 0: a file with no mtime is unknown, not brand new, and 0
    would read as "changed today" on every surface that prints this. */

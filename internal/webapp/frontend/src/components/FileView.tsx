@@ -144,7 +144,7 @@ export function FileView(props: {
   version?: string;
   heatMap: HeatMap | null;
   // Resolved symlink metadata when the current path is a symlink.
-  symlink?: { target: string; inProject: boolean };
+  symlink?: { target: string; inProject?: boolean };
   // File byte size from /resolve?stat=1 or directory listing, for 413 cards.
   fileSize?: number;
   // Hub mode only; absent in volume mode, where file URLs are "/<path>".
@@ -380,14 +380,15 @@ function resolveLink(fromPath: string, target: string): string | null {
 function SymlinkView(props: {
   path: string;
   target: string;
-  inProject: boolean;
+  inProject?: boolean;
   onOpenFile: (path: string) => void;
   onRendered?: () => void;
 }) {
   const { path, target, inProject: targetInProject, onOpenFile, onRendered } = props;
   useEffect(() => onRendered?.(), [onRendered]);
   const resolved = resolveLink(path, target);
-  const inProject = resolved !== null && targetInProject;
+  const inProject = resolved !== null && targetInProject === true;
+  const outsideProject = resolved === null || targetInProject === false;
   return (
     <div className="filecard">
       <div className="sb-icon" style={{ justifyContent: "center", color: "var(--text-dim)", marginBottom: 6 }}>
@@ -412,7 +413,7 @@ function SymlinkView(props: {
         ) : (
           <code>{target}</code>
         )}
-        {!inProject && (
+        {outsideProject && (
           <>
             <br />
             <span style={{ color: "var(--text-dim)" }}>
@@ -1043,6 +1044,7 @@ function EditView(props: Parameters<typeof FileView>[0]) {
         <div className="ed-surface" hidden={mode === "preview"}>
         <Editor
           apiBase={apiBase}
+          projectId={props.projectId}
           mode={mode === "preview" ? "write" : mode}
           meeting={meeting}
           onInfo={setInfo}

@@ -9,6 +9,7 @@ import type {
   HistoryEntry,
   InsightsResponse,
   Project,
+  SummaryFile,
   SummaryResult,
 } from "../api/types";
 import { linkProps } from "../nav";
@@ -49,6 +50,7 @@ type Actor = "" | "agent" | "human";
 export function Home(props: {
   project: Project;
   summary: SummaryResult | undefined;
+  livenessFiles?: Record<string, SummaryFile>;
   rootDir: DirPage | undefined;
   homeInsights: InsightsResponse | undefined;
   heatMap: HeatMap | null;
@@ -97,8 +99,8 @@ export function Home(props: {
   const summary = useMemo(() => sinceSummary(fresh, fresh.length >= ACTIVITY_CAP), [fresh]);
   const devices = useMemo(() => devicesFrom(entries, me?.email), [entries, me?.email]);
   const jump = useMemo(
-    () => liveRecents(recents, projectSummary?.files).slice(0, 4),
-    [recents, projectSummary],
+    () => liveRecents(recents, props.livenessFiles ?? projectSummary?.files).slice(0, 4),
+    [recents, props.livenessFiles, projectSummary],
   );
 
   const attention = useMemo(() => {
@@ -339,7 +341,6 @@ export function Home(props: {
             title={project.name}
             path=""
             dirPage={rootDir}
-            conflicts={projectSummary?.conflicts}
             heatMap={heatMap}
             folders={props.folders}
             hub={false}

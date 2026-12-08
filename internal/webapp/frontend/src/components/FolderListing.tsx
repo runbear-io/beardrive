@@ -1,9 +1,8 @@
 import { useEffect } from "react";
-import type { DirListDir, DirListFile, DirPage, FolderRule, HeatMap, SummaryConflict } from "../api/types";
+import type { DirListDir, DirListFile, DirPage, FolderRule, HeatMap } from "../api/types";
 import { heatFor, heatLevel, heatText, useFolderHistory } from "../hooks/useBrowse";
 import { parseConflict } from "../lib/conflict";
 import { HEAT_DISCLOSURE, staleNote } from "../lib/heat";
-import { parentOf } from "../lib/treeview";
 import { humanSize } from "../util";
 import { Icon } from "./shell";
 import { HistoryRow } from "./HistoryRow";
@@ -17,7 +16,6 @@ export function FolderListing(props: {
   title: string;
   path: string;
   dirPage: DirPage | undefined;
-  conflicts?: SummaryConflict[];
   heatMap: HeatMap | null;
   /* Folder rules, so a restricted folder says so where you can see it.
      Settings no longer lists them, and a rule you cannot find is a rule you
@@ -34,37 +32,18 @@ export function FolderListing(props: {
   // Start loading a file row's content on hover, and its editor on press.
   onPrefetch?: (path: string, press: boolean) => void;
 }) {
-  const { title, path, dirPage, conflicts, heatMap, folders, onOpen } = props;
+  const { title, path, dirPage, heatMap, folders, onOpen } = props;
   const hover = useHoverPrefetch(props.onPrefetch);
-  const prefix = path ? path + "/" : "";
 
-  const dirList = (dirPage?.dirs ?? [])
-    .slice()
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const rawFiles = dirPage?.files ?? [];
-  const fileSeen = new Set(rawFiles.map((f) => f.path));
-  const extraConflicts: DirListFile[] = [];
-  for (const c of conflicts ?? []) {
-    if (parentOf(c.path) !== prefix || fileSeen.has(c.path)) continue;
-    // On paginated directories, only inject conflict copies whose original is
-    // on a loaded page (proven folded by the server); orphaned copies on later
-    // pages are already counted in dirPage.file_count.
-    if (dirPage?.has_more && !fileSeen.has(c.original)) continue;
-    fileSeen.add(c.path);
-    extraConflicts.push({
-      name: c.path.slice(prefix.length),
-      path: c.path,
-      time: c.time,
-    });
-  }
-  const fileList = [...rawFiles, ...extraConflicts].sort((a, b) => a.name.localeCompare(b.name));
+  const dirList = dirPage?.dirs ?? [];
+  const fileList = dirPage?.files ?? [];
   const kids: ListingItem[] = [
     ...dirList.map((d) => ({ ...d, dir: true as const })),
     ...fileList.map((f) => ({ ...f, dir: false as const })),
   ];
 
-  const dirs = dirPage ? dirPage.dir_count : dirList.length;
-  const files = dirPage ? dirPage.file_count + extraConflicts.length : fileList.length;
+  const dirs = dirPage ? dirPage.dir_count : 0;
+  const files = dirPage ? dirPage.file_count : 0;
   const counts: string[] = [];
   if (dirs) counts.push(dirs + (dirs === 1 ? " folder" : " folders"));
   if (files) counts.push(files + (files === 1 ? " file" : " files"));
@@ -96,7 +75,7 @@ export function FolderListing(props: {
               const n = c.item_count;
               meta = n + (n === 1 ? " item" : " items");
             } else {
-              meta = [c.size ? humanSize(c.size) : "", c.time ? new Date(c.time).toLocaleDateString() : ""]
+              meta = [c.size !== undefined ? humanSize(c.size) : "", c.time ? new Date(c.time).toLocaleDateString() : ""]
                 .filter(Boolean)
                 .join(" · ");
             }

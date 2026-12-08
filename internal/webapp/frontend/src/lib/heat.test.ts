@@ -7,7 +7,7 @@ import { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "./heat.ts
 import { ageRange, ageSpanLabel, isFlatRange, minMax, FLAT_AGE_SPREAD } from "./heat.ts";
 import { placeLabels, LABEL_MAX } from "./heat.ts";
 import { HEAT_DISCLOSURE } from "./heat.ts";
-import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote } from "./heat.ts";
+import { HOT_READS, STALE_DAYS, isDanger, daysSince, agoLabel, staleNote, weightedMedian } from "./heat.ts";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { HeatMap } from "../api/types.ts";
@@ -177,6 +177,17 @@ test("placeLabels: stacks upward when downward would leave the frame", () => {
   const ys = out.map((l) => l.y).sort((a, b) => a - b);
   assert.ok(ys.every((y) => y >= BOUNDS.top && y <= BOUNDS.bottom), `out of frame: ${ys}`);
   for (let i = 1; i < ys.length; i++) assert.ok(ys[i] - ys[i - 1] >= 11, `overlap: ${ys}`);
+});
+
+test("weightedMedian preserves day weights for >250 overflow treemap cells (INV-25)", () => {
+  assert.equal(weightedMedian([]), 0);
+  assert.equal(
+    weightedMedian([
+      { value: 2, weight: 1 },
+      { value: 90, weight: 20 },
+    ]),
+    90,
+  );
 });
 
 test("HEAT_DISCLOSURE says both facts", () => {

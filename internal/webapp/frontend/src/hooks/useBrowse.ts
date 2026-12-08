@@ -1,46 +1,49 @@
 import { useMemo, useRef } from "react";
-import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { getJSON } from "../api/http";
 import {
   buildDirRequest,
-  buildInsightsRequest,
+  buildInsightsBaseRequest,
+  buildInsightsDrillRequest,
+  buildPathLivenessBatchRequests,
+  buildProjectSummaryRequest,
   buildResolveStatRequest,
-  buildSummaryBatchRequests,
-  buildSummaryRequest,
+  type BuildDirRequestOpts,
+  type DirLoadMode,
+  type DirSystemMode,
 } from "../api/bootRequests";
+import { seedResolveAncestors } from "../api/prefetch";
 import type {
-  ChangeFileDelta,
   DirPage,
   HeatMap,
   HistoryEntry,
   InsightsResponse,
   ResolveStatResult,
+  SummaryFile,
   SummaryResult,
 } from "../api/types";
-import {
-  applyDirPageDeltas,
-  applyDirPageDeltasChecked,
-  applySummaryDeltas,
-  applySummaryDeltasChecked,
-  type TreeOrder,
-} from "../lib/treeview";
-import { cancelDirLoads, hasActiveDirLoads, loadMoreDirPageWith } from "../lib/dirLoad";
+import { parseConflict } from "../lib/conflict";
+import { ancestorPrefixesOf, flattenDirPages, parentOf, type TreeOrder } from "../lib/treeview";
 
 export function dirQueryKey(
   apiBase: string,
   prefix: string,
   sort: TreeOrder,
-  includeSystem = false,
+  opts: { system?: DirSystemMode; foldConflicts?: boolean; mode?: DirLoadMode } = {},
 ) {
-  return buildDirRequest(apiBase, prefix, sort, includeSystem).queryKey;
+  return buildDirRequest(apiBase, prefix, sort, opts).queryKey;
 }
 
-export function summaryQueryKey(
-  apiBase: string,
-  sinceMs = 0,
-  paths: readonly string[] = [],
-) {
-  return buildSummaryRequest(apiBase, sinceMs, paths).queryKey;
+export function projectSummaryQueryKey(apiBase: string, sinceMs = 0) {
+  return buildProjectSummaryRequest(apiBase, sinceMs).queryKey;
 }
 
 export function resolveStatQueryKey(
@@ -52,171 +55,146 @@ export function resolveStatQueryKey(
   return buildResolveStatRequest(apiBase, path, sort, ancestors).queryKey;
 }
 
-export function insightsQueryKey(
+export function insightsBaseQueryKey(
   apiBase: string,
   mode: "home" | "full",
   scope = "",
   days = 30,
-  drill: string | null = null,
 ) {
-  return buildInsightsRequest(apiBase, mode, scope, days, drill).queryKey;
+  return buildInsightsBaseRequest(apiBase, mode, scope, days).queryKey;
 }
 
-// Single paginated directory slice from SQL (/api/p/{id}/dir).
-export function useDirPage(
+export function insightsDrillQueryKey(
+  apiBase: string,
+  scope = "",
+  days = 30,
+  drill: string | null = null,
+) {
+  return buildInsightsDrillRequest(apiBase, scope, days, drill).queryKey;
+}
+
+// Single paginated directory infinite query (/api/p/{id}/dir).
+export function useDirInfinite(
   apiBase: string,
   prefix: string,
   sort: TreeOrder,
-  includeSystem = false,
+  opts: BuildDirRequestOpts = {},
   enabled = true,
-): DirPage | undefined {
-  const req = buildDirRequest(apiBase, prefix, sort, includeSystem);
-  const q = useQuery({
+  fallbackPlaceholder?: DirPage,
+) {
+  const system: DirSystemMode = opts.system ?? "exclude";
+  const foldConflicts = opts.foldConflicts ?? true;
+  const mode: DirLoadMode = opts.mode ?? "full";
+  const req = buildDirRequest(apiBase, prefix, sort, { system, foldConflicts, mode });
+
+  const q = useInfiniteQuery<DirPage, Error, InfiniteData<DirPage>, readonly unknown[], string | undefined>({
     queryKey: req.queryKey,
-    queryFn: ({ signal }) => getJSON<DirPage>(req.url, signal),
+    initialPageParam: undefined,
+    queryFn: ({ pageParam, signal }) => {
+      const url = buildDirRequest(apiBase, prefix, sort, {
+        system,
+        foldConflicts,
+        mode,
+        cursor: pageParam,
+      }).url;
+      return getJSON<DirPage>(url, signal);
+    },
+    getNextPageParam: (last) => (last.has_more && last.next_cursor ? last.next_cursor : undefined),
     enabled: enabled && !!apiBase,
     staleTime: 60_000,
+    refetchInterval: 300_000,
+    refetchIntervalInBackground: false,
+    placeholderData: (prev) => {
+      if (prev) return prev;
+      if (fallbackPlaceholder) {
+        return { pages: [fallbackPlaceholder], pageParams: [undefined] };
+      }
+      return undefined;
+    },
+  });
+
+  const page = useMemo(() => flattenDirPages(q.data?.pages), [q.data]);
+  return {
+    page,
+    hasNextPage: !!q.hasNextPage,
+    isFetchingNextPage: q.isFetchingNextPage,
+    fetchNextPage: q.fetchNextPage,
+  };
+}
+
+/* Lightweight project summary (/summary): total file count, latest edit time,
+   active conflicts, and fresh directory counts since `sinceMs`.
+   Decoupled from per-path liveness so opening files or toggling pins never
+   resets Home or project summary identity.
+   5-minute refetchInterval is insurance against a quietly dead SSE stream. */
+export function useProjectSummary(
+  apiBase: string,
+  sinceMs = 0,
+  enabled = true,
+): SummaryResult | undefined {
+  const req = buildProjectSummaryRequest(apiBase, sinceMs);
+  const q = useQuery({
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<SummaryResult>(req.url, signal),
+    enabled: enabled && !!apiBase,
+    placeholderData: keepPreviousData,
+    refetchInterval: 300_000,
+    refetchIntervalInBackground: false,
   });
   return q.data;
 }
 
-// Parallel per-directory queries for the expanded sidebar tree and any active
-// System files subgroups.
-export function useDirTreeQueries(
+// Per-path liveness checks (/summary?paths_only=1&path=...) in batches of 50.
+export function usePathLiveness(
   apiBase: string,
-  prefixes: readonly string[],
-  sysPrefixes: readonly string[],
-  sort: TreeOrder,
-  enabled = true,
-) {
-  const uniquePrefixes = useMemo(() => {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const p of prefixes) {
-      if (seen.has(p)) continue;
-      seen.add(p);
-      out.push(p);
-    }
-    return out;
-  }, [prefixes]);
-
-  const uniqueSysPrefixes = useMemo(() => {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const p of sysPrefixes) {
-      if (seen.has(p)) continue;
-      seen.add(p);
-      out.push(p);
-    }
-    return out;
-  }, [sysPrefixes]);
-
-  const specs = useMemo(() => {
-    const list: { prefix: string; includeSystem: boolean; queryKey: unknown[]; url: string }[] = [];
-    for (const p of uniquePrefixes) {
-      const req = buildDirRequest(apiBase, p, sort, false);
-      list.push({ prefix: p, includeSystem: false, ...req });
-    }
-    for (const p of uniqueSysPrefixes) {
-      const req = buildDirRequest(apiBase, p, sort, true);
-      list.push({ prefix: p, includeSystem: true, ...req });
-    }
-    return list;
-  }, [apiBase, uniquePrefixes, uniqueSysPrefixes, sort]);
-
-  const results = useQueries({
-    queries: specs.map((s) => ({
-      queryKey: s.queryKey,
-      queryFn: ({ signal }: { signal: AbortSignal }) => getJSON<DirPage>(s.url, signal),
-      enabled: enabled && !!apiBase,
-      staleTime: 60_000,
-    })),
-  });
-
-  const prevRef = useRef<{ apiBase: string; dir: Map<string, DirPage>; sys: Map<string, DirPage> }>({
-    apiBase,
-    dir: new Map(),
-    sys: new Map(),
-  });
-  if (prevRef.current.apiBase !== apiBase) {
-    prevRef.current = { apiBase, dir: new Map(), sys: new Map() };
-  }
-
-  return useMemo(() => {
-    const dirPages = new Map<string, DirPage>();
-    const sysDirPages = new Map<string, DirPage>();
-    let loading = false;
-    for (let i = 0; i < specs.length; i++) {
-      const s = specs[i];
-      const r = results[i];
-      if (r?.isLoading) loading = true;
-      if (r?.data) {
-        if (s.includeSystem) sysDirPages.set(s.prefix, r.data);
-        else dirPages.set(s.prefix, r.data);
-      } else if (!r?.isError) {
-        // Keep previous sort order's cached DirPage while the new order loads so
-        // toggling name <-> recent does not briefly empty the sidebar tree.
-        const prevMap = s.includeSystem ? prevRef.current.sys : prevRef.current.dir;
-        const prev = prevMap.get(s.prefix);
-        if (prev) {
-          if (s.includeSystem) sysDirPages.set(s.prefix, prev);
-          else dirPages.set(s.prefix, prev);
-        }
-      }
-    }
-    prevRef.current = { apiBase, dir: dirPages, sys: sysDirPages };
-    return { dirPages, sysDirPages, loading };
-  }, [apiBase, specs, results]);
-}
-
-// Fetch the next cursor page for a directory and merge it into the cached DirPage.
-export async function loadMoreDirPage(
-  qc: QueryClient,
-  apiBase: string,
-  prefix: string,
-  sort: TreeOrder,
-  includeSystem = false,
-): Promise<boolean> {
-  return loadMoreDirPageWith(qc, apiBase, prefix, sort, includeSystem, getJSON);
-}
-
-/* Lightweight project summary (/summary): total file count, latest edit time,
-   active conflicts, fresh directory counts since `sinceMs`, and live status
-   for all requested paths (pins / recent items, split into batches of 50).
-
-   5-minute refetchInterval is insurance against a quietly dead SSE stream. */
-export function useSummary(
-  apiBase: string,
-  sinceMs = 0,
   paths: readonly string[] = [],
   enabled = true,
-): SummaryResult | undefined {
+): Record<string, SummaryFile> | undefined {
   const reqs = useMemo(
-    () => buildSummaryBatchRequests(apiBase, sinceMs, paths),
-    [apiBase, sinceMs, paths],
+    () => buildPathLivenessBatchRequests(apiBase, paths),
+    [apiBase, paths],
   );
   const results = useQueries({
     queries: reqs.map((req) => ({
       queryKey: req.queryKey,
       queryFn: ({ signal }: { signal: AbortSignal }) => getJSON<SummaryResult>(req.url, signal),
       enabled: enabled && !!apiBase,
+      placeholderData: keepPreviousData,
       refetchInterval: 300_000,
+      refetchIntervalInBackground: false,
     })),
   });
+  const lastFilesRef = useRef<{ apiBase: string; files: Record<string, SummaryFile> }>({
+    apiBase,
+    files: Object.create(null),
+  });
+  if (lastFilesRef.current.apiBase !== apiBase) {
+    lastFilesRef.current = { apiBase, files: Object.create(null) };
+  }
+
   return useMemo(() => {
-    const first = results[0]?.data;
-    if (!first) return undefined;
-    if (results.length === 1) return first;
-    const files: SummaryResult["files"] = { ...first.files };
-    for (let i = 1; i < results.length; i++) {
-      const extra = results[i]?.data?.files;
-      if (extra) Object.assign(files, extra);
+    if (reqs.length === 0) return undefined;
+    const merged: Record<string, SummaryFile> = Object.create(null);
+    let anyLoaded = false;
+    for (let i = 0; i < results.length; i++) {
+      const files = results[i]?.data?.files;
+      if (files) {
+        anyLoaded = true;
+        Object.assign(merged, files);
+      }
     }
-    return { ...first, files };
-  }, [results]);
+    if (!anyLoaded) {
+      return Object.keys(lastFilesRef.current.files).length > 0 ? lastFilesRef.current.files : undefined;
+    }
+    const next: Record<string, SummaryFile> = { ...lastFilesRef.current.files, ...merged };
+    if (results.every((r) => !!r.data)) {
+      lastFilesRef.current = { apiBase, files: merged };
+    }
+    return next;
+  }, [apiBase, reqs.length, results]);
 }
 
-// Resolve path status + optional sidebar ancestor DirPages in 1 round trip.
+// Resolve path status + optional sidebar ancestor DirPages (nested_limit=5) in 1 RTT.
 export function useResolveStat(
   apiBase: string,
   path: string,
@@ -230,12 +208,7 @@ export function useResolveStat(
     queryKey: req.queryKey,
     queryFn: async ({ signal }) => {
       const res = await getJSON<ResolveStatResult>(req.url, signal);
-      for (const p of res.ancestors ?? []) {
-        const dirKey = dirQueryKey(apiBase, p.prefix, sort, false);
-        if (!qc.getQueryData(dirKey)) {
-          qc.setQueryData(dirKey, p);
-        }
-      }
+      seedResolveAncestors(qc, apiBase, sort, res.ancestors);
       return res;
     },
     enabled: enabled && !!apiBase && !!path,
@@ -243,30 +216,49 @@ export function useResolveStat(
   });
 }
 
-// Server-computed Insights metrics (/api/p/{id}/insights).
-export function useInsights(
+// Server-computed base Insights metrics (/api/p/{id}/insights without drill).
+export function useInsightsBase(
+  apiBase: string,
+  scope = "",
+  days = 30,
+  enabled = true,
+) {
+  const req = buildInsightsBaseRequest(apiBase, "full", scope, days);
+  return useQuery({
+    queryKey: req.queryKey,
+    queryFn: ({ signal }) => getJSON<InsightsResponse>(req.url, signal),
+    enabled: enabled && !!apiBase,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+}
+
+// Separate Treemap file-drilldown query so drilling never unmounts Insights.
+export function useInsightsDrill(
   apiBase: string,
   scope = "",
   days = 30,
   drill: string | null = null,
   enabled = true,
 ) {
-  const req = buildInsightsRequest(apiBase, "full", scope, days, drill);
+  const req = buildInsightsDrillRequest(apiBase, scope, days, drill);
   return useQuery({
     queryKey: req.queryKey,
     queryFn: ({ signal }) => getJSON<InsightsResponse>(req.url, signal),
-    enabled: enabled && !!apiBase,
+    enabled: enabled && !!apiBase && drill !== null,
+    placeholderData: keepPreviousData,
     staleTime: 60_000,
   });
 }
 
 // Compact Home summary slice from /insights?mode=home (stale_hot, reads_by_folder).
 export function useHomeInsights(apiBase: string, enabled = true): InsightsResponse | undefined {
-  const req = buildInsightsRequest(apiBase, "home");
+  const req = buildInsightsBaseRequest(apiBase, "home");
   const q = useQuery({
     queryKey: req.queryKey,
     queryFn: ({ signal }) => getJSON<InsightsResponse>(req.url, signal),
     enabled: enabled && !!apiBase,
+    placeholderData: keepPreviousData,
     staleTime: 60_000,
   });
   return q.data;
@@ -299,60 +291,49 @@ export function useFolderHistory(apiBase: string, prefix: string, enabled: boole
   return q.data?.entries ?? null;
 }
 
-export function applyDeltasToCachedBrowse(
-  qc: QueryClient,
-  apiBase: string,
-  deltas: ChangeFileDelta[],
-): { staleDirKeys: (readonly unknown[])[]; staleSummaryKeys: (readonly unknown[])[] } {
-  const staleDirKeys: (readonly unknown[])[] = [];
-  const staleSummaryKeys: (readonly unknown[])[] = [];
-  if (!deltas.length) return { staleDirKeys, staleSummaryKeys };
-  cancelDirLoads(qc, apiBase);
-  for (const entry of qc.getQueryCache().findAll({ queryKey: ["dir", apiBase] })) {
-    const key = entry.queryKey;
-    const old = qc.getQueryData<DirPage>(key);
-    if (!old) continue;
-    const sortOrder: TreeOrder = key[3] === "recent" ? "recent" : "name";
-    const includeSystem = Boolean(key[4]);
-    const res = applyDirPageDeltasChecked(old, deltas, sortOrder, includeSystem);
-    if (res.page !== old) qc.setQueryData<DirPage>(key, res.page);
-    if (res.needsInvalidate) staleDirKeys.push(key);
+export function affectedDirPrefixes(paths: readonly string[]): Set<string> {
+  const prefixes = new Set<string>();
+  for (const p of paths) {
+    if (!p) continue;
+    prefixes.add(parentOf(p));
+    for (const a of ancestorPrefixesOf(p)) prefixes.add(a);
+    const conflict = parseConflict(p);
+    if (conflict) {
+      prefixes.add(parentOf(conflict.original));
+      for (const a of ancestorPrefixesOf(conflict.original)) prefixes.add(a);
+    }
   }
-  for (const entry of qc.getQueryCache().findAll({ queryKey: ["summary", apiBase] })) {
-    const key = entry.queryKey;
-    const old = qc.getQueryData<SummaryResult>(key);
-    if (!old) continue;
-    const sinceIso = typeof key[2] === "string" ? key[2] : "";
-    const sinceMs = sinceIso ? Date.parse(sinceIso) || 0 : 0;
-    const res = applySummaryDeltasChecked(old, deltas, sinceMs);
-    if (res.summary !== old) qc.setQueryData<SummaryResult>(key, res.summary);
-    if (res.needsInvalidate) staleSummaryKeys.push(key);
-  }
-  return { staleDirKeys, staleSummaryKeys };
+  return prefixes;
 }
 
-/* Cancel any in-flight /dir or /summary reads that predate a mutation, apply
-   optimistic deltas immediately when cached, and revalidate in the background
-   with the mutation's recorded receipt so full server metadata is restored. */
-export async function patchBrowseAndRevalidate(
+// Cancel in-flight reads predating a local mutation, then invalidate affected caches cleanly.
+export async function revalidateBrowsePaths(
   qc: QueryClient,
   apiBase: string,
-  deltas: ChangeFileDelta[] = [],
+  paths: readonly string[] = [],
 ): Promise<void> {
-  cancelDirLoads(qc, apiBase);
+  const prefixes = affectedDirPrefixes(paths);
   await Promise.all([
     qc.cancelQueries({ queryKey: ["dir", apiBase] }),
     qc.cancelQueries({ queryKey: ["summary", apiBase] }),
+    qc.cancelQueries({ queryKey: ["pathLiveness", apiBase] }),
   ]);
-  applyDeltasToCachedBrowse(qc, apiBase, deltas);
-  void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+  if (prefixes.size === 0) {
+    void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
+  } else {
+    void qc.invalidateQueries({
+      predicate: (q) =>
+        q.queryKey[0] === "dir" &&
+        q.queryKey[1] === apiBase &&
+        typeof q.queryKey[2] === "string" &&
+        prefixes.has(q.queryKey[2]),
+    });
+  }
   void qc.invalidateQueries({ queryKey: ["summary", apiBase] });
+  void qc.invalidateQueries({ queryKey: ["pathLiveness", apiBase] });
   void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase] });
+  void qc.invalidateQueries({ queryKey: ["search"] });
   void qc.invalidateQueries({ queryKey: ["insights", apiBase] });
 }
 
-/* The heat arithmetic itself is pure and lives in lib/heat.ts (unit-tested
-   without React); re-exported here so import sites don't care. */
-export { applyDirPageDeltas, applyDirPageDeltasChecked, applySummaryDeltas, applySummaryDeltasChecked };
-export { cancelDirLoads, hasActiveDirLoads };
 export { heatFor, heatLevel, heatText, heatTotal, hotPathSplit } from "../lib/heat";

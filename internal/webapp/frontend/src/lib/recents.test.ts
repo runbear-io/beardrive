@@ -23,15 +23,20 @@ test("garbage in storage reads as nothing", () => {
   assert.deepEqual(parseRecents('[{"path":"x"},{"path":"y","at":2},null]'), [{ path: "y", at: 2 }]);
 });
 
-test("liveRecents keeps only entries confirmed live in summary files", () => {
+test("liveRecents keeps only entries confirmed live and excludes conflict copies", () => {
   const list = [
-    { path: "live.md", at: 3 },
+    { path: "live.md", at: 4 },
+    { path: "live.md.bdrive-conflict-mac-20260101T000000Z", at: 3 },
     { path: "deleted.md", at: 2 },
     { path: "constructor", at: 1 },
   ];
   assert.deepEqual(liveRecents(list, undefined), []);
   assert.deepEqual(
-    liveRecents(list, { "live.md": { live: true }, "deleted.md": { live: false } }).map((r) => r.path),
+    liveRecents(list, {
+      "live.md": { live: true },
+      "live.md.bdrive-conflict-mac-20260101T000000Z": { live: true },
+      "deleted.md": { live: false },
+    }).map((r) => r.path),
     ["live.md"],
   );
 });

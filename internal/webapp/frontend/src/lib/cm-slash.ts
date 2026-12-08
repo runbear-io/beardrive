@@ -6,7 +6,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import type { EditorView } from "@codemirror/view";
-import type { Extension } from "@codemirror/state";
+import { StateEffect, StateField, type Extension } from "@codemirror/state";
 
 /* The editor's `/` menu and the two pickers it opens.
 
@@ -15,12 +15,17 @@ import type { Extension } from "@codemirror/state";
    tree. All three are CodeMirror completions, so the insertions are ordinary
    local edits and reach the shared document like typing does. */
 
+export interface SlashFileCandidate {
+  path: string;
+  ranges?: readonly (readonly [number, number])[];
+}
+
 export type SlashOptions = {
   // Display names to offer after `@`: the note's section headings and the
   // people in the room.
   people: () => string[];
-  // Project file paths, for `[[`.
-  files: (query: string) => Promise<string[]>;
+  // Project file hits, for `[[` (with optional server search match ranges).
+  files: (query: string, signal?: AbortSignal) => Promise<SlashFileCandidate[]>;
   me: string;
   // The previous meeting note's open `- [ ]` lines, or null when there is
   // no previous note. Absent outside meeting notes.
@@ -37,6 +42,36 @@ function insert(view: EditorView, from: number, to: number, text: string, cursor
     userEvent: "input.complete",
   });
 }
+
+const setCarryAnchor = StateEffect.define<number | null>();
+const carryAnchorField = StateField.define<number | null>({
+  create: () => null,
+  update(value, tr) {
+    let next = value === null ? null : tr.changes.mapPos(value);
+    for (const e of tr.effects) {
+      if (e.is(setCarryAnchor)) next = e.value;
+    }
+    return next;
+  },
+});
+
+export function toCompletionMatchPairs(
+  label: string,
+  path: string,
+  ranges?: readonly (readonly [number, number])[],
+): number[] {
+  if (!ranges?.length) return [];
+  const cut = path.lastIndexOf("/") + 1;
+  const pairs: number[] = [];
+  for (const [start, end] of ranges) {
+    const a = Math.max(0, start - cut);
+    const b = Math.min(label.length, end - cut);
+    if (b > a) pairs.push(a, b);
+  }
+  return pairs;
+}
+
+const WIKI_DEBOUNCE_MS = 120;
 
 export function slashMenu(o: SlashOptions): Extension {
   const commands = (ctx: CompletionContext): CompletionResult | null => {
@@ -89,11 +124,19 @@ export function slashMenu(o: SlashOptions): Extension {
         detail: "open - [ ] items",
         section: "Meeting",
         apply: (view, _c, f, t) => {
-          insert(view, f, t, "");
+          view.dispatch({
+            changes: { from: f, to: t, insert: "" },
+            selection: { anchor: f },
+            effects: setCarryAnchor.of(f),
+            userEvent: "input.complete",
+          });
           void carry().then((r) => {
+            const anchor = view.state.field(carryAnchorField, false);
+            view.dispatch({ effects: setCarryAnchor.of(null) });
             if (!r) return o.onNotice?.("No earlier meeting note in this folder.");
             if (!r.items.length) return o.onNotice?.(`No open items in ${r.from.split("/").pop()}.`);
-            const at = view.state.selection.main.head;
+            const rawAt = anchor ?? view.state.selection.main.head;
+            const at = Math.max(0, Math.min(rawAt, view.state.doc.length));
             const ln = view.state.doc.lineAt(at);
             // Replace an empty bullet the menu was opened on; otherwise insert
             // the list on its own lines.
@@ -119,30 +162,65 @@ export function slashMenu(o: SlashOptions): Extension {
     };
   };
 
+  const matchMap = new WeakMap<Completion, number[]>();
+  let activeController: AbortController | null = null;
+
   const files = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
     const m = ctx.matchBefore(/\[\[[^\]\n]*$/);
     if (!m) return null;
     const query = m.text.slice(2);
     const after = ctx.state.sliceDoc(ctx.pos, ctx.pos + 2);
-    const paths = await o.files(query);
+
+    activeController?.abort();
+    const ctrl = new AbortController();
+    activeController = ctrl;
+    ctx.addEventListener("abort", () => ctrl.abort(), { onDocChange: true });
+
+    if (query.trim()) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => resolve(), WIKI_DEBOUNCE_MS);
+        ctrl.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      if (ctrl.signal.aborted || ctx.aborted) return null;
+    }
+
+    const candidates = await o.files(query, ctrl.signal);
+    if (ctrl.signal.aborted || ctx.aborted) return null;
+
+    const options: Completion[] = candidates.map((c) => {
+      const name = (c.path.split("/").pop() ?? c.path).replace(/\.md$/i, "");
+      const comp: Completion = {
+        label: name,
+        detail: c.path.includes("/") ? c.path.slice(0, c.path.lastIndexOf("/")) : "",
+        apply: (view: EditorView, _c: Completion, f: number, t: number) =>
+          insert(view, f, t + (after === "]]" ? 2 : 0), name + "]]"),
+      };
+      const pairs = toCompletionMatchPairs(name, c.path, c.ranges);
+      if (pairs.length) matchMap.set(comp, pairs);
+      return comp;
+    });
+
     return {
       from: m.from + 2,
       filter: false,
-      options: paths.map((p) => {
-        const name = (p.split("/").pop() ?? p).replace(/\.md$/i, "");
-        return {
-          label: name,
-          detail: p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "",
-          apply: (view: EditorView, _c: Completion, f: number, t: number) =>
-            insert(view, f, t + (after === "]]" ? 2 : 0), name + "]]"),
-        };
-      }),
+      getMatch: (completion) => matchMap.get(completion) ?? [],
+      options,
     };
   };
 
-  return autocompletion({
-    override: [commands, mentions, files],
-    activateOnTyping: true,
-    icons: false,
-  });
+  return [
+    carryAnchorField,
+    autocompletion({
+      override: [commands, mentions, files],
+      activateOnTyping: true,
+      icons: false,
+    }),
+  ];
 }
