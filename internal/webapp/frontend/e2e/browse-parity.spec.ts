@@ -71,13 +71,23 @@ test.describe("UX & Architecture Parity (INV-01..INV-40)", () => {
     await expect(page.locator(`#tree .row[data-path="${folder}/peer-added.md"]`)).toBeVisible({ timeout: 10_000 });
     await expect(page.locator(`#tree .row[data-path="${folder}/item-01.md"]`)).toBeVisible();
 
-    // FolderListing must include dotfiles (_lint.py, .bdriveignore) in asciiLowerCmp order (INV-10, INV-11).
+    // FolderListing must include dotfiles (_lint.py, .bdriveignore) and conflict copies with size & header count (INV-10, INV-11, INV-23).
+    const conflictName = `item-01.md.bdrive-conflict-mac-20260101T000000Z`;
+    const conflictPut = await page.request.put(
+      `/api/p/${pid}/upload/content?path=${encodeURIComponent(`${folder}/${conflictName}`)}`,
+      { data: "# conflict body with bytes\n" },
+    );
+    expect(conflictPut.ok()).toBeTruthy();
+
     await page.goto(`/${pid}/${folder}`);
-    await expect(page.locator(".dl-sub")).toContainText("17 files");
+    await expect(page.locator(".dl-sub")).toContainText("18 files");
     const names = await page.locator(".dl-items .dl-name").allTextContents();
     expect(names[0]).toBe(".bdriveignore");
     expect(names[1]).toBe("_lint.py");
     expect(names.indexOf("A-newest.md")).toBeLessThan(names.indexOf("b-latest.md"));
+    const conflictRow = page.locator(".dl-items .dl-row", { hasText: conflictName });
+    await expect(conflictRow.locator(".dl-conflict")).toBeVisible();
+    await expect(conflictRow.locator(".dl-meta")).toContainText("B");
 
     // Deep-linking directly to a hidden system file auto-expands System files and selects it (INV-03).
     await page.goto(`/${pid}/${folder}/.bdriveignore`);
@@ -133,7 +143,7 @@ test.describe("UX & Architecture Parity (INV-01..INV-40)", () => {
     await expect(page.locator('#tree .row.dir[data-path="notes"]')).toBeVisible();
   });
 
-  test("Insights treemap drilldown preserves View as table without unmounting page (INV-05)", async ({
+  test("Insights treemap drilldown preserves View as table & scrollTop and refreshes read counts on return (INV-05, INV-14, INV-15)", async ({
     page,
   }) => {
     await login(page, ADMIN);
@@ -141,14 +151,69 @@ test.describe("UX & Architecture Parity (INV-01..INV-40)", () => {
     await page.goto(`/${pid}/insights`);
     await expect(page.locator(".in-treemap")).toBeVisible();
 
+    // Toggle another section (scatter) to table before drilling into treemap — must stay table across drill/back (INV-05).
+    const scatter = page.locator('[data-sec="scatter"]');
+    await scatter.getByRole("button", { name: "View as table" }).click();
+    await expect(scatter.locator(".in-data-table")).toBeVisible();
+
     const dirCell = page.locator("svg.in-treemap [data-dir]").first();
     if ((await dirCell.count()) > 0) {
+      await page.evaluate(() => {
+        const c = document.getElementById("content");
+        if (c) c.scrollTop = 120;
+      });
       await dirCell.click();
       await expect(page.locator("svg.in-treemap[data-level='file']")).toBeVisible();
-      await expect(page.locator(".in-tm-crumbs")).toBeVisible();
+      await expect(scatter.locator(".in-data-table")).toBeVisible();
       await page.locator(".in-tm-crumbs button").first().click();
       await expect(page.locator("svg.in-treemap[data-level='folder']")).toBeVisible();
+      await expect(scatter.locator(".in-data-table")).toBeVisible();
     }
+
+    // Lens buttons stay functional and update treemap cleanly (INV-15).
+    await page.getByRole("button", { name: "People", exact: true }).click();
+    await expect(page.locator("svg.in-treemap")).toBeVisible();
+    await page.getByRole("button", { name: "All reads", exact: true }).click();
+
+    // Navigating away to read a file and returning via SPA nav invalidates Insights reads (INV-14).
+    const beforeReads = await page.locator('.in-kpi[data-kpi="reads"] .in-kpi-v').textContent();
+    await page.click('#tree .row[data-path="index.md"]');
+    await expect(page.locator("#content h1")).toHaveText("Wiki");
+    await page.click("#nav-insights");
+    await expect(page.locator(".in-treemap")).toBeVisible();
+    const afterReads = await page.locator('.in-kpi[data-kpi="reads"] .in-kpi-v').textContent();
+    expect(afterReads).not.toBeNull();
+    expect(Number(afterReads?.replace(/\D/g, ""))).toBeGreaterThanOrEqual(
+      Number(beforeReads?.replace(/\D/g, "") || "0"),
+    );
+  });
+
+  test("empty project updates Home out of empty guide when peer uploads first root file (PR #402 Bot Review #3)", async ({
+    page,
+    browser,
+  }) => {
+    await login(page, ADMIN);
+    const created = await page.request.post("/api/projects", {
+      data: { name: `empty-live-${Date.now()}` },
+    });
+    expect(created.ok()).toBeTruthy();
+    const { project } = await created.json();
+
+    await page.goto(`/${project.id}/`);
+    await expect(page.locator(".guide")).toBeVisible();
+    await expect(page.locator("#home-files")).toHaveCount(0);
+
+    const peer = await (await browser.newContext()).newPage();
+    await login(peer, ADMIN);
+    const put = await peer.request.put(
+      `/api/p/${project.id}/upload/content?path=${encodeURIComponent("first-file.md")}`,
+      { data: "# First\n" },
+    );
+    expect(put.ok()).toBeTruthy();
+    await peer.close();
+
+    await expect(page.locator("#home-files")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#home-files .dl-row:has-text("first-file.md")')).toBeVisible();
   });
 
   test("newFile seeds resolveStat and opens CodeMirror with zero skeleton flash (INV-28)", async ({

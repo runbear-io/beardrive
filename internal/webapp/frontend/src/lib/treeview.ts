@@ -276,12 +276,12 @@ export function buildDirRows(opts: {
     }
 
     const sysCountHint = page.system_count;
-    if (page.has_system || (sysCountHint ?? 0) > 0 || sysDirPages?.has(prefix) || keepSysSeg) {
+    const sysPage = sysDirPages?.get(prefix);
+    const sysDirs = (sysPage ? sysPage.dirs : page.dirs).filter((d) => isSystemName(d.name));
+    const sysFiles = (sysPage ? sysPage.files : page.files).filter((f) => isSystemName(f.name));
+    if (page.has_system || (sysCountHint ?? 0) > 0 || sysDirs.length > 0 || sysFiles.length > 0 || keepSysSeg) {
       const key = systemKey(parentNoSlash);
       const open = expanded.has(key);
-      const sysPage = sysDirPages?.get(prefix);
-      const sysDirs = (sysPage ? sysPage.dirs : page.dirs).filter((d) => isSystemName(d.name));
-      const sysFiles = (sysPage ? sysPage.files : page.files).filter((f) => isSystemName(f.name));
 
       if (keepSysSeg) {
         if (keepSysSeg.isDir) {

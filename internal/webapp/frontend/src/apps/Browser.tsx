@@ -1727,34 +1727,6 @@ export default function Browser(props: {
                   loadingSlots={loadingSlots}
                   actions={treeActions}
                 />
-                {dirPrefixes.map((p) => (
-                  <DirInfiniteLoader
-                    key={p + ":" + (p === "" || fullExpanded.has(p) ? "full" : "preview")}
-                    apiBase={apiBase}
-                    prefix={p}
-                    sort={treeOrder}
-                    system="exclude"
-                    foldConflicts
-                    mode={p === "" || fullExpanded.has(p) ? "full" : "preview"}
-                    enabled={dirLoaderEnabled}
-                    onReport={onSlotReport}
-                    onRemove={onSlotRemove}
-                  />
-                ))}
-                {sysPrefixes.map((p) => (
-                  <DirInfiniteLoader
-                    key={"sys:" + p}
-                    apiBase={apiBase}
-                    prefix={p}
-                    sort={treeOrder}
-                    system="only"
-                    foldConflicts
-                    mode="full"
-                    enabled={dirLoaderEnabled}
-                    onReport={onSlotReport}
-                    onRemove={onSlotRemove}
-                  />
-                ))}
               </>
             )}
           </>
@@ -1823,6 +1795,36 @@ export default function Browser(props: {
           admin={atLeast(project?.perm, "admin")}
         />
       )}
+      {live &&
+        dirPrefixes.map((p) => (
+          <DirInfiniteLoader
+            key={p + ":" + (p === "" || fullExpanded.has(p) ? "full" : "preview")}
+            apiBase={apiBase}
+            prefix={p}
+            sort={treeOrder}
+            system="exclude"
+            foldConflicts
+            mode={p === "" || fullExpanded.has(p) ? "full" : "preview"}
+            enabled={dirLoaderEnabled}
+            onReport={onSlotReport}
+            onRemove={onSlotRemove}
+          />
+        ))}
+      {live &&
+        sysPrefixes.map((p) => (
+          <DirInfiniteLoader
+            key={"sys:" + p}
+            apiBase={apiBase}
+            prefix={p}
+            sort={treeOrder}
+            system="only"
+            foldConflicts
+            mode="full"
+            enabled={dirLoaderEnabled}
+            onReport={onSlotReport}
+            onRemove={onSlotRemove}
+          />
+        ))}
       <Palette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

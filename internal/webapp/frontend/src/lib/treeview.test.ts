@@ -229,6 +229,16 @@ test("buildDirRows displays collapsed system_count and expands deep-linked syste
     keepEntry: file(".github/ci.yml"),
   });
   assert.deepEqual(labels(open), ["readme.md", "[system 1]", ".github", ".github/ci.yml"]);
+
+  // Deleting the last direct system file removes System files even if sysDirPages still holds an empty expanded entry.
+  const emptied = page("", [], [file("readme.md")], { system_count: 0, has_system: false });
+  const emptiedSys = page("", [], [], { dir_count: 0, file_count: 0, system_count: 0, has_system: false });
+  const afterDelete = buildDirRows({
+    dirPages: new Map([["", emptied]]),
+    sysDirPages: new Map([["", emptiedSys]]),
+    expanded: new Set([systemKey("")]),
+  });
+  assert.deepEqual(labels(afterDelete), ["readme.md"]);
 });
 
 test("buildDirRows emits includeSystem more row when sysDirPage has_more", () => {

@@ -253,9 +253,13 @@ export function useProjectEvents(
       const eventPaths = ev.paths?.length ? ev.paths : (ev.files?.map((d) => d.path) ?? []);
       const allDirs = ev.type === "resync" || !!ev.more || eventPaths.length === 0;
       const benign = ev.type === "change" && isBenignRootPut(ev.files, ev.more);
-      const needSummary = !benign;
+      const hasEmptySummary = qc
+        .getQueryCache()
+        .findAll({ queryKey: ["summary", apiBase] })
+        .some((q) => (q.state.data as SummaryResult | undefined)?.file_count === 0);
+      const needSummary = !benign || hasEmptySummary;
 
-      scheduleBrowse(eventPaths, allDirs, needSummary, benign ? ev.files : undefined);
+      scheduleBrowse(eventPaths, allDirs, needSummary, benign && !hasEmptySummary ? ev.files : undefined);
 
       if (ev.type === "resync" || ev.more || !ev.paths?.length) {
         if (ev.type === "resync") qc.invalidateQueries({ queryKey: ["comments", apiBase] });

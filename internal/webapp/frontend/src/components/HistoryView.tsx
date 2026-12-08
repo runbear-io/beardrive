@@ -155,7 +155,7 @@ export function HistoryView(props: {
   const { data: headWindow } = useQuery({
     queryKey: ["history", apiBase, "heads", scope],
     queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?" + scope + "&n=" + HEAD_WINDOW),
-    enabled: filtered,
+    enabled: enabled && filtered,
     staleTime: 15_000,
   });
   const windowHead = useMemo(() => headsOf(headWindow?.entries ?? []), [headWindow]);
@@ -169,6 +169,7 @@ export function HistoryView(props: {
     queries: unresolved.map((p) => ({
       queryKey: ["history", apiBase, "head", p],
       queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?path=" + encodeURIComponent(p) + "&n=1"),
+      enabled: !!apiBase && enabled,
       staleTime: 15_000,
     })),
   });

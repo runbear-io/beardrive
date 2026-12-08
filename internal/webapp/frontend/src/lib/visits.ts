@@ -86,11 +86,14 @@ export function markActivityBootSeen(pid: string): number {
   return now;
 }
 
+// StrictMode double-invokes mount effects on dev/test boots, so keep the boot mark
+// valid across the immediate remount window rather than deleting on first read.
 export function consumeActivityBootMark(pid: string): boolean {
   const markedAt = bootActivityMark.get(pid);
   if (markedAt === undefined) return false;
+  if (Date.now() - markedAt < 1_000) return true;
   bootActivityMark.delete(pid);
-  return Date.now() - markedAt < 5_000;
+  return false;
 }
 
 export function useVisitBaseline(pid: string | undefined): number {

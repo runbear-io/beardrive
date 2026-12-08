@@ -179,7 +179,8 @@ export function Palette({
                   typing &&
                   apiBase &&
                   !userNavigatedRef.current &&
-                  !remoteQ.isExactMatch
+                  !remoteQ.isExactMatch &&
+                  !remoteQ.isError
                 ) {
                   // Immediate Enter before the debounced /search request settles: flush debounce
                   // and run top match on settle, while preserving explicit ↓/↑ user picks.
