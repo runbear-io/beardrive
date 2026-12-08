@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { recordProjectReceipt } from "../api/http";
 import { fileURLFor, textQueryOptions, type BlobText } from "./useBlob";
 import { affectedDirPrefixes } from "./useBrowse";
 import { parseConflict } from "../lib/conflict";
@@ -245,6 +246,7 @@ export function useProjectEvents(
       }
 
       window.dispatchEvent(new CustomEvent("bdrive:changed", { detail: ev.paths ?? [] }));
+      if (ev.receipt) recordProjectReceipt(apiBase, ev.receipt);
 
       const deltaByPath = new Map<string, ChangeFileDelta>();
       if (ev.type === "change" && !ev.more && ev.files?.length) {
