@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { parseConflict } from "./conflict.ts";
 
 // The files this browser opened in a project, newest first, for Home's
 // "Jump back in". Per-browser like the visit baseline (visits.ts): the hub
@@ -72,5 +73,7 @@ export function liveRecents(
   files?: Readonly<Record<string, { live?: boolean }>>,
 ): Recent[] {
   if (!files) return [];
-  return recents.filter((r) => Object.hasOwn(files, r.path) && files[r.path].live === true);
+  return recents.filter(
+    (r) => !parseConflict(r.path) && Object.hasOwn(files, r.path) && files[r.path].live === true,
+  );
 }

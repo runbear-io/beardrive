@@ -32,8 +32,9 @@ import type { DirPage, SearchResult } from "../api/types";
 import { parentOf } from "../lib/treeview";
 import { type CollabDoc, type CollabStatus } from "../lib/collab";
 import { meetingSections } from "../lib/cm-meeting";
-import { slashMenu } from "../lib/cm-slash";
+import { slashMenu, type SlashFileCandidate } from "../lib/cm-slash";
 import { collectCarryOverFiles, openItems, previousNote, sections } from "../lib/meeting";
+import { recentsOf } from "../lib/recents";
 import { fetchBlobText, fileURLFor } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { askShrink, withdrawShrink } from "./ShrinkDialog";
@@ -101,6 +102,7 @@ const editorHighlightStyle = HighlightStyle.define([
 export function Editor({
   apiBase,
   path,
+  projectId,
   initial,
   onSaved,
   onWriting,
@@ -119,6 +121,7 @@ export function Editor({
 }: {
   apiBase: string;
   path: string;
+  projectId?: string;
   initial: string;
   onSaved?: (text: string) => void;
   onWriting?: () => void;
@@ -323,29 +326,38 @@ export function Editor({
           syntaxHighlighting(editorHighlightStyle),
           slashMenu({
             me: who,
-            files: async (query: string) => {
+            files: async (query: string, signal?: AbortSignal): Promise<SlashFileCandidate[]> => {
               const q = query.trim();
               if (!q) {
                 const folder = parentOf(path);
-                const dp = await getJSON<DirPage>(
-                  apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=recent&limit=30",
-                ).catch(() => null);
-                const local = (dp?.files ?? []).map((f) => f.path);
-                if (local.length >= 10 || !folder) return local;
-                const rootDp = await getJSON<DirPage>(apiBase + "dir?sort=recent&limit=30").catch(() => null);
-                const seen = new Set(local);
-                for (const f of rootDp?.files ?? []) {
-                  if (!seen.has(f.path)) {
-                    seen.add(f.path);
-                    local.push(f.path);
-                  }
+                const [dp, rootDp] = await Promise.all([
+                  getJSON<DirPage>(
+                    apiBase + "dir?prefix=" + encodeURIComponent(folder) + "&sort=recent&limit=30",
+                    signal,
+                  ).catch(() => null),
+                  folder
+                    ? getJSON<DirPage>(apiBase + "dir?sort=recent&limit=30", signal).catch(() => null)
+                    : Promise.resolve(null),
+                ]);
+                const seen = new Set<string>();
+                const out: SlashFileCandidate[] = [];
+                const pushPath = (p: string) => {
+                  if (!p || p === path || seen.has(p)) return;
+                  seen.add(p);
+                  out.push({ path: p });
+                };
+                if (projectId) {
+                  for (const r of recentsOf(projectId)) pushPath(r.path);
                 }
-                return local;
+                for (const f of dp?.files ?? []) pushPath(f.path);
+                for (const f of rootDp?.files ?? []) pushPath(f.path);
+                return out;
               }
               const res = await getJSON<SearchResult>(
                 apiBase + "search?q=" + encodeURIComponent(q) + "&kind=file&limit=30",
+                signal,
               ).catch(() => null);
-              return (res?.files ?? []).map((f) => f.path);
+              return (res?.files ?? []).map((f) => ({ path: f.path, ranges: f.ranges }));
             },
             people: () => {
               const names = sections(view?.state.doc.toString() ?? "").map((x) => x.name);
@@ -361,14 +373,17 @@ export function Editor({
                   const dmIdx = segs.lastIndexOf("daily-meetings");
                   if (dmIdx < 0) return null;
                   const meetingRoot = segs.slice(0, dmIdx + 1).join("/") + "/";
-                  const allFiles = await collectCarryOverFiles(meetingRoot, (prefix, cursor) =>
-                    getJSON<DirPage>(
-                      apiBase +
-                        "dir?prefix=" +
-                        encodeURIComponent(prefix) +
-                        "&sort=name&limit=500" +
-                        (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
-                    ).catch(() => null),
+                  const allFiles = await collectCarryOverFiles(
+                    meetingRoot,
+                    (prefix, cursor) =>
+                      getJSON<DirPage>(
+                        apiBase +
+                          "dir?prefix=" +
+                          encodeURIComponent(prefix) +
+                          "&sort=name&limit=500" +
+                          (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
+                      ).catch(() => null),
+                    200,
                   );
                   const prev = previousNote(path, allFiles);
                   if (!prev) return null;

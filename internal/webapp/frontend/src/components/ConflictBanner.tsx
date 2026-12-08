@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { postJSON, putText } from "../api/http";
-import type { ChangeFileDelta } from "../api/types";
 import type { Conflict } from "../lib/conflict";
-import { patchBrowseAndRevalidate } from "../hooks/useBrowse";
+import { revalidateBrowsePaths } from "../hooks/useBrowse";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { DiffView } from "./DiffView";
@@ -30,9 +29,10 @@ export function ConflictBanner(props: {
      the name we recover can be one that never existed. The explanation is
      the point; the link is the bonus. */
   originalHref?: () => void;
+  originalExists?: boolean;
   onResolved?: (targetPath: string) => void;
 }) {
-  const { conflict, apiBase, conflictPath, canEdit, originalHref, onResolved } = props;
+  const { conflict, apiBase, conflictPath, canEdit, originalHref, originalExists, onResolved } = props;
   const qc = useQueryClient();
   const [showDiff, setShowDiff] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -60,16 +60,18 @@ export function ConflictBanner(props: {
   const orig = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflict.original)), enabled: compare });
   const copy = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflictPath || "")), enabled: compare });
 
-  const invalidateChanges = async (deltas: ChangeFileDelta[] = []) => {
-    if (apiBase) await patchBrowseAndRevalidate(qc, apiBase, deltas);
+  const invalidateChanges = async () => {
+    const affected = [conflict.original];
+    if (conflictPath) affected.push(conflictPath);
+    if (apiBase) await revalidateBrowsePaths(qc, apiBase, affected);
     qc.invalidateQueries({ queryKey: ["history", apiBase] });
     qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
   };
 
-  const removeCopy = async (sha: string, extraDeltas: ChangeFileDelta[] = []) => {
+  const removeCopy = async (sha: string) => {
     if (!apiBase || !conflictPath) throw new Error("No conflict copy selected.");
     await postJSON(apiBase + "remove", { path: conflictPath, if_match: sha });
-    await invalidateChanges([...extraDeltas, { path: conflictPath, op: "delete" }]);
+    await invalidateChanges();
   };
 
   const beginRemove = async () => {
@@ -127,7 +129,7 @@ export function ConflictBanner(props: {
         return;
       }
       try {
-        await removeCopy(mine.sha, [{ path: conflict.original, op: "put", sha: res.sha, time: new Date().toISOString() }]);
+        await removeCopy(mine.sha);
       } catch {
         await invalidateChanges();
         toast("Updated the original, but kept the conflict copy because it changed meanwhile", true);
@@ -174,9 +176,9 @@ export function ConflictBanner(props: {
             beardrive kept that one here.{" "}
             {originalHref ? (
               <>The other version lives at <code>{conflict.original}</code></>
-            ) : (
+            ) : originalExists === false ? (
               <>The original file is no longer at its former path.</>
-            )}
+            ) : null}
           </span>
         </div>
         {(originalHref || (actionable && canEdit)) && (

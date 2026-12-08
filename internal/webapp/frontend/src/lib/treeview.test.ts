@@ -1,12 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { DirListDir, DirListFile, DirPage, SummaryResult } from "../api/types.ts";
+import type { DirListDir, DirListFile, DirPage } from "../api/types.ts";
 import {
-  applyDirPageDeltas,
-  applyDirPageDeltasChecked,
-  applySummaryDeltasChecked,
+  asciiLowerCmp,
   buildDirRows,
-  mergeDirPages,
+  flattenDirPages,
   systemKey,
   treeRowKey,
 } from "./treeview.ts";
@@ -137,122 +135,110 @@ test("buildDirRows pins deep-linked keep file beyond page 1", () => {
     keep: "notes/zzz.md",
     keepEntry: file("notes/zzz.md"),
   });
-  assert.deepEqual(labels(rows), ["notes", "notes/a.md", "notes/zzz.md", "[more 199]"]);
+  assert.deepEqual(labels(rows), ["notes", "notes/a.md", "notes/zzz.md", "[more 198]"]);
 });
 
-test("mergeDirPages appends unique cursor results and updates has_more", () => {
-  const p1 = page("", [dir("a", 1)], [file("b.md")], { file_count: 2, has_more: true, next_cursor: "c1" });
+test("flattenDirPages deduplicates multi-page InfiniteData and keeps total + last cursor", () => {
+  const p1 = page("", [dir("a", 1)], [file("b.md")], { file_count: 2, system_count: 3, has_more: true, next_cursor: "c1" });
   const p2 = page("", [], [file("b.md"), file("c.md")], { file_count: 2, has_more: false });
-  const merged = mergeDirPages(p1, p2);
+  const merged = flattenDirPages([p1, p2])!;
   assert.deepEqual(merged.files.map((f) => f.path), ["b.md", "c.md"]);
+  assert.equal(merged.system_count, 3);
   assert.equal(merged.has_more, false);
   assert.equal(merged.next_cursor, undefined);
 });
 
-test("applyDirPageDeltas inserts puts, deletes, system flags, and subdir timestamps", () => {
-  const start = page("", [dir("notes", 1, "2026-01-01T00:00:00Z")], [file("a.md")]);
-  const updated = applyDirPageDeltas(
-    start,
-    [
-      { path: "b.md", op: "put", size: 12, time: "2026-02-01T00:00:00Z" },
-      { path: ".hidden", op: "put", size: 1, time: "2026-02-01T00:00:00Z" },
-      { path: "notes/sub.md", op: "put", size: 5, time: "2026-03-01T00:00:00Z" },
-      { path: "a.md", op: "delete" },
-    ],
-    "recent",
-    false,
-  );
-  assert.equal(updated.has_system, true);
-  assert.equal(updated.file_count, 1);
-  assert.deepEqual(updated.files.map((f) => f.path), ["b.md"]);
-  assert.equal(updated.dirs[0].time, "2026-03-01T00:00:00Z");
+test("asciiLowerCmp sorts '_', case-insensitive ASCII, and 'foo' < 'foo-bar' identically to Go", () => {
+  const names = ["b.md", "_lint.py", "A.md", "foo-bar", "foo"];
+  names.sort(asciiLowerCmp);
+  assert.deepEqual(names, ["_lint.py", "A.md", "b.md", "foo", "foo-bar"]);
 });
 
-test("applySummaryDeltas updates fresh_dirs, latest_time, conflicts, and tracked files", () => {
-  const start: SummaryResult = {
-    file_count: 1,
-    latest_time: "2026-01-01T00:00:00Z",
-    conflicts: [],
-    files: { "notes/a.md": { live: true } },
-    fresh_dirs: {},
-  };
-  const since = Date.parse("2026-02-01T00:00:00Z");
-  const res = applySummaryDeltasChecked(
-    start,
-    [
-      { path: "notes/deep/new.md", op: "put", time: "2026-02-05T00:00:00Z", size: 10 },
-      { path: "notes/a.md", op: "delete" },
-    ],
-    since,
-  );
-  assert.equal(res.needsInvalidate, true);
-  assert.equal(res.summary.latest_time, "2026-02-05T00:00:00Z");
-  assert.equal(res.summary.fresh_dirs?.["notes/"], 1);
-  assert.equal(res.summary.fresh_dirs?.["notes/deep/"], 1);
-  assert.equal(res.summary.files["notes/a.md"].live, false);
+test("buildDirRows re-sorts preview recent-5 folder in asciiLowerCmp when order is name", () => {
+  const root = page("", [dir("runs", 20)], []);
+  const preview = page("runs/", [], [file("runs/z.md"), file("runs/A.md"), file("runs/_meta.md")], {
+    file_count: 20,
+    has_more: true,
+    next_cursor: "c5",
+  });
+  const rows = buildDirRows({
+    dirPages: new Map([
+      ["", root],
+      ["runs/", preview],
+    ]),
+    previewPrefixes: new Set(["runs/"]),
+    expanded: new Set(["runs"]),
+    order: "name",
+  });
+  assert.deepEqual(labels(rows), ["runs", "runs/_meta.md", "runs/A.md", "runs/z.md", "[more 17]"]);
 });
 
-test("applyDirPageDeltasChecked avoids double-counting on paginated directories", () => {
-  const paginated = page("", [dir("notes", 2, "2026-01-01T00:00:00Z")], [file("a.md")], {
-    dir_count: 5,
-    file_count: 10,
+test("buildDirRows hides Show more when keep injection brings shown count up to server total", () => {
+  const root = page("", [dir("notes", 2)], []);
+  const sub = page("notes/", [], [file("notes/a.md")], { file_count: 2, has_more: true, next_cursor: "c1" });
+  const rows = buildDirRows({
+    dirPages: new Map([
+      ["", root],
+      ["notes/", sub],
+    ]),
+    expanded: new Set(["notes"]),
+    keep: "notes/b.md",
+    keepEntry: file("notes/b.md"),
+  });
+  assert.deepEqual(labels(rows), ["notes", "notes/a.md", "notes/b.md"]);
+});
+
+test("buildDirRows enriches synthetic ancestors via ancestorEntries for recent ordering", () => {
+  const root = page("", [dir("notes", 1, "2026-01-01T00:00:00Z")], [], {
+    dir_count: 2,
     has_more: true,
     next_cursor: "c1",
   });
-  // Unseen direct file, unseen subdir (even in recent sort), and conflict copy with unseen original:
-  const res = applyDirPageDeltasChecked(
-    paginated,
-    [
-      { path: "z-on-page2.md", op: "put", time: "2026-02-01T00:00:00Z" },
-      { path: "other-dir/sub.md", op: "put", time: "2026-02-01T00:00:00Z" },
-      { path: "z-on-page2.bdrive-conflict-mac-20260201T000000Z.md", op: "put", time: "2026-02-01T00:00:00Z" },
-    ],
-    "recent",
-    false,
-  );
-  assert.equal(res.needsInvalidate, true);
-  assert.equal(res.page.file_count, 10);
-  assert.equal(res.page.dir_count, 5);
-  assert.deepEqual(res.page.files.map((f) => f.path), ["a.md"]);
-  assert.deepEqual(res.page.dirs.map((d) => d.path), ["notes"]);
+  const rows = buildDirRows({
+    dirPages: new Map([["", root]]),
+    ancestorEntries: new Map([["alpha", dir("alpha", 7, "2026-05-01T00:00:00Z")]]),
+    expanded: new Set(["alpha"]),
+    order: "recent",
+    keep: "alpha/new.md",
+    keepEntry: file("alpha/new.md", { time: "2026-05-01T00:00:00Z" }),
+  });
+  assert.equal(rows[0].kind, "node");
+  if (rows[0].kind === "node") {
+    assert.equal(rows[0].path, "alpha");
+    assert.equal(rows[0].itemCount, 7);
+  }
 });
 
-test("applyDirPageDeltasChecked flags subdir deletes so ghost folders cannot linger", () => {
-  const start = page("", [dir("notes", 1, "2026-01-01T00:00:00Z")], [file("a.md")]);
-  const res = applyDirPageDeltasChecked(
-    start,
-    [{ path: "notes/only-file.md", op: "delete" }],
-    "name",
-    false,
-  );
-  assert.equal(res.needsInvalidate, true);
-});
+test("buildDirRows displays collapsed system_count and expands deep-linked system keep paths", () => {
+  const root = page("", [], [file("readme.md")], { system_count: 4, has_system: true });
+  const collapsed = buildDirRows({ dirPages: new Map([["", root]]), expanded: new Set() });
+  const sysRow = collapsed.find((r) => r.kind === "system");
+  assert.equal(sysRow?.kind, "system");
+  if (sysRow?.kind === "system") assert.equal(sysRow.count, 4);
 
-test("applySummaryDeltasChecked keeps root puts patch-only while revalidating folder puts and deletes", () => {
-  const start: SummaryResult = {
-    file_count: 5,
-    latest_time: "2026-01-01T00:00:00Z",
-    conflicts: [],
-    files: {},
-    fresh_dirs: {},
-  };
-  const since = Date.parse("2026-02-01T00:00:00Z");
-  // Root put does not alter fresh_dirs: safe to patch without summary refetch.
-  const rootPut = applySummaryDeltasChecked(
-    start,
-    [{ path: "peer-cost.md", op: "put", time: "2026-02-05T00:00:00Z", size: 22 }],
-    since,
-  );
-  assert.equal(rootPut.needsInvalidate, false);
-  assert.equal(rootPut.summary.latest_time, "2026-02-05T00:00:00Z");
+  const sysPage = page("", [dir(".github", 1)], [], { dir_count: 1, file_count: 0, system_count: 1, has_system: true });
+  const ghPage = page(".github/", [], [file(".github/ci.yml")]);
+  const open = buildDirRows({
+    dirPages: new Map([
+      ["", root],
+      [".github/", ghPage],
+    ]),
+    sysDirPages: new Map([["", sysPage]]),
+    expanded: new Set([systemKey(""), ".github"]),
+    keep: ".github/ci.yml",
+    keepEntry: file(".github/ci.yml"),
+  });
+  assert.deepEqual(labels(open), ["readme.md", "[system 1]", ".github", ".github/ci.yml"]);
 
-  // Subfolder put with active since marks summary stale so repeat edits never inflate N new.
-  const folderPut = applySummaryDeltasChecked(
-    start,
-    [{ path: "notes/a.md", op: "put", time: "2026-02-06T00:00:00Z", size: 10 }],
-    since,
-  );
-  assert.equal(folderPut.needsInvalidate, true);
+  // Deleting the last direct system file removes System files even if sysDirPages still holds an empty expanded entry.
+  const emptied = page("", [], [file("readme.md")], { system_count: 0, has_system: false });
+  const emptiedSys = page("", [], [], { dir_count: 0, file_count: 0, system_count: 0, has_system: false });
+  const afterDelete = buildDirRows({
+    dirPages: new Map([["", emptied]]),
+    sysDirPages: new Map([["", emptiedSys]]),
+    expanded: new Set([systemKey("")]),
+  });
+  assert.deepEqual(labels(afterDelete), ["readme.md"]);
 });
 
 test("buildDirRows emits includeSystem more row when sysDirPage has_more", () => {
@@ -268,7 +254,8 @@ test("buildDirRows emits includeSystem more row when sysDirPage has_more", () =>
   const sysRoot = {
     prefix: "",
     dir_count: 1,
-    file_count: 3,
+    file_count: 2,
+    system_count: 3,
     has_system: true,
     dirs: [dir(".obsidian", 1)],
     files: [file(".gitignore"), file("readme.md")],
@@ -292,7 +279,7 @@ test("buildDirRows emits includeSystem more row when sysDirPage has_more", () =>
 
   // When both normal dirPage and expanded sysDirPage have has_more, their "more" keys stay distinct.
   const pagedBoth = buildDirRows({
-    dirPages: new Map([["", { ...root, has_more: true, next_cursor: "c1" }]]),
+    dirPages: new Map([["", { ...root, file_count: 2, has_more: true, next_cursor: "c1" }]]),
     sysDirPages: new Map([["", sysRoot]]),
     expanded: new Set(["\u0000sys:"]),
   });
@@ -300,13 +287,6 @@ test("buildDirRows emits includeSystem more row when sysDirPage has_more", () =>
   assert.equal(new Set(bothKeys).size, bothKeys.length);
   assert.equal(bothKeys.includes("more:"), true);
   assert.equal(bothKeys.includes("more-sys:"), true);
-});
-
-test("applyDirPageDeltasChecked invalidates folder when deleted original had folded conflicts", () => {
-  const start = page("", [], [file("doc.md", { conflict_count: 1 }), file("other.md")]);
-  const res = applyDirPageDeltasChecked(start, [{ path: "doc.md", op: "delete" }], "name", false);
-  assert.equal(res.needsInvalidate, true);
-  assert.deepEqual(res.page.files.map((f) => f.path), ["other.md"]);
 });
 
 test("buildDirRows interleaves dirs and files in recent order even while has_more is true", () => {

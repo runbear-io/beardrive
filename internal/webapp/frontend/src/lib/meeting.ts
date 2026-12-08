@@ -155,19 +155,24 @@ export interface CarryOverDirPage {
   next_cursor?: string;
 }
 
+const MONTH_FOLDER_RE = /^(\d{4}-\d{2})\/$/;
+const CARRY_OVER_CONCURRENCY = 6;
+
+// Find earlier daily-meeting files across the meetingRoot tree, descending newest YYYY-MM
+// folders first without pruning older or non-standard folders by name so notes filed outside
+// their date month are still discovered.
 export async function collectCarryOverFiles(
   meetingRoot: string,
   fetchDir: (prefix: string, cursor?: string) => Promise<CarryOverDirPage | null>,
   maxPages = 200,
 ): Promise<string[]> {
   if (!meetingRoot) return [];
-  const queue: string[] = [meetingRoot];
-  const visited = new Set<string>(queue);
+  const visited = new Set<string>([meetingRoot]);
   const files: string[] = [];
   let pages = 0;
 
-  while (queue.length > 0 && pages < maxPages) {
-    const prefix = queue.shift()!;
+  const fetchAllPages = async (prefix: string): Promise<string[]> => {
+    const subdirs: string[] = [];
     let cursor: string | undefined;
     for (;;) {
       if (pages >= maxPages) break;
@@ -179,13 +184,43 @@ export async function collectCarryOverFiles(
         const sub = d.path.endsWith("/") ? d.path : d.path + "/";
         if (!visited.has(sub)) {
           visited.add(sub);
-          queue.push(sub);
+          subdirs.push(sub);
         }
       }
       if (!page.has_more || !page.next_cursor || page.next_cursor === cursor) break;
       cursor = page.next_cursor;
     }
-  }
+    return subdirs;
+  };
+
+  const enqueueChildren = (queue: string[], subdirs: string[]) => {
+    const monthDirs: string[] = [];
+    const otherDirs: string[] = [];
+    for (const sub of subdirs) {
+      const rel = sub.slice(meetingRoot.length);
+      if (MONTH_FOLDER_RE.test(rel)) monthDirs.push(sub);
+      else otherDirs.push(sub);
+    }
+    // Visit newest YYYY-MM folders first so bounded maxPages still prioritizes recent months.
+    monthDirs.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    queue.unshift(...monthDirs);
+    queue.push(...otherDirs);
+  };
+
+  const rootChildren = await fetchAllPages(meetingRoot);
+  const queue: string[] = [];
+  enqueueChildren(queue, rootChildren);
+
+  const worker = async () => {
+    while (queue.length > 0 && pages < maxPages) {
+      const prefix = queue.shift()!;
+      const subdirs = await fetchAllPages(prefix);
+      if (subdirs.length > 0) enqueueChildren(queue, subdirs);
+    }
+  };
+
+  const workerCount = Math.min(CARRY_OVER_CONCURRENCY, Math.max(1, queue.length));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return files;
 }
 

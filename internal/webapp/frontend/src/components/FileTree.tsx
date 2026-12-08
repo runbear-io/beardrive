@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { getJSON } from "../api/http";
-import type { DirListDir, DirListFile, DirPage, SearchResult, SummaryResult } from "../api/types";
+import type { DirListDir, DirListFile, DirPage, SummaryResult } from "../api/types";
 import { Icon, closeSidebarOnMobile } from "./shell";
 import {
   DropdownMenu,
@@ -22,6 +20,7 @@ import {
 } from "@/components/ui/context-menu";
 import { buildDirRows, parentOf, systemKey, treeRowKey, type TreeOrder } from "../lib/treeview";
 import { registerFilterResults, resetFilterResults, setFilterSel, useSidebarSearch } from "../lib/sidebarSearch";
+import { useSearch } from "../hooks/useSearch";
 import { requestSearch } from "../search";
 import { Marked } from "./Marked";
 import { isMac } from "../util";
@@ -167,6 +166,8 @@ export function useHoverPrefetch(prefetch?: (path: string, press: boolean) => vo
 export function FileTree(props: {
   dirPages: Map<string, DirPage>;
   sysDirPages?: Map<string, DirPage>;
+  previewPrefixes?: ReadonlySet<string>;
+  ancestorEntries?: ReadonlyMap<string, DirListDir>;
   summary?: SummaryResult;
   expanded: Set<string>;
   onToggle: (path: string) => void;
@@ -180,15 +181,18 @@ export function FileTree(props: {
      label. */
   restricted: Set<string>;
   order?: TreeOrder;
+  keepPath?: string;
   keepEntry?: DirListFile | DirListDir;
   keepIsDir?: boolean;
   onLoadMore: (prefix: string, includeSystem?: boolean) => void;
-  loadingMore?: ReadonlySet<string>;
+  loadingSlots?: ReadonlySet<string>;
   actions: TreeActions;
 }) {
   const {
     dirPages,
     sysDirPages,
+    previewPrefixes,
+    ancestorEntries,
     summary,
     expanded,
     onToggle,
@@ -196,10 +200,11 @@ export function FileTree(props: {
     listingShowing,
     restricted,
     order,
+    keepPath,
     keepEntry,
     keepIsDir,
     onLoadMore,
-    loadingMore,
+    loadingSlots,
     actions,
   } = props;
   const scrollRef = useRef<HTMLElement>(null);
@@ -217,19 +222,22 @@ export function FileTree(props: {
   };
   const hover = useHoverPrefetch(actions.prefetch);
 
+  const resolvedKeep = keepPath ?? currentPath;
   const rows = useMemo(
     () =>
       buildDirRows({
         dirPages,
         sysDirPages,
+        previewPrefixes,
+        ancestorEntries,
         summary,
         expanded,
         order,
-        keep: currentPath,
+        keep: resolvedKeep,
         keepEntry,
         keepIsDir,
       }),
-    [dirPages, sysDirPages, summary, expanded, order, currentPath, keepEntry, keepIsDir],
+    [dirPages, sysDirPages, previewPrefixes, ancestorEntries, summary, expanded, order, resolvedKeep, keepEntry, keepIsDir],
   );
 
   const virtualizer = useVirtualizer({
@@ -240,14 +248,21 @@ export function FileTree(props: {
     getItemKey: (i) => treeRowKey(rows[i]),
   });
 
-  // Keep the subject visible: when the selection changes (tree click, deep
-  // link, scoped view), scroll its row into the window.
+  // Scroll the selected row into view at most once per currentPath so expanding
+  // folders ("Show N more") never yanks scroll back up.
+  const lastScrolledPathRef = useRef("");
   useEffect(() => {
-    if (!currentPath) return;
+    if (!currentPath) {
+      lastScrolledPathRef.current = "";
+      return;
+    }
+    if (lastScrolledPathRef.current === currentPath) return;
     const i = rows.findIndex((r) => r.kind === "node" && r.path === currentPath);
-    if (i >= 0) virtualizer.scrollToIndex(i, { align: "auto" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPath, rows]);
+    if (i >= 0) {
+      lastScrolledPathRef.current = currentPath;
+      virtualizer.scrollToIndex(i, { align: "auto" });
+    }
+  }, [currentPath, rows, virtualizer]);
 
   const guides = (depth: number) =>
     Array.from({ length: depth }, (_, i) => (
@@ -283,7 +298,7 @@ export function FileTree(props: {
           const r = rows[vi.index];
           if (r.kind === "more") {
             const loadKey = (r.includeSystem ? "sys:" : "") + r.prefix;
-            const loading = !!loadingMore?.has(loadKey);
+            const loading = !!loadingSlots?.has(loadKey);
             const more = () => {
               if (!loading) onLoadMore(r.prefix, !!r.includeSystem);
             };
@@ -426,7 +441,12 @@ export function FileTree(props: {
                       · {conflicts} conflict{conflicts === 1 ? "" : "s"}
                     </span>
                   )}
-                  {n.dir && fresh > 0 && <span className="tmeta tnew">{fresh} new</span>}
+                  {n.dir && fresh > 0 && (
+                <span className="tmeta tnew">
+                  {fresh}
+                  {summary?.fresh_truncated ? "+" : ""} new
+                </span>
+              )}
                   {n.dir && restricted.has(n.path) && (
                     <span
                       className="trestricted"
@@ -510,38 +530,44 @@ export function TreeFilter(props: {
   }, [query]);
   useEffect(() => resetFilterResults, []);
 
-  const searchQ = useQuery({
-    queryKey: ["search", "sidebar", apiBase, q],
-    queryFn: ({ signal }) =>
-      getJSON<SearchResult>(
-        apiBase +
-          "search?q=" +
-          encodeURIComponent(q) +
-          "&kind=all&name_only=1&limit_dirs=5&limit_files=100",
-        signal,
-      ),
+  const searchQ = useSearch({
+    scope: "sidebar",
+    apiBase,
+    query: q,
+    buildUrl: (dq) =>
+      apiBase +
+      "search?q=" +
+      encodeURIComponent(dq) +
+      "&kind=all&name_only=1&limit_dirs=5&limit_files=100",
     enabled: !!apiBase && !!q,
-    staleTime: 10_000,
   });
 
   const ready = !!searchQ.data && searchQ.data.query === q;
+  const settledOrError = ready || searchQ.isError;
+  // Keep previous results painted while fetching the next character (no flash to empty).
+  const displayData = searchQ.data && !searchQ.isError ? searchQ.data : undefined;
   const folders: TreeFilterHit[] = useMemo(
-    () => (ready ? (searchQ.data?.dirs ?? []).map((d) => ({ dir: true, name: d.name, path: d.path, ranges: d.ranges })) : []),
-    [ready, searchQ.data],
+    () => (displayData ? (displayData.dirs ?? []).map((d) => ({ dir: true, name: d.name, path: d.path, ranges: d.ranges })) : []),
+    [displayData],
   );
   const files: TreeFilterHit[] = useMemo(
-    () => (ready ? (searchQ.data?.files ?? []).map((f) => ({ dir: false, name: f.name, path: f.path, ranges: f.ranges })) : []),
-    [ready, searchQ.data],
+    () => (displayData ? (displayData.files ?? []).map((f) => ({ dir: false, name: f.name, path: f.path, ranges: f.ranges })) : []),
+    [displayData],
   );
-  const folderCount = ready ? (searchQ.data?.dir_count ?? folders.length) : 0;
-  const fileCount = ready ? (searchQ.data?.file_count ?? files.length) : 0;
+  const folderCount = displayData ? (displayData.dir_count ?? folders.length) : 0;
+  const fileCount = displayData ? (displayData.file_count ?? files.length) : 0;
   const shownFolders = folders.slice(0, FOLDER_LIMIT);
   const shownFiles = moreFiles ? files : files.slice(0, FILE_LIMIT);
   const flat = [...shownFolders, ...shownFiles];
+  const canHighlightMore = ready || searchQ.isError || flat.length > 0;
 
   useEffect(() => {
-    if (!ready) {
-      registerFilterResults(0, null, false);
+    if (!settledOrError) {
+      registerFilterResults(flat.length + 1, null, false);
+      return;
+    }
+    if (searchQ.isError) {
+      registerFilterResults(1, () => requestSearch(q), true);
       return;
     }
     registerFilterResults(
@@ -599,10 +625,11 @@ export function TreeFilter(props: {
         </button>
       )}
       {ready && flat.length === 0 && !searchQ.isFetching && <div className="fempty">No file or folder names match</div>}
+      {searchQ.isError && <div className="fempty">Could not search right now — press Enter for full search</div>}
       <div
-        className={"fhit fcontents" + (sel === flat.length ? " sel" : "")}
+        className={"fhit fcontents" + (canHighlightMore && sel === flat.length ? " sel" : "")}
         role="option"
-        aria-selected={sel === flat.length}
+        aria-selected={canHighlightMore && sel === flat.length}
         onMouseEnter={() => setFilterSel(flat.length)}
         onClick={() => requestSearch(q)}
       >

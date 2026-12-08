@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { getJSON } from "../api/http";
-import type { SearchResult } from "../api/types";
 import { Icon } from "./shell";
 import { Marked } from "./Marked";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { prepare, search, type Range } from "@/lib/fuzzy";
+import { prepare, search, type Prepared, type Range } from "@/lib/fuzzy";
+import { PALETTE_LIMIT, mergePaletteHits, type PaletteHitItem } from "../lib/paletteSearch";
+import { useSearch } from "../hooks/useSearch";
 
 /* ---- command palette (⌘K / Ctrl+K) ----
    One box for everything: jump to any file or folder, go to the project's
@@ -14,21 +13,12 @@ import { prepare, search, type Range } from "@/lib/fuzzy";
    the files you opened last and what you can do, in sections. Typing ranks
    everything in one list, best match first. */
 
-export interface PaletteItem {
-  icon: string;
-  // What a query matches. For a file or folder this is its path: the name is
-  // painted first and the folder after it, dim, so "docs cli" can match
-  // across both.
-  label: string;
-  hint?: string; // painted dim after the label, never matched
-  kind: "file" | "folder" | "project" | "page" | "action";
-  // The empty palette's section. An item without one only answers a query.
-  group?: string;
-  run: () => void;
-}
+export type PaletteItem = PaletteHitItem;
 
-const LIMIT = 40;
+const LIMIT = PALETTE_LIMIT;
 const RECENT = 5;
+
+const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"]);
 
 function Row({ item, ranges, hint }: { item: PaletteItem; ranges: readonly Range[]; hint?: string }) {
   const path = item.kind === "file" || item.kind === "folder";
@@ -66,10 +56,23 @@ export function Palette({
   initialQuery?: string; // what the sidebar's filter already had typed
 }) {
   const [query, setQuery] = useState("");
-  const pendingEnterRef = useRef<string | null>(null);
+  const [selectedValue, setSelectedValue] = useState("");
+  // Track explicit user navigation (arrows / real pointer movement) so async
+  // search results preserve the user's choice instead of overriding it.
+  const userNavigatedRef = useRef(false);
+  const autoRunOnSettleRef = useRef<string | null>(null);
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null);
+
   useEffect(() => {
-    if (open) setQuery(initialQuery);
-    else pendingEnterRef.current = null;
+    if (open) {
+      setQuery(initialQuery);
+      userNavigatedRef.current = false;
+      autoRunOnSettleRef.current = null;
+      setSelectedValue("");
+      pointerPosRef.current = null;
+    } else {
+      autoRunOnSettleRef.current = null;
+    }
   }, [open, initialQuery]);
 
   // Static items (pages, projects, actions); files and folders come from /search.
@@ -77,61 +80,26 @@ export function Palette({
   const q = query.trim();
   const typing = q !== "";
 
-  const prepared = useMemo(() => (typing ? items.map((i) => prepare(i.label)) : []), [items, typing]);
+  const prepared: Prepared[] = useMemo(() => (typing ? items.map((i) => prepare(i.label)) : []), [items, typing]);
   const localHits = useMemo(() => search(query, prepared, { limit: LIMIT }).hits, [query, prepared]);
 
-  const remoteQ = useQuery({
-    queryKey: ["search", "palette", apiBase, q],
-    queryFn: ({ signal }) =>
-      getJSON<SearchResult>(
-        apiBase +
-          "search?q=" +
-          encodeURIComponent(q) +
-          "&kind=all&limit_dirs=20&limit_files=40",
-        signal,
-      ),
+  const remoteQ = useSearch({
+    scope: "palette",
+    apiBase,
+    query: q,
+    buildUrl: (dq) =>
+      apiBase +
+      "search?q=" +
+      encodeURIComponent(dq) +
+      "&kind=all&limit_dirs=40&limit_files=40&exclude_conflicts=1&pool=unified",
     enabled: open && !!apiBase && typing,
-    staleTime: 10_000,
   });
 
-  const mergedHits = useMemo(() => {
-    if (!typing) return [];
-    const out: { key: string; item: PaletteItem; score: number; ranges: readonly Range[] }[] = [];
-    for (const h of localHits) {
-      const item = items[h.index];
-      out.push({
-        key: "local:" + h.index,
-        item,
-        score: Number.isFinite(h.score) ? h.score : 1e12,
-        ranges: h.ranges,
-      });
-    }
-    if (onOpenPath && remoteQ.data && remoteQ.data.query === q) {
-      for (const d of remoteQ.data.dirs) {
-        out.push({
-          key: "dir:" + d.path,
-          item: { icon: "folder", label: d.path, kind: "folder", run: () => onOpenPath(d.path) },
-          score: Number.isFinite(d.score) ? d.score : 1e12,
-          ranges: d.ranges,
-        });
-      }
-      for (const f of remoteQ.data.files) {
-        out.push({
-          key: "file:" + f.path,
-          item: {
-            icon: f.link ? "link" : "doc",
-            label: f.path,
-            kind: "file",
-            run: () => onOpenPath(f.path),
-          },
-          score: Number.isFinite(f.score) ? f.score : 1e12,
-          ranges: f.ranges,
-        });
-      }
-    }
-    out.sort((a, b) => b.score - a.score || a.item.label.length - b.item.label.length);
-    return out.slice(0, LIMIT);
-  }, [typing, q, localHits, items, remoteQ.data, onOpenPath]);
+  const remoteData = remoteQ.isExactMatch ? remoteQ.data : undefined;
+  const mergedHits = useMemo(
+    () => (typing ? mergePaletteHits(localHits, items, remoteData, onOpenPath) : []),
+    [typing, localHits, items, remoteData, onOpenPath],
+  );
 
   const sections = useMemo(() => {
     const out = new Map<string, PaletteItem[]>();
@@ -150,58 +118,93 @@ export function Palette({
     return [...out];
   }, [items, recent, onOpenPath]);
 
+  useEffect(() => {
+    if (!typing) return;
+    if (!mergedHits.length) {
+      if (selectedValue !== "") setSelectedValue("");
+      return;
+    }
+    if (!userNavigatedRef.current || !mergedHits.some((h) => h.key === selectedValue)) {
+      setSelectedValue(mergedHits[0].key);
+    }
+  }, [typing, mergedHits, selectedValue]);
+
   const run = (item: PaletteItem) => {
-    pendingEnterRef.current = null;
+    userNavigatedRef.current = false;
+    autoRunOnSettleRef.current = null;
     onClose();
     item.run();
   };
 
   useEffect(() => {
-    if (!open || !typing || pendingEnterRef.current !== q) return;
-    if (remoteQ.isFetching) return;
-    pendingEnterRef.current = null;
-    if (mergedHits.length > 0) {
-      onClose();
-      mergedHits[0].item.run();
+    if (!open || !typing || autoRunOnSettleRef.current !== q) return;
+    if (!remoteQ.isExactMatch && remoteQ.isFetching) return;
+    if (!remoteQ.isExactMatch && remoteQ.debouncedQuery !== q) return;
+    autoRunOnSettleRef.current = null;
+    if (mergedHits.length > 0 && !userNavigatedRef.current) {
+      run(mergedHits[0].item);
     }
-  }, [open, typing, q, remoteQ.isFetching, mergedHits, onClose]);
+  });
 
-  // cmdk owns keyboard nav/selection/aria; our matcher owns matching and
-  // order (shouldFilter=false).
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent id="palette" className="palette" showCloseButton={false} aria-describedby={undefined}>
         <DialogTitle className="sr-only">Search file names, projects and actions</DialogTitle>
-        <Command shouldFilter={false} loop>
+        <Command
+          shouldFilter={false}
+          loop
+          value={typing ? selectedValue : undefined}
+          onValueChange={(v) => {
+            if (typing) setSelectedValue(v);
+          }}
+        >
           <div id="palette-inputwrap">
             <Icon name="search" />
-            {/* No id here (nor on CommandList): cmdk writes its own after our
-                props, so one never reaches the DOM. Style off #palette /
-                #palette-inputwrap or [cmdk-*] instead. (BEA-54) */}
             <CommandInput
               placeholder="Search file names, projects, actions…"
               autoComplete="off"
               spellCheck={false}
               value={query}
               onValueChange={(v) => {
-                pendingEnterRef.current = null;
+                // Typing resets keyboard navigation; never mark userNavigatedRef here.
+                userNavigatedRef.current = false;
+                autoRunOnSettleRef.current = null;
                 setQuery(v);
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && typing && apiBase && remoteQ.isFetching) {
+                if (NAV_KEYS.has(e.key)) {
+                  userNavigatedRef.current = true;
+                  autoRunOnSettleRef.current = null;
+                } else if (
+                  e.key === "Enter" &&
+                  typing &&
+                  apiBase &&
+                  !userNavigatedRef.current &&
+                  !remoteQ.isExactMatch &&
+                  !remoteQ.isError
+                ) {
+                  // Immediate Enter before the debounced /search request settles: flush debounce
+                  // and run top match on settle, while preserving explicit ↓/↑ user picks.
                   e.preventDefault();
-                  pendingEnterRef.current = q;
-                } else if (e.key !== "Enter") {
-                  pendingEnterRef.current = null;
+                  autoRunOnSettleRef.current = q;
+                  remoteQ.flush();
                 }
               }}
             />
           </div>
-          <CommandList>
+          <CommandList
+            onPointerMove={(e) => {
+              const prev = pointerPosRef.current;
+              pointerPosRef.current = { x: e.clientX, y: e.clientY };
+              if (prev && (prev.x !== e.clientX || prev.y !== e.clientY)) {
+                userNavigatedRef.current = true;
+              }
+            }}
+          >
             {typing ? (
               mergedHits.length === 0 ? (
                 <div className="pempty">
-                  {remoteQ.isFetching
+                  {remoteQ.isFetching || (!!apiBase && !remoteQ.isExactMatch && !remoteQ.isError)
                     ? "Searching…"
                     : "No matches — search covers file names, projects, and actions"}
                 </div>

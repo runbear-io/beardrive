@@ -50,6 +50,7 @@ export function HistoryView(props: {
   apiBase: string;
   target: string; // "" = whole project
   isFolder: (p: string) => boolean;
+  enabled?: boolean;
   projectId?: string;
   onOpen: (path: string, version?: string) => void;
   onMeta: (meta: string) => void;
@@ -64,7 +65,7 @@ export function HistoryView(props: {
   // The shareable URL of a file (at a version), for the panel's Copy link.
   linkFor?: (path: string, version?: string) => string;
 }) {
-  const { apiBase, target, isFolder, onMeta, onRendered, restore, remove, undoRun, filters } = props;
+  const { apiBase, target, isFolder, enabled = true, onMeta, onRendered, restore, remove, undoRun, filters } = props;
   const folder = !target || isFolder(target);
   const scope = !target
     ? "prefix="
@@ -93,6 +94,7 @@ export function HistoryView(props: {
       ),
     initialPageParam: "",
     getNextPageParam: (last) => last.next_cursor,
+    enabled: !!apiBase && enabled,
     staleTime: 15_000,
     retry: 1,
   });
@@ -103,10 +105,10 @@ export function HistoryView(props: {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     setSlow(false);
-    if (!isPending) return;
+    if (!enabled || !isPending) return;
     const t = setTimeout(() => setSlow(true), HISTORY_TIMEOUT_MS);
     return () => clearTimeout(t);
-  }, [isPending, qs, attempt]);
+  }, [enabled, isPending, qs, attempt]);
   const retry = () => {
     setAttempt((n) => n + 1);
     // Reset, not refetch: the hung request is abandoned rather than awaited.
@@ -153,7 +155,7 @@ export function HistoryView(props: {
   const { data: headWindow } = useQuery({
     queryKey: ["history", apiBase, "heads", scope],
     queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?" + scope + "&n=" + HEAD_WINDOW),
-    enabled: filtered,
+    enabled: enabled && filtered,
     staleTime: 15_000,
   });
   const windowHead = useMemo(() => headsOf(headWindow?.entries ?? []), [headWindow]);
@@ -167,6 +169,7 @@ export function HistoryView(props: {
     queries: unresolved.map((p) => ({
       queryKey: ["history", apiBase, "head", p],
       queryFn: () => getJSON<{ entries: HistoryEntry[] }>(apiBase + "history?path=" + encodeURIComponent(p) + "&n=1"),
+      enabled: !!apiBase && enabled,
       staleTime: 15_000,
     })),
   });
@@ -194,7 +197,7 @@ export function HistoryView(props: {
       onChange={props.onFilters}
     />
   );
-  const summary = folder && <ActivitySummary apiBase={apiBase} scope={scope} filters={filters} />;
+  const summary = folder && <ActivitySummary apiBase={apiBase} scope={scope} filters={filters} enabled={enabled} />;
 
   const items = useMemo(() => groupRuns(entries), [entries]);
   // Keyboard order: every row as it sits on screen, run rows in card order.
@@ -549,7 +552,17 @@ function HistoryError({ onRetry, timedOut }: { onRetry: () => void; timedOut: bo
 /* Totals for the window the date filter names (seven days when it names
    none, the days a custom range touches when it is one): one aggregate
    request with the feed's own filters, never a client-side walk over pages. */
-function ActivitySummary({ apiBase, scope, filters }: { apiBase: string; scope: string; filters?: Filters }) {
+function ActivitySummary({
+  apiBase,
+  scope,
+  filters,
+  enabled = true,
+}: {
+  apiBase: string;
+  scope: string;
+  filters?: Filters;
+  enabled?: boolean;
+}) {
   const days = summaryDays(filters);
   const rest = historyApiQuery(filters);
   let tz = "";
@@ -563,6 +576,7 @@ function ActivitySummary({ apiBase, scope, filters }: { apiBase: string; scope: 
   const { data } = useQuery({
     queryKey: ["history-summary", apiBase, qs],
     queryFn: () => getJSON<HistorySummary>(apiBase + "history/summary?" + qs),
+    enabled: !!apiBase && enabled,
     staleTime: 15_000,
     retry: false,
   });

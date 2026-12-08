@@ -126,8 +126,50 @@ test("collectCarryOverFiles traverses all subdirs and cursor pages without early
     }
     return null;
   };
-  const all = await collectCarryOverFiles(root, fake);
+  const all = await collectCarryOverFiles(root, fake, 200);
   assert.equal(previousNote(root + "2026-12/2026-12-07.md", all), root + "2026-12/nested/2026-12-06.md");
+});
+
+test("collectCarryOverFiles traverses 24 months newest-first without dropping misfiled cross-month notes (INV-26)", async () => {
+  const root = "areas/daily-meetings/";
+  const fakeFor = (calls: string[]) => async (prefix: string) => {
+    calls.push(prefix);
+    if (prefix === root) {
+      return {
+        files: [],
+        dirs: Array.from({ length: 24 }, (_, i) => {
+          const y = 2025 + Math.floor(i / 12);
+          const m = String((i % 12) + 1).padStart(2, "0");
+          return { path: `${root}${y}-${m}` };
+        }).concat([{ path: `${root}weekly` }]),
+      };
+    }
+    if (prefix === `${root}2026-10/`) {
+      return { files: [{ path: `${root}2026-10/2026-10-01.md` }], dirs: [] };
+    }
+    if (prefix === `${root}2026-09/`) {
+      // Misfiled newer note living inside an older-named YYYY-MM folder.
+      return { files: [{ path: `${root}2026-09/2026-10-05.md` }], dirs: [] };
+    }
+    if (prefix === `${root}weekly/`) {
+      return { files: [{ path: `${root}weekly/notes.md` }], dirs: [] };
+    }
+    if (prefix === `${root}2026-12/`) {
+      return { files: [{ path: `${root}2026-12/2026-12-01.md` }], dirs: [] };
+    }
+    return { files: [], dirs: [] };
+  };
+
+  // Bounded page cap prioritizes newest YYYY-MM folders first.
+  const boundedCalls: string[] = [];
+  await collectCarryOverFiles(root, fakeFor(boundedCalls), 3);
+  assert.deepEqual(boundedCalls, [root, `${root}2026-12/`, `${root}2026-11/`]);
+
+  // Default cap traverses all months + weekly so misfiled older-folder notes are never dropped.
+  const fullCalls: string[] = [];
+  const all = await collectCarryOverFiles(root, fakeFor(fullCalls), 200);
+  assert.equal(fullCalls.length, 26); // root + 24 months + weekly
+  assert.equal(previousNote(`${root}2026-12/2026-12-01.md`, all), `${root}2026-09/2026-10-05.md`);
 });
 
 test("sharpShrink mirrors the hub", () => {

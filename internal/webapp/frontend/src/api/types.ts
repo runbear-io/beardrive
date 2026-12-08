@@ -190,6 +190,7 @@ export interface DirPage {
   prefix: string;
   dir_count: number;
   file_count: number;
+  system_count?: number;
   has_system: boolean;
   dirs: DirListDir[];
   files: DirListFile[];
@@ -216,6 +217,7 @@ export interface ResolveStatResult {
   conflict_copies?: string[];
   original_exists?: boolean;
   ancestors?: DirPage[];
+  ancestor_entries?: DirListDir[];
 }
 
 // GET .../search (handleSearch, browse.go / opstore_browse.go)
@@ -226,6 +228,7 @@ export interface SearchDirHit {
   path: string;
   score: number;
   ranges: SearchRange[];
+  typo?: boolean;
 }
 
 export interface SearchFileHit {
@@ -233,6 +236,7 @@ export interface SearchFileHit {
   path: string;
   score: number;
   ranges: SearchRange[];
+  typo?: boolean;
   size?: number;
   time?: string;
   user?: string;
@@ -255,6 +259,8 @@ export interface SummaryConflict {
   original: string;
   device: string;
   time?: string;
+  size?: number;
+  original_live?: boolean;
 }
 
 export interface SummaryFile {
@@ -337,6 +343,7 @@ export interface InsightsTreemapFolder {
   days: number;
   danger: boolean;
   stale_count: number;
+  all_days?: number;
 }
 
 export interface InsightsResponse {
@@ -351,6 +358,7 @@ export interface InsightsResponse {
   orphans?: InsightsOrphanPoint[];
   treemap_folders?: InsightsTreemapFolder[];
   drill_files?: InsightsFilePoint[];
+  drill_truncated?: boolean;
 }
 
 // One path's current state carried by a complete, small SSE change frame.

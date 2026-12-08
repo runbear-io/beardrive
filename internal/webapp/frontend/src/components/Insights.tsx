@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Archive, BellOff, Users } from "lucide-react";
 import { getJSON } from "../api/http";
 import type { InsightsFilePoint, InsightsResponse, InsightsTreemapFolder } from "../api/types";
-import { useInsights } from "../hooks/useBrowse";
+import { useInsightsBase, useInsightsDrill } from "../hooks/useBrowse";
 import {
   HEAT_DISCLOSURE,
   HOT_READS,
@@ -12,6 +12,7 @@ import {
   isFlatRange,
   minMax,
   placeLabels,
+  weightedMedian,
 } from "../lib/heat";
 import { linkProps, navigate, useLocationPath } from "../nav";
 
@@ -185,12 +186,15 @@ export function Insights(props: {
   const params = new URLSearchParams(locationPath.split("?")[1] ?? "");
   const requestedDrill = params.get("prefix");
 
-  const { data, isLoading } = useInsights(apiBase, scope || "", 30, requestedDrill);
+  const baseQ = useInsightsBase(apiBase, scope || "", 30);
+  const drillQ = useInsightsDrill(apiBase, scope || "", 30, requestedDrill);
+  const data = baseQ.data;
+  const isLoading = baseQ.isLoading;
   const hasZeroByte = useMemo(
     () =>
       (data?.read_files ?? []).some((f) => !f.size) ||
-      (data?.drill_files ?? []).some((f) => !f.size),
-    [data],
+      (drillQ.data?.drill_files ?? []).some((f) => !f.size),
+    [data?.read_files, drillQ.data?.drill_files],
   );
   const emptied = useEmptied(apiBase, hasZeroByte);
 
@@ -212,8 +216,8 @@ export function Insights(props: {
   );
 
   const drillPts: Pt[] = useMemo(
-    () => (data?.drill_files ?? []).map((f) => toPt(f, lens, emptied, th)),
-    [data?.drill_files, lens, emptied, th],
+    () => (drillQ.data?.drill_files ?? []).map((f) => toPt(f, lens, emptied, th)),
+    [drillQ.data?.drill_files, lens, emptied, th],
   );
 
   /* Reads whose file left the project. Neither plot can position them (no
@@ -319,6 +323,7 @@ export function Insights(props: {
         <section className="in-sec in-sec-map">
           <Treemap
             insights={data}
+            drillTruncated={!!drillQ.data?.drill_truncated}
             pts={pts}
             drillPts={drillPts}
             lens={lens}
@@ -744,13 +749,15 @@ function folderCells(
   return folders.map((f) => {
     const fs = byGroup.get(f.key) ?? [];
     const reads = lens === "all" ? f.agent + f.human + f.share : f[lens] || 0;
+    const lensReadDays = fs.filter((p) => p.reads > 0).map((p) => p.days);
+    const days = lens === "all" ? f.days : lensReadDays.length > 0 ? median(lensReadDays) : (f.all_days ?? f.days);
     return {
       key: f.key,
       label: f.label,
       file: false,
       value: reads + f.file_count,
       reads,
-      days: f.days,
+      days,
       files: fs,
       fileCount: f.file_count,
       agent: f.agent,
@@ -801,6 +808,7 @@ const TM_OUTLINES = 8;
 
 function Treemap({
   insights,
+  drillTruncated = false,
   pts,
   drillPts,
   lens,
@@ -809,6 +817,7 @@ function Treemap({
   onOpenFolder,
 }: {
   insights: InsightsResponse;
+  drillTruncated?: boolean;
   pts: Pt[];
   drillPts: Pt[];
   lens: Lens;
@@ -826,7 +835,7 @@ function Treemap({
   const folders = insights.treemap_folders ?? [];
   const drillFolder = requested !== null ? folders.find((f) => f.key === requested) : undefined;
   const drill =
-    requested !== null && (drillFolder || (insights.drill_files?.length ?? 0) > 0)
+    requested !== null && (drillFolder || drillPts.length > 0)
       ? requested
       : null;
   const setDrill = (next: string | null) => {
@@ -880,7 +889,7 @@ function Treemap({
       file: false,
       value,
       reads,
-      days: median(files.map((p) => p.days)),
+      days: weightedMedian(tail.map((c) => ({ value: c.days, weight: Math.max(1, c.fileCount) }))),
       files,
       fileCount,
       agent,
@@ -915,6 +924,9 @@ function Treemap({
             <button className="in-tm-open" onClick={() => onOpenFolder(drill)}>
               Open folder
             </button>
+          )}
+          {drillTruncated && (
+            <span className="in-tm-hint">Showing top {drillPts.length} files (truncated)</span>
           )}
         </>
       )}

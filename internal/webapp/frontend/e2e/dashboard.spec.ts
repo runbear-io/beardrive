@@ -235,6 +235,7 @@ test("a project too young to rank goes grey instead of all-clear green", async (
     // drilling in draws the two files, still off the ramp.
     expect(await fills(page)).toEqual(["rgb(150, 156, 164)"]);
     await page.locator('.in-tm-cell[data-dir=""]').click();
+    await expect(page.locator('svg.in-treemap[data-level="file"] .in-tm-cell')).toHaveCount(2);
     const f = await fills(page);
     expect(f.length).toBe(2);
     expect(new Set(f).size).toBe(1);
