@@ -71,7 +71,10 @@ export function CommentSurface(props: {
   // Resolved threads leave the page: they are history, found in the panel.
   const shown = useMemo(() => numbered.filter((t) => !t.resolved && !t.missing), [numbered]);
 
-  useEffect(() => {
+  const prevPath = useRef(path);
+  useLayoutEffect(() => {
+    if (prevPath.current === path) return;
+    prevPath.current = path;
     setDraft(null);
     setBody("");
   }, [path]);

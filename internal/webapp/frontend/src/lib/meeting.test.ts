@@ -126,14 +126,13 @@ test("collectCarryOverFiles traverses all subdirs and cursor pages without early
     }
     return null;
   };
-  const all = await collectCarryOverFiles(root, fake, 200, root + "2026-12/2026-12-07.md");
+  const all = await collectCarryOverFiles(root, fake, 200);
   assert.equal(previousNote(root + "2026-12/2026-12-07.md", all), root + "2026-12/nested/2026-12-06.md");
 });
 
-test("collectCarryOverFiles traverses 24 months newest-first and prunes older months in <= 3 requests (INV-26)", async () => {
+test("collectCarryOverFiles traverses 24 months newest-first without dropping misfiled cross-month notes (INV-26)", async () => {
   const root = "areas/daily-meetings/";
-  const calls: string[] = [];
-  const fake = async (prefix: string) => {
+  const fakeFor = (calls: string[]) => async (prefix: string) => {
     calls.push(prefix);
     if (prefix === root) {
       return {
@@ -145,8 +144,12 @@ test("collectCarryOverFiles traverses 24 months newest-first and prunes older mo
         }).concat([{ path: `${root}weekly` }]),
       };
     }
-    if (prefix === `${root}2026-11/`) {
-      return { files: [{ path: `${root}2026-11/2026-11-30.md` }], dirs: [] };
+    if (prefix === `${root}2026-10/`) {
+      return { files: [{ path: `${root}2026-10/2026-10-01.md` }], dirs: [] };
+    }
+    if (prefix === `${root}2026-09/`) {
+      // Misfiled newer note living inside an older-named YYYY-MM folder.
+      return { files: [{ path: `${root}2026-09/2026-10-05.md` }], dirs: [] };
     }
     if (prefix === `${root}weekly/`) {
       return { files: [{ path: `${root}weekly/notes.md` }], dirs: [] };
@@ -156,11 +159,17 @@ test("collectCarryOverFiles traverses 24 months newest-first and prunes older mo
     }
     return { files: [], dirs: [] };
   };
-  const all = await collectCarryOverFiles(root, fake, 200, `${root}2026-12/2026-12-01.md`);
-  assert.equal(previousNote(`${root}2026-12/2026-12-01.md`, all), `${root}2026-11/2026-11-30.md`);
-  // Root + 2026-12 + 2026-11 + weekly (non-month kept) => older 22 months pruned!
-  assert.equal(calls.length, 4);
-  assert.equal(calls.includes(`${root}2025-01/`), false);
+
+  // Bounded page cap prioritizes newest YYYY-MM folders first.
+  const boundedCalls: string[] = [];
+  await collectCarryOverFiles(root, fakeFor(boundedCalls), 3);
+  assert.deepEqual(boundedCalls, [root, `${root}2026-12/`, `${root}2026-11/`]);
+
+  // Default cap traverses all months + weekly so misfiled older-folder notes are never dropped.
+  const fullCalls: string[] = [];
+  const all = await collectCarryOverFiles(root, fakeFor(fullCalls), 200);
+  assert.equal(fullCalls.length, 26); // root + 24 months + weekly
+  assert.equal(previousNote(`${root}2026-12/2026-12-01.md`, all), `${root}2026-09/2026-10-05.md`);
 });
 
 test("sharpShrink mirrors the hub", () => {

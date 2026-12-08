@@ -209,8 +209,8 @@ test("Palette: every still-legal hostile filename renders as itself", async ({ p
     // not depend on the hostile part being typeable.
     const ascii = base.replace(/[^\x20-\x7e]/g, "").replace(/\.md$/, "").slice(0, 5) || "sec13";
     await page.fill("#palette input", ascii);
-    const rows = page.locator("#palette [cmdk-item]");
-    // CONTROL: the palette found SOMETHING for this query.
+    const rows = page.locator('#palette [cmdk-item][data-kind="file"]');
+    // CONTROL: the palette found a remote file match for this query.
     await expect(rows.first()).toBeVisible();
 
     // The label the palette paints must be the path it will open. Highlight()
@@ -492,6 +492,7 @@ test.describe("VolumeApp (single-volume mode)", () => {
     await page.goto(base + "/sec13");
     await expect(page.locator("#sidebar")).toBeVisible(); // CONTROL
     await expect(page.locator("#content")).toBeVisible();
+    await expect(page.locator("#content .dl-items")).toBeVisible();
     console.log("sec13fe volume payloads on disk:", JSON.stringify(accepted));
 
     // The listing names every file the folder holds — a name that vanishes

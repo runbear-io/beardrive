@@ -245,15 +245,26 @@ export default function Browser(props: {
   // Wait for cold /resolve?stat=1&ancestors=1 before mounting root/ancestor /dir queries (INV-29).
   const dirLoaderEnabled = live && (!treePath || !statQ.isPending || !!rootDir || !!cachedTreeEntry);
   const listingPrefix = isDir ? path + "/" : "";
+  const listingPreview = dirPages.get(listingPrefix);
+  const safeListingPlaceholder =
+    listingPreview &&
+    !listingPreview.has_more &&
+    !listingPreview.has_system &&
+    treeOrder === "name" &&
+    !(summary?.conflicts ?? []).some((c) => parentOf(c.path) === listingPrefix)
+      ? listingPreview
+      : undefined;
   const folderListing = useDirInfinite(
     apiBase,
     listingPrefix,
     "name",
     { system: "include", foldConflicts: false, mode: "full" },
     live && isDir,
-    dirPages.get(listingPrefix),
+    safeListingPlaceholder,
   );
-  const hasRootConflict = (summary?.conflicts ?? []).some((c) => !parentOf(c.path));
+  const hasRootConflict = (summary?.conflicts ?? []).some(
+    (c) => c.original_live !== false && !parentOf(c.path),
+  );
   const needsRootInclude = !!rootDir && (rootDir.has_system || rootDir.has_more || hasRootConflict);
   const rootListing = useDirInfinite(
     apiBase,

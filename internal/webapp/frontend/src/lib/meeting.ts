@@ -155,75 +155,72 @@ export interface CarryOverDirPage {
   next_cursor?: string;
 }
 
-const DATE_FILE_RE = /(\d{4}-\d{2}-\d{2})[^/]*\.md$/i;
 const MONTH_FOLDER_RE = /^(\d{4}-\d{2})\/$/;
+const CARRY_OVER_CONCURRENCY = 6;
 
-// Find earlier daily-meeting files by descending through YYYY-MM folders newest-first
-// and pruning month subtrees strictly older than the newest candidate found for `currentPath`.
+// Find earlier daily-meeting files across the meetingRoot tree, descending newest YYYY-MM
+// folders first without pruning older or non-standard folders by name so notes filed outside
+// their date month are still discovered.
 export async function collectCarryOverFiles(
   meetingRoot: string,
   fetchDir: (prefix: string, cursor?: string) => Promise<CarryOverDirPage | null>,
   maxPages = 200,
-  currentPath = "",
 ): Promise<string[]> {
   if (!meetingRoot) return [];
-  const mine = currentPath ? (DATE_FILE_RE.exec(currentPath)?.[1] ?? "") : "";
   const visited = new Set<string>([meetingRoot]);
   const files: string[] = [];
-  let bestDate = "";
   let pages = 0;
 
-  const visitFolder = async (prefix: string): Promise<void> => {
-    if (pages >= maxPages) return;
-    if (bestDate) {
-      const rel = prefix.slice(meetingRoot.length);
-      const m = MONTH_FOLDER_RE.exec(rel);
-      if (m && m[1] < bestDate.slice(0, 7)) return;
-    }
-
-    const monthDirs: string[] = [];
-    const otherDirs: string[] = [];
+  const fetchAllPages = async (prefix: string): Promise<string[]> => {
+    const subdirs: string[] = [];
     let cursor: string | undefined;
     for (;;) {
       if (pages >= maxPages) break;
       pages++;
       const page = await fetchDir(prefix, cursor);
       if (!page) break;
-      for (const f of page.files) {
-        files.push(f.path);
-        const d = DATE_FILE_RE.exec(f.path)?.[1] ?? "";
-        if (d && (!mine || d < mine) && d > bestDate) {
-          bestDate = d;
-        }
-      }
+      for (const f of page.files) files.push(f.path);
       for (const d of page.dirs) {
         const sub = d.path.endsWith("/") ? d.path : d.path + "/";
-        if (visited.has(sub)) continue;
-        visited.add(sub);
-        const rel = sub.slice(meetingRoot.length);
-        if (MONTH_FOLDER_RE.test(rel)) monthDirs.push(sub);
-        else otherDirs.push(sub);
+        if (!visited.has(sub)) {
+          visited.add(sub);
+          subdirs.push(sub);
+        }
       }
       if (!page.has_more || !page.next_cursor || page.next_cursor === cursor) break;
       cursor = page.next_cursor;
     }
+    return subdirs;
+  };
 
-    // Visit newest YYYY-MM months first so `bestDate` prunes stale months right away,
-    // while still preserving non-YYYY-MM folders (e.g. `weekly/`, nested trees).
-    monthDirs.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
-    for (const sub of monthDirs) {
-      if (bestDate) {
-        const m = MONTH_FOLDER_RE.exec(sub.slice(meetingRoot.length));
-        if (m && m[1] < bestDate.slice(0, 7)) continue;
-      }
-      await visitFolder(sub);
+  const enqueueChildren = (queue: string[], subdirs: string[]) => {
+    const monthDirs: string[] = [];
+    const otherDirs: string[] = [];
+    for (const sub of subdirs) {
+      const rel = sub.slice(meetingRoot.length);
+      if (MONTH_FOLDER_RE.test(rel)) monthDirs.push(sub);
+      else otherDirs.push(sub);
     }
-    for (const sub of otherDirs) {
-      await visitFolder(sub);
+    // Visit newest YYYY-MM folders first so bounded maxPages still prioritizes recent months.
+    monthDirs.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    queue.unshift(...monthDirs);
+    queue.push(...otherDirs);
+  };
+
+  const rootChildren = await fetchAllPages(meetingRoot);
+  const queue: string[] = [];
+  enqueueChildren(queue, rootChildren);
+
+  const worker = async () => {
+    while (queue.length > 0 && pages < maxPages) {
+      const prefix = queue.shift()!;
+      const subdirs = await fetchAllPages(prefix);
+      if (subdirs.length > 0) enqueueChildren(queue, subdirs);
     }
   };
 
-  await visitFolder(meetingRoot);
+  const workerCount = Math.min(CARRY_OVER_CONCURRENCY, Math.max(1, queue.length));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return files;
 }
 

@@ -384,7 +384,6 @@ export function Editor({
                           (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
                       ).catch(() => null),
                     200,
-                    path,
                   );
                   const prev = previousNote(path, allFiles);
                   if (!prev) return null;

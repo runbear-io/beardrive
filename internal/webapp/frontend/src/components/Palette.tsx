@@ -95,9 +95,10 @@ export function Palette({
     enabled: open && !!apiBase && typing,
   });
 
+  const remoteData = remoteQ.isExactMatch ? remoteQ.data : undefined;
   const mergedHits = useMemo(
-    () => (typing ? mergePaletteHits(localHits, items, remoteQ.data, onOpenPath) : []),
-    [typing, localHits, items, remoteQ.data, onOpenPath],
+    () => (typing ? mergePaletteHits(localHits, items, remoteData, onOpenPath) : []),
+    [typing, localHits, items, remoteData, onOpenPath],
   );
 
   const sections = useMemo(() => {
@@ -203,7 +204,7 @@ export function Palette({
             {typing ? (
               mergedHits.length === 0 ? (
                 <div className="pempty">
-                  {remoteQ.isFetching
+                  {remoteQ.isFetching || (!!apiBase && !remoteQ.isExactMatch && !remoteQ.isError)
                     ? "Searching…"
                     : "No matches — search covers file names, projects, and actions"}
                 </div>
