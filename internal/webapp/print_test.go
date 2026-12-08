@@ -13,8 +13,8 @@ import (
 // The app shell cannot print synced HTML: it renders in a cross-origin frame,
 // and a cross-origin frame prints clipped to its box. So the Print button
 // opens a top-level print view instead, and this is the contract it relies on
-// — the document self-prints, and it does so with EXACTLY one extra sandbox
-// flag. The moment allow-same-origin appears here, synced markup is running
+// — the document self-prints, under exactly the sandbox every inline render
+// gets. The moment allow-same-origin appears here, synced markup is running
 // with the hub origin's session and every wall in this package is moot.
 func TestPrintViewSelfPrintsInsideTheSandbox(t *testing.T) {
 	h := dirServer(t, map[string]string{
@@ -27,8 +27,8 @@ func TestPrintViewSelfPrintsInsideTheSandbox(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("print view: %d %s", rec.Code, rec.Body)
 	}
-	if csp := rec.Header().Get("Content-Security-Policy"); csp != "sandbox allow-scripts allow-downloads allow-modals" {
-		t.Fatalf("print CSP = %q, want the inline sandbox plus allow-modals only", csp)
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != inlineSandbox {
+		t.Fatalf("print CSP = %q, want the inline sandbox %q", csp, inlineSandbox)
 	}
 	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "allow-same-origin") {
 		t.Fatal("print view handed synced HTML the hub's own origin")
@@ -49,8 +49,9 @@ func TestPrintViewSelfPrintsInsideTheSandbox(t *testing.T) {
 		}
 	}
 
-	// Everything else is untouched: no flag, no suffix. print=1 on a type the
-	// suffix would corrupt (or that the app prints in place anyway) is inert.
+	// Everything else is untouched: no suffix, and no sandbox wider than the
+	// inline one. print=1 on a type the suffix would corrupt (or that the app
+	// prints in place anyway) is inert.
 	for _, u := range []string{
 		"/api/file?path=page.html",             // the ordinary render
 		"/api/file?path=plan.md&print=1",       // markdown prints from the app's own DOM
@@ -61,8 +62,8 @@ func TestPrintViewSelfPrintsInsideTheSandbox(t *testing.T) {
 		if rec.Code != 200 {
 			t.Fatalf("%s: %d", u, rec.Code)
 		}
-		if csp := rec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "allow-modals") {
-			t.Errorf("%s: CSP = %q, want no print relaxation", u, csp)
+		if csp := rec.Header().Get("Content-Security-Policy"); csp != "" && csp != inlineSandbox {
+			t.Errorf("%s: CSP = %q, want none or the inline sandbox", u, csp)
 		}
 		if strings.Contains(rec.Body.String(), "print()") {
 			t.Errorf("%s: body carries the print script: %q", u, rec.Body)
@@ -88,7 +89,7 @@ func TestPrintViewOnAPinnedVersion(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("pinned print view: %d %s", rec.Code, rec.Body)
 	}
-	if csp := rec.Header().Get("Content-Security-Policy"); csp != "sandbox allow-scripts allow-downloads allow-modals" {
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != inlineSandbox {
 		t.Fatalf("pinned print CSP = %q", csp)
 	}
 	if body := rec.Body.String(); !strings.HasPrefix(body, "<p>v1</p>") || !strings.HasSuffix(body, printSuffix) {
@@ -100,7 +101,7 @@ func TestPrintViewOnAPinnedVersion(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.String() != "<p>v1</p>" {
 		t.Fatalf("download variant = %d %q, want the stored bytes verbatim", rec.Code, rec.Body)
 	}
-	if csp := rec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "allow-modals") {
-		t.Fatalf("download variant relaxed the sandbox: %q", csp)
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != "" && csp != inlineSandbox {
+		t.Fatalf("download variant widened the sandbox: %q", csp)
 	}
 }
