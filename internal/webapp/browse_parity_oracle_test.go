@@ -763,6 +763,51 @@ func TestParity_SummaryVisibilityDoesNotStarveBehind25kHiddenFiles(t *testing.T)
 		if sum.FreshTruncated || sum.FreshDirs == nil || (*sum.FreshDirs)["open/"] != 3 {
 			t.Fatalf("%s 25k hidden starvation check failed: truncated=%v dirs=%v", driver, sum.FreshTruncated, sum.FreshDirs)
 		}
+
+		// Also verify >5000 visible UTF-8 fresh files + 1 even newer visible non-UTF-8 raw file merges in mtime order (newest raw kept, not dropped after 5000).
+		tx2, err := store.w.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback()
+		for start := 1; start <= 5005; start += chunk {
+			end := min(start+chunk-1, 5005)
+			var b strings.Builder
+			args := make([]any, 0, (end-start+1)*13)
+			b.WriteString(`INSERT INTO project_files (project, path, win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold, parent_dir, base_fold, op_unix, op_nsec) VALUES `)
+			u := t0.Add(10 * time.Second).Unix()
+			ts := t0.Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
+			for i := start; i <= end; i++ {
+				if i > start {
+					b.WriteByte(',')
+				}
+				pHex := fmt.Sprintf("open/f-%04d.md", i)
+				baseFold := fmt.Sprintf("f-%04d.md", i)
+				b.WriteString(`(?, ?, '', ?, 1, 420, '', ?, '', '', '', 'd1', 'd1', ?, ?, 0, 1, ?, 'open/', ?, ?, ?)`)
+				args = append(args, p.ID, pHex, blobH, ts, int64(30000+i), int64(30000+i), pHex, baseFold, u, int32(i))
+			}
+			if _, err := tx2.ExecContext(ctx, store.q(b.String()), args...); err != nil {
+				t.Fatalf("%s bulk insert 5k visible batch %d: %v", driver, start, err)
+			}
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		newestRaw := "fresh_raw/new\xff.md"
+		if _, err := store.CommitOps(ctx, CommitOpsRequest{
+			Project: p.ID, JournalDev: "d1",
+			Ops: []journal.Op{{Seq: 40000, Lamport: 40000, Time: t0.Add(2 * time.Hour), Device: "d1", Kind: journal.KindPut, Path: newestRaw, Blob: testSHA("nr"), Size: 1, Mode: 0o644}},
+			MarkBackfil: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sum2, err := store.SummaryOpts(ctx, p.ID, nil, since, true, false, vis)
+		if err != nil {
+			t.Fatalf("%s SummaryOpts >5k raw merge: %v", driver, err)
+		}
+		if !sum2.FreshTruncated || sum2.FreshDirs == nil || (*sum2.FreshDirs)["fresh_raw/"] != 1 || (*sum2.FreshDirs)["open/"] != 4999 {
+			t.Fatalf("%s >5k raw merge mismatch: truncated=%v dirs=%v", driver, sum2.FreshTruncated, sum2.FreshDirs)
+		}
 	})
 }
 

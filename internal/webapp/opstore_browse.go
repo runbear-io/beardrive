@@ -3963,6 +3963,53 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 			rows.Close()
 		} else {
 			seenPath := make(map[string]bool)
+			freshRaws := make([]rawLiveEntry, 0, len(raws))
+			for _, r := range raws {
+				if r.fi.Time.After(since) {
+					freshRaws = append(freshRaws, r)
+				}
+			}
+			sort.Slice(freshRaws, func(i, j int) bool {
+				iu, ins := opUnixNsec(freshRaws[i].fi.Time)
+				ju, jns := opUnixNsec(freshRaws[j].fi.Time)
+				if iu != ju {
+					return iu > ju
+				}
+				if ins != jns {
+					return ins > jns
+				}
+				return freshRaws[i].path < freshRaws[j].path
+			})
+			rawBefore := func(r rawLiveEntry, ou int64, ons int32, p string) bool {
+				ru, rns := opUnixNsec(r.fi.Time)
+				if ru != ou {
+					return ru > ou
+				}
+				if rns != ons {
+					return rns > ons
+				}
+				return r.path < p
+			}
+			emitFresh := func(p string) bool {
+				if seenPath[p] {
+					return true
+				}
+				seenPath[p] = true
+				if !vis.canRead(p) {
+					return true
+				}
+				if freshCount >= freshCap {
+					out.FreshTruncated = true
+					return false
+				}
+				freshCount++
+				for _, anc := range dirAncestorsLogical(p) {
+					freshDirs[anc]++
+				}
+				return true
+			}
+
+			ri := 0
 			var hasCur bool
 			var curUnix int64
 			var curNsec int32
@@ -3999,21 +4046,19 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 					curUnix, curNsec, curPathKey = ou, ons, raw
 					hasCur = true
 					p := decodeSQLPathKey(raw)
-					if seenPath[p] {
-						continue
+					for ri < len(freshRaws) && rawBefore(freshRaws[ri], ou, ons, p) {
+						if !emitFresh(freshRaws[ri].path) {
+							stop = true
+							break
+						}
+						ri++
 					}
-					seenPath[p] = true
-					if !vis.canRead(p) {
-						continue
-					}
-					if freshCount >= freshCap {
-						out.FreshTruncated = true
-						stop = true
+					if stop {
 						break
 					}
-					freshCount++
-					for _, anc := range dirAncestorsLogical(p) {
-						freshDirs[anc]++
+					if !emitFresh(p) {
+						stop = true
+						break
 					}
 				}
 				if err := fRows.Err(); err != nil {
@@ -4025,19 +4070,11 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 					break
 				}
 			}
-			// Include visible raw non-UTF-8 files excluded from the SQL scan.
-			for _, r := range raws {
-				if seenPath[r.path] || !r.fi.Time.After(since) {
-					continue
-				}
-				if freshCount >= freshCap {
-					out.FreshTruncated = true
+			for !stop && ri < len(freshRaws) {
+				if !emitFresh(freshRaws[ri].path) {
 					break
 				}
-				freshCount++
-				for _, anc := range dirAncestorsLogical(r.path) {
-					freshDirs[anc]++
-				}
+				ri++
 			}
 		}
 		out.FreshDirs = &freshDirs
