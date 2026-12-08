@@ -95,7 +95,7 @@ export function useProjectEvents(
         });
       }
 
-      if (paths.length === 0) {
+      if (allDirs || paths.length === 0) {
         void qc.invalidateQueries({ queryKey: ["resolveStat", apiBase] });
       } else {
         void qc.invalidateQueries({

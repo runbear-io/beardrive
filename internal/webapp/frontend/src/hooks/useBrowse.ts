@@ -104,8 +104,16 @@ export function useDirInfinite(
     staleTime: 60_000,
     refetchInterval: 300_000,
     refetchIntervalInBackground: false,
-    placeholderData: (prev) => {
-      if (prev) return prev;
+    placeholderData: (prev, prevQuery) => {
+      if (
+        prev &&
+        prevQuery &&
+        prevQuery.queryKey[0] === "dir" &&
+        prevQuery.queryKey[1] === apiBase &&
+        prevQuery.queryKey[2] === prefix
+      ) {
+        return prev;
+      }
       if (fallbackPlaceholder) {
         return { pages: [fallbackPlaceholder], pageParams: [undefined] };
       }

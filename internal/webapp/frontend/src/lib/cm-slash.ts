@@ -43,15 +43,24 @@ function insert(view: EditorView, from: number, to: number, text: string, cursor
   });
 }
 
-const setCarryAnchor = StateEffect.define<number | null>();
-const carryAnchorField = StateField.define<number | null>({
-  create: () => null,
+let nextCarryId = 0;
+export const setCarryAnchor = StateEffect.define<{ id: number; pos: number | null }>();
+export const carryAnchorField = StateField.define<ReadonlyMap<number, number>>({
+  create: () => new Map(),
   update(value, tr) {
-    let next = value === null ? null : tr.changes.mapPos(value);
-    for (const e of tr.effects) {
-      if (e.is(setCarryAnchor)) next = e.value;
+    let next: Map<number, number> | null = null;
+    if (tr.docChanged && value.size > 0) {
+      next = new Map();
+      for (const [id, pos] of value) next.set(id, tr.changes.mapPos(pos));
     }
-    return next;
+    for (const e of tr.effects) {
+      if (e.is(setCarryAnchor)) {
+        if (!next) next = new Map(value);
+        if (e.value.pos === null) next.delete(e.value.id);
+        else next.set(e.value.id, e.value.pos);
+      }
+    }
+    return next ?? value;
   },
 });
 
@@ -124,15 +133,16 @@ export function slashMenu(o: SlashOptions): Extension {
         detail: "open - [ ] items",
         section: "Meeting",
         apply: (view, _c, f, t) => {
+          const reqId = ++nextCarryId;
           view.dispatch({
             changes: { from: f, to: t, insert: "" },
             selection: { anchor: f },
-            effects: setCarryAnchor.of(f),
+            effects: setCarryAnchor.of({ id: reqId, pos: f }),
             userEvent: "input.complete",
           });
           void carry().then((r) => {
-            const anchor = view.state.field(carryAnchorField, false);
-            view.dispatch({ effects: setCarryAnchor.of(null) });
+            const anchor = view.state.field(carryAnchorField, false)?.get(reqId);
+            view.dispatch({ effects: setCarryAnchor.of({ id: reqId, pos: null }) });
             if (!r) return o.onNotice?.("No earlier meeting note in this folder.");
             if (!r.items.length) return o.onNotice?.(`No open items in ${r.from.split("/").pop()}.`);
             const rawAt = anchor ?? view.state.selection.main.head;
