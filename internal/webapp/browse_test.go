@@ -1450,7 +1450,7 @@ func TestBrowse_DirRecentInterleavesAcrossPages(t *testing.T) {
 				}
 				return 1
 			}
-			return strings.Compare(a.key, b.key)
+			return asciiLowerCmp(a.key, b.key)
 		})
 		out := make([]string, len(all))
 		for i, it := range all {
@@ -1459,8 +1459,8 @@ func TestBrowse_DirRecentInterleavesAcrossPages(t *testing.T) {
 		return out
 	}
 
-	// Expected interleaved order across all pages (equal ts: dir-b-sub/ < dir-b/ in ASCII path key because '-' < '/'; dirs before files on equal ts).
-	wantAll := []string{"f:new2.md", "f:new1.md", "d:tie-dir", "f:tie-file.md", "d:dir-c", "d:dir-b-sub", "d:dir-b", "d:dir-a"}
+	// Expected interleaved order across all pages (equal ts: canonical rtrim dir path dir-b < dir-b-sub; dirs before files on equal ts).
+	wantAll := []string{"f:new2.md", "f:new1.md", "d:tie-dir", "f:tie-file.md", "d:dir-c", "d:dir-b", "d:dir-b-sub", "d:dir-a"}
 
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
 		ctx := context.Background()

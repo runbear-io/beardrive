@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -209,6 +210,7 @@ func desktopHandler() http.Handler {
 		},
 	}
 	mux := http.NewServeMux()
+	localHandler := srv.Handler()
 	// Every per-project hub route is classified in desktopRoutes below, and the
 	// proxies are registered FROM it — see the table for why that matters.
 	for _, rt := range desktopRoutes {
@@ -216,7 +218,9 @@ func desktopHandler() http.Handler {
 			continue // falls through to srv, answered from this machine
 		}
 		h := http.HandlerFunc(proxyProject)
-		if !strings.HasPrefix(rt.pattern, "GET ") {
+		if rt.pattern == "GET /api/p/{project}/insights" {
+			h = proxyInsightsOrLocal(localHandler)
+		} else if !strings.HasPrefix(rt.pattern, "GET ") {
 			h = originGuard(h) // every proxied write, exactly as before
 		}
 		mux.HandleFunc(rt.pattern, h)
@@ -251,8 +255,57 @@ func desktopHandler() http.Handler {
 	mux.HandleFunc("POST /api/desktop/p/{project}/pause", guarded(desktopPause))
 	mux.HandleFunc("POST /api/desktop/p/{project}/resume", guarded(desktopResume))
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
-	mux.Handle("/", srv.Handler())
+	mux.Handle("/", localHandler)
 	return mux
+}
+
+type bufferedResponseWriter struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (b *bufferedResponseWriter) Header() http.Header {
+	if b.header == nil {
+		b.header = make(http.Header)
+	}
+	return b.header
+}
+
+func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if b.status == 0 {
+		b.status = http.StatusOK
+	}
+	return b.body.Write(p)
+}
+
+func (b *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if b.status == 0 {
+		b.status = statusCode
+	}
+}
+
+func proxyInsightsOrLocal(localHandler http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		buf := &bufferedResponseWriter{}
+		proxyProject(buf, r)
+		switch buf.status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInternalServerError, http.StatusNotFound:
+			localHandler.ServeHTTP(w, r)
+			return
+		}
+		for k, vals := range buf.header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		status := buf.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(buf.body.Bytes())
+	}
 }
 
 // guarded refuses POSTs that lack the X-Bdrive-Desktop header. Loopback is

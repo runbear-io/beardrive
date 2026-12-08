@@ -1360,22 +1360,119 @@ type DirListFile struct {
 	ConflictCount int       `json:"conflict_count,omitempty"`
 }
 
+const (
+	dirSystemExclude = "exclude"
+	dirSystemInclude = "include"
+	dirSystemOnly    = "only"
+)
+
+type ListDirOpts struct {
+	Prefix        string
+	Limit         int
+	Cursor        string
+	Sort          string
+	System        string // "exclude" (default), "include", "only"
+	FoldConflicts bool
+	Vis           pathFilter
+}
+
 type DirPage struct {
-	Prefix     string        `json:"prefix"`
-	DirCount   int           `json:"dir_count"`
-	FileCount  int           `json:"file_count"`
-	HasSystem  bool          `json:"has_system"`
-	Dirs       []DirListDir  `json:"dirs"`
-	Files      []DirListFile `json:"files"`
-	HasMore    bool          `json:"has_more"`
-	NextCursor string        `json:"next_cursor,omitempty"`
+	Prefix      string        `json:"prefix"`
+	DirCount    int           `json:"dir_count"`
+	FileCount   int           `json:"file_count"`
+	SystemCount int           `json:"system_count"`
+	HasSystem   bool          `json:"has_system"`
+	Dirs        []DirListDir  `json:"dirs"`
+	Files       []DirListFile `json:"files"`
+	HasMore     bool          `json:"has_more"`
+	NextCursor  string        `json:"next_cursor,omitempty"`
 }
 
 type dirCursor struct {
-	Phase string `json:"k"` // "d" or "f"
-	Path  string `json:"p"` // SQL key / logical path
-	Unix  int64  `json:"u,omitempty"`
-	Nsec  int32  `json:"n,omitempty"`
+	Phase   string `json:"k"`           // "d" or "f"
+	SortKey string `json:"s,omitempty"` // asciiLower(canonicalPathWithoutTrailingSlash)
+	Path    string `json:"p"`           // canonicalPathWithoutTrailingSlash
+	Unix    int64  `json:"u,omitempty"`
+	Nsec    int32  `json:"n,omitempty"`
+}
+
+func asciiLower(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	b := []byte(s)
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+func asciiLowerCmp(a, b string) int {
+	la, lb := asciiLower(a), asciiLower(b)
+	if la != lb {
+		if la < lb {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+func dirKeyForDir(noSlash string) string {
+	return asciiLower(noSlash)
+}
+
+func compareDirSortKey(sortOrder string, a, b dirCursor) int {
+	if sortOrder == "recent" {
+		if a.Unix != b.Unix {
+			if a.Unix > b.Unix {
+				return -1
+			}
+			return 1
+		}
+		if a.Nsec != b.Nsec {
+			if a.Nsec > b.Nsec {
+				return -1
+			}
+			return 1
+		}
+	}
+	if a.Phase != b.Phase {
+		if a.Phase == "d" {
+			return -1
+		}
+		return 1
+	}
+	if a.SortKey != b.SortKey {
+		if a.SortKey < b.SortKey {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.Path, b.Path)
+}
+
+func (s *OpStore) dirSortExpr() string {
+	if s.d == dialectPostgres {
+		return `lower(rtrim(dir_path, '/') COLLATE "C")`
+	}
+	return `lower(rtrim(dir_path, '/'))`
+}
+
+func (s *OpStore) fileSortExpr() string {
+	if s.d == dialectPostgres {
+		return `lower(path COLLATE "C")`
+	}
+	return `lower(path)`
 }
 
 func encodeDirCursor(c dirCursor) string {
@@ -1395,19 +1492,52 @@ func decodeDirCursor(raw string) (dirCursor, error) {
 	if c.Phase != "d" && c.Phase != "f" {
 		return dirCursor{}, errors.New("invalid cursor phase")
 	}
+	if c.Phase == "d" {
+		c.Path = strings.TrimSuffix(c.Path, "/")
+	}
+	if c.SortKey == "" && c.Path != "" {
+		c.SortKey = asciiLower(c.Path)
+	}
 	return c, nil
 }
 
-// ListDirPage serves GET /dir on S2.
+// ListDirPage serves GET /dir on S2 (compatibility wrapper).
 func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit int, cursorRaw, sortOrder string, includeSystem bool, vis pathFilter) (DirPage, error) {
+	sysMode := dirSystemExclude
+	if includeSystem {
+		sysMode = dirSystemInclude
+	}
+	return s.ListDirPageOpts(ctx, project, ListDirOpts{
+		Prefix:        prefix,
+		Limit:         limit,
+		Cursor:        cursorRaw,
+		Sort:          sortOrder,
+		System:        sysMode,
+		FoldConflicts: true,
+		Vis:           vis,
+	})
+}
+
+// ListDirPageOpts serves GET /dir on S2 with explicit system mode and conflict folding.
+func (s *OpStore) ListDirPageOpts(ctx context.Context, project string, opts ListDirOpts) (DirPage, error) {
 	if err := s.ensureDirsReady(ctx, project); err != nil {
 		return DirPage{}, err
 	}
+	prefix := opts.Prefix
+	limit := opts.Limit
+	sortOrder := opts.Sort
+	sysMode := opts.System
+	if sysMode == "" {
+		sysMode = dirSystemExclude
+	}
+	foldConflicts := opts.FoldConflicts
+	vis := opts.Vis
+
 	var cur dirCursor
 	hasCur := false
-	if cursorRaw != "" {
+	if opts.Cursor != "" {
 		var err error
-		cur, err = decodeDirCursor(cursorRaw)
+		cur, err = decodeDirCursor(opts.Cursor)
 		if err != nil {
 			return DirPage{}, err
 		}
@@ -1420,36 +1550,30 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		if err != nil {
 			return DirPage{}, err
 		}
-		return buildDirPageFromFiles(prefix, files, limit, cur, hasCur, sortOrder, includeSystem), nil
+		return buildDirPageFromFilesOpts(prefix, files, limit, cur, hasCur, sortOrder, sysMode, foldConflicts), nil
 	}
 
 	parentKey := sqlPathKey(prefix)
 
-	// 1. Counts & has_system via index-only scans on project_dirs + project_files.
+	// 1. Counts & system_count via 2 single-pass FILTER scans on project_dirs + project_files.
 	var totalDirs, sysDirs, totalFiles, sysFiles int
-	if err := s.r.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM project_dirs WHERE project = ? AND parent_dir = ?`), project, parentKey).Scan(&totalDirs); err != nil {
+	if err := s.r.QueryRowContext(ctx,
+		s.q(`SELECT COUNT(*), COUNT(*) FILTER (WHERE ((dir_path >= ? AND dir_path < ?) OR dir_path = ?)) FROM project_dirs WHERE project = ? AND parent_dir = ?`),
+		prefix+".", prefix+"/", prefix+"_lint.py/", project, parentKey,
+	).Scan(&totalDirs, &sysDirs); err != nil {
 		return DirPage{}, err
 	}
-	if totalDirs > 0 {
-		if err := s.r.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM project_dirs WHERE project = ? AND parent_dir = ? AND ((dir_path >= ? AND dir_path < ?) OR dir_path = ?)`),
-			project, parentKey, prefix+".", prefix+"/", prefix+"_lint.py/",
-		).Scan(&sysDirs); err != nil {
-			return DirPage{}, err
-		}
-	}
-	if err := s.r.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = ?`), project, parentKey).Scan(&totalFiles); err != nil {
+	if err := s.r.QueryRowContext(ctx,
+		s.q(`SELECT COUNT(*), COUNT(*) FILTER (WHERE ((path >= ? AND path < ?) OR path = ?)) FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = ?`),
+		prefix+".", prefix+"/", prefix+"_lint.py", project, parentKey,
+	).Scan(&totalFiles, &sysFiles); err != nil {
 		return DirPage{}, err
 	}
+
 	var foldedCopies map[string]bool
 	var conflictCounts map[string]int
 	var foldedPlain, foldedSys int
-	if totalFiles > 0 {
-		if err := s.r.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = ? AND ((path >= ? AND path < ?) OR path = ?)`),
-			project, parentKey, prefix+".", prefix+"/", prefix+"_lint.py",
-		).Scan(&sysFiles); err != nil {
-			return DirPage{}, err
-		}
-		// Direct conflict copies in prefix (scoped strictly to parent_dir).
+	if totalFiles > 0 && foldConflicts {
 		var cerr error
 		foldedCopies, conflictCounts, foldedPlain, foldedSys, cerr = s.dirConflictSummary(ctx, project, prefix, parentKey)
 		if cerr != nil {
@@ -1457,27 +1581,28 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		}
 	}
 
-	hasSystem := (sysDirs + (sysFiles - foldedSys)) > 0
-	dirCount := totalDirs - sysDirs
-	fileCount := (totalFiles - sysFiles) - foldedPlain
-	if includeSystem {
+	systemCount := max(0, sysDirs+(sysFiles-foldedSys))
+	var dirCount, fileCount int
+	switch sysMode {
+	case dirSystemOnly:
+		dirCount = sysDirs
+		fileCount = max(0, sysFiles-foldedSys)
+	case dirSystemInclude:
 		dirCount = totalDirs
-		fileCount = totalFiles - (foldedPlain + foldedSys)
-	}
-	if dirCount < 0 {
-		dirCount = 0
-	}
-	if fileCount < 0 {
-		fileCount = 0
+		fileCount = max(0, totalFiles-(foldedPlain+foldedSys))
+	default: // dirSystemExclude
+		dirCount = max(0, totalDirs-sysDirs)
+		fileCount = max(0, (totalFiles-sysFiles)-foldedPlain)
 	}
 
 	out := DirPage{
-		Prefix:    prefix,
-		DirCount:  dirCount,
-		FileCount: fileCount,
-		HasSystem: hasSystem,
-		Dirs:      []DirListDir{},
-		Files:     []DirListFile{},
+		Prefix:      prefix,
+		DirCount:    dirCount,
+		FileCount:   fileCount,
+		SystemCount: systemCount,
+		HasSystem:   systemCount > 0,
+		Dirs:        []DirListDir{},
+		Files:       []DirListFile{},
 	}
 
 	rem := limit
@@ -1489,7 +1614,7 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		var moreDirs bool
 		if dirCount > 0 {
 			var err error
-			dirs, moreDirs, err = s.queryDirsPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, includeSystem)
+			dirs, moreDirs, err = s.queryDirsPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, sysMode)
 			if err != nil {
 				return DirPage{}, err
 			}
@@ -1498,7 +1623,7 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		var moreFiles bool
 		if fileCount > 0 {
 			var err error
-			files, moreFiles, err = s.queryFilesPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, includeSystem, foldedCopies, conflictCounts)
+			files, moreFiles, err = s.queryFilesPage(ctx, project, prefix, parentKey, limit, cur, hasCur, sortOrder, sysMode, foldedCopies, conflictCounts)
 			if err != nil {
 				return DirPage{}, err
 			}
@@ -1506,8 +1631,8 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 		out.Dirs, out.Files, lastCur, hasMore = mergeRecentDirAndFiles(dirs, moreDirs, files, moreFiles, limit)
 	} else {
 		// 3. Fetch dirs page (unless cursor already moved to files phase).
-		if !hasCur || cur.Phase == "d" {
-			dirs, moreDirs, err := s.queryDirsPage(ctx, project, prefix, parentKey, rem, cur, hasCur, sortOrder, includeSystem)
+		if (!hasCur || cur.Phase == "d") && dirCount > 0 {
+			dirs, moreDirs, err := s.queryDirsPage(ctx, project, prefix, parentKey, rem, cur, hasCur, sortOrder, sysMode)
 			if err != nil {
 				return DirPage{}, err
 			}
@@ -1516,18 +1641,18 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 			if len(dirs) > 0 {
 				last := dirs[len(dirs)-1]
 				lu, lns := opUnixNsec(last.Time)
-				lastCur = dirCursor{Phase: "d", Path: last.Path + "/", Unix: lu, Nsec: lns}
+				lastCur = dirCursor{Phase: "d", SortKey: dirKeyForDir(last.Path), Path: last.Path, Unix: lu, Nsec: lns}
 			}
 			if moreDirs && rem == 0 {
 				hasMore = true
 			}
 		}
 
-		// 4. Fetch files page if budget remains and direct files exist.
-		if rem > 0 && totalFiles > 0 {
+		// 4. Fetch files page if budget remains and visible files exist.
+		if rem > 0 && fileCount > 0 {
 			fCur := cur
 			hasFCur := hasCur && cur.Phase == "f"
-			files, moreFiles, err := s.queryFilesPage(ctx, project, prefix, parentKey, rem, fCur, hasFCur, sortOrder, includeSystem, foldedCopies, conflictCounts)
+			files, moreFiles, err := s.queryFilesPage(ctx, project, prefix, parentKey, rem, fCur, hasFCur, sortOrder, sysMode, foldedCopies, conflictCounts)
 			if err != nil {
 				return DirPage{}, err
 			}
@@ -1535,7 +1660,7 @@ func (s *OpStore) ListDirPage(ctx context.Context, project, prefix string, limit
 			if len(files) > 0 {
 				last := files[len(files)-1]
 				lu, lns := opUnixNsec(last.Time)
-				lastCur = dirCursor{Phase: "f", Path: last.Path, Unix: lu, Nsec: lns}
+				lastCur = dirCursor{Phase: "f", SortKey: asciiLower(last.Path), Path: last.Path, Unix: lu, Nsec: lns}
 			}
 			hasMore = moreFiles
 		} else if !hasMore && fileCount > 0 {
@@ -1561,12 +1686,9 @@ func mergeRecentDirAndFiles(dirs []DirListDir, moreDirs bool, files []DirListFil
 		if di < len(dirs) && fi < len(files) {
 			du, dns := opUnixNsec(dirs[di].Time)
 			fu, fns := opUnixNsec(files[fi].Time)
-			if du != fu {
-				pickDir = du > fu
-			} else {
-				// Equal timestamp sorts directories before files.
-				pickDir = dns >= fns
-			}
+			dc := dirCursor{Phase: "d", SortKey: dirKeyForDir(dirs[di].Path), Path: dirs[di].Path, Unix: du, Nsec: dns}
+			fc := dirCursor{Phase: "f", SortKey: asciiLower(files[fi].Path), Path: files[fi].Path, Unix: fu, Nsec: fns}
+			pickDir = compareDirSortKey("recent", dc, fc) < 0
 		} else {
 			pickDir = di < len(dirs)
 		}
@@ -1575,18 +1697,125 @@ func mergeRecentDirAndFiles(dirs []DirListDir, moreDirs bool, files []DirListFil
 			di++
 			outDirs = append(outDirs, d)
 			du, dns := opUnixNsec(d.Time)
-			lastCur = dirCursor{Phase: "d", Path: d.Path + "/", Unix: du, Nsec: dns}
+			lastCur = dirCursor{Phase: "d", SortKey: dirKeyForDir(d.Path), Path: d.Path, Unix: du, Nsec: dns}
 		} else {
 			f := files[fi]
 			fi++
 			outFiles = append(outFiles, f)
 			fu, fns := opUnixNsec(f.Time)
-			lastCur = dirCursor{Phase: "f", Path: f.Path, Unix: fu, Nsec: fns}
+			lastCur = dirCursor{Phase: "f", SortKey: asciiLower(f.Path), Path: f.Path, Unix: fu, Nsec: fns}
 		}
 		picked++
 	}
 	hasMore := (di < len(dirs)) || moreDirs || (fi < len(files)) || moreFiles
 	return outDirs, outFiles, lastCur, hasMore
+}
+
+func hasNonASCIIBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveConflictOriginals resolves each distinct candidate original path to its
+// canonical live path in project_files, falling back to idx_pfiles_live_fold
+// (NFC equality) when exact COLLATE "C" lookup misses a non-ASCII NFD/NFC twin.
+func (s *OpStore) resolveConflictOriginals(ctx context.Context, project string, origs []string, vis pathFilter) (map[string]string, error) {
+	resolved := make(map[string]string, len(origs))
+	if len(origs) == 0 {
+		return resolved, nil
+	}
+	uniq := make([]string, 0, len(origs))
+	seen := make(map[string]bool, len(origs))
+	for _, o := range origs {
+		if o == "" || seen[o] {
+			continue
+		}
+		seen[o] = true
+		if vis.canRead(o) {
+			uniq = append(uniq, o)
+		}
+	}
+	if len(uniq) == 0 {
+		return resolved, nil
+	}
+	exactLive, err := s.ExistingLivePaths(ctx, project, uniq)
+	if err != nil {
+		return nil, err
+	}
+	var missedNonASCII []string
+	foldNeed := make(map[string]string)
+	for _, o := range uniq {
+		if exactLive[o] {
+			resolved[o] = o
+		} else if hasNonASCIIBytes(o) {
+			missedNonASCII = append(missedNonASCII, o)
+			foldNeed[pathFold(o)] = o
+		}
+	}
+	if len(missedNonASCII) == 0 {
+		return resolved, nil
+	}
+	if err := s.backfillMissingPathFold(ctx, project); err != nil {
+		return nil, err
+	}
+	folds := make([]string, 0, len(foldNeed))
+	for f := range foldNeed {
+		folds = append(folds, f)
+	}
+	const chunk = 200
+	for i := 0; i < len(folds); i += chunk {
+		part := folds[i:min(i+chunk, len(folds))]
+		var b strings.Builder
+		args := make([]any, 0, 1+len(part))
+		args = append(args, project)
+		b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path_fold IN (`)
+		for j, f := range part {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, f)
+		}
+		b.WriteByte(')')
+		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		cands := make(map[string]string) // NFC -> livePath
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			cand := decodeSQLPathKey(raw)
+			if !vis.canRead(cand) {
+				continue
+			}
+			nfc := norm.NFC.String(cand)
+			if _, exists := cands[nfc]; !exists {
+				cands[nfc] = cand
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		for _, o := range missedNonASCII {
+			if _, already := resolved[o]; already {
+				continue
+			}
+			if livePath, ok := cands[norm.NFC.String(o)]; ok {
+				resolved[o] = livePath
+			}
+		}
+	}
+	return resolved, nil
 }
 
 func (s *OpStore) dirConflictSummary(ctx context.Context, project, prefix, parentKey string) (folded map[string]bool, counts map[string]int, foldedPlain, foldedSys int, err error) {
@@ -1605,46 +1834,62 @@ func (s *OpStore) dirConflictSummary(ctx context.Context, project, prefix, paren
 	}
 	var candidates [][2]string // [copyPath, origPath]
 	var originals []string
+	seenCopy := make(map[string]bool)
+	addCand := func(p string) {
+		if seenCopy[p] {
+			return
+		}
+		if prefix != "" && !strings.HasPrefix(p, prefix) {
+			return
+		}
+		tail := strings.TrimPrefix(p, prefix)
+		if strings.ContainsRune(tail, '/') {
+			return // not a direct child of prefix
+		}
+		orig, _, _, ok := parseConflictPath(p)
+		if !ok {
+			return
+		}
+		seenCopy[p] = true
+		candidates = append(candidates, [2]string{p, orig})
+		originals = append(originals, orig)
+	}
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
 			rows.Close()
 			return nil, nil, 0, 0, err
 		}
-		p := decodeSQLPathKey(raw)
-		if prefix != "" && !strings.HasPrefix(p, prefix) {
-			continue
-		}
-		tail := strings.TrimPrefix(p, prefix)
-		if strings.ContainsRune(tail, '/') {
-			continue // not a direct child of prefix
-		}
-		orig, _, _, ok := parseConflictPath(p)
-		if !ok {
-			continue
-		}
-		candidates = append(candidates, [2]string{p, orig})
-		originals = append(originals, orig)
+		addCand(decodeSQLPathKey(raw))
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, nil, 0, 0, err
 	}
 	rows.Close()
+
+	// Include any non-UTF-8 raw conflict copies stored under rawPathSQLPrefix.
+	if raws, rerr := s.listRawLiveFiles(ctx, project, pathFilter{}); rerr == nil {
+		for _, r := range raws {
+			addCand(r.path)
+		}
+	}
+
 	if len(candidates) == 0 {
 		return folded, counts, 0, 0, nil
 	}
-	liveOrig, err := s.ExistingLivePaths(ctx, project, originals)
+	resolvedOrig, err := s.resolveConflictOriginals(ctx, project, originals, pathFilter{})
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
 	for _, pair := range candidates {
 		cp, orig := pair[0], pair[1]
-		if !liveOrig[orig] {
+		canonOrig, ok := resolvedOrig[orig]
+		if !ok {
 			continue
 		}
 		folded[cp] = true
-		counts[orig]++
+		counts[canonOrig]++
 		if isSystemName(stdpath.Base(cp)) {
 			foldedSys++
 		} else {
@@ -1654,37 +1899,46 @@ func (s *OpStore) dirConflictSummary(ctx context.Context, project, prefix, paren
 	return folded, counts, foldedPlain, foldedSys, nil
 }
 
-func (s *OpStore) queryDirsPage(ctx context.Context, project, prefix, parentKey string, limit int, cur dirCursor, hasCur bool, sortOrder string, includeSystem bool) ([]DirListDir, bool, error) {
+func (s *OpStore) queryDirsPage(ctx context.Context, project, prefix, parentKey string, limit int, cur dirCursor, hasCur bool, sortOrder, sysMode string) ([]DirListDir, bool, error) {
 	if limit <= 0 {
 		return []DirListDir{}, false, nil
 	}
+	dExpr := s.dirSortExpr()
 	var b strings.Builder
 	args := []any{project, parentKey}
 	b.WriteString(`SELECT dir_path, direct_items, latest_unix, latest_nsec FROM project_dirs WHERE project = ? AND parent_dir = ?`)
-	if !includeSystem {
+	switch sysMode {
+	case dirSystemOnly:
+		b.WriteString(` AND ((dir_path >= ? AND dir_path < ?) OR dir_path = ?)`)
+		args = append(args, prefix+".", prefix+"/", prefix+"_lint.py/")
+	case dirSystemExclude:
 		b.WriteString(` AND NOT ((dir_path >= ? AND dir_path < ?) OR dir_path = ?)`)
 		args = append(args, prefix+".", prefix+"/", prefix+"_lint.py/")
 	}
 	if hasCur {
-		curKey := sqlPathKey(cur.Path)
+		curDirKey := sqlPathKey(cur.Path + "/")
+		curSortKey := cur.SortKey
+		if curSortKey == "" {
+			curSortKey = dirKeyForDir(cur.Path)
+		}
 		if sortOrder == "recent" {
 			if cur.Phase == "f" {
 				// Equal-timestamp dirs were emitted before equal-timestamp files.
 				b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND latest_nsec < ?))`)
 				args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec))
 			} else {
-				b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND (latest_nsec < ? OR (latest_nsec = ? AND dir_path > ?))))`)
-				args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec), int(cur.Nsec), curKey)
+				b.WriteString(` AND latest_unix <= ? AND (latest_unix < ? OR (latest_unix = ? AND (latest_nsec < ? OR (latest_nsec = ? AND (` + dExpr + ` > ? OR (` + dExpr + ` = ? AND dir_path > ?))))))`)
+				args = append(args, cur.Unix, cur.Unix, cur.Unix, int(cur.Nsec), int(cur.Nsec), curSortKey, curSortKey, curDirKey)
 			}
 		} else {
-			b.WriteString(` AND dir_path > ?`)
-			args = append(args, curKey)
+			b.WriteString(` AND (` + dExpr + ` > ? OR (` + dExpr + ` = ? AND dir_path > ?))`)
+			args = append(args, curSortKey, curSortKey, curDirKey)
 		}
 	}
 	if sortOrder == "recent" {
-		b.WriteString(` ORDER BY latest_unix DESC, latest_nsec DESC, dir_path ASC LIMIT ?`)
+		b.WriteString(` ORDER BY latest_unix DESC, latest_nsec DESC, ` + dExpr + ` ASC, dir_path ASC LIMIT ?`)
 	} else {
-		b.WriteString(` ORDER BY dir_path ASC LIMIT ?`)
+		b.WriteString(` ORDER BY ` + dExpr + ` ASC, dir_path ASC LIMIT ?`)
 	}
 	args = append(args, limit+1)
 
@@ -1718,10 +1972,11 @@ func (s *OpStore) queryDirsPage(ctx context.Context, project, prefix, parentKey 
 	return out, hasMore, rows.Err()
 }
 
-func (s *OpStore) queryFilesPage(ctx context.Context, project, prefix, parentKey string, limit int, cur dirCursor, hasCur bool, sortOrder string, includeSystem bool, foldedCopies map[string]bool, conflictCounts map[string]int) ([]DirListFile, bool, error) {
+func (s *OpStore) queryFilesPage(ctx context.Context, project, prefix, parentKey string, limit int, cur dirCursor, hasCur bool, sortOrder, sysMode string, foldedCopies map[string]bool, conflictCounts map[string]int) ([]DirListFile, bool, error) {
 	if limit <= 0 {
 		return []DirListFile{}, false, nil
 	}
+	fExpr := s.fileSortExpr()
 	out := make([]DirListFile, 0, min(limit, 64))
 	scanBatch := min(max(limit+len(foldedCopies)+8, 32), 600)
 	curState := cur
@@ -1731,34 +1986,50 @@ func (s *OpStore) queryFilesPage(ctx context.Context, project, prefix, parentKey
 		var b strings.Builder
 		args := []any{project, parentKey}
 		fromTbl := `project_files`
-		if s.d == dialectSQLite && sortOrder != "recent" {
-			fromTbl = `project_files INDEXED BY idx_pfiles_live_parent`
+		if s.d == dialectSQLite {
+			if sortOrder == "recent" {
+				fromTbl = `project_files INDEXED BY idx_pfiles_live_parent_mtime_v2`
+			} else {
+				fromTbl = `project_files INDEXED BY idx_pfiles_live_parent_name_ci`
+			}
 		}
-		b.WriteString(`SELECT ` + liveFileCols + `, COALESCE(op_unix, 0), COALESCE(op_nsec, 0) FROM ` + fromTbl + ` WHERE project = ? AND deleted = 0 AND parent_dir = ?`)
-		if !includeSystem {
+		if sortOrder == "recent" {
+			b.WriteString(`SELECT ` + liveFileCols + `, op_unix, op_nsec FROM ` + fromTbl + ` WHERE project = ? AND deleted = 0 AND parent_dir = ? AND op_unix IS NOT NULL`)
+		} else {
+			b.WriteString(`SELECT ` + liveFileCols + `, COALESCE(op_unix, 0), COALESCE(op_nsec, 0) FROM ` + fromTbl + ` WHERE project = ? AND deleted = 0 AND parent_dir = ?`)
+		}
+		switch sysMode {
+		case dirSystemOnly:
+			b.WriteString(` AND ((path >= ? AND path < ?) OR path = ?)`)
+			args = append(args, prefix+".", prefix+"/", prefix+"_lint.py")
+		case dirSystemExclude:
 			b.WriteString(` AND NOT ((path >= ? AND path < ?) OR path = ?)`)
 			args = append(args, prefix+".", prefix+"/", prefix+"_lint.py")
 		}
 		if hasState {
 			curKey := sqlPathKey(curState.Path)
+			curSortKey := curState.SortKey
+			if curSortKey == "" {
+				curSortKey = asciiLower(curState.Path)
+			}
 			if sortOrder == "recent" {
 				if curState.Phase == "d" {
 					// Equal-timestamp files follow equal-timestamp dirs.
-					b.WriteString(` AND COALESCE(op_unix, 0) <= ? AND (COALESCE(op_unix, 0) < ? OR (COALESCE(op_unix, 0) = ? AND COALESCE(op_nsec, 0) <= ?))`)
+					b.WriteString(` AND op_unix <= ? AND (op_unix < ? OR (op_unix = ? AND op_nsec <= ?))`)
 					args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec))
 				} else {
-					b.WriteString(` AND COALESCE(op_unix, 0) <= ? AND (COALESCE(op_unix, 0) < ? OR (COALESCE(op_unix, 0) = ? AND (COALESCE(op_nsec, 0) < ? OR (COALESCE(op_nsec, 0) = ? AND path > ?))))`)
-					args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec), int(curState.Nsec), curKey)
+					b.WriteString(` AND op_unix <= ? AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND (` + fExpr + ` > ? OR (` + fExpr + ` = ? AND path > ?))))))`)
+					args = append(args, curState.Unix, curState.Unix, curState.Unix, int(curState.Nsec), int(curState.Nsec), curSortKey, curSortKey, curKey)
 				}
 			} else {
-				b.WriteString(` AND path > ?`)
-				args = append(args, curKey)
+				b.WriteString(` AND (` + fExpr + ` > ? OR (` + fExpr + ` = ? AND path > ?))`)
+				args = append(args, curSortKey, curSortKey, curKey)
 			}
 		}
 		if sortOrder == "recent" {
-			b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT ?`)
+			b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, ` + fExpr + ` ASC, path ASC LIMIT ?`)
 		} else {
-			b.WriteString(` ORDER BY parent_dir ASC, path ASC LIMIT ?`)
+			b.WriteString(` ORDER BY ` + fExpr + ` ASC, path ASC LIMIT ?`)
 		}
 		args = append(args, scanBatch)
 
@@ -1788,9 +2059,13 @@ func (s *OpStore) queryFilesPage(ctx context.Context, project, prefix, parentKey
 			} else {
 				fi.Time = timeFromUnixNsec(ou, int32(ons))
 			}
-			lastRow = dirCursor{Phase: "f", Path: p, Unix: ou, Nsec: int32(ons)}
+			lastRow = dirCursor{Phase: "f", SortKey: asciiLower(p), Path: p, Unix: ou, Nsec: int32(ons)}
 			name := stdpath.Base(p)
-			if !includeSystem && isSystemName(name) {
+			sys := isSystemName(name)
+			if sysMode == dirSystemExclude && sys {
+				continue
+			}
+			if sysMode == dirSystemOnly && !sys {
 				continue
 			}
 			if foldedCopies[p] {
@@ -1842,8 +2117,19 @@ func (s *OpStore) loadVisibleFilesUnderPrefix(ctx context.Context, project, pref
 }
 
 // buildDirPageFromFiles builds a DirPage strictly from an in-memory map of
-// visible files (used by DirSource, Desktop volumesBackend, and S2 when vis.hides()).
+// visible files (compatibility wrapper).
 func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, cur dirCursor, hasCur bool, sortOrder string, includeSystem bool) DirPage {
+	sysMode := dirSystemExclude
+	if includeSystem {
+		sysMode = dirSystemInclude
+	}
+	return buildDirPageFromFilesOpts(prefix, files, limit, cur, hasCur, sortOrder, sysMode, true)
+}
+
+func buildDirPageFromFilesOpts(prefix string, files map[string]FileInfo, limit int, cur dirCursor, hasCur bool, sortOrder, sysMode string, foldConflicts bool) DirPage {
+	if sysMode == "" {
+		sysMode = dirSystemExclude
+	}
 	type dirInfo struct {
 		direct int64
 		latest time.Time
@@ -1891,30 +2177,54 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 		}
 	}
 
-	// Fold conflict copies in directFiles.
+	// Fold conflict copies in directFiles when requested.
 	folded := make(map[string]bool)
 	conflictCounts := make(map[string]int)
-	for p := range directFiles {
-		orig, _, _, ok := parseConflictPath(p)
-		if ok {
+	if foldConflicts {
+		// Build NFC index for directFiles when non-ASCII paths exist.
+		var nfcIndex map[string]string
+		for p := range directFiles {
+			if hasNonASCIIBytes(p) {
+				if nfcIndex == nil {
+					nfcIndex = make(map[string]string)
+				}
+				nfc := norm.NFC.String(p)
+				if _, ok := nfcIndex[nfc]; !ok {
+					nfcIndex[nfc] = p
+				}
+			}
+		}
+		for p := range directFiles {
+			orig, _, _, ok := parseConflictPath(p)
+			if !ok {
+				continue
+			}
 			if _, exists := directFiles[orig]; exists {
 				folded[p] = true
 				conflictCounts[orig]++
+			} else if nfcIndex != nil && hasNonASCIIBytes(orig) {
+				if canon, exists := nfcIndex[norm.NFC.String(orig)]; exists {
+					folded[p] = true
+					conflictCounts[canon]++
+				}
 			}
 		}
 	}
 
 	var allDirs []DirListDir
-	hasSystem := false
+	sysDirs := 0
 	for d, di := range dirsMap {
 		noSlash := strings.TrimSuffix(d, "/")
 		name := stdpath.Base(noSlash)
 		sys := isSystemName(name)
 		if sys {
-			hasSystem = true
-			if !includeSystem {
-				continue
-			}
+			sysDirs++
+		}
+		if sysMode == dirSystemExclude && sys {
+			continue
+		}
+		if sysMode == dirSystemOnly && !sys {
+			continue
 		}
 		cnt := subDirectFiles[d] + int64(len(subSubDirs[d]))
 		allDirs = append(allDirs, DirListDir{
@@ -1926,6 +2236,7 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 	}
 
 	var allFiles []DirListFile
+	sysFiles := 0
 	for p, fi := range directFiles {
 		if folded[p] {
 			continue
@@ -1933,10 +2244,13 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 		name := stdpath.Base(p)
 		sys := isSystemName(name)
 		if sys {
-			hasSystem = true
-			if !includeSystem {
-				continue
-			}
+			sysFiles++
+		}
+		if sysMode == dirSystemExclude && sys {
+			continue
+		}
+		if sysMode == dirSystemOnly && !sys {
+			continue
 		}
 		allFiles = append(allFiles, DirListFile{
 			Name:          name,
@@ -1952,87 +2266,43 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 		})
 	}
 
-	if sortOrder == "recent" {
-		sort.Slice(allDirs, func(i, j int) bool {
-			ui, nsi := opUnixNsec(allDirs[i].Time)
-			uj, nsj := opUnixNsec(allDirs[j].Time)
-			if ui != uj {
-				return ui > uj
-			}
-			if nsi != nsj {
-				return nsi > nsj
-			}
-			return allDirs[i].Path+"/" < allDirs[j].Path+"/"
-		})
-		sort.Slice(allFiles, func(i, j int) bool {
-			ui, nsi := opUnixNsec(allFiles[i].Time)
-			uj, nsj := opUnixNsec(allFiles[j].Time)
-			if ui != uj {
-				return ui > uj
-			}
-			if nsi != nsj {
-				return nsi > nsj
-			}
-			return allFiles[i].Path < allFiles[j].Path
-		})
-	} else {
-		sort.Slice(allDirs, func(i, j int) bool { return allDirs[i].Path < allDirs[j].Path })
-		sort.Slice(allFiles, func(i, j int) bool { return allFiles[i].Path < allFiles[j].Path })
+	dirCurOf := func(d DirListDir) dirCursor {
+		u, ns := opUnixNsec(d.Time)
+		return dirCursor{Phase: "d", SortKey: dirKeyForDir(d.Path), Path: d.Path, Unix: u, Nsec: ns}
 	}
+	fileCurOf := func(f DirListFile) dirCursor {
+		u, ns := opUnixNsec(f.Time)
+		return dirCursor{Phase: "f", SortKey: asciiLower(f.Path), Path: f.Path, Unix: u, Nsec: ns}
+	}
+	sort.Slice(allDirs, func(i, j int) bool {
+		return compareDirSortKey(sortOrder, dirCurOf(allDirs[i]), dirCurOf(allDirs[j])) < 0
+	})
+	sort.Slice(allFiles, func(i, j int) bool {
+		return compareDirSortKey(sortOrder, fileCurOf(allFiles[i]), fileCurOf(allFiles[j])) < 0
+	})
 
+	sysCount := sysDirs + sysFiles
 	out := DirPage{
-		Prefix:    prefix,
-		DirCount:  len(allDirs),
-		FileCount: len(allFiles),
-		HasSystem: hasSystem,
-		Dirs:      []DirListDir{},
-		Files:     []DirListFile{},
+		Prefix:      prefix,
+		DirCount:    len(allDirs),
+		FileCount:   len(allFiles),
+		SystemCount: sysCount,
+		HasSystem:   sysCount > 0,
+		Dirs:        []DirListDir{},
+		Files:       []DirListFile{},
 	}
 
 	dirAfterCur := func(d DirListDir) bool {
 		if !hasCur {
 			return true
 		}
-		dp := d.Path + "/"
-		if sortOrder == "recent" {
-			du, dns := opUnixNsec(d.Time)
-			if du != cur.Unix {
-				return du < cur.Unix
-			}
-			if dns != cur.Nsec {
-				return dns < cur.Nsec
-			}
-			if cur.Phase == "f" {
-				return false
-			}
-			return dp > cur.Path
-		}
-		if cur.Phase != "d" {
-			return false
-		}
-		return dp > cur.Path
+		return compareDirSortKey(sortOrder, dirCurOf(d), cur) > 0
 	}
 	fileAfterCur := func(f DirListFile) bool {
 		if !hasCur {
 			return true
 		}
-		if sortOrder == "recent" {
-			fu, fns := opUnixNsec(f.Time)
-			if fu != cur.Unix {
-				return fu < cur.Unix
-			}
-			if fns != cur.Nsec {
-				return fns < cur.Nsec
-			}
-			if cur.Phase == "d" {
-				return true
-			}
-			return f.Path > cur.Path
-		}
-		if cur.Phase != "f" {
-			return true
-		}
-		return f.Path > cur.Path
+		return compareDirSortKey(sortOrder, fileCurOf(f), cur) > 0
 	}
 
 	if sortOrder == "recent" {
@@ -2082,8 +2352,7 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 			}
 			out.Dirs = append(out.Dirs, d)
 			rem--
-			du, dns := opUnixNsec(d.Time)
-			lastCur = dirCursor{Phase: "d", Path: d.Path + "/", Unix: du, Nsec: dns}
+			lastCur = dirCurOf(d)
 		}
 	}
 	moreFiles := false
@@ -2098,8 +2367,7 @@ func buildDirPageFromFiles(prefix string, files map[string]FileInfo, limit int, 
 			}
 			out.Files = append(out.Files, f)
 			rem--
-			fu, fns := opUnixNsec(f.Time)
-			lastCur = dirCursor{Phase: "f", Path: f.Path, Unix: fu, Nsec: fns}
+			lastCur = fileCurOf(f)
 		}
 	} else if !moreDirs {
 		if len(allFiles) > 0 {
@@ -2122,18 +2390,19 @@ type ResolveTwin struct {
 }
 
 type ResolveStatResult struct {
-	Kind           string        `json:"kind"` // "file"|"dir"|"symlink"|"nfc_redirect"|"nfc_ambiguous"|"moved"|"missing"
-	Entry          any           `json:"entry,omitempty"`
-	CanonicalPath  string        `json:"canonical_path,omitempty"`
-	TargetKind     string        `json:"target_kind,omitempty"`
-	NFCTwins       []ResolveTwin `json:"nfc_twins,omitempty"`
-	CaseTwins      []ResolveTwin `json:"case_twins,omitempty"`
-	MovedTo        string        `json:"moved_to,omitempty"`
-	MovedKind      string        `json:"moved_kind,omitempty"`
-	LinkInProject  *bool         `json:"link_in_project,omitempty"`
-	ConflictCopies []string      `json:"conflict_copies,omitempty"`
-	OriginalExists *bool         `json:"original_exists,omitempty"`
-	Ancestors      []DirPage     `json:"ancestors,omitempty"`
+	Kind            string        `json:"kind"` // "file"|"dir"|"symlink"|"nfc_redirect"|"nfc_ambiguous"|"moved"|"missing"
+	Entry           any           `json:"entry,omitempty"`
+	CanonicalPath   string        `json:"canonical_path,omitempty"`
+	TargetKind      string        `json:"target_kind,omitempty"`
+	NFCTwins        []ResolveTwin `json:"nfc_twins,omitempty"`
+	CaseTwins       []ResolveTwin `json:"case_twins,omitempty"`
+	MovedTo         string        `json:"moved_to,omitempty"`
+	MovedKind       string        `json:"moved_kind,omitempty"`
+	LinkInProject   *bool         `json:"link_in_project,omitempty"`
+	ConflictCopies  []string      `json:"conflict_copies,omitempty"`
+	OriginalExists  *bool         `json:"original_exists,omitempty"`
+	Ancestors       []DirPage     `json:"ancestors,omitempty"`
+	AncestorEntries []DirListDir  `json:"ancestor_entries,omitempty"`
 }
 
 func resolveSymlinkInProject(fromPath, target string) (string, bool) {
@@ -2178,38 +2447,51 @@ func utf8PrefixUpper(p string) (string, bool) {
 
 func (s *OpStore) findConflictCopiesFor(ctx context.Context, project, origPath string, vis pathFilter) ([]string, error) {
 	prefix := origPath + ".bdrive-conflict-"
-	var rows *sql.Rows
-	var err error
-	if hi, ok := utf8PrefixUpper(prefix); ok {
-		rows, err = s.r.QueryContext(ctx,
-			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ? AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
-			project, sqlPathKey(prefix), sqlPathKey(hi),
-		)
-	} else {
-		rows, err = s.r.QueryContext(ctx,
-			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
-			project, sqlPathKey(prefix),
-		)
-	}
+	parent := parentDir(origPath)
+	rows, err := s.r.QueryContext(ctx,
+		s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = ? AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
+		project, parent,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	wantNFC := norm.NFC.String(origPath)
+	nonASCII := hasNonASCIIBytes(origPath)
+	seen := make(map[string]bool)
 	var out []string
+	check := func(p string) {
+		if seen[p] || !vis.canRead(p) {
+			return
+		}
+		orig, _, _, ok := parseConflictPath(p)
+		if !ok {
+			return
+		}
+		if orig == origPath || (nonASCII && norm.NFC.String(orig) == wantNFC) {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	_ = prefix
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		p := decodeSQLPathKey(raw)
-		if !vis.canRead(p) {
-			continue
-		}
-		if orig, _, _, ok := parseConflictPath(p); ok && orig == origPath {
-			out = append(out, p)
+		check(decodeSQLPathKey(raw))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if nonASCII {
+		if raws, rerr := s.listRawLiveFiles(ctx, project, vis); rerr == nil {
+			for _, r := range raws {
+				check(r.path)
+			}
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // HasConflictCopyWithBlob reports whether any live conflict copy of origPath
@@ -2313,8 +2595,8 @@ func (s *OpStore) findDirTwins(ctx context.Context, project, cleanPath string, v
 			caseDirs = append(caseDirs, noSlash)
 		}
 	}
-	sort.Strings(nfcDirs)
-	sort.Strings(caseDirs)
+	sort.Slice(nfcDirs, func(i, j int) bool { return asciiLowerCmp(nfcDirs[i], nfcDirs[j]) < 0 })
+	sort.Slice(caseDirs, func(i, j int) bool { return asciiLowerCmp(caseDirs[i], caseDirs[j]) < 0 })
 	return nfcDirs, caseDirs, nil
 }
 
@@ -2348,10 +2630,15 @@ func (s *OpStore) findFileTwins(ctx context.Context, project, p string, vis path
 			caseFiles = append(caseFiles, cand)
 		}
 	}
-	return nfcFiles, caseFiles, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(nfcFiles, func(i, j int) bool { return asciiLowerCmp(nfcFiles[i], nfcFiles[j]) < 0 })
+	sort.Slice(caseFiles, func(i, j int) bool { return asciiLowerCmp(caseFiles[i], caseFiles[j]) < 0 })
+	return nfcFiles, caseFiles, nil
 }
 
-func (s *OpStore) loadAncestorsPages(ctx context.Context, project, targetPath string, isDir bool, sortOrder string, vis pathFilter) ([]DirPage, error) {
+func (s *OpStore) loadAncestorsPages(ctx context.Context, project, targetPath string, isDir bool, sortOrder string, nestedLimit int, vis pathFilter) ([]DirPage, []DirListDir, error) {
 	var prefixes []string
 	prefixes = append(prefixes, "")
 	for _, anc := range dirAncestorsLogical(targetPath) {
@@ -2367,35 +2654,88 @@ func (s *OpStore) loadAncestorsPages(ctx context.Context, project, targetPath st
 		}
 	}
 	out := make([]DirPage, 0, len(prefixes))
+	var entries []DirListDir
 	for _, pfx := range prefixes {
 		if pfx != "" && vis.hides() {
 			hasVis, err := s.HasLivePrefix(ctx, project, pfx, vis)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !hasVis {
 				continue
 			}
+			if visFiles, verr := s.loadVisibleFilesUnderPrefix(ctx, project, pfx, vis); verr == nil {
+				subDirs := map[string]bool{}
+				directFiles := int64(0)
+				var latest time.Time
+				for fp, fi := range visFiles {
+					if fi.Time.After(latest) {
+						latest = fi.Time
+					}
+					tail := strings.TrimPrefix(fp, pfx)
+					if slash := strings.IndexByte(tail, '/'); slash < 0 {
+						directFiles++
+					} else {
+						subDirs[tail[:slash+1]] = true
+					}
+				}
+				noSlash := strings.TrimSuffix(pfx, "/")
+				entries = append(entries, DirListDir{
+					Name:      stdpath.Base(noSlash),
+					Path:      noSlash,
+					ItemCount: directFiles + int64(len(subDirs)),
+					Time:      latest,
+				})
+			}
 		} else if pfx != "" {
-			var one int
-			err := s.r.QueryRowContext(ctx, s.q(`SELECT 1 FROM project_dirs WHERE project = ? AND dir_path = ?`), project, sqlPathKey(pfx)).Scan(&one)
+			var cnt, lu int64
+			var lns int32
+			err := s.r.QueryRowContext(ctx, s.q(`SELECT direct_items, latest_unix, latest_nsec FROM project_dirs WHERE project = ? AND dir_path = ?`), project, sqlPathKey(pfx)).Scan(&cnt, &lu, &lns)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, nil, err
+			}
+			noSlash := strings.TrimSuffix(pfx, "/")
+			entries = append(entries, DirListDir{
+				Name:      stdpath.Base(noSlash),
+				Path:      noSlash,
+				ItemCount: cnt,
+				Time:      timeFromUnixNsec(lu, lns),
+			})
+		}
+		pgLimit := 100
+		pgSort := sortOrder
+		if nestedLimit > 0 {
+			if pfx == "" {
+				pgLimit = 500
+			} else {
+				pgLimit = nestedLimit
+				pgSort = "recent"
 			}
 		}
-		pg, err := s.ListDirPage(ctx, project, pfx, 100, "", sortOrder, false, vis)
+		pg, err := s.ListDirPageOpts(ctx, project, ListDirOpts{
+			Prefix:        pfx,
+			Limit:         pgLimit,
+			Sort:          pgSort,
+			System:        dirSystemExclude,
+			FoldConflicts: true,
+			Vis:           vis,
+		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, pg)
 	}
-	return out, nil
+	return out, entries, nil
 }
 
 func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncestors bool, sortOrder string, vis pathFilter) (ResolveStatResult, error) {
+	return s.ResolveStatOpts(ctx, project, p, wantAncestors, sortOrder, 0, vis)
+}
+
+func (s *OpStore) ResolveStatOpts(ctx context.Context, project, p string, wantAncestors bool, sortOrder string, nestedLimit int, vis pathFilter) (ResolveStatResult, error) {
 	if err := s.ensureDirsReady(ctx, project); err != nil {
 		return ResolveStatResult{}, err
 	}
@@ -2437,10 +2777,8 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 			}
 			if orig, _, _, isConflict := parseConflictPath(p); isConflict {
 				origLive := false
-				if vis.canRead(orig) {
-					if _, ok, err := s.LiveFile(ctx, project, orig); err == nil && ok {
-						origLive = true
-					}
+				if resolved, rerr := s.resolveConflictOriginals(ctx, project, []string{orig}, vis); rerr == nil && resolved[orig] != "" {
+					origLive = true
 				}
 				res.OriginalExists = &origLive
 			}
@@ -2455,11 +2793,14 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 				res.LinkInProject = &inProj
 			}
 			if wantAncestors {
-				ancs, err := s.loadAncestorsPages(ctx, project, p, false, sortOrder, vis)
+				ancs, ancEntries, err := s.loadAncestorsPages(ctx, project, p, false, sortOrder, nestedLimit, vis)
 				if err != nil {
 					return ResolveStatResult{}, err
 				}
 				res.Ancestors = ancs
+				if len(ancEntries) > 0 {
+					res.AncestorEntries = ancEntries
+				}
 			}
 			return res, nil
 		}
@@ -2494,6 +2835,7 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 		}
 		if isDir {
 			var ancs []DirPage
+			var ancEntries []DirListDir
 			if vis.hides() {
 				visFiles, err := s.loadVisibleFilesUnderPrefix(ctx, project, dirKey, vis)
 				if err != nil {
@@ -2520,7 +2862,7 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 			}
 			if wantAncestors {
 				var aerr error
-				ancs, aerr = s.loadAncestorsPages(ctx, project, clean, true, sortOrder, vis)
+				ancs, ancEntries, aerr = s.loadAncestorsPages(ctx, project, clean, true, sortOrder, nestedLimit, vis)
 				if aerr != nil {
 					return ResolveStatResult{}, aerr
 				}
@@ -2534,12 +2876,13 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 					ItemCount: dirItemCount,
 					Time:      dirTime,
 				},
-				Ancestors: ancs,
+				Ancestors:       ancs,
+				AncestorEntries: ancEntries,
 			}, nil
 		}
 	}
 
-	// 3. NFC & case twins.
+	// 3. NFC & case twins (dirs first, deduplicated across dirs/files).
 	nfcFiles, caseFiles, err := s.findFileTwins(ctx, project, p, vis)
 	if err != nil {
 		return ResolveStatResult{}, err
@@ -2551,18 +2894,36 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 			return ResolveStatResult{}, err
 		}
 	}
+	seenNFC := map[string]bool{}
 	var nfcTwins []ResolveTwin
 	for _, d := range nfcDirs {
+		if seenNFC[d] {
+			continue
+		}
+		seenNFC[d] = true
 		nfcTwins = append(nfcTwins, ResolveTwin{Path: d, Kind: "dir"})
 	}
 	for _, f := range nfcFiles {
+		if seenNFC[f] {
+			continue
+		}
+		seenNFC[f] = true
 		nfcTwins = append(nfcTwins, ResolveTwin{Path: f, Kind: "file"})
 	}
+	seenCase := map[string]bool{}
 	var caseTwins []ResolveTwin
 	for _, d := range caseDirs {
+		if seenCase[d] {
+			continue
+		}
+		seenCase[d] = true
 		caseTwins = append(caseTwins, ResolveTwin{Path: d, Kind: "dir"})
 	}
 	for _, f := range caseFiles {
+		if seenCase[f] {
+			continue
+		}
+		seenCase[f] = true
 		caseTwins = append(caseTwins, ResolveTwin{Path: f, Kind: "file"})
 	}
 
@@ -2575,11 +2936,14 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 			CaseTwins:     caseTwins,
 		}
 		if wantAncestors {
-			ancs, err := s.loadAncestorsPages(ctx, project, tw.Path, tw.Kind == "dir", sortOrder, vis)
+			ancs, ancEntries, err := s.loadAncestorsPages(ctx, project, tw.Path, tw.Kind == "dir", sortOrder, nestedLimit, vis)
 			if err != nil {
 				return ResolveStatResult{}, err
 			}
 			res.Ancestors = ancs
+			if len(ancEntries) > 0 {
+				res.AncestorEntries = ancEntries
+			}
 		}
 		return res, nil
 	}
@@ -2605,11 +2969,14 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 				CaseTwins: caseTwins,
 			}
 			if wantAncestors {
-				ancs, err := s.loadAncestorsPages(ctx, project, to, false, sortOrder, vis)
+				ancs, ancEntries, err := s.loadAncestorsPages(ctx, project, to, false, sortOrder, nestedLimit, vis)
 				if err != nil {
 					return ResolveStatResult{}, err
 				}
 				res.Ancestors = ancs
+				if len(ancEntries) > 0 {
+					res.AncestorEntries = ancEntries
+				}
 			}
 			return res, nil
 		}
@@ -2627,11 +2994,14 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 				CaseTwins: caseTwins,
 			}
 			if wantAncestors {
-				ancs, err := s.loadAncestorsPages(ctx, project, to, true, sortOrder, vis)
+				ancs, ancEntries, err := s.loadAncestorsPages(ctx, project, to, true, sortOrder, nestedLimit, vis)
 				if err != nil {
 					return ResolveStatResult{}, err
 				}
 				res.Ancestors = ancs
+				if len(ancEntries) > 0 {
+					res.AncestorEntries = ancEntries
+				}
 			}
 			return res, nil
 		}
@@ -2643,12 +3013,15 @@ func (s *OpStore) ResolveStat(ctx context.Context, project, p string, wantAncest
 		CaseTwins: caseTwins,
 	}
 	if wantAncestors && clean != "" {
-		ancs, err := s.loadAncestorsPages(ctx, project, clean, false, sortOrder, vis)
+		ancs, ancEntries, err := s.loadAncestorsPages(ctx, project, clean, false, sortOrder, nestedLimit, vis)
 		if err != nil {
 			return ResolveStatResult{}, err
 		}
 		if len(ancs) > 0 {
 			res.Ancestors = ancs
+		}
+		if len(ancEntries) > 0 {
+			res.AncestorEntries = ancEntries
 		}
 	}
 	return res, nil
@@ -2661,6 +3034,7 @@ type SearchDirHit struct {
 	Path   string     `json:"path"`
 	Score  float64    `json:"score"`
 	Ranges []fzyRange `json:"ranges"`
+	Typo   bool       `json:"typo,omitempty"`
 }
 
 type SearchFileHit struct {
@@ -2668,6 +3042,7 @@ type SearchFileHit struct {
 	Path   string     `json:"path"`
 	Score  float64    `json:"score"`
 	Ranges []fzyRange `json:"ranges"`
+	Typo   bool       `json:"typo,omitempty"`
 	Size   int64      `json:"size,omitempty"`
 	Time   time.Time  `json:"time,omitzero"`
 	User   string     `json:"user,omitempty"`
@@ -2684,7 +3059,111 @@ type SearchResult struct {
 	FileCount int             `json:"file_count"`
 }
 
+type SearchOpts struct {
+	Query            string
+	Prefix           string
+	Kind             string
+	LimitDirs        int
+	LimitFiles       int
+	NameOnly         bool
+	ExcludeConflicts bool
+	UnifiedPool      bool
+	Vis              pathFilter
+}
+
 func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind string, limitDirs, limitFiles int, nameOnly bool, vis pathFilter) (SearchResult, error) {
+	return s.SearchPathsOpts(ctx, project, SearchOpts{
+		Query:      query,
+		Prefix:     prefix,
+		Kind:       kind,
+		LimitDirs:  limitDirs,
+		LimitFiles: limitFiles,
+		NameOnly:   nameOnly,
+		Vis:        vis,
+	})
+}
+
+func toSubsequenceLike(rs []rune) string {
+	var b strings.Builder
+	b.WriteByte('%')
+	for _, r := range rs {
+		if b.Len() > 60 {
+			break
+		}
+		b.WriteString(escapeLikeSQL(pathFold(string(r))))
+		b.WriteByte('%')
+	}
+	return b.String()
+}
+
+func fzyHasCleanMatch(fq fzyQuery, labels []string, nameOnly bool) bool {
+	if len(labels) == 0 {
+		return false
+	}
+	lo := make([]int, 32)
+	suffix := make([]int, 34)
+	for _, tok := range fq.tokens {
+		if len(tok.text)+2 > len(suffix) {
+			lo = make([]int, len(tok.text)+1)
+			suffix = make([]int, len(tok.text)+2)
+		}
+	}
+	var rowsBuf []float64
+	for _, lbl := range labels {
+		prep := prepareFzy(lbl)
+		if fzyScoreLabel(fq, &prep, nameOnly, false, lo, suffix, &rowsBuf, nil) > -1e300 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *OpStore) filterNonFoldedConflicts(ctx context.Context, project string, candSet map[string]struct{}, excludeAll bool, vis pathFilter) error {
+	if len(candSet) == 0 {
+		return nil
+	}
+	if excludeAll {
+		for p := range candSet {
+			if _, _, _, ok := parseConflictPath(p); ok {
+				delete(candSet, p)
+			}
+		}
+		return nil
+	}
+	var conflictOrigs []string
+	conflictCopyMap := make(map[string]string)
+	for p := range candSet {
+		if orig, _, _, ok := parseConflictPath(p); ok && vis.canRead(orig) {
+			conflictCopyMap[p] = orig
+			conflictOrigs = append(conflictOrigs, orig)
+		}
+	}
+	if len(conflictOrigs) == 0 {
+		return nil
+	}
+	resolved, err := s.resolveConflictOriginals(ctx, project, conflictOrigs, vis)
+	if err != nil {
+		return err
+	}
+	for cp, orig := range conflictCopyMap {
+		if resolved[orig] != "" {
+			delete(candSet, cp)
+		}
+	}
+	return nil
+}
+
+func (s *OpStore) SearchPathsOpts(ctx context.Context, project string, opts SearchOpts) (SearchResult, error) {
+	query := opts.Query
+	prefix := opts.Prefix
+	kind := opts.Kind
+	limitDirs := opts.LimitDirs
+	limitFiles := opts.LimitFiles
+	nameOnly := opts.NameOnly
+	excludeConflicts := opts.ExcludeConflicts
+	unifiedPool := opts.UnifiedPool
+	vis := opts.Vis
+
 	out := SearchResult{
 		Query: query,
 		Dirs:  []SearchDirHit{},
@@ -2701,11 +3180,24 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 		return out, err
 	}
 
-	// Choose the longest token for SQL candidate narrowing.
+	if !utf8.ValidString(prefix) {
+		files, err := s.loadVisibleFilesUnderPrefix(ctx, project, prefix, vis)
+		if err != nil {
+			return out, err
+		}
+		return searchFromFilesOpts(opts, files), nil
+	}
+
+	// Longest token for SQL Tier-1 anchor narrowing.
 	anchorTok := fq.tokens[0].text
+	hasDrops := len(fq.tokens[0].drops) > 0
+	anyMultiRune := len(fq.tokens) > 1 || len(fq.tokens[0].text) >= 2
 	for _, t := range fq.tokens[1:] {
 		if len(t.text) > len(anchorTok) {
 			anchorTok = t.text
+		}
+		if len(t.drops) > 0 {
+			hasDrops = true
 		}
 	}
 	anchorFold := pathFold(string(anchorTok))
@@ -2713,17 +3205,9 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 	wantDirs := kind == "all" || kind == "dir"
 	wantFiles := kind == "all" || kind == "file"
 
-	if !utf8.ValidString(prefix) {
-		files, err := s.loadVisibleFilesUnderPrefix(ctx, project, prefix, vis)
-		if err != nil {
-			return out, err
-		}
-		return searchFromFiles(query, prefix, kind, limitDirs, limitFiles, nameOnly, files), nil
-	}
-
 	// 1. Directory candidates from project_dirs.
+	var candDirs []string
 	if wantDirs && limitDirs > 0 {
-		var candDirs []string
 		if vis.hides() {
 			files, err := s.loadVisibleFilesUnderPrefix(ctx, project, prefix, vis)
 			if err != nil {
@@ -2773,44 +3257,51 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 			rows.Close()
 		}
 		sort.Strings(candDirs)
-		hits, total := fzySearch(query, candDirs, limitDirs, nameOnly)
-		out.DirCount = total
-		for _, h := range hits {
-			p := candDirs[h.index]
-			out.Dirs = append(out.Dirs, SearchDirHit{
-				Name:   stdpath.Base(p),
-				Path:   p,
-				Score:  h.score,
-				Ranges: h.ranges,
-			})
-		}
 	}
 
-	// 2. File candidates: Tier-1 base_fold prefix + Tier-2 path_fold substring + Tier-3 subsequence/typo fallback.
+	// 2. File candidates: index-only path scans across Tier-1 prefix, Tier-2 multi-token
+	// substring AND, Tier-3 clean subsequence AND, and optional 1-char-drop typo pass.
+	var candFilePaths []string
 	if wantFiles && limitFiles > 0 {
-		candSet := make(map[string]FileInfo)
-		addRows := func(rows *sql.Rows) error {
+		candSet := make(map[string]struct{})
+		collectPaths := func(querySQL string, args []any) error {
+			rows, err := s.r.QueryContext(ctx, s.q(querySQL), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
 			for rows.Next() {
-				p, fi, err := scanLiveFileRow(rows)
-				if err != nil {
+				var raw string
+				if err := rows.Scan(&raw); err != nil {
 					return err
 				}
+				p := decodeSQLPathKey(raw)
 				if prefix != "" && !strings.HasPrefix(p, prefix) {
 					continue
 				}
 				if vis.hides() && !vis.canRead(p) {
 					continue
 				}
-				candSet[p] = fi
+				if excludeConflicts {
+					if _, _, _, isC := parseConflictPath(p); isC {
+						continue
+					}
+				}
+				candSet[p] = struct{}{}
 			}
 			return rows.Err()
 		}
 
-		// Tier-1: base_fold prefix via idx_pfiles_live_base_fold.
+		foldCol := "path_fold"
+		if nameOnly {
+			foldCol = "base_fold"
+		}
+
+		// Tier-1: base_fold prefix via covering idx_pfiles_live_base_fold_inc.
 		if anchorFold != "" {
 			var b strings.Builder
 			args := []any{project, anchorFold}
-			b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0 AND base_fold >= ?`)
+			b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND base_fold >= ?`)
 			if hi, ok := utf8PrefixUpper(anchorFold); ok {
 				b.WriteString(` AND base_fold < ?`)
 				args = append(args, hi)
@@ -2820,237 +3311,227 @@ func (s *OpStore) SearchPaths(ctx context.Context, project, query, prefix, kind 
 				args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
 			}
 			appendVisiblePathSQL(&b, &args, "path", vis)
-			b.WriteString(` LIMIT 2000`)
-			rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
-			if err != nil {
+			b.WriteString(` LIMIT 5000`)
+			if err := collectPaths(b.String(), args); err != nil {
 				return out, err
 			}
-			if err := addRows(rows); err != nil {
-				rows.Close()
-				return out, err
-			}
-			rows.Close()
 		}
 
-		// Tier-2: path_fold substring via idx_pfiles_live_fold (or base_fold when nameOnly).
+		// Tier-2: all tokens substring AND on foldCol (no single-token truncation!).
 		if anchorFold != "" {
-			foldCol := "path_fold"
-			if nameOnly {
-				foldCol = "base_fold"
+			var b strings.Builder
+			args := []any{project}
+			b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0`)
+			for _, tok := range fq.tokens {
+				tf := pathFold(string(tok.text))
+				if tf == "" {
+					continue
+				}
+				if s.d == dialectPostgres {
+					b.WriteString(` AND ` + foldCol + ` LIKE ? ESCAPE '\'`)
+					args = append(args, "%"+escapeLikeSQL(tf)+"%")
+				} else {
+					b.WriteString(` AND INSTR(` + foldCol + `, ?) > 0`)
+					args = append(args, tf)
+				}
 			}
-			if s.d == dialectSQLite && prefix == "" {
-				// Encourage SQLite to scan the partial index (project, foldCol) rather than
-				// performing 136k random heap fetches across project_files.
-				var b strings.Builder
-				args := []any{project, anchorFold}
-				b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND INSTR(` + foldCol + `, ?) > 0`)
-				appendVisiblePathSQL(&b, &args, "path", vis)
-				b.WriteString(` ORDER BY ` + foldCol + ` LIMIT 2000`)
-				rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
-				if err != nil {
-					return out, err
-				}
-				var matched []string
-				for rows.Next() {
-					var raw string
-					if err := rows.Scan(&raw); err != nil {
-						rows.Close()
-						return out, err
-					}
-					p := decodeSQLPathKey(raw)
-					if vis.hides() && !vis.canRead(p) {
-						continue
-					}
-					if _, exists := candSet[p]; !exists {
-						matched = append(matched, p)
-					}
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
-					return out, err
-				}
-				rows.Close()
-				if len(matched) > 0 {
-					liveMap, err := s.LiveFilesBatch(ctx, project, matched, vis)
-					if err != nil {
-						return out, err
-					}
-					for p, fi := range liveMap {
-						candSet[p] = fi
-					}
-				}
-			} else {
-				var b strings.Builder
-				args := []any{project, "%" + escapeLikeSQL(anchorFold) + "%"}
-				b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0 AND ` + foldCol + ` LIKE ? ESCAPE '\'`)
-				if prefix != "" {
-					b.WriteString(` AND path >= ? AND path < ?`)
-					args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
-				}
-				appendVisiblePathSQL(&b, &args, "path", vis)
-				b.WriteString(` LIMIT 2000`)
-				rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
-				if err != nil {
-					return out, err
-				}
-				if err := addRows(rows); err != nil {
-					rows.Close()
-					return out, err
-				}
-				rows.Close()
+			if prefix != "" {
+				b.WriteString(` AND path >= ? AND path < ?`)
+				args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+			}
+			appendVisiblePathSQL(&b, &args, "path", vis)
+			b.WriteString(` LIMIT 5000`)
+			if err := collectPaths(b.String(), args); err != nil {
+				return out, err
 			}
 		}
 
-		// Score Tier-1+2 candidates first, then fall back to Tier-3 subsequence search
-		// only when validated fzy matches are fewer than limitFiles.
-		hits, total, err := s.scoreSearchFiles(ctx, project, query, limitFiles, nameOnly, vis, candSet)
+		// Tier-3 (clean subsequence): ANDed subsequence across all tokens, NEVER skipped
+		// when Tier-2 fills limitFiles so acronym/word-boundary matches always surface.
+		if anyMultiRune {
+			var b strings.Builder
+			args := []any{project}
+			b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0`)
+			for _, tok := range fq.tokens {
+				pat := toSubsequenceLike(tok.text)
+				if pat != "" {
+					b.WriteString(` AND ` + foldCol + ` LIKE ? ESCAPE '\'`)
+					args = append(args, pat)
+				}
+			}
+			if prefix != "" {
+				b.WriteString(` AND path >= ? AND path < ?`)
+				args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+			}
+			appendVisiblePathSQL(&b, &args, "path", vis)
+			b.WriteString(` LIMIT 5000`)
+			if err := collectPaths(b.String(), args); err != nil {
+				return out, err
+			}
+		}
+
+		if err := s.filterNonFoldedConflicts(ctx, project, candSet, excludeConflicts, vis); err != nil {
+			return out, err
+		}
+
+		// Separated typo 1-char-drop pass (only when a token has >= 5 runes).
+		if hasDrops {
+			cleanFiles := make([]string, 0, len(candSet))
+			for p := range candSet {
+				cleanFiles = append(cleanFiles, p)
+			}
+			cleanFound := fzyHasCleanMatch(fq, cleanFiles, nameOnly)
+			if !cleanFound && unifiedPool && len(candDirs) > 0 {
+				cleanFound = fzyHasCleanMatch(fq, candDirs, nameOnly)
+			}
+			typoCol := foldCol
+			if cleanFound {
+				// Per fzySearch: typoNameOnly = nameOnly || found > 0.
+				typoCol = "base_fold"
+			}
+			var b strings.Builder
+			args := []any{project}
+			b.WriteString(`SELECT path FROM project_files WHERE project = ? AND deleted = 0`)
+			for _, tok := range fq.tokens {
+				if len(tok.drops) == 0 {
+					pat := toSubsequenceLike(tok.text)
+					b.WriteString(` AND ` + typoCol + ` LIKE ? ESCAPE '\'`)
+					args = append(args, pat)
+					continue
+				}
+				b.WriteString(` AND (` + typoCol + ` LIKE ? ESCAPE '\'`)
+				args = append(args, toSubsequenceLike(tok.text))
+				for _, d := range tok.drops {
+					b.WriteString(` OR ` + typoCol + ` LIKE ? ESCAPE '\'`)
+					args = append(args, toSubsequenceLike(d.text))
+				}
+				b.WriteByte(')')
+			}
+			if prefix != "" {
+				b.WriteString(` AND path >= ? AND path < ?`)
+				args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
+			}
+			appendVisiblePathSQL(&b, &args, "path", vis)
+			b.WriteString(` LIMIT 3000`)
+			if err := collectPaths(b.String(), args); err != nil {
+				return out, err
+			}
+			if err := s.filterNonFoldedConflicts(ctx, project, candSet, excludeConflicts, vis); err != nil {
+				return out, err
+			}
+		}
+
+		candFilePaths = make([]string, 0, len(candSet))
+		for p := range candSet {
+			candFilePaths = append(candFilePaths, p)
+		}
+		sort.Strings(candFilePaths)
+	}
+
+	// 3. Score candidates & hydrate ONLY winning file paths via LiveFilesBatch.
+	var winFiles []fzyHit
+	var winFilePaths []string
+	if unifiedPool && wantDirs && wantFiles && limitDirs > 0 && limitFiles > 0 {
+		allLabels := make([]string, 0, len(candDirs)+len(candFilePaths))
+		allLabels = append(allLabels, candDirs...)
+		allLabels = append(allLabels, candFilePaths...)
+		dirCutoff := len(candDirs)
+		hits, _ := fzySearch(query, allLabels, min(limitDirs+limitFiles, 100), nameOnly)
+		for _, h := range hits {
+			if h.index < dirCutoff {
+				if len(out.Dirs) < limitDirs {
+					p := candDirs[h.index]
+					out.Dirs = append(out.Dirs, SearchDirHit{
+						Name:   stdpath.Base(p),
+						Path:   p,
+						Score:  h.score,
+						Ranges: h.ranges,
+						Typo:   h.typo,
+					})
+				}
+			} else if len(winFiles) < limitFiles {
+				p := candFilePaths[h.index-dirCutoff]
+				winFiles = append(winFiles, h)
+				winFilePaths = append(winFilePaths, p)
+			}
+		}
+		out.DirCount = len(out.Dirs)
+		out.FileCount = len(winFiles)
+	} else {
+		if wantDirs && limitDirs > 0 {
+			hits, total := fzySearch(query, candDirs, limitDirs, nameOnly)
+			out.DirCount = total
+			for _, h := range hits {
+				p := candDirs[h.index]
+				out.Dirs = append(out.Dirs, SearchDirHit{
+					Name:   stdpath.Base(p),
+					Path:   p,
+					Score:  h.score,
+					Ranges: h.ranges,
+					Typo:   h.typo,
+				})
+			}
+		}
+		if wantFiles && limitFiles > 0 {
+			hits, total := fzySearch(query, candFilePaths, limitFiles, nameOnly)
+			out.FileCount = total
+			winFiles = hits
+			for _, h := range hits {
+				winFilePaths = append(winFilePaths, candFilePaths[h.index])
+			}
+		}
+	}
+
+	if len(winFilePaths) > 0 {
+		liveMap, err := s.LiveFilesBatch(ctx, project, winFilePaths, vis)
 		if err != nil {
 			return out, err
 		}
-		if len(hits) < limitFiles {
-			foldCol := "path_fold"
-			if nameOnly {
-				foldCol = "base_fold"
+		for i, h := range winFiles {
+			p := winFilePaths[i]
+			fi, ok := liveMap[p]
+			if !ok {
+				continue
 			}
-			patterns := subsequenceLikePatterns(fq.tokens)
-			if len(patterns) > 0 {
-				var b strings.Builder
-				args := []any{project}
-				b.WriteString(`SELECT ` + liveFileCols + ` FROM project_files WHERE project = ? AND deleted = 0 AND (`)
-				for i, pat := range patterns {
-					if i > 0 {
-						b.WriteString(` OR `)
-					}
-					b.WriteString(foldCol + ` LIKE ? ESCAPE '\'`)
-					args = append(args, pat)
-				}
-				b.WriteByte(')')
-				if prefix != "" {
-					b.WriteString(` AND path >= ? AND path < ?`)
-					args = append(args, sqlPathKey(prefix), sqlPathKey(prefixUpper(prefix)))
-				}
-				appendVisiblePathSQL(&b, &args, "path", vis)
-				b.WriteString(` LIMIT 2000`)
-				rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
-				if err != nil {
-					return out, err
-				}
-				prevLen := len(candSet)
-				if err := addRows(rows); err != nil {
-					rows.Close()
-					return out, err
-				}
-				rows.Close()
-				if len(candSet) > prevLen {
-					hits, total, err = s.scoreSearchFiles(ctx, project, query, limitFiles, nameOnly, vis, candSet)
-					if err != nil {
-						return out, err
-					}
-				}
-			}
+			out.Files = append(out.Files, SearchFileHit{
+				Name:   stdpath.Base(p),
+				Path:   p,
+				Score:  h.score,
+				Ranges: h.ranges,
+				Typo:   h.typo,
+				Size:   fi.Size,
+				Time:   fi.Time,
+				User:   fi.User,
+				Author: fi.Author,
+				Device: fi.Device,
+				Link:   fi.Link,
+			})
 		}
-		out.FileCount = total
-		out.Files = hits
 	}
-
 	return out, nil
 }
 
-func (s *OpStore) scoreSearchFiles(ctx context.Context, project, query string, limitFiles int, nameOnly bool, vis pathFilter, candSet map[string]FileInfo) ([]SearchFileHit, int, error) {
-	if len(candSet) == 0 {
-		return []SearchFileHit{}, 0, nil
-	}
-	// Exclude folded conflict copies whose original exists (matching sidebar search).
-	var conflictOrigs []string
-	conflictCopyMap := make(map[string]string)
-	for p := range candSet {
-		if orig, _, _, ok := parseConflictPath(p); ok && vis.canRead(orig) {
-			conflictCopyMap[p] = orig
-			conflictOrigs = append(conflictOrigs, orig)
-		}
-	}
-	var liveOrig map[string]bool
-	if len(conflictOrigs) > 0 {
-		var err error
-		liveOrig, err = s.ExistingLivePaths(ctx, project, conflictOrigs)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-	candPaths := make([]string, 0, len(candSet))
-	for p := range candSet {
-		if orig, isCopy := conflictCopyMap[p]; isCopy && liveOrig[orig] {
-			continue
-		}
-		candPaths = append(candPaths, p)
-	}
-	sort.Strings(candPaths)
-
-	hits, total := fzySearch(query, candPaths, limitFiles, nameOnly)
-	files := make([]SearchFileHit, 0, len(hits))
-	for _, h := range hits {
-		p := candPaths[h.index]
-		fi := candSet[p]
-		files = append(files, SearchFileHit{
-			Name:   stdpath.Base(p),
-			Path:   p,
-			Score:  h.score,
-			Ranges: h.ranges,
-			Size:   fi.Size,
-			Time:   fi.Time,
-			User:   fi.User,
-			Author: fi.Author,
-			Device: fi.Device,
-			Link:   fi.Link,
-		})
-	}
-	return files, total, nil
-}
-
-func subsequenceLikePatterns(tokens []fzyToken) []string {
-	if len(tokens) == 0 {
-		return nil
-	}
-	// Use the longest token for SQL LIKE subsequence filter (plus 1-char drops for typo tolerance).
-	longest := tokens[0]
-	for _, t := range tokens[1:] {
-		if len(t.text) > len(longest.text) {
-			longest = t
-		}
-	}
-	toSubLike := func(rs []rune) string {
-		var b strings.Builder
-		b.WriteByte('%')
-		for _, r := range rs {
-			if b.Len() > 60 {
-				break
-			}
-			folded := pathFold(string(r))
-			b.WriteString(escapeLikeSQL(folded))
-			b.WriteByte('%')
-		}
-		return b.String()
-	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(rs []rune) {
-		if len(rs) == 0 {
-			return
-		}
-		p := toSubLike(rs)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	add(longest.text)
-	for _, d := range longest.drops {
-		add(d.text)
-	}
-	return out
-}
-
 func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, nameOnly bool, files map[string]FileInfo) SearchResult {
+	return searchFromFilesOpts(SearchOpts{
+		Query:      query,
+		Prefix:     prefix,
+		Kind:       kind,
+		LimitDirs:  limitDirs,
+		LimitFiles: limitFiles,
+		NameOnly:   nameOnly,
+	}, files)
+}
+
+func searchFromFilesOpts(opts SearchOpts, files map[string]FileInfo) SearchResult {
+	query := opts.Query
+	prefix := opts.Prefix
+	kind := opts.Kind
+	limitDirs := opts.LimitDirs
+	limitFiles := opts.LimitFiles
+	nameOnly := opts.NameOnly
+	excludeConflicts := opts.ExcludeConflicts
+	unifiedPool := opts.UnifiedPool
+
 	out := SearchResult{
 		Query: query,
 		Dirs:  []SearchDirHit{},
@@ -3059,6 +3540,8 @@ func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, name
 	if _, ok := parseFzyQuery(query); !ok {
 		return out
 	}
+
+	var candDirs []string
 	if kind == "all" || kind == "dir" {
 		dirSet := map[string]bool{}
 		for p := range files {
@@ -3069,11 +3552,89 @@ func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, name
 				dirSet[strings.TrimSuffix(anc, "/")] = true
 			}
 		}
-		candDirs := make([]string, 0, len(dirSet))
+		candDirs = make([]string, 0, len(dirSet))
 		for d := range dirSet {
 			candDirs = append(candDirs, d)
 		}
 		sort.Strings(candDirs)
+	}
+
+	var candPaths []string
+	if kind == "all" || kind == "file" {
+		var nfcFiles map[string]bool
+		if !excludeConflicts {
+			for p := range files {
+				if hasNonASCIIBytes(p) {
+					if nfcFiles == nil {
+						nfcFiles = map[string]bool{}
+					}
+					nfcFiles[norm.NFC.String(p)] = true
+				}
+			}
+		}
+		candPaths = make([]string, 0, len(files))
+		for p := range files {
+			if prefix != "" && !strings.HasPrefix(p, prefix) {
+				continue
+			}
+			if orig, _, _, ok := parseConflictPath(p); ok {
+				if excludeConflicts {
+					continue
+				}
+				if _, exists := files[orig]; exists || (nfcFiles != nil && hasNonASCIIBytes(orig) && nfcFiles[norm.NFC.String(orig)]) {
+					continue
+				}
+			}
+			candPaths = append(candPaths, p)
+		}
+		sort.Strings(candPaths)
+	}
+
+	wantDirs := (kind == "all" || kind == "dir") && limitDirs > 0
+	wantFiles := (kind == "all" || kind == "file") && limitFiles > 0
+
+	if unifiedPool && wantDirs && wantFiles {
+		allLabels := make([]string, 0, len(candDirs)+len(candPaths))
+		allLabels = append(allLabels, candDirs...)
+		allLabels = append(allLabels, candPaths...)
+		dirCutoff := len(candDirs)
+		hits, _ := fzySearch(query, allLabels, min(limitDirs+limitFiles, 100), nameOnly)
+		for _, h := range hits {
+			if h.index < dirCutoff {
+				if len(out.Dirs) < limitDirs {
+					p := candDirs[h.index]
+					out.Dirs = append(out.Dirs, SearchDirHit{
+						Name:   stdpath.Base(p),
+						Path:   p,
+						Score:  h.score,
+						Ranges: h.ranges,
+						Typo:   h.typo,
+					})
+				}
+			} else if len(out.Files) < limitFiles {
+				p := candPaths[h.index-dirCutoff]
+				fi := files[p]
+				out.Files = append(out.Files, SearchFileHit{
+					Name:   stdpath.Base(p),
+					Path:   p,
+					Score:  h.score,
+					Ranges: h.ranges,
+					Typo:   h.typo,
+					Size:   fi.Size,
+					Time:   fi.Time,
+					User:   fi.User,
+					Author: fi.Author,
+					Device: fi.Device,
+					Link:   fi.Link,
+				})
+			}
+		}
+		out.DirCount = len(out.Dirs)
+		out.FileCount = len(out.Files)
+		return out
+	}
+
+	if wantDirs {
 		hits, total := fzySearch(query, candDirs, limitDirs, nameOnly)
 		out.DirCount = total
 		for _, h := range hits {
@@ -3083,23 +3644,11 @@ func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, name
 				Path:   p,
 				Score:  h.score,
 				Ranges: h.ranges,
+				Typo:   h.typo,
 			})
 		}
 	}
-	if kind == "all" || kind == "file" {
-		candPaths := make([]string, 0, len(files))
-		for p := range files {
-			if prefix != "" && !strings.HasPrefix(p, prefix) {
-				continue
-			}
-			if orig, _, _, ok := parseConflictPath(p); ok {
-				if _, exists := files[orig]; exists {
-					continue
-				}
-			}
-			candPaths = append(candPaths, p)
-		}
-		sort.Strings(candPaths)
+	if wantFiles {
 		hits, total := fzySearch(query, candPaths, limitFiles, nameOnly)
 		out.FileCount = total
 		for _, h := range hits {
@@ -3110,6 +3659,7 @@ func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, name
 				Path:   p,
 				Score:  h.score,
 				Ranges: h.ranges,
+				Typo:   h.typo,
 				Size:   fi.Size,
 				Time:   fi.Time,
 				User:   fi.User,
@@ -3125,10 +3675,12 @@ func searchFromFiles(query, prefix, kind string, limitDirs, limitFiles int, name
 // ---- /summary ----
 
 type SummaryConflict struct {
-	Path     string    `json:"path"`
-	Original string    `json:"original"`
-	Device   string    `json:"device"`
-	Time     time.Time `json:"time,omitzero"`
+	Path         string    `json:"path"`
+	Original     string    `json:"original"`
+	Device       string    `json:"device"`
+	Time         time.Time `json:"time,omitzero"`
+	Size         int64     `json:"size,omitempty"`
+	OriginalLive bool      `json:"original_live"`
 }
 
 type SummaryFile struct {
@@ -3151,6 +3703,10 @@ type SummaryResult struct {
 }
 
 func (s *OpStore) Summary(ctx context.Context, project string, paths []string, since time.Time, hasSince bool, vis pathFilter) (SummaryResult, error) {
+	return s.SummaryOpts(ctx, project, paths, since, hasSince, false, vis)
+}
+
+func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []string, since time.Time, hasSince, pathsOnly bool, vis pathFilter) (SummaryResult, error) {
 	if err := s.ensureDirsReady(ctx, project); err != nil {
 		return SummaryResult{}, err
 	}
@@ -3168,107 +3724,172 @@ func (s *OpStore) Summary(ctx context.Context, project string, paths []string, s
 		}
 	}
 
-	// 1. file_count (exclude raw paths in SQL under vis.hides() and count filtered raws in Go).
-	var bCnt strings.Builder
-	argsCnt := []any{project}
-	bCnt.WriteString(`SELECT COUNT(*) FROM project_files WHERE project = ? AND deleted = 0`)
-	if vis.hides() {
-		appendExcludeRawPathSQL(&bCnt, &argsCnt)
-		appendVisiblePathSQL(&bCnt, &argsCnt, "path", vis)
-	}
-	var cnt int64
-	if err := s.r.QueryRowContext(ctx, s.q(bCnt.String()), argsCnt...).Scan(&cnt); err != nil {
-		return out, err
-	}
-	out.FileCount = cnt + int64(len(raws))
-
-	// 2. latest_time strictly from live visible project_files (matching summaryFromFiles).
-	var latest time.Time
-	if !vis.hides() {
-		var rootTime string
-		var rootU, rootNs sql.NullInt64
-		err := s.r.QueryRowContext(ctx,
-			s.q(`SELECT op_time, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = '' ORDER BY op_unix DESC NULLS LAST, op_nsec DESC NULLS LAST, path ASC LIMIT 1`),
-			project,
-		).Scan(&rootTime, &rootU, &rootNs)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if !pathsOnly {
+		// 1. file_count (exclude raw paths in SQL under vis.hides() and count filtered raws in Go).
+		var bCnt strings.Builder
+		argsCnt := []any{project}
+		bCnt.WriteString(`SELECT COUNT(*) FROM project_files WHERE project = ? AND deleted = 0`)
+		if vis.hides() {
+			appendExcludeRawPathSQL(&bCnt, &argsCnt)
+			appendVisiblePathSQL(&bCnt, &argsCnt, "path", vis)
+		}
+		var cnt int64
+		if err := s.r.QueryRowContext(ctx, s.q(bCnt.String()), argsCnt...).Scan(&cnt); err != nil {
 			return out, err
 		}
-		if err == nil {
-			if ts := parseLiveFileTime(rootTime, rootU, rootNs); ts.After(latest) {
-				latest = ts
+		out.FileCount = cnt + int64(len(raws))
+
+		// 2. latest_time strictly from live visible project_files via idx_pfiles_live_mtime.
+		var latest time.Time
+		if !vis.hides() {
+			var pKey string
+			var u int64
+			var ns int32
+			err := s.r.QueryRowContext(ctx,
+				s.q(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT 1`),
+				project,
+			).Scan(&pKey, &u, &ns)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return out, err
 			}
+			if err == nil {
+				latest = timeFromUnixNsec(u, ns)
+			}
+		} else {
+			_, visLatest, err := s.maxVisibleLiveTime(ctx, project, "", vis, raws)
+			if err != nil {
+				return out, err
+			}
+			latest = visLatest
 		}
-		var dirU, dirNs int64
-		dErr := s.r.QueryRowContext(ctx,
-			s.q(`SELECT latest_unix, latest_nsec FROM project_dirs WHERE project = ? AND parent_dir = '' ORDER BY latest_unix DESC, latest_nsec DESC, dir_path ASC LIMIT 1`),
+		if !latest.IsZero() {
+			u := latest.UTC()
+			out.LatestTime = &u
+		}
+
+		// 3. conflicts via idx_pfiles_live_conflicts + raw non-UTF-8 entries + NFD/NFC original resolution.
+		conflictFrom := `project_files`
+		if s.d == dialectSQLite {
+			conflictFrom = `project_files INDEXED BY idx_pfiles_live_conflicts`
+		}
+		cRows, err := s.r.QueryContext(ctx,
+			s.q(`SELECT path, op_time, size FROM `+conflictFrom+` WHERE project = ? AND deleted = 0 AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
 			project,
-		).Scan(&dirU, &dirNs)
-		if dErr != nil && !errors.Is(dErr, sql.ErrNoRows) {
-			return out, dErr
-		}
-		if dErr == nil {
-			if dt := timeFromUnixNsec(dirU, int32(dirNs)); dt.After(latest) {
-				latest = dt
-			}
-		}
-	} else {
-		_, visLatest, err := s.maxVisibleLiveTime(ctx, project, "", vis, raws)
+		)
 		if err != nil {
 			return out, err
 		}
-		latest = visLatest
-	}
-	if !latest.IsZero() {
-		u := latest.UTC()
-		out.LatestTime = &u
-	}
-
-	// 3. conflicts via idx_pfiles_live_conflicts.
-	conflictFrom := `project_files`
-	if s.d == dialectSQLite {
-		conflictFrom = `project_files INDEXED BY idx_pfiles_live_conflicts`
-	}
-	cRows, err := s.r.QueryContext(ctx,
-		s.q(`SELECT path, op_time FROM `+conflictFrom+` WHERE project = ? AND deleted = 0 AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
-		project,
-	)
-	if err != nil {
-		return out, err
-	}
-	for cRows.Next() {
-		var raw, opTime string
-		if err := cRows.Scan(&raw, &opTime); err != nil {
+		var rawOrigs []string
+		seenConflict := make(map[string]bool)
+		addConflict := func(p string, ts time.Time, sz int64) {
+			if seenConflict[p] || !vis.canRead(p) {
+				return
+			}
+			orig, dev, _, ok := parseConflictPath(p)
+			if !ok {
+				return
+			}
+			seenConflict[p] = true
+			rawOrigs = append(rawOrigs, orig)
+			out.Conflicts = append(out.Conflicts, SummaryConflict{
+				Path: p, Original: orig, Device: dev, Time: ts, Size: sz,
+			})
+		}
+		for cRows.Next() {
+			var raw, opTime string
+			var sz int64
+			if err := cRows.Scan(&raw, &opTime, &sz); err != nil {
+				cRows.Close()
+				return out, err
+			}
+			p := decodeSQLPathKey(raw)
+			var ts time.Time
+			if opTime != "" {
+				ts, _ = time.Parse(time.RFC3339Nano, opTime)
+			}
+			addConflict(p, ts, sz)
+		}
+		if err := cRows.Err(); err != nil {
 			cRows.Close()
 			return out, err
 		}
-		p := decodeSQLPathKey(raw)
-		if !vis.canRead(p) {
-			continue
-		}
-		orig, dev, _, ok := parseConflictPath(p)
-		if !ok {
-			continue
-		}
-		var ts time.Time
-		if opTime != "" {
-			ts, _ = time.Parse(time.RFC3339Nano, opTime)
-		}
-		out.Conflicts = append(out.Conflicts, SummaryConflict{
-			Path: p, Original: orig, Device: dev, Time: ts,
-		})
-	}
-	if err := cRows.Err(); err != nil {
 		cRows.Close()
-		return out, err
+
+		// Non-UTF-8 raw conflict paths.
+		rawAll := raws
+		if !vis.hides() {
+			if rlist, rerr := s.listRawLiveFiles(ctx, project, vis); rerr == nil {
+				rawAll = rlist
+			}
+		}
+		for _, r := range rawAll {
+			addConflict(r.path, r.fi.Time, r.fi.Size)
+		}
+		sort.Slice(out.Conflicts, func(i, j int) bool { return out.Conflicts[i].Path < out.Conflicts[j].Path })
+
+		if len(rawOrigs) > 0 {
+			resolvedOrig, err := s.resolveConflictOriginals(ctx, project, rawOrigs, vis)
+			if err != nil {
+				return out, err
+			}
+			for i := range out.Conflicts {
+				if canon := resolvedOrig[out.Conflicts[i].Original]; canon != "" {
+					out.Conflicts[i].Original = canon
+					out.Conflicts[i].OriginalLive = true
+				}
+			}
+		}
 	}
-	cRows.Close()
 
 	// 4. requested paths batch lookup.
 	if len(paths) > 0 {
 		liveMap, err := s.LiveFilesBatch(ctx, project, paths, vis)
 		if err != nil {
 			return out, err
+		}
+		var dirCands []string
+		dirMap := make(map[string]time.Time)
+		for _, p := range paths {
+			if _, ok := liveMap[p]; ok {
+				continue
+			}
+			clean := strings.TrimSuffix(p, "/")
+			if clean != "" {
+				dirCands = append(dirCands, clean+"/")
+			}
+		}
+		if len(dirCands) > 0 && !vis.hides() {
+			var b strings.Builder
+			args := make([]any, 0, 1+len(dirCands))
+			args = append(args, project)
+			b.WriteString(`SELECT dir_path, latest_unix, latest_nsec FROM project_dirs WHERE project = ? AND dir_path IN (`)
+			for i, dk := range dirCands {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				args = append(args, sqlPathKey(dk))
+			}
+			b.WriteByte(')')
+			dRows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return out, err
+			}
+			for dRows.Next() {
+				var rawDK string
+				var lu int64
+				var lns int32
+				if err := dRows.Scan(&rawDK, &lu, &lns); err != nil {
+					dRows.Close()
+					return out, err
+				}
+				dirMap[decodeSQLPathKey(rawDK)] = timeFromUnixNsec(lu, lns)
+			}
+			if err := dRows.Err(); err != nil {
+				dRows.Close()
+				return out, err
+			}
+			dRows.Close()
 		}
 		for _, p := range paths {
 			if fi, ok := liveMap[p]; ok {
@@ -3278,24 +3899,13 @@ func (s *OpStore) Summary(ctx context.Context, project string, paths []string, s
 				}
 				continue
 			}
-			// Check if it is a visible live directory.
 			clean := strings.TrimSuffix(p, "/")
 			if clean != "" {
 				dirKey := clean + "/"
 				var isDir bool
 				var dirTime time.Time
 				if !vis.hides() {
-					var lu int64
-					var lns int32
-					err := s.r.QueryRowContext(ctx, s.q(`SELECT latest_unix, latest_nsec FROM project_dirs WHERE project = ? AND dir_path = ?`),
-						project, sqlPathKey(dirKey),
-					).Scan(&lu, &lns)
-					if err == nil {
-						isDir = true
-						dirTime = timeFromUnixNsec(lu, lns)
-					} else if !errors.Is(err, sql.ErrNoRows) {
-						return out, err
-					}
+					dirTime, isDir = dirMap[dirKey]
 				} else {
 					var herr error
 					isDir, dirTime, herr = s.maxVisibleLiveTime(ctx, project, dirKey, vis, raws)
@@ -3312,101 +3922,159 @@ func (s *OpStore) Summary(ctx context.Context, project string, paths []string, s
 		}
 	}
 
-	// 5. fresh_dirs via keyset-paginated idx_jops_time + LiveFilesBatch liveness verification.
-	// Only distinct, currently-live, visible files with fi.Time >= since count toward freshCap (1000),
-	// so hidden ops, deletes, or repeated edits to one file never trigger starvation or false truncation.
-	if hasSince {
-		const freshCap = 1000
-		const pageSize = 1000
+	// 5. fresh_dirs via Index-Only Scan on idx_pfiles_live_mtime (strict > since, cap 5000).
+	if hasSince && !pathsOnly {
+		const freshCap = 5000
+		const batchSize = 2000
 		sinceUnix := since.UTC().Unix()
 		sinceNsec := int32(since.UTC().Nanosecond())
 
 		freshDirs := make(map[string]int)
-		seenPath := make(map[string]bool)
 		freshCount := 0
-		var hasCur bool
-		var curUnix int64
-		var curNsec int32
-		var curWin []byte
-		stop := false
 
-		for !stop {
-			var b strings.Builder
-			args := []any{project, sinceUnix}
-			b.WriteString(`SELECT path, path_raw, kind, op_unix, op_nsec, win FROM journal_ops WHERE project = ? AND op_unix >= ?`)
-			if hasCur {
-				b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND win < ?))))`)
-				args = append(args, curUnix, curUnix, curNsec, curNsec, curWin)
-			}
-			appendVisibleJournalOpPathSQL(&b, &args, vis)
-			b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, win DESC LIMIT ?`)
-			args = append(args, pageSize)
-
-			fRows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
+		if !vis.hides() {
+			rows, err := s.r.QueryContext(ctx,
+				s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND op_unix >= ? AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?)) ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT ?`),
+				project, sinceUnix, sinceUnix, sinceUnix, sinceNsec, freshCap+1,
+			)
 			if err != nil {
 				return out, err
 			}
-			fetched := 0
-			batchCandidates := make([]string, 0, 128)
-			for fRows.Next() {
-				var p, raw, kind string
-				var ou int64
-				var ons int32
-				var win []byte
-				if err := fRows.Scan(&p, &raw, &kind, &ou, &ons, &win); err != nil {
-					fRows.Close()
+			for rows.Next() {
+				var raw string
+				if err := rows.Scan(&raw); err != nil {
+					rows.Close()
 					return out, err
 				}
-				fetched++
-				curUnix, curNsec = ou, ons
-				curWin = append(curWin[:0], win...)
-				hasCur = true
-				if ou == sinceUnix && ons < sinceNsec {
-					stop = true
+				if freshCount >= freshCap {
+					out.FreshTruncated = true
 					break
 				}
-				if kind == "delete" {
-					continue
+				p := decodeSQLPathKey(raw)
+				freshCount++
+				for _, anc := range dirAncestorsLogical(p) {
+					freshDirs[anc]++
 				}
-				logical := decodeOpPath(p, raw)
-				if seenPath[logical] {
-					continue
-				}
-				seenPath[logical] = true
-				if !vis.canRead(logical) {
-					continue
-				}
-				batchCandidates = append(batchCandidates, logical)
 			}
-			if err := fRows.Err(); err != nil {
-				fRows.Close()
+			if err := rows.Err(); err != nil {
+				rows.Close()
 				return out, err
 			}
-			fRows.Close()
+			rows.Close()
+		} else {
+			seenPath := make(map[string]bool)
+			freshRaws := make([]rawLiveEntry, 0, len(raws))
+			for _, r := range raws {
+				if r.fi.Time.After(since) {
+					freshRaws = append(freshRaws, r)
+				}
+			}
+			sort.Slice(freshRaws, func(i, j int) bool {
+				iu, ins := opUnixNsec(freshRaws[i].fi.Time)
+				ju, jns := opUnixNsec(freshRaws[j].fi.Time)
+				if iu != ju {
+					return iu > ju
+				}
+				if ins != jns {
+					return ins > jns
+				}
+				return freshRaws[i].path < freshRaws[j].path
+			})
+			rawBefore := func(r rawLiveEntry, ou int64, ons int32, p string) bool {
+				ru, rns := opUnixNsec(r.fi.Time)
+				if ru != ou {
+					return ru > ou
+				}
+				if rns != ons {
+					return rns > ons
+				}
+				return r.path < p
+			}
+			emitFresh := func(p string) bool {
+				if seenPath[p] {
+					return true
+				}
+				seenPath[p] = true
+				if !vis.canRead(p) {
+					return true
+				}
+				if freshCount >= freshCap {
+					out.FreshTruncated = true
+					return false
+				}
+				freshCount++
+				for _, anc := range dirAncestorsLogical(p) {
+					freshDirs[anc]++
+				}
+				return true
+			}
 
-			if len(batchCandidates) > 0 {
-				liveMap, err := s.LiveFilesBatch(ctx, project, batchCandidates, vis)
+			ri := 0
+			var hasCur bool
+			var curUnix int64
+			var curNsec int32
+			var curPathKey string
+			stop := false
+
+			for !stop {
+				var b strings.Builder
+				args := []any{project, sinceUnix, sinceUnix, sinceUnix, sinceNsec}
+				b.WriteString(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND op_unix >= ? AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?))`)
+				appendExcludeRawPathSQL(&b, &args)
+				appendVisiblePathSQL(&b, &args, "path", vis)
+				if hasCur {
+					b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND path > ?))))`)
+					args = append(args, curUnix, curUnix, curNsec, curNsec, curPathKey)
+				}
+				b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, path ASC LIMIT ?`)
+				args = append(args, batchSize)
+
+				fRows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
 				if err != nil {
 					return out, err
 				}
-				for _, lp := range batchCandidates {
-					fi, ok := liveMap[lp]
-					if !ok || fi.Time.Before(since) {
-						continue
+				fetched := 0
+				for fRows.Next() {
+					var raw string
+					var ou int64
+					var ons int32
+					if err := fRows.Scan(&raw, &ou, &ons); err != nil {
+						fRows.Close()
+						return out, err
 					}
-					if freshCount >= freshCap {
-						out.FreshTruncated = true
+					fetched++
+					curUnix, curNsec, curPathKey = ou, ons, raw
+					hasCur = true
+					p := decodeSQLPathKey(raw)
+					for ri < len(freshRaws) && rawBefore(freshRaws[ri], ou, ons, p) {
+						if !emitFresh(freshRaws[ri].path) {
+							stop = true
+							break
+						}
+						ri++
+					}
+					if stop {
+						break
+					}
+					if !emitFresh(p) {
 						stop = true
 						break
 					}
-					freshCount++
-					for _, anc := range dirAncestorsLogical(lp) {
-						freshDirs[anc]++
-					}
+				}
+				if err := fRows.Err(); err != nil {
+					fRows.Close()
+					return out, err
+				}
+				fRows.Close()
+				if fetched < batchSize {
+					break
 				}
 			}
-			if fetched < pageSize {
-				break
+			for !stop && ri < len(freshRaws) {
+				if !emitFresh(freshRaws[ri].path) {
+					break
+				}
+				ri++
 			}
 		}
 		out.FreshDirs = &freshDirs
@@ -3640,8 +4308,10 @@ func (s *OpStore) ResolveWikilinksWithState(ctx context.Context, project string,
 // ---- /insights ----
 
 const (
-	insightsHotReads  = 10
-	insightsStaleDays = 30
+	insightsHotReads   = 10
+	insightsStaleDays  = 30
+	insightsAllDaysCap = 2000
+	insightsDrillCap   = 1000
 )
 
 type InsightsStaleItem struct {
@@ -3702,6 +4372,7 @@ type InsightsTreemapFolder struct {
 	Share      int64   `json:"share"`
 	Value      int64   `json:"value"`
 	Days       float64 `json:"days"`
+	AllDays    float64 `json:"all_days"`
 	Danger     bool    `json:"danger"`
 	StaleCount int     `json:"stale_count"`
 }
@@ -3718,6 +4389,26 @@ type InsightsResponse struct {
 	Orphans        *[]InsightsOrphanPoint   `json:"orphans,omitempty"`
 	TreemapFolders *[]InsightsTreemapFolder `json:"treemap_folders,omitempty"`
 	DrillFiles     *[]InsightsFilePoint     `json:"drill_files,omitempty"`
+	DrillTruncated bool                     `json:"drill_truncated,omitempty"`
+}
+
+func insightsReservoirAdd(sample *[]float64, seen *int, rng *uint64, d float64) {
+	*seen++
+	if len(*sample) < insightsAllDaysCap {
+		*sample = append(*sample, d)
+		return
+	}
+	if *rng == 0 {
+		*rng = 0x9e3779b97f4a7c15
+	}
+	*rng += 0x9e3779b97f4a7c15
+	z := *rng
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	z = z ^ (z >> 31)
+	if j := int(z % uint64(*seen)); j < insightsAllDaysCap {
+		(*sample)[j] = d
+	}
 }
 
 func insightsFreshness(days *float64) string {
@@ -3883,7 +4574,9 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 		} else {
 			for name := range topReads {
 				var latest time.Time
+				hasLive := false
 				err := s.ScanLiveFilesKeyset(ctx, project, name+"/", vis, func(_ string, fi FileInfo) (bool, error) {
+					hasLive = true
 					if fi.Time.After(latest) {
 						latest = fi.Time
 					}
@@ -3892,7 +4585,9 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 				if err != nil {
 					return out, err
 				}
-				topLatest[name] = latest
+				if hasLive {
+					topLatest[name] = latest
+				}
 			}
 		}
 		folderReads := make([]InsightsFolderReads, 0, len(topReads))
@@ -3900,8 +4595,12 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			if rds <= 0 {
 				continue
 			}
+			t, live := topLatest[name]
+			if !live {
+				continue
+			}
 			var dPtr *float64
-			if t := topLatest[name]; !t.IsZero() {
+			if !t.IsZero() {
 				d, _ := insightsDaysSince(t, now)
 				dPtr = &d
 			}
@@ -3987,14 +4686,16 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 	}
 
 	type tmGroup struct {
-		fileCount  int
-		human      int64
-		agent      int64
-		share      int64
-		reads      int64
-		readDays   []float64
-		allDays    []float64
-		staleCount int
+		fileCount   int
+		human       int64
+		agent       int64
+		share       int64
+		reads       int64
+		readDays    []float64
+		allDays     []float64
+		allDaysSeen int
+		allDaysRNG  uint64
+		staleCount  int
 	}
 	tmGroups := make(map[string]*tmGroup)
 	totalFiles := 0
@@ -4022,6 +4723,7 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			tmGroups[k] = g
 		}
 		g.fileCount++
+		insightsReservoirAdd(&g.allDays, &g.allDaysSeen, &g.allDaysRNG, d)
 		e := heat[p]
 		tot := e.Human + e.Agent + e.Share
 		if tot > 0 {
@@ -4033,9 +4735,6 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			if tot >= insightsHotReads && d >= insightsStaleDays {
 				g.staleCount++
 			}
-		} else if len(g.allDays) < 2000 {
-			// Bounded sample for median age when a folder has zero reads.
-			g.allDays = append(g.allDays, d)
 		}
 	}
 
@@ -4048,19 +4747,22 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 	} else {
 		var b strings.Builder
 		args := []any{project}
-		b.WriteString(`SELECT path, op_time, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0`)
+		b.WriteString(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL`)
 		if cleanScope != "" {
 			appendPathScopeSQL(&b, &args, cleanScope)
 		}
-		appendVisiblePathSQL(&b, &args, "path", vis)
+		if vis.hides() {
+			appendExcludeRawPathSQL(&b, &args)
+			appendVisiblePathSQL(&b, &args, "path", vis)
+		}
 		rows, err := s.r.QueryContext(ctx, s.q(b.String()), args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
-			var raw, opTime string
-			var ou, ons sql.NullInt64
-			if err := rows.Scan(&raw, &opTime, &ou, &ons); err != nil {
+			var raw string
+			var ou, ons int64
+			if err := rows.Scan(&raw, &ou, &ons); err != nil {
 				rows.Close()
 				return out, err
 			}
@@ -4068,19 +4770,24 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			if !inScope(p) || (vis.hides() && !vis.canRead(p)) {
 				continue
 			}
-			var ts time.Time
-			if ou.Valid && ons.Valid {
-				ts = timeFromUnixNsec(ou.Int64, int32(ons.Int64))
-			} else if opTime != "" {
-				ts, _ = time.Parse(time.RFC3339Nano, opTime)
-			}
-			processFile(p, ts)
+			processFile(p, timeFromUnixNsec(ou, int32(ons)))
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
 			return out, err
 		}
 		rows.Close()
+		if vis.hides() {
+			raws, rerr := s.listRawLiveFiles(ctx, project, vis)
+			if rerr != nil {
+				return out, rerr
+			}
+			for _, r := range raws {
+				if inScope(r.path) {
+					processFile(r.path, r.fi.Time)
+				}
+			}
+		}
 	}
 
 	out.TotalFiles = &totalFiles
@@ -4100,11 +4807,10 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 				label = k
 			}
 		}
-		medDays := 0.0
+		allMed := insightsMedianFloat(g.allDays)
+		medDays := allMed
 		if len(g.readDays) > 0 {
 			medDays = insightsMedianFloat(g.readDays)
-		} else {
-			medDays = insightsMedianFloat(g.allDays)
 		}
 		tmFolders = append(tmFolders, InsightsTreemapFolder{
 			Key:        k,
@@ -4116,6 +4822,7 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			Share:      g.share,
 			Value:      g.reads + int64(g.fileCount),
 			Days:       medDays,
+			AllDays:    allMed,
 			Danger:     g.staleCount > 0,
 			StaleCount: g.staleCount,
 		})
@@ -4199,6 +4906,10 @@ func (s *OpStore) Insights(ctx context.Context, project, scope string, days int,
 			}
 			return drillFiles[i].Path < drillFiles[j].Path
 		})
+		if len(drillFiles) > insightsDrillCap {
+			drillFiles = drillFiles[:insightsDrillCap]
+			out.DrillTruncated = true
+		}
 		out.DrillFiles = &drillFiles
 	}
 

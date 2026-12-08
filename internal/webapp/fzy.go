@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"html"
 	"math"
 	"net/url"
 	"path"
@@ -517,6 +518,7 @@ type fzyHit struct {
 	index  int
 	score  float64
 	ranges []fzyRange
+	typo   bool
 }
 
 type fzyTop struct {
@@ -667,6 +669,7 @@ func fzySearch(query string, labels []string, limit int, nameOnly bool) ([]fzyHi
 			index:  idx,
 			score:  sc,
 			ranges: fzyToRanges(pos, &items[idx]),
+			typo:   typoRows[idx],
 		}
 	}
 	return hits, found + len(typoRows)
@@ -725,7 +728,7 @@ func extractWikiTargets(htmlStr string) []string {
 	seen := make(map[string]struct{}, len(matches))
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
-		rawEscaped := unescapeHTMLAttr(m[1])
+		rawEscaped := html.UnescapeString(m[1])
 		decoded := rawEscaped
 		if u, err := url.PathUnescape(rawEscaped); err == nil {
 			decoded = u
@@ -741,21 +744,6 @@ func extractWikiTargets(htmlStr string) []string {
 		out = append(out, filePart)
 	}
 	return out
-}
-
-func unescapeHTMLAttr(s string) string {
-	if !strings.ContainsRune(s, '&') {
-		return s
-	}
-	return strings.NewReplacer(
-		"&amp;", "&",
-		"&lt;", "<",
-		"&gt;", ">",
-		"&quot;", `"`,
-		"&#34;", `"`,
-		"&#39;", `'`,
-		"&#x27;", `'`,
-	).Replace(s)
 }
 
 const wikiAmbiguousSentinel = "\x00AMBIGUOUS"
