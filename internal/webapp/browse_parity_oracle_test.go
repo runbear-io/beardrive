@@ -697,6 +697,75 @@ func TestParity_WikilinkEntitiesResolveStatVaryAndDrillCap(t *testing.T) {
 	})
 }
 
+func TestParity_SummaryVisibilityDoesNotStarveBehind25kHiddenFiles(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	since := t0
+	var visOps []journal.Op
+	for i := int64(1); i <= 3; i++ {
+		visOps = append(visOps, journal.Op{
+			Seq: i, Lamport: i, Time: t0.Add(time.Duration(i) * time.Second),
+			Device: "d1", Kind: journal.KindPut,
+			Path: fmt.Sprintf("open/v-%d.md", i), Blob: testSHA(fmt.Sprintf("v-%d", i)), Size: 1, Mode: 0o644,
+		})
+	}
+
+	forEachOpStoreBackend(t, func(t *testing.T, store *OpStore, driver string) {
+		ctx := context.Background()
+		srv, _, p, _ := seedBrowseOpStoreHub(t, store)
+		if _, err := store.CommitOps(ctx, CommitOpsRequest{Project: p.ID, JournalDev: "d1", Ops: visOps, MarkBackfil: true}); err != nil {
+			t.Fatalf("%s CommitOps: %v", driver, err)
+		}
+		// Seed 25,500 newer inaccessible files in secret/ via single multi-row SQL batches so it completes in <1s under -race.
+		tx, err := store.w.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		hiddenUnix := t0.Add(time.Hour).Unix()
+		hiddenTS := t0.Add(time.Hour).UTC().Format(time.RFC3339Nano)
+		blobH := testSHA("h")
+		const totalHidden = 25500
+		const chunk = 500
+		for start := 1; start <= totalHidden; start += chunk {
+			end := min(start+chunk-1, totalHidden)
+			var b strings.Builder
+			args := make([]any, 0, (end-start+1)*13)
+			b.WriteString(`INSERT INTO project_files (project, path, win, blob, size, mode, link, op_time, user_email, user_name, author, device, device_id, lamport, dev_seq, deleted, ever_blob, path_fold, parent_dir, base_fold, op_unix, op_nsec) VALUES `)
+			for i := start; i <= end; i++ {
+				if i > start {
+					b.WriteByte(',')
+				}
+				pHex := fmt.Sprintf("secret/h-%05d.md", i)
+				baseFold := fmt.Sprintf("h-%05d.md", i)
+				b.WriteString(`(?, ?, '', ?, 1, 420, '', ?, '', '', '', 'd1', 'd1', ?, ?, 0, 1, ?, 'secret/', ?, ?, ?)`)
+				args = append(args, p.ID, pHex, blobH, hiddenTS, int64(i+10), int64(i+10), pHex, baseFold, hiddenUnix, int32(i))
+			}
+			if _, err := tx.ExecContext(ctx, store.q(b.String()), args...); err != nil {
+				t.Fatalf("%s bulk insert hidden batch %d: %v", driver, start, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := srv.Projects.SetFolder(p.ID, FolderRule{Prefix: "secret/", Default: PermNone}); err != nil {
+			t.Fatal(err)
+		}
+		updated, ok := srv.Projects.Get(p.ID)
+		if !ok {
+			t.Fatal("missing project")
+		}
+		vis := pathFilter{email: "bob@x.io", base: PermWrite, project: updated, on: true}
+		sum, err := store.SummaryOpts(ctx, p.ID, nil, since, true, false, vis)
+		if err != nil {
+			t.Fatalf("%s SummaryOpts: %v", driver, err)
+		}
+		if sum.FreshTruncated || sum.FreshDirs == nil || (*sum.FreshDirs)["open/"] != 3 {
+			t.Fatalf("%s 25k hidden starvation check failed: truncated=%v dirs=%v", driver, sum.FreshTruncated, sum.FreshDirs)
+		}
+	})
+}
+
 func TestParity_EnsurePGIndexesHealthy(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {

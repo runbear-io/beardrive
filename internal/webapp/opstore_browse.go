@@ -3925,14 +3925,12 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 	// 5. fresh_dirs via Index-Only Scan on idx_pfiles_live_mtime (strict > since, cap 5000).
 	if hasSince && !pathsOnly {
 		const freshCap = 5000
-		const maxScannedRows = 25000
-		const batchSize = 1000
+		const batchSize = 2000
 		sinceUnix := since.UTC().Unix()
 		sinceNsec := int32(since.UTC().Nanosecond())
 
 		freshDirs := make(map[string]int)
 		freshCount := 0
-		scannedTotal := 0
 
 		if !vis.hides() {
 			rows, err := s.r.QueryContext(ctx,
@@ -3975,6 +3973,8 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 				var b strings.Builder
 				args := []any{project, sinceUnix, sinceUnix, sinceUnix, sinceNsec}
 				b.WriteString(`SELECT path, op_unix, op_nsec FROM project_files WHERE project = ? AND deleted = 0 AND op_unix IS NOT NULL AND op_unix >= ? AND (op_unix > ? OR (op_unix = ? AND op_nsec > ?))`)
+				appendExcludeRawPathSQL(&b, &args)
+				appendVisiblePathSQL(&b, &args, "path", vis)
 				if hasCur {
 					b.WriteString(` AND (op_unix < ? OR (op_unix = ? AND (op_nsec < ? OR (op_nsec = ? AND path > ?))))`)
 					args = append(args, curUnix, curUnix, curNsec, curNsec, curPathKey)
@@ -3996,7 +3996,6 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 						return out, err
 					}
 					fetched++
-					scannedTotal++
 					curUnix, curNsec, curPathKey = ou, ons, raw
 					hasCur = true
 					p := decodeSQLPathKey(raw)
@@ -4016,22 +4015,17 @@ func (s *OpStore) SummaryOpts(ctx context.Context, project string, paths []strin
 					for _, anc := range dirAncestorsLogical(p) {
 						freshDirs[anc]++
 					}
-					if scannedTotal >= maxScannedRows {
-						out.FreshTruncated = true
-						stop = true
-						break
-					}
 				}
 				if err := fRows.Err(); err != nil {
 					fRows.Close()
 					return out, err
 				}
 				fRows.Close()
-				if fetched < batchSize || scannedTotal >= maxScannedRows {
+				if fetched < batchSize {
 					break
 				}
 			}
-			// Include visible raw non-UTF-8 files omitted by appendVisiblePathSQL if needed.
+			// Include visible raw non-UTF-8 files excluded from the SQL scan.
 			for _, r := range raws {
 				if seenPath[r.path] || !r.fi.Time.After(since) {
 					continue
