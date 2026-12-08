@@ -77,6 +77,12 @@ export function useProjectEvents(
       );
     };
 
+    const invalidateInsights = () => {
+      void qc.invalidateQueries({ queryKey: ["insights", apiBase, "full"] });
+      void qc.invalidateQueries({ queryKey: ["insights", apiBase, "drill"] });
+      void qc.invalidateQueries({ queryKey: ["insights", apiBase, "home"], refetchType: "none" });
+    };
+
     const flushBrowseInvalidation = (
       prefixes: ReadonlySet<string>,
       paths: readonly string[],
@@ -122,7 +128,7 @@ export function useProjectEvents(
       }
       void qc.invalidateQueries({ queryKey: ["pathLiveness", apiBase] });
       void qc.invalidateQueries({ queryKey: ["search"], refetchType: "active" });
-      void qc.invalidateQueries({ queryKey: ["insights", apiBase], refetchType: "none" });
+      invalidateInsights();
     };
 
     const scheduleBrowse = (
@@ -178,7 +184,6 @@ export function useProjectEvents(
         });
         qc.invalidateQueries({ queryKey: ["history-summary", apiBase] });
         if (includeHome) qc.invalidateQueries({ queryKey: ["homeHistory", apiBase] });
-        qc.invalidateQueries({ queryKey: ["insights", apiBase], refetchType: "none" });
         qc.invalidateQueries({ queryKey: ["emptied", apiBase], refetchType: "none" });
       }, COALESCE_MS);
     };

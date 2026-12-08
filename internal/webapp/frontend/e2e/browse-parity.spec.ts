@@ -381,4 +381,43 @@ test.describe("UX & Architecture Parity (INV-01..INV-40)", () => {
       await page.request.delete(`/api/projects/${pid}`);
     }
   });
+
+  test("active Insights view refetches automatically on peer file changes", async ({ page }) => {
+    await login(page, ADMIN);
+    const created = await page.request.post("/api/projects", {
+      data: { name: `zzz-parity-insights-${Date.now()}` },
+    });
+    expect(created.ok()).toBeTruthy();
+    const pid = (await created.json()).project.id as string;
+
+    try {
+      const putOne = await page.request.put(`/api/p/${pid}/upload/content?path=${encodeURIComponent("docs-alpha/one.md")}`, {
+        data: "# One\nFirst file.\n",
+      });
+      expect(putOne.ok()).toBeTruthy();
+
+      const eventsReady = page.waitForResponse(
+        (res) => res.url().includes(`/api/p/${pid}/events`) && res.status() === 200,
+      );
+      await page.goto(`/${pid}/insights`);
+      await expect(page.locator('.in-treemap rect.in-tm-cell[data-dir="docs-alpha"]')).toBeVisible();
+      await eventsReady;
+
+      const refetchPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes(`/api/p/${pid}/insights`) &&
+          !res.url().includes("mode=home") &&
+          res.status() === 200,
+      );
+      const putTwo = await page.request.put(`/api/p/${pid}/upload/content?path=${encodeURIComponent("docs-beta/two.md")}`, {
+        data: "# Two\nSecond file.\n",
+      });
+      expect(putTwo.ok()).toBeTruthy();
+
+      await refetchPromise;
+      await expect(page.locator('.in-treemap rect.in-tm-cell[data-dir="docs-beta"]')).toBeVisible({ timeout: 10_000 });
+    } finally {
+      await page.request.delete(`/api/projects/${pid}`);
+    }
+  });
 });

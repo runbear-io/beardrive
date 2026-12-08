@@ -625,7 +625,9 @@ func (s *Server) handleShared(w http.ResponseWriter, r *http.Request) {
 	// there for the same reason as inlineSandbox's: a shared report's export
 	// button has to work, and the link already serves any file as an
 	// attachment through ?download=1, so it hands a sender nothing new.
-	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-popups allow-downloads")
+	// allow-modals is inlineSandbox's too: a shared report's print and
+	// confirm buttons have to work.
+	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-popups allow-downloads allow-modals")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
