@@ -370,6 +370,7 @@ func resolveFolder(idx moveIndex, files map[string]FileInfo, dir string) (string
 // did it go?". It answers redirects for moved files and moved folders (a moved
 // folder has no content fetch to carry a canonical redirect header on).
 func (s *Server) handleResolve(v *volume, w http.ResponseWriter, r *http.Request) {
+	addVary(w.Header(), receiptHeader)
 	if r.URL.Query().Get("stat") == "1" {
 		s.handleResolveStat(v, w, r)
 		return

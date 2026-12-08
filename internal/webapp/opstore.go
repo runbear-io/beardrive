@@ -469,6 +469,21 @@ func (s *OpStore) migrate() error {
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_conflicts ON project_files (project, path) WHERE deleted = 0 AND path LIKE '%.bdrive-conflict-%'`); err != nil {
 			return fmt.Errorf("migrate opstore conflicts index: %w", err)
 		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pdirs_parent_name_ci ON project_dirs (project, parent_dir, lower(rtrim(dir_path, '/')), dir_path)`); err != nil {
+			return fmt.Errorf("migrate opstore dir name ci index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pdirs_parent_mtime_v2 ON project_dirs (project, parent_dir, latest_unix DESC, latest_nsec DESC, lower(rtrim(dir_path, '/')), dir_path)`); err != nil {
+			return fmt.Errorf("migrate opstore dir mtime v2 index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_parent_name_ci ON project_files (project, parent_dir, lower(path), path) WHERE deleted = 0`); err != nil {
+			return fmt.Errorf("migrate opstore parent name ci index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_mtime ON project_files (project, op_unix DESC, op_nsec DESC, path) WHERE deleted = 0 AND op_unix IS NOT NULL`); err != nil {
+			return fmt.Errorf("migrate opstore mtime index: %w", err)
+		}
+		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_parent_mtime_v2 ON project_files (project, parent_dir, op_unix DESC, op_nsec DESC, lower(path), path) WHERE deleted = 0 AND op_unix IS NOT NULL`); err != nil {
+			return fmt.Errorf("migrate opstore parent mtime v2 index: %w", err)
+		}
 		if err := ddlExec(`CREATE INDEX IF NOT EXISTS idx_pfiles_live_dir_nulls ON project_files (project) WHERE deleted = 0 AND (parent_dir IS NULL OR base_fold IS NULL OR op_unix IS NULL OR op_nsec IS NULL)`); err != nil {
 			return fmt.Errorf("migrate opstore dir nulls index: %w", err)
 		}
@@ -527,6 +542,27 @@ func (s *OpStore) migrate() error {
 			return err
 		}
 		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_dir_nulls", 0x6264726976653039, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_dir_nulls ON project_files (project) WHERE deleted = 0 AND (parent_dir IS NULL OR base_fold IS NULL OR op_unix IS NULL OR op_nsec IS NULL)`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pdirs_parent_name_ci", 0x626472697665303a, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pdirs_parent_name_ci ON project_dirs (project, parent_dir, lower(rtrim(dir_path, '/') COLLATE "C"), dir_path)`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_parent_name_ci", 0x626472697665303b, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_parent_name_ci ON project_files (project, parent_dir, lower(path COLLATE "C"), path) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_mtime", 0x626472697665303c, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_mtime ON project_files (project, op_unix DESC, op_nsec DESC, path) WHERE deleted = 0 AND op_unix IS NOT NULL`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_parent_mtime_v2", 0x626472697665303d, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_parent_mtime_v2 ON project_files (project, parent_dir, op_unix DESC, op_nsec DESC, lower(path COLLATE "C"), path) WHERE deleted = 0 AND op_unix IS NOT NULL`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pdirs_parent_mtime_v2", 0x6264726976653040, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pdirs_parent_mtime_v2 ON project_dirs (project, parent_dir, latest_unix DESC, latest_nsec DESC, lower(rtrim(dir_path, '/') COLLATE "C"), dir_path)`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_fold_inc", 0x626472697665303e, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_fold_inc ON project_files (project, path_fold) INCLUDE (path) WHERE deleted = 0`); err != nil {
+			return err
+		}
+		if err := s.ensureConcurrentIndexPG(pgConn, "idx_pfiles_live_base_fold_inc", 0x626472697665303f, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pfiles_live_base_fold_inc ON project_files (project, base_fold) INCLUDE (path) WHERE deleted = 0`); err != nil {
 			return err
 		}
 	}

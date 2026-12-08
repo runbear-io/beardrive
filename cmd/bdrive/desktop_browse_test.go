@@ -182,3 +182,79 @@ func TestDesktopBrowseLocalAndProxy(t *testing.T) {
 		t.Fatalf("desktop /insights proxy: code=%d auth=%q scope=%q body=%s", code, insightsSawAuth, insightsSawScope, body)
 	}
 }
+
+func TestDesktopInsightsOfflineFallback(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const mountID = "m-offline-insights"
+	const hubID = "11112222-3333-4444-8555-666677779999"
+
+	// Hub returns 502 Bad Gateway (or 503/500/404) simulating offline/unreachable hub.
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer hub.Close()
+
+	folder := t.TempDir()
+	abs := filepath.Join(folder, "notes", "plan.md")
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bodyText := "# Plan offline\n"
+	if err := os.WriteFile(abs, []byte(bodyText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: hub.URL + "/p/" + hubID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: hub.URL + "/p/" + hubID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-offline"}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(bodyText))
+	if _, _, err := st.PutBlobBytes([]byte(bodyText)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("dev-a", []journal.Op{{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC().Add(-48 * time.Hour),
+		Kind: journal.KindPut, Path: "notes/plan.md",
+		Blob: hex.EncodeToString(sum[:]), Size: int64(len(bodyText)), Mode: 0o644,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(desktopHandler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/p/" + hubID + "/insights?mode=full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("desktop /insights offline fallback status=%d body=%s", resp.StatusCode, raw)
+	}
+	var out struct {
+		TotalFiles     int `json:"total_files"`
+		TreemapFolders []struct {
+			Key       string `json:"key"`
+			FileCount int    `json:"file_count"`
+		} `json:"treemap_folders"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal local insights: %v (%s)", err, raw)
+	}
+	if out.TotalFiles != 1 || len(out.TreemapFolders) != 1 || out.TreemapFolders[0].Key != "notes" || out.TreemapFolders[0].FileCount != 1 {
+		t.Fatalf("unexpected local insights fallback payload: %+v (%s)", out, raw)
+	}
+}
