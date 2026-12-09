@@ -50,6 +50,10 @@ via Cloud Build → deploys Cloud Run with the Cloud SQL socket, the config
 secret mounted at `/config/config.json`, and a dedicated runtime service
 account granted GCS + Cloud SQL access. It prints the service URL.
 
+To connect through the Cloud SQL Go connector with IAM database
+authentication instead of the socket and a password, see
+[Cloud SQL without the Auth Proxy](../docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
+
 ## First-run: bootstrap the admin, then lock down
 
 The hub ships **invite-only by default**, but a brand-new hub has no accounts,

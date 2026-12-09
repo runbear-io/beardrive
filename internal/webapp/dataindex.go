@@ -80,11 +80,11 @@ func OpenDataIndex(driver, dsn string) (*DataIndex, error) {
 	default:
 		return nil, fmt.Errorf("unsupported database driver %q for the data index", driver)
 	}
-	w, err := sql.Open(driver, dsn)
+	w, err := openSQL(driver, dsn)
 	if err != nil {
 		return nil, err
 	}
-	r, err := sql.Open(driver, readDSN)
+	r, err := openSQL(driver, readDSN)
 	if err != nil {
 		w.Close()
 		return nil, err

@@ -149,6 +149,39 @@ transactional and can back more than one instance. Switching backends
 doesn't migrate existing data — pick one when you set the hub up. Both SQL
 drivers are pure Go, so the binary stays a CGO-free static build.
 
+### Cloud SQL without the Auth Proxy
+
+On Google Cloud SQL for PostgreSQL the hub can connect through the
+[Cloud SQL Go connector](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector)
+instead of a DSN host or the Cloud Run `/cloudsql` socket. Add a `cloudsql`
+block to a `postgres` database; the DSN then names only the user and the
+database:
+
+```jsonc
+"database": {
+  "driver": "postgres",
+  "dsn": "user=hub-sa@my-project.iam dbname=bdrive sslmode=disable",
+  "cloudsql": {
+    "instance": "my-project:us-central1:my-instance", // instance connection name
+    "iam_authn": true,                                // log in as the hub's Google identity
+    "ip_type": "public"                               // public (default) | private | psc
+  }
+}
+```
+
+- Every Postgres connection the hub opens goes through the connector, which
+  handles TLS itself; `sslmode` and the DSN's host are ignored.
+- With `iam_authn` the hub logs in with its Google credentials (on Cloud Run,
+  the service account), so the DSN has no password. The user is the IAM
+  database user: a service account's email without `.gserviceaccount.com`.
+  The instance needs the `cloudsql.iam_authentication` flag on, that IAM user
+  created on it (`gcloud sql users create … --type=cloud_iam_service_account`)
+  with privileges on the hub's tables, and the service account needs
+  `roles/cloudsql.client` and `roles/cloudsql.instanceUser`.
+- Without `iam_authn` the connector still does the dialing, and the DSN
+  carries a password as usual.
+- Leaving the block out keeps the plain DSN connection exactly as before.
+
 ## Upgrading
 
 `brew upgrade beardrive` (clients and hub are the same binary — keep

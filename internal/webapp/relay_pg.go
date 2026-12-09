@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/runbear-io/beardrive/internal/pgdial"
 )
 
 /* The change relay over Postgres LISTEN/NOTIFY.
@@ -48,7 +50,7 @@ const pgNotifyMax = 7900
 
 type pgRelay struct {
 	db          *sql.DB
-	dsn         string
+	connect     func(context.Context) (*pgx.Conn, error) // the dedicated LISTEN connection
 	origin      relayOrigin
 	onReconnect func()
 
@@ -67,8 +69,12 @@ func NewPostgresRelay(db *sql.DB, dsn string) (*pgRelay, error) {
 	if db == nil || dsn == "" {
 		return nil, fmt.Errorf("postgres relay needs a pool and a dsn")
 	}
+	connect, err := pgdial.Connector(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres relay: %w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &pgRelay{db: db, dsn: dsn, origin: newRelayOrigin(), ctx: ctx, cancel: cancel}, nil
+	return &pgRelay{db: db, connect: connect, origin: newRelayOrigin(), ctx: ctx, cancel: cancel}, nil
 }
 
 func (r *pgRelay) publish(project string, frame []byte) error {
@@ -90,7 +96,7 @@ func (r *pgRelay) publish(project string, frame []byte) error {
 func (r *pgRelay) start(deliver func(project string, frame []byte)) error {
 	// Connect once synchronously so a misconfigured DSN is an error the caller
 	// can log at startup rather than a silence that looks like "no writes yet".
-	conn, err := pgx.Connect(r.ctx, r.dsn)
+	conn, err := r.connect(r.ctx)
 	if err != nil {
 		return err
 	}
@@ -151,7 +157,7 @@ func (r *pgRelay) redial(backoff *time.Duration) *pgx.Conn {
 		if *backoff < 30*time.Second {
 			*backoff *= 2
 		}
-		conn, err := pgx.Connect(r.ctx, r.dsn)
+		conn, err := r.connect(r.ctx)
 		if err != nil {
 			continue
 		}

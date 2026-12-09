@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/pgdial"
 	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/webapp"
 )
@@ -71,6 +72,10 @@ type webConfig struct {
 	Database *struct {
 		Driver string `json:"driver,omitempty"` // file (default) | sqlite | postgres
 		DSN    string `json:"dsn,omitempty"`    // sqlite file path, or a Postgres/Supabase URL
+		// CloudSQL connects through the Cloud SQL Go connector instead of the
+		// DSN's host (driver postgres only); the DSN then carries just the
+		// user, database name and session parameters.
+		CloudSQL *webCloudSQL `json:"cloudsql,omitempty"`
 	} `json:"database,omitempty"`
 	// Reads tunes read telemetry (the heat API): aggregate view counts per
 	// file, split human/agent/share. On by default in hub mode; counts only,
@@ -90,6 +95,30 @@ type webConfig struct {
 	Collab *struct {
 		Redis string `json:"redis,omitempty"` // host:port or redis:// URL
 	} `json:"collab,omitempty"`
+}
+
+// webCloudSQL is the database.cloudsql block; see pgdial.CloudSQL.
+type webCloudSQL struct {
+	Instance string `json:"instance"`            // project:region:instance
+	IAMAuthN bool   `json:"iam_authn,omitempty"` // automatic IAM database authentication
+	IPType   string `json:"ip_type,omitempty"`   // public (default) | private | psc
+}
+
+// useCloudSQL installs the Cloud SQL connector a database.cloudsql block asks
+// for and returns its close, which must run after every pool is closed. With
+// no block it does nothing and returns a nil close.
+func useCloudSQL(ctx context.Context, driver string, c *webCloudSQL) (func() error, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if driver != "postgres" && driver != "pgx" {
+		return nil, fmt.Errorf("database.cloudsql needs driver postgres, not %q", driver)
+	}
+	closeDialer, err := pgdial.UseCloudSQL(ctx, pgdial.CloudSQL{Instance: c.Instance, IAMAuthN: c.IAMAuthN, IPType: c.IPType})
+	if err != nil {
+		return nil, fmt.Errorf("database.cloudsql: %w", err)
+	}
+	return closeDialer, nil
 }
 
 func loadWebConfig(path string) (webConfig, error) {
@@ -251,6 +280,15 @@ credentials); otherwise it is relayed through this server.`,
 				// Pick the metadata backend: file (default) or a SQL database
 				// (sqlite locally, Postgres/Supabase in production).
 				if cfg.Database != nil {
+					// Before any pool opens, and closed (deferred first) after
+					// every one of them.
+					closeCloudSQL, err := useCloudSQL(cmd.Context(), cfg.Database.Driver, cfg.Database.CloudSQL)
+					if err != nil {
+						return err
+					}
+					if closeCloudSQL != nil {
+						defer closeCloudSQL()
+					}
 					switch cfg.Database.Driver {
 					case "", "file":
 					case "sqlite", "postgres", "pgx":
