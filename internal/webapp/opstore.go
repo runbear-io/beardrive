@@ -105,11 +105,11 @@ func OpenOpStore(driver, dsn string) (*OpStore, error) {
 	default:
 		return nil, fmt.Errorf("unsupported opstore database driver %q", driver)
 	}
-	w, err := sql.Open(driver, writeDSN)
+	w, err := openSQL(driver, writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open opstore write pool: %w", err)
 	}
-	r, err := sql.Open(driver, readDSN)
+	r, err := openSQL(driver, readDSN)
 	if err != nil {
 		w.Close()
 		return nil, fmt.Errorf("open opstore read pool: %w", err)

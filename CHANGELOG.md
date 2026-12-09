@@ -5,6 +5,9 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+- **Cloud SQL connector with IAM database authentication (opt-in):** a `postgres` database block can add `cloudsql: { instance, iam_authn, ip_type }` to reach Cloud SQL through the official Go connector, with no Cloud SQL Auth Proxy and, with `iam_authn`, no database password. Every Postgres pool the hub opens honors it. Configs without the block connect exactly as before. See [docs/self-hosting.md](docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
+- Building from source now needs Go 1.26 or later (the connector's minimum).
+
 ## v0.20.1 — 2026-12-04
 
 **Upgrade every hub process that shares a Postgres database and object storage root together; avoid rolling back to `v0.20.0`.** `v0.18.x`–`v0.20.0` clients keep syncing cleanly over the wire, and updating `bdrive` devices is recommended for `409` push-conflict backoff and cached `/scope` reads. Do not run `v0.20.0` and `v0.20.1` hub processes side by side:

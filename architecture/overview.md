@@ -32,6 +32,7 @@ flowchart LR
         srv["internal/webapp Server<br/>auth, orgs, projects, shares,<br/>history, read heat, store proxy"]
         fe["webapp/frontend React SPA<br/>committed dist go:embed'ed at webapp/static"]
         meta["MetaStore: file JSON (default)<br/>or sqlite / postgres (db_sql)"]
+        pgd["internal/pgdial<br/>how every Postgres pool dials: the DSN host (default)<br/>or the Cloud SQL Go connector, optional IAM authn"]
     end
 
     store["object store (hub-owned)<br/>internal/remote: file:// s3:// gs://<br/>blobs + per-device journals"]
@@ -56,6 +57,7 @@ flowchart LR
     srv --> meta
     eng -->|"scan: warn, never hold"| sec
     srv -->|"share mint: refuse · markdown render: badge"| sec
+    meta -->|"postgres pools, data index,<br/>op store, change relay"| pgd
     cli -->|"init --template: seed locally"| tpl
     eng -->|"concurrent edits from two devices"| tm
     srv -->|"co-editing room reconciliation, conditional<br/>upload/content, MCP write / edit on a stale sha"| tm

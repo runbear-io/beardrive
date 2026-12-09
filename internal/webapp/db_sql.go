@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/runbear-io/beardrive/internal/pgdial"
+
 	// Pure-Go drivers only, so static (CGO-free) builds keep working.
 	_ "github.com/jackc/pgx/v5/stdlib" // "pgx" — Postgres / Supabase
 	_ "modernc.org/sqlite"             // "sqlite" — embedded local DB
@@ -87,13 +89,24 @@ func sqliteDSN(dsn string, extra ...string) string {
 	return dsn
 }
 
+// openSQL is sql.Open, except that Postgres goes through pgdial, so a Cloud
+// SQL connector the process installed reaches every pool. Without one it is
+// sql.Open for every driver.
+func openSQL(driver, dsn string) (*sql.DB, error) {
+	switch driver {
+	case "pgx", "postgres", "pgx/v5":
+		return pgdial.OpenDB(driver, dsn)
+	}
+	return sql.Open(driver, dsn)
+}
+
 // OpenSQLStore opens (and migrates) a SQL metadata store. driver is "sqlite"
 // or "pgx" (Postgres/Supabase); dsn is the connection string / file path.
 func OpenSQLStore(driver, dsn string) (MetaStore, error) {
 	if driver == "sqlite" {
 		dsn = SQLiteDSN(dsn)
 	}
-	db, err := sql.Open(driver, dsn)
+	db, err := openSQL(driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", driver, err)
 	}
@@ -171,7 +184,7 @@ func OpenSharedPostgresDataDB(dsn string) (*sql.DB, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, fmt.Errorf("open shared postgres data db: empty dsn")
 	}
-	db, err := sql.Open("pgx", dsn)
+	db, err := pgdial.OpenDB("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open pgx: %w", err)
 	}
