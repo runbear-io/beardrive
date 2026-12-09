@@ -174,9 +174,11 @@ database:
 - With `iam_authn` the hub logs in with its Google credentials (on Cloud Run,
   the service account), so the DSN has no password. The user is the IAM
   database user: a service account's email without `.gserviceaccount.com`.
-  The instance needs the `cloudsql.iam_authentication` flag on, that IAM user
-  created on it (`gcloud sql users create … --type=cloud_iam_service_account`)
-  with privileges on the hub's tables, and the service account needs
+  The project needs the Cloud SQL Admin API (`sqladmin.googleapis.com`)
+  enabled, the instance the `cloudsql.iam_authentication` flag on, and that
+  IAM user created on it (`gcloud sql users create … --type=cloud_iam_service_account`).
+  The IAM user needs privileges on the hub's tables, and ownership of them
+  for the migrations a new version may run. The service account needs
   `roles/cloudsql.client` and `roles/cloudsql.instanceUser`.
 - Without `iam_authn` the connector still does the dialing, and the DSN
   carries a password as usual.

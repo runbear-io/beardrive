@@ -181,8 +181,12 @@ func UseCloudSQL(ctx context.Context, c CloudSQL, extra ...cloudsqlconn.Option) 
 	// it instead of on a background timer, which is what the connector's
 	// documentation prescribes where CPU is throttled outside requests
 	// (Cloud Run's request-based billing); it costs nothing elsewhere.
+	// Built-in metrics are off: they export to Cloud Monitoring, which needs
+	// a role the database does not, and Close then waits up to 3s to flush
+	// them inside a shutdown Cloud Run bounds at 10s.
 	opts := []cloudsqlconn.Option{
 		cloudsqlconn.WithLazyRefresh(),
+		cloudsqlconn.WithBuiltInMetrics(false),
 		cloudsqlconn.WithDefaultDialOptions(ip),
 	}
 	if c.IAMAuthN {

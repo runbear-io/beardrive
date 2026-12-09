@@ -820,6 +820,13 @@ classDiagram
         +OpenSharedPostgresDataDB(dsn) *sql.DB
         8 MaxOpenConns, 2 MaxIdleConns, 45s Idle, 30m Lifetime
     }
+    class pgdial {
+        <<internal/pgdial>>
+        +OpenDB(driver, dsn) *sql.DB
+        +Connector(dsn) func(ctx) *pgx.Conn
+        +UseCloudSQL(ctx, CloudSQL) close
+    }
+    note for pgdial "Every Postgres connection the hub opens goes through here. With nothing installed OpenDB is sql.Open and Connector is pgx.Connect, dialing the DSN's host. UseCloudSQL installs one cloudsqlconn dialer for the process (lazy refresh, optional IAM authn, public/private/psc IP): pools and the relay's LISTEN connection bind it when opened, the DSN supplies only user, database and parameters, and pgx's own TLS, fallbacks and host lookup are off."
     class OpStore {
         <<opstore.go, opstore_browse.go>>
         -w, -r *sql.DB SQLite 1-conn writer + 4-conn query_only reader, Postgres shared caller-owned pool when !ownsDB
@@ -982,6 +989,11 @@ classDiagram
     Server o-- OpStore : Ops
     DataIndex ..> sharedPostgresDataDB : shares Postgres pool (ownsDB=false)
     OpStore ..> sharedPostgresDataDB : shares Postgres pool (ownsDB=false)
+    sharedPostgresDataDB ..> pgdial : OpenDB
+    DataIndex ..> pgdial : OpenDB (Postgres, owned pools)
+    OpStore ..> pgdial : OpenDB (Postgres, owned pools)
+    sqlMetaStore ..> pgdial : OpenDB (Postgres)
+    eventRelay ..> pgdial : pgRelay LISTEN via Connector
     Server *-- dataProject : per project
     dataProject ..> volume : snapshot.files, FileInfo win fields
     dataProject ..> RemoteSource : changed blobs, delete ops

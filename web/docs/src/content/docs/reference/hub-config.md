@@ -71,6 +71,7 @@ cloud credentials on the serving machine.
   },
   "mcp": { "enabled": true },        // the MCP door at /mcp (hub mode; off by default)
   "database": { "driver": "sqlite", "dsn": "/var/lib/bdrive/hub.db" }
+  // postgres on Cloud SQL can add "cloudsql": { "instance", "iam_authn", "ip_type" }
 }
 ```
 
