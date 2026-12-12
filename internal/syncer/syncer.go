@@ -805,10 +805,12 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		return nil, fmt.Errorf("scan: %w", err)
 	}
 	res.RetryPaths = retryPaths
-	// A narrow (hinted) scan cannot see every held path, so only a full scan
-	// may clear the count; any scan may raise it.
-	if res.HeldDeletes = s.held; hint.Full || s.held > 0 {
-		if prev := st.HeldDeletes[s.mountID()]; prev != s.held && s.held > 0 {
+	// A narrow (hinted) scan sees only part of the held set, so only a full
+	// scan sets the count exactly; a narrow one may only
+	// raise it.
+	res.HeldDeletes = s.held
+	if prev := st.HeldDeletes[s.mountID()]; hint.Full || s.held > prev {
+		if s.held > prev {
 			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d) — run `bdrive sync --confirm-deletes` to sync them",
 				s.held, s.Folder, s.deleteLimit)
 		}
@@ -1606,27 +1608,32 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 		}
 	}
 	// Large-delete hold. A delete whose content this same scan put back under
-	// another path is half of a move, not a loss, so it always commits; the
-	// rest are held when there are more than the limit. Held paths keep their
-	// cache entries, so materialize treats them as "missing locally, the next
-	// scan owns it" and neither restores nor deletes anything; the next scan
-	// finds them again.
-	if s.deleteLimit > 0 && len(gone) > s.deleteLimit && !s.ConfirmDeletes {
-		putBlobs := map[string]bool{}
+	// another path is half of a move, not a loss, so it always commits (one
+	// delete per put: a rename moves one file). The rest are held when there
+	// are more than the limit — and, once anything is held, every later lost
+	// delete is held too, whatever the count, so a narrow watcher scan or a
+	// partial restore never lets the remainder slip out under the limit. Held
+	// paths keep their cache entries, so materialize treats them as "missing
+	// locally, the next scan owns it" and neither restores nor deletes
+	// anything; the next scan finds them again.
+	sticky := st.HeldDeletes[s.mountID()] > 0
+	if s.deleteLimit > 0 && !s.ConfirmDeletes && len(gone) > 0 && (sticky || len(gone) > s.deleteLimit) {
+		putBlobs := map[string]int{}
 		for _, op := range ops {
 			if op.Kind == journal.KindPut && op.Blob != "" {
-				putBlobs[op.Blob] = true
+				putBlobs[op.Blob]++
 			}
 		}
 		var moved, lost []string
 		for _, rel := range gone {
-			if b := cache[rel].Blob; b != "" && putBlobs[b] {
+			if b := cache[rel].Blob; b != "" && putBlobs[b] > 0 {
+				putBlobs[b]--
 				moved = append(moved, rel)
 			} else {
 				lost = append(lost, rel)
 			}
 		}
-		if len(lost) > s.deleteLimit {
+		if len(lost) > 0 && (sticky || len(lost) > s.deleteLimit) {
 			s.held, gone = len(lost), moved
 		}
 	}

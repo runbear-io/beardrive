@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -129,5 +130,50 @@ func TestDeleteHoldSparesSmallDeletesAndMoves(t *testing.T) {
 	cycle(t, b)
 	if s, o, n := dirEntries(t, b.Folder, "small"), dirEntries(t, b.Folder, "old"), dirEntries(t, b.Folder, "new"); s != 0 || o != 0 || n != 25 {
 		t.Fatalf("b: small=%d old=%d new=%d, want 0/0/25", s, o, n)
+	}
+}
+
+// Once anything is held, the hold is sticky: a narrow watcher scan over part
+// of the held set, or a partial restore, sees fewer than the limit missing —
+// and must still commit none of them.
+func TestLargeDeleteHoldIsSticky(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	b := newDevice(t, "devb", be)
+	seedFiles(t, a.Folder, "wiki/a", 12)
+	seedFiles(t, a.Folder, "wiki/b", 13)
+	cycle(t, a)
+	cycle(t, b)
+	if err := os.RemoveAll(filepath.Join(a.Folder, "wiki")); err != nil {
+		t.Fatal(err)
+	}
+	if res := cycle(t, a); res.HeldDeletes != 25 {
+		t.Fatalf("HeldDeletes = %d, want 25", res.HeldDeletes)
+	}
+
+	// The agent recreates wiki/a with one new file: the watcher names only
+	// that directory, so this scan sees just wiki/a's 12 deletes.
+	write(t, a.Folder, "wiki/a/index.md", "new")
+	res, err := a.CycleWithScanHint(context.Background(), &ScanHint{Events: []ScanEvent{{Path: "wiki/a", Directory: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.LocalOps != 1 || res.HeldDeletes != 12 {
+		t.Fatalf("narrow scan: LocalOps=%d HeldDeletes=%d, want 1/12", res.LocalOps, res.HeldDeletes)
+	}
+	if st, _ := a.Store.LoadSync(); st.HeldDeletes[a.mountID()] != 25 {
+		t.Fatalf("narrow scan lowered the count: %v", st.HeldDeletes)
+	}
+
+	// Put back 6 of wiki/b's files: 19 missing is under the limit, still held.
+	for i := range 6 {
+		write(t, a.Folder, fmt.Sprintf("wiki/b/f%02d.md", i), fmt.Sprintf("file %d", i))
+	}
+	if res := cycle(t, a); res.LocalOps != 0 || res.HeldDeletes != 19 {
+		t.Fatalf("partial restore: LocalOps=%d HeldDeletes=%d, want 0/19", res.LocalOps, res.HeldDeletes)
+	}
+	cycle(t, b)
+	if got := dirEntries(t, b.Folder, "wiki/a") + dirEntries(t, b.Folder, "wiki/b"); got != 26 {
+		t.Fatalf("held deletes leaked: b has %d wiki files, want 25 + index.md", got)
 	}
 }

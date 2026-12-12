@@ -47,8 +47,9 @@ to `cache_max` bytes (default 2 GiB).
 When one scan finds more than `delete_limit` deleted files (default 20), the
 daemon syncs none of them: an agent's `rm -rf` stays on this device.
 `bdrive status` shows the held count. Run `bdrive sync --confirm-deletes` to
-sync them, or put the files back to clear the hold. A folder rename is not
-held. Per device (`.bdrive/` never syncs); a negative value turns the hold off.
+sync them, or put all of the files back to clear the hold. While anything is
+held, every further delete is held too, so restoring only some of the files
+never lets the rest through. A folder rename is not held. Per device (`.bdrive/` never syncs); a negative value turns the hold off.
 
 ```jsonc
 "delete_limit": 50
