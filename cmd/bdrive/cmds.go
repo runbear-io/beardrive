@@ -22,7 +22,7 @@ func syncCmd() *cobra.Command {
 	var note string
 	var noteTTL time.Duration
 	var hookLabel string
-	var prune bool
+	var prune, confirmDeletes bool
 	var deferToDaemon bool
 	c := &cobra.Command{
 		Use:   "sync [folder]",
@@ -97,7 +97,7 @@ list in .bdrive/config.json is never pruned against either.`,
 				case "paused":
 					return fmt.Errorf("syncing is paused for %s (run `bdrive init` there to resume)", target)
 				}
-				if deferToDaemon {
+				if deferToDaemon && !confirmDeletes {
 					vdir, err := config.VolumeDir(proj.ID)
 					if err != nil {
 						return err
@@ -142,6 +142,7 @@ list in .bdrive/config.json is never pruned against either.`,
 				}
 				sess.Note = note
 				sess.Prune = prune
+				sess.ConfirmDeletes = confirmDeletes
 				sess.OnProgress = progressReporter()
 				res, err := sess.Cycle(cmd.Context())
 				if err != nil {
@@ -209,6 +210,7 @@ list in .bdrive/config.json is never pruned against either.`,
 			return nil
 		},
 	}
+	c.Flags().BoolVar(&confirmDeletes, "confirm-deletes", false, "sync the deletes held because one scan found more than the mount's delete limit (default 20)")
 	c.Flags().BoolVar(&prune, "prune", false, "also remove from the hub what .bdriveignore now excludes (files stay on disk everywhere)")
 	c.Flags().StringVar(&note, "note", "", "session context stamped onto changes (e.g. an agent session id); shown in history; empty clears")
 	c.Flags().DurationVar(&noteTTL, "note-ttl", 30*time.Minute, "how long the note keeps applying to daemon-committed changes")
@@ -394,6 +396,9 @@ func statusCmd() *cobra.Command {
 					// as useful as the reason the last cycle recorded with it.
 					if st.AccessReason != "" {
 						fmt.Printf("  reason:   %s\n", safeField(st.AccessReason, 300))
+					}
+					if n := st.HeldDeletes[id]; n > 0 {
+						fmt.Printf("  held:     %d delete(s) not synced (over the limit) — run 'bdrive sync --confirm-deletes' to sync them, or restore the files\n", n)
 					}
 				}
 			}

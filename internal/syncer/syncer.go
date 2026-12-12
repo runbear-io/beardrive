@@ -103,8 +103,14 @@ type Session struct {
 	// leaves the hub while staying on disk on every device. Off by default —
 	// plain `bdrive sync` and the daemon never set it, because pruning must
 	// be a deliberate act, never a side effect of editing .bdriveignore.
-	Prune   bool
-	Backend remote.Backend // nil = work offline
+	Prune bool
+	// ConfirmDeletes releases deletes the scan is holding: a scan that finds
+	// more than the mount's delete limit (config.Project.DeleteLimit) journals
+	// none of them until a cycle runs with this set (`bdrive sync
+	// --confirm-deletes`). The hold sits at scan, not push, because a
+	// committed delete is in an append-only journal and cannot be withdrawn.
+	ConfirmDeletes bool
+	Backend        remote.Backend // nil = work offline
 	// OnProgress, when set, is called during push with upload progress. It may
 	// be invoked concurrently from upload workers, so it must be safe to call
 	// from multiple goroutines.
@@ -123,6 +129,9 @@ type Session struct {
 	denied []string
 	// reverted names the read-only paths this cycle put back, for Result.
 	reverted []string
+	// deleteLimit is the mount's large-delete threshold for this cycle (0 =
+	// no hold); held is how many deletes the last scan withheld.
+	deleteLimit, held int
 
 	// inbound accumulates this cycle's materialized peer paths, for
 	// Result.Inbound. Reset at the top of every cycle — a Session is reused
@@ -390,6 +399,7 @@ type Result struct {
 	// so it is worth a line.
 	Adopted      int
 	Pruned       int  // paths removed from the hub by --prune (kept on disk)
+	HeldDeletes  int  // deletes withheld this cycle (over the limit; see Session.ConfirmDeletes)
 	Materialized int  // files written/removed in the working folder
 	Pushed       bool // own journal/blobs uploaded
 	ScanDuration time.Duration
@@ -625,6 +635,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 	}
 	s.lazy = proj.Lazy
+	s.deleteLimit, s.held = proj.DeleteHoldLimit(), 0
 	// Fail CLOSED: an unreadable quarantine is not an empty one, and a
 	// scan without it could journal bytes a writer refused to commit.
 	q, qerr := s.Store.LoadQuarantine(s.mountID())
@@ -794,6 +805,15 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		return nil, fmt.Errorf("scan: %w", err)
 	}
 	res.RetryPaths = retryPaths
+	// A narrow (hinted) scan cannot see every held path, so only a full scan
+	// may clear the count; any scan may raise it.
+	if res.HeldDeletes = s.held; hint.Full || s.held > 0 {
+		if prev := st.HeldDeletes[s.mountID()]; prev != s.held && s.held > 0 {
+			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d) — run `bdrive sync --confirm-deletes` to sync them",
+				s.held, s.Folder, s.deleteLimit)
+		}
+		st.SetHeldDeletes(s.mountID(), s.held)
+	}
 	renumberLocalOps := func() {
 		if st.OwnMaxSeq > s.ownMaxSeq {
 			s.ownMaxSeq = st.OwnMaxSeq
@@ -1528,8 +1548,8 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 	if err != nil {
 		return nil, nil, err
 	}
+	var gone []string
 	if !unreadableRoot {
-
 		for rel := range cache {
 			if len(unreadable) > 0 {
 				blocked := false
@@ -1582,10 +1602,38 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 				s.cacheDirty = true
 				continue
 			}
-			ops = append(ops, nextOp(journal.KindDelete, rel))
-			delete(cache, rel)
-			s.cacheDirty = true
+			gone = append(gone, rel)
 		}
+	}
+	// Large-delete hold. A delete whose content this same scan put back under
+	// another path is half of a move, not a loss, so it always commits; the
+	// rest are held when there are more than the limit. Held paths keep their
+	// cache entries, so materialize treats them as "missing locally, the next
+	// scan owns it" and neither restores nor deletes anything; the next scan
+	// finds them again.
+	if s.deleteLimit > 0 && len(gone) > s.deleteLimit && !s.ConfirmDeletes {
+		putBlobs := map[string]bool{}
+		for _, op := range ops {
+			if op.Kind == journal.KindPut && op.Blob != "" {
+				putBlobs[op.Blob] = true
+			}
+		}
+		var moved, lost []string
+		for _, rel := range gone {
+			if b := cache[rel].Blob; b != "" && putBlobs[b] {
+				moved = append(moved, rel)
+			} else {
+				lost = append(lost, rel)
+			}
+		}
+		if len(lost) > s.deleteLimit {
+			s.held, gone = len(lost), moved
+		}
+	}
+	for _, rel := range gone {
+		ops = append(ops, nextOp(journal.KindDelete, rel))
+		delete(cache, rel)
+		s.cacheDirty = true
 	}
 	return ops, retryPaths, nil
 }

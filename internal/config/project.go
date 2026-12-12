@@ -198,6 +198,25 @@ type Project struct {
 	// on purpose (never synced): how much of a project one laptop keeps on
 	// disk is nobody else's business.
 	Lazy Lazy `json:"lazy,omitzero"`
+	// DeleteLimit is the large-delete hold: a scan that finds more deletes
+	// than this journals none of them until `bdrive sync --confirm-deletes`.
+	// 0 means DefaultDeleteLimit; negative turns the hold off. Per device,
+	// like Lazy: it guards this disk's `rm -rf`, nobody else's.
+	DeleteLimit int `json:"delete_limit,omitempty"`
+}
+
+// DefaultDeleteLimit is the large-delete hold when a mount sets none.
+const DefaultDeleteLimit = 20
+
+// DeleteHoldLimit is the effective limit; 0 means no hold.
+func (p Project) DeleteHoldLimit() int {
+	switch {
+	case p.DeleteLimit < 0:
+		return 0
+	case p.DeleteLimit == 0:
+		return DefaultDeleteLimit
+	}
+	return p.DeleteLimit
 }
 
 // DefaultLazyThreshold is the size up to which a lazy project still downloads

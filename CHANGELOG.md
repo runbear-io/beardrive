@@ -5,6 +5,7 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+- **Large-delete hold:** when one scan finds more than 20 deletes (an agent's `rm -rf`, say), the daemon journals none of them. `bdrive status` shows the held count; `bdrive sync --confirm-deletes` syncs them, and putting the files back clears the hold. A folder rename is not held. Tune per device with `delete_limit` in `.bdrive/config.json` (negative turns it off). The hub's MCP `delete` tool refuses a folder delete of more than 20 files unless it is called with `confirm: true`.
 - **Cloud SQL connector with IAM database authentication (opt-in):** a `postgres` database block can add `cloudsql: { instance, iam_authn, ip_type }` to reach Cloud SQL through the official Go connector, with no Cloud SQL Auth Proxy and, with `iam_authn`, no database password. Every Postgres pool the hub opens honors it. Configs without the block connect exactly as before. See [docs/self-hosting.md](docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
 - Building from source now needs Go 1.26 or later (the connector's minimum).
 

@@ -19,6 +19,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/runbear-io/beardrive/internal/config"
 )
 
 // The MCP door: connected projects presented to an agent as one filesystem.
@@ -715,6 +717,15 @@ type pathIn struct {
 	Path string `json:"path" jsonschema:"Absolute virtual path"`
 }
 
+type deleteIn struct {
+	Path    string `json:"path" jsonschema:"Absolute virtual path"`
+	Confirm bool   `json:"confirm,omitempty" jsonschema:"Required to delete more than 20 files at once"`
+}
+
+// mcpDeleteLimit is the hub-side twin of the daemon's large-delete hold
+// (config.DefaultDeleteLimit): one folder delete over it needs confirm.
+const mcpDeleteLimit = config.DefaultDeleteLimit
+
 type moveIn struct {
 	From string `json:"from" jsonschema:"Absolute virtual path to move"`
 	To   string `json:"to" jsonschema:"Absolute virtual destination path, in the same project"`
@@ -765,7 +776,8 @@ func (s *Server) addMCPTools(srv *mcp.Server) {
 			"changed the file in the meantime, rather than silently overwriting them.",
 		s.mcpEdit)
 	mcpTool(srv, "delete", "Delete files", writes,
-		"Delete a file, or every file under a path ending in /.",
+		"Delete a file, or every file under a path ending in /. A folder delete of more than "+
+			fmt.Sprint(mcpDeleteLimit)+" files is refused unless confirm is true: check with the person first.",
 		s.mcpDelete)
 	mcpTool(srv, "move", "Move or rename file", writes,
 		"Move or rename one file within a project. Refuses if something already exists at the "+
@@ -1839,7 +1851,7 @@ func (s *Server) mcpEdit(ctx context.Context, in editIn) (string, error) {
 	return withGuides(fmt.Sprintf("%s — %d replacement(s)", msg, n), s.guideLine(ctx, project, nil, rest)), nil
 }
 
-func (s *Server) mcpDelete(ctx context.Context, in pathIn) (string, error) {
+func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 	// "/p/" looks exactly like the folder form that DOES work ("/p/tmp/"), so
 	// the generic "path must name a file" hint reads as a syntax complaint
 	// about a request that is really being refused on purpose.
@@ -1877,6 +1889,10 @@ func (s *Server) mcpDelete(ctx context.Context, in pathIn) (string, error) {
 		}
 		if len(targets) == 0 {
 			return "", fmt.Errorf("nothing under %s", in.Path)
+		}
+		if len(targets) > mcpDeleteLimit && !in.Confirm {
+			return "", fmt.Errorf("%s holds %d files, more than %d; nothing was deleted. "+
+				"Ask the person to confirm, then call delete again with confirm: true", in.Path, len(targets), mcpDeleteLimit)
 		}
 	} else {
 		// "no such file: /p/scratch" directly contradicts the listing that
@@ -2019,7 +2035,7 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if _, err := s.putFile(ctx, toP, toR, data, "wrote", ""); err != nil {
 		return "", err
 	}
-	if _, err := s.mcpDelete(ctx, pathIn{Path: in.From}); err != nil {
+	if _, err := s.mcpDelete(ctx, deleteIn{Path: in.From}); err != nil {
 		return "", fmt.Errorf("copied to %s but could not remove %s: %w", in.To, in.From, err)
 	}
 	return fmt.Sprintf("moved %s → %s\n%s%s", in.From, in.To, urlLine(ctx, toP, toR),

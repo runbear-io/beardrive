@@ -710,6 +710,28 @@ func TestMCPDeleteOfFolderExplainsTheSlash(t *testing.T) {
 	mustCall(t, cs, "delete", map[string]any{"path": root + "/scratch/"})
 }
 
+// A folder delete over the limit is the hub twin of the daemon's large-delete
+// hold: refused, nothing removed, until the caller passes confirm.
+func TestMCPLargeFolderDeleteNeedsConfirm(t *testing.T) {
+	f := newMCPHub(t)
+	cs := f.session(f.connect("alice", f.wiki.ID))
+	root := "/" + f.wiki.ID
+	for i := range mcpDeleteLimit + 1 {
+		mustCall(t, cs, "write", map[string]any{"path": fmt.Sprintf("%s/big/f%02d.md", root, i), "content": "x"})
+	}
+	out, isErr := callTool(t, cs, "delete", map[string]any{"path": root + "/big/"})
+	if !isErr || !strings.Contains(out, "confirm") {
+		t.Fatalf("unconfirmed large delete = %q, want a refusal naming confirm", out)
+	}
+	if ls := mustCall(t, cs, "list", map[string]any{"path": root + "/big"}); !strings.Contains(ls, "f00.md") {
+		t.Fatalf("refused delete removed files: %s", ls)
+	}
+	out = mustCall(t, cs, "delete", map[string]any{"path": root + "/big/", "confirm": true})
+	if !strings.Contains(out, fmt.Sprintf("deleted %d file(s)", mcpDeleteLimit+1)) {
+		t.Fatalf("confirmed delete = %q", out)
+	}
+}
+
 // list stamps must carry their zone, or an agent relays the wrong day; and a
 // delete row has no content, so it must not print an empty sha column.
 func TestMCPTimestampsAndEmptyShaColumns(t *testing.T) {

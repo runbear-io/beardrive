@@ -42,6 +42,18 @@ to `cache_max` bytes (default 2 GiB).
 "lazy": { "enabled": true, "threshold": 65536, "cache_max": 2147483648, "pinned": ["docs"] }
 ```
 
+### `delete_limit` — hold large deletes
+
+When one scan finds more than `delete_limit` deleted files (default 20), the
+daemon syncs none of them: an agent's `rm -rf` stays on this device.
+`bdrive status` shows the held count. Run `bdrive sync --confirm-deletes` to
+sync them, or put the files back to clear the hold. A folder rename is not
+held. Per device (`.bdrive/` never syncs); a negative value turns the hold off.
+
+```jsonc
+"delete_limit": 50
+```
+
 ### `post_sync`
 
 An optional shell command run **on this device** after a sync applies changes

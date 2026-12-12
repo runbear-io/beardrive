@@ -290,7 +290,7 @@ hub's own storage, never something a syncing client points at directly:
 | `bdrive pin <folder>...` / `bdrive unpin <folder>...` | In lazy mode, keep a folder (or file) fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Unpinning leaves files on disk; later versions are fetched on demand |
 | `bdrive cat <file>...` | Print a synced file — from disk, the local cache, or the hub (and cache it). The way to read a file lazy mode keeps on the hub |
 | `bdrive ls [-R] [folder]` | List a synced folder as the project holds it, including files kept on the hub (marked `(on hub)`) |
-| `bdrive sync [folder]` | Run one sync cycle now. `--note <text>` stamps session context (e.g. an agent session id) onto changes — shown in `bdrive log` and hub history; keeps applying to daemon-committed changes until `--note-ttl` (default 30m) expires. A plain `bdrive sync` with no `--note` clears it, so a hand edit is never stamped with the last agent session's note. `--prune` also removes from the hub what `.bdriveignore` now excludes (files stay on disk everywhere). `--hook <label>` is agent-hook plumbing: event JSON on stdin, sync + note, gated-link formula (Claude Code hook JSON) on stdout |
+| `bdrive sync [folder]` | Run one sync cycle now. `--note <text>` stamps session context (e.g. an agent session id) onto changes — shown in `bdrive log` and hub history; keeps applying to daemon-committed changes until `--note-ttl` (default 30m) expires. A plain `bdrive sync` with no `--note` clears it, so a hand edit is never stamped with the last agent session's note. `--prune` also removes from the hub what `.bdriveignore` now excludes (files stay on disk everywhere). `--confirm-deletes` syncs deletes held by the large-delete hold (see below). `--hook <label>` is agent-hook plumbing: event JSON on stdin, sync + note, gated-link formula (Claude Code hook JSON) on stdout |
 | `bdrive hooks [install\|uninstall]` | Register turn-boundary sync hooks in each agent platform's user config (Claude Code, Codex, Gemini CLI, Hermes) — pull each turn, push after edits, session-note stamping, agent-read tracking. Once per machine, covering every session; run automatically by `bdrive init`; idempotent (`--agent` overrides detection) |
 | `bdrive read-log [folder]` | Hook plumbing: queue agent file reads from a hook event (JSON on stdin) for the hub's read heatmap — native reads, grep matches, and files named in shell commands; drained on the next sync. Registered by `bdrive hooks install` |
 | `bdrive status [folder]` | Projects, daemon state, two separate change counts — `pending` (journalled, not yet pushed) and `local` (on disk, not yet scanned — what a stopped daemon leaves invisible) — and any synced files that looked like they held credentials when they last changed. Warns when this device's sync clock has fallen behind the project, which neither count can express; `bdrive sync` clears it. Pure local read: no ops, no journal writes, no network |
@@ -406,6 +406,18 @@ The setting is stored in `.bdrive/config.json` (per device, never synced):
 
 Files already on disk stay on disk and keep syncing. Lazy mode controls what
 this device downloads; it never removes a file from your disk.
+
+### `delete_limit` — hold large deletes
+
+When one scan finds more than `delete_limit` deleted files (default 20), the
+daemon syncs none of them: an agent's `rm -rf` stays on this device.
+`bdrive status` shows the held count. Run `bdrive sync --confirm-deletes` to
+sync them, or put the files back to clear the hold. A folder rename is not
+held. Per device (`.bdrive/` never syncs); a negative value turns the hold off.
+
+```jsonc
+"delete_limit": 50
+```
 
 ### `post_sync` — run something when teammates' changes land
 
