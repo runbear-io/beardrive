@@ -69,6 +69,15 @@ func TestE2EDesktop(t *testing.T) {
 			io.WriteString(w, `{"scope":"e2e-scope","readonly":["notes/"],"deny":[]}`)
 		case r.Method == "GET" && r.URL.Path == p+"/permissions":
 			io.WriteString(w, `{"default":"write","me":"admin","creator":"e2e@example.com","grants":[{"email":"reader@example.com","level":"read"}]}`)
+		// The Home invite card mints through the sidecar's proxy to here;
+		// desktop-invite.spec.ts supplies /api/orgs itself, so every other
+		// desktop spec keeps seeing no org and no card.
+		case r.Method == "POST" && r.URL.Path == "/api/orgs/o-e2e/invites":
+			if r.Header.Get("Authorization") != "Bearer tok-e2e" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			io.WriteString(w, `{"url":"https://hub.example/join/e2einvite","token":"e2einvite","expires":"2026-12-31T00:00:00Z"}`)
 		default:
 			http.NotFound(w, r)
 		}

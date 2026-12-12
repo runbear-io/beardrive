@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Org } from "../api/types.ts";
-import { inviteLink, shouldPromptInvite, inviteDismissed, dismissInvite, teammateCanSee } from "./invite.ts";
+import { inviteLink, orgOf, shouldPromptInvite, inviteDismissed, dismissInvite, teammateCanSee } from "./invite.ts";
 
 const org = (role: string, n: number): Org => ({
   id: "o1",
@@ -67,4 +67,14 @@ test("dismissal degrades to not-dismissed when storage throws", () => {
     dismissInvite("p-1"); // must not throw
     assert.equal(inviteDismissed("p-1"), false);
   });
+});
+
+test("org by project id on the hub; sole org on the Mac app, where projects carry none", () => {
+  const a = org("owner", 1);
+  const b = { ...a, id: "o2" };
+  assert.equal(orgOf([a, b], "o2"), b);
+  assert.equal(orgOf([a], "missing"), undefined);
+  assert.equal(orgOf([a], undefined), a);
+  assert.equal(orgOf([a, b], undefined), undefined);
+  assert.equal(orgOf(undefined, undefined), undefined);
 });

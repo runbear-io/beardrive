@@ -29,7 +29,7 @@ import {
   type Attention,
 } from "../lib/home";
 import { agentPrompt } from "../lib/prompt";
-import { dismissInvite, inviteDismissed, inviteLink, shouldPromptInvite, teammateCanSee } from "../lib/invite";
+import { dismissInvite, inviteDismissed, inviteLink, orgOf, shouldPromptInvite, teammateCanSee } from "../lib/invite";
 import { useOrgs, usePermissions } from "../hooks/useHub";
 import { agentSetups, type AgentClient } from "../lib/connectAgent";
 import { track } from "../analytics";
@@ -81,7 +81,7 @@ export function Home(props: {
   // Disabled on purpose: HubApp owns the ["orgs"] fetch, and a disabled
   // observer reads its cache without ever sending /api/orgs itself.
   const { data: orgs } = useOrgs(false);
-  const org = orgs?.find((o) => o.id === project.org);
+  const org = orgOf(orgs, project.org);
   const [dismissed, setDismissed] = useState(() => inviteDismissed(pid));
   const loaded = projectSummary !== undefined;
   const hasFiles = (projectSummary?.file_count ?? 0) > 0;
