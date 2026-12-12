@@ -30,7 +30,8 @@ func mcpCmd() *cobra.Command {
 project containing the current folder (or --folder). Its tools have the hub
 MCP's names — list, read, glob, grep, write, edit, delete, history, restore —
 and read files from disk, from the local cache, or, for files lazy mode keeps
-on the hub (bdrive lazy), from the hub. Register it with an agent, e.g.:
+on the hub (bdrive lazy), from the hub. report_bug returns a prefilled GitHub
+issue link for the user to open; it sends nothing. Register it with an agent, e.g.:
 
   claude mcp add beardrive -- bdrive mcp --folder /path/to/project
 

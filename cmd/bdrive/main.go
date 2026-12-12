@@ -82,6 +82,7 @@ everything keeps working offline; changes sync when the remote is reachable.`,
 		whoamiCmd(),
 		daemonCmd(),
 		versionCmd(),
+		bugCmd(),
 	)
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
