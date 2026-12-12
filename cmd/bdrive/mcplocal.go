@@ -87,6 +87,7 @@ func runLocalMCP(ctx context.Context, folder string) error {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "beardrive-local", Title: "BearDrive (local)", Version: "1"},
 		&mcp.ServerOptions{Instructions: fmt.Sprintf(localMCPInstructions, v.root)})
 	m.register(srv)
+	registerBugTool(srv, v.root)
 	return srv.Run(ctx, &mcp.StdioTransport{})
 }
 

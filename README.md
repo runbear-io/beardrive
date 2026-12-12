@@ -303,6 +303,7 @@ hub's own storage, never something a syncing client points at directly:
 | `bdrive desktop` | (hidden; spawned by the BearDrive Desktop app) Loopback-only server behind the Mac app: browsing and history come from this machine's volume stores, writes (shares, restore, uploads, project create) proxy to the project's hub, and `/api/desktop/*` adds sync control, sign-in/out and the in-app onboarding (inspect a folder, then create-and-connect a shared folder inside it) |
 | `bdrive whoami` | Signed-in account and device identity used in change tracking |
 | `bdrive version` | Print the version (also `bdrive --version`) |
+| `bdrive bug [title] [-m what] [--folder dir]` | Print a prefilled GitHub issue link + report (version, OS/arch, last 50 lines of the project's sync log or the daemon's; tokens, keys, emails, device/host names and home paths redacted; no file content). Sends nothing — you open and submit it. Agents get the same as the `report_bug` tool in `bdrive mcp` |
 
 ## Project files
 

@@ -41,6 +41,7 @@ One binary, `bdrive` — the CLI, the sync daemon, and the web server.
 | `bdrive serve [folder \| storage-root-url]` | Web server: viewer, uploads, multi-project sync hub (`bdrive web` is a deprecated alias) |
 | `bdrive whoami` | Signed-in account and device identity used in change tracking |
 | `bdrive version` | Version (also `bdrive --version`) |
+| `bdrive bug [title] [-m what] [--folder dir]` | Print a prefilled GitHub issue link + report (version, OS/arch, last 50 lines of the project's sync log or the daemon's; tokens, keys, emails, device/host names and home paths redacted; no file content). Sends nothing — you open and submit it. Agents get the same as the `report_bug` tool in `bdrive mcp` |
 
 ## Notes on a few
 
