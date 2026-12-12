@@ -453,16 +453,17 @@ function InviteCard({ orgId, pid, onDismiss }: { orgId: string; pid: string; onD
   );
 }
 
-/* "Connect an agent": the hub's /mcp door for clients with no terminal and no
-   synced folder (Claude, ChatGPT, Cursor, Codex). One snippet per client; the
-   client's first connection opens the hub's existing OAuth consent screen. */
+/* "Connect an agent": the hub's /mcp door for AI apps with no synced folder.
+   One snippet per client; the client's first connection opens the hub's
+   existing OAuth consent screen. */
 function ConnectAgent() {
-  const setups = useMemo(() => agentSetups(window.location.origin), []);
+  const setups = agentSetups(window.location.origin);
   const [client, setClient] = useState<AgentClient>("claude");
   const s = setups.find((x) => x.client === client)!;
+  const local = window.location.protocol !== "https:";
   return (
-    <section className="home-sec home-connect home-agent" aria-label="Connect an agent">
-      <h2 className="home-h">
+    <section className="home-sec home-connect home-agent" aria-labelledby="home-agent-h">
+      <h2 className="home-h" id="home-agent-h">
         <Icon name="sparkle" />
         Connect an agent
       </h2>
@@ -476,7 +477,10 @@ function ConnectAgent() {
       </div>
       <p className="gd-desc">{s.hint}</p>
       <GuideCode key={s.client} code={s.code} onCopy={() => track("connect_agent_copied", { client: s.client })} />
-      <p className="hi-note">{s.after}</p>
+      <p className="hi-note">
+        The first connection opens this hub in your browser to approve it and pick projects.
+        {s.hosted && local && " This hub is not on a public https address, so this app cannot reach it."}
+      </p>
     </section>
   );
 }

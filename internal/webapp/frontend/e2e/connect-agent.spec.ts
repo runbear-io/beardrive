@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { login, wikiId } from "./helpers";
 
-// Pick 2: Home shows "Connect an agent" when the hub serves /mcp. The seeded
+// Home shows "Connect an agent" when the hub serves /mcp. The seeded
 // e2e hub runs without an MCP block, so /api/config is patched to say it does.
 
 async function withMCP(page: Page) {
@@ -22,9 +22,13 @@ test("connect an agent: one snippet per client, all pointing at this hub's /mcp"
   const origin = new URL(page.url()).origin;
   const code = card.locator(".gd-code code");
 
+  await expect(code).toHaveText(`${origin}/mcp`);
+  await card.getByRole("button", { name: "Claude Code", exact: true }).click();
   await expect(code).toHaveText(`claude mcp add --transport http beardrive ${origin}/mcp`);
   await card.getByRole("button", { name: "ChatGPT" }).click();
   await expect(code).toHaveText(`${origin}/mcp`);
+  // The seeded hub is plain http, which hosted apps cannot reach.
+  await expect(card.locator(".hi-note")).toContainText("cannot reach it");
   await card.getByRole("button", { name: "Codex" }).click();
   await expect(code).toContainText(`url = "${origin}/mcp"`);
   await card.getByRole("button", { name: "Cursor" }).click();
