@@ -1390,6 +1390,7 @@ export default function Browser(props: {
         folders={folderRules}
         me={config.me}
         comments={!!config.comments}
+        mcp={!!config.mcp}
         existing={route.connect === "existing"}
         onOpen={openPath}
         onFullHistory={openHistory}
