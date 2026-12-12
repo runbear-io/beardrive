@@ -28,7 +28,7 @@ test("connect an agent: one snippet per client, all pointing at this hub's /mcp"
   await card.getByRole("button", { name: "ChatGPT" }).click();
   await expect(code).toHaveText(`${origin}/mcp`);
   // The seeded hub is plain http, which hosted apps cannot reach.
-  await expect(card.locator(".hi-note")).toContainText("cannot reach it");
+  await expect(card.locator(".ha-note")).toContainText("cannot reach it");
   await card.getByRole("button", { name: "Codex" }).click();
   await expect(code).toContainText(`url = "${origin}/mcp"`);
   await card.getByRole("button", { name: "Cursor" }).click();
@@ -46,7 +46,7 @@ test("connect an agent: one snippet per client, all pointing at this hub's /mcp"
     mcpServers: { beardrive: { url: `${origin}/mcp` } },
   });
   expect(await page.evaluate(() => (window as unknown as { __ev: unknown[] }).__ev)).toEqual([
-    ["connect_agent_copied", { client: "cursor" }],
+    ["connect_agent_copied", { client: "cursor", placement: "home" }],
   ]);
 });
 

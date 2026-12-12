@@ -2386,6 +2386,7 @@ a.fe-path:hover { color: var(--accent-bright); }
 .home-connect .gd-code > code { white-space: pre-wrap; max-height: 5.2em; overflow: hidden; }
 .home-agent .hf-seg { margin: 4px 0 8px; }
 .home-agent .gd-code > code { max-height: none; }
+.ha-note { margin: 8px 0 0; font-size: 12px; color: var(--text-dim); }
 .home-empty .home-agent { max-width: 720px; margin: 24px auto 0; }
 .home-invite { padding: 14px 16px; border: 1px solid var(--accent-dim); border-radius: var(--r-card); background: var(--surface); }
 .home-invite .home-h { font-size: 14px; margin-bottom: 6px; }

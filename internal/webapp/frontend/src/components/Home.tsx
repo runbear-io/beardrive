@@ -153,7 +153,7 @@ export function Home(props: {
     return (
       <div className="home home-empty">
         <ConnectGuide project={project} existing={props.existing} />
-        {props.mcp && <ConnectAgent />}
+        {props.mcp && <ConnectAgent placement="empty" />}
       </div>
     );
   }
@@ -332,7 +332,7 @@ export function Home(props: {
             </a>
           </section>
 
-          {props.mcp && <ConnectAgent />}
+          {props.mcp && <ConnectAgent placement="home" />}
 
           {reads.length > 0 && (
             <section className="home-sec home-reads" aria-label="Where reads go">
@@ -456,7 +456,7 @@ function InviteCard({ orgId, pid, onDismiss }: { orgId: string; pid: string; onD
 /* "Connect an agent": the hub's /mcp door for AI apps with no synced folder.
    One snippet per client; the client's first connection opens the hub's
    existing OAuth consent screen. */
-function ConnectAgent() {
+function ConnectAgent({ placement }: { placement: "home" | "empty" }) {
   const setups = agentSetups(window.location.origin);
   const [client, setClient] = useState<AgentClient>("claude");
   const s = setups.find((x) => x.client === client)!;
@@ -476,10 +476,10 @@ function ConnectAgent() {
         ))}
       </div>
       <p className="gd-desc">{s.hint}</p>
-      <GuideCode key={s.client} code={s.code} onCopy={() => track("connect_agent_copied", { client: s.client })} />
-      <p className="hi-note">
+      <GuideCode key={s.client} code={s.code} onCopy={() => track("connect_agent_copied", { client: s.client, placement })} />
+      <p className="ha-note">
         The first connection opens this hub in your browser to approve it and pick projects.
-        {s.hosted && local && " This hub is not on a public https address, so this app cannot reach it."}
+        {s.hosted && local && " This hub is not served over https, so this app cannot reach it."}
       </p>
     </section>
   );
