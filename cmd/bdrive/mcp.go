@@ -79,6 +79,9 @@ func mcpListCmd() *cobra.Command {
 				}
 				fmt.Printf("%s  %s\n", g.ID, name)
 				fmt.Printf("    projects: %s\n", strings.Join(g.Projects, ", "))
+				if g.Level == "read" {
+					fmt.Println("    access: read only")
+				}
 				fmt.Printf("    connected %s", g.Created.Local().Format("2006-01-02 15:04"))
 				if !g.LastUsed.IsZero() {
 					fmt.Printf(", last used %s", humanAgo(g.LastUsed))
@@ -132,6 +135,7 @@ type mcpGrant struct {
 	ID         string    `json:"id"`
 	ClientName string    `json:"client_name"`
 	Projects   []string  `json:"projects"`
+	Level      string    `json:"level"`
 	Created    time.Time `json:"created"`
 	LastUsed   time.Time `json:"last_used"`
 }

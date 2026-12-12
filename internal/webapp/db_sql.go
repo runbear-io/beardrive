@@ -624,6 +624,15 @@ func (s *sqlMetaStore) migrate() error {
 	}, map[string]string{"minted_by": "every app grant and app key it held would count again, whoever gave it"}, 3); err != nil {
 		return err
 	}
+	// An MCP grant's level, since schema 4. '' is full access — every grant
+	// made before the column — so it is GUARDED: re-added to a table that
+	// already holds grants, it would silently hand every read-only connection
+	// write access.
+	if err := s.addColumns("mcp_grants", map[string]string{
+		"level": `TEXT NOT NULL DEFAULT ''`,
+	}, map[string]string{"level": "every read-only MCP connection would be able to write"}, 4); err != nil {
+		return err
+	}
 	return s.exec(`INSERT INTO schema_meta (key,value) VALUES (?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, "version", strconv.Itoa(schemaVersion))
 }
@@ -631,7 +640,7 @@ func (s *sqlMetaStore) migrate() error {
 // schemaVersion is what THIS binary's migration produces. Bump it when adding
 // a column whose DEFAULT cannot be told apart from a real value — see the
 // guarded set in migrate.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // readSchemaVersion reads the version the store last recorded. 0 means a store
 // written before versioning existed, which is the ordinary upgrade path and the
@@ -1593,7 +1602,7 @@ func (r *sqlMCPRepo) Version() (string, error) { return r.s.version(regMCP) }
 
 func (r *sqlMCPRepo) LoadGrants() ([]MCPGrant, error) {
 	rows, err := r.s.db.Query(`SELECT id, account, client_id, client_name, projects,
-		created, last_used, expires, token_digest, refresh_digest FROM mcp_grants`)
+		created, last_used, expires, token_digest, refresh_digest, level FROM mcp_grants`)
 	if err != nil {
 		return nil, err
 	}
@@ -1603,7 +1612,7 @@ func (r *sqlMCPRepo) LoadGrants() ([]MCPGrant, error) {
 		var g MCPGrant
 		var projects, created, lastUsed, expires string
 		if err := rows.Scan(&g.ID, &g.Account, &g.ClientID, &g.ClientName, &projects,
-			&created, &lastUsed, &expires, &g.TokenDigest, &g.RefreshDigest); err != nil {
+			&created, &lastUsed, &expires, &g.TokenDigest, &g.RefreshDigest, &g.Level); err != nil {
 			return nil, err
 		}
 		g.Projects = splitList(projects)
@@ -1615,13 +1624,14 @@ func (r *sqlMCPRepo) LoadGrants() ([]MCPGrant, error) {
 
 func (r *sqlMCPRepo) PutGrant(g MCPGrant) error {
 	return r.w.exec(`INSERT INTO mcp_grants (id,account,client_id,client_name,projects,
-		created,last_used,expires,token_digest,refresh_digest) VALUES (?,?,?,?,?,?,?,?,?,?)
+		created,last_used,expires,token_digest,refresh_digest,level) VALUES (?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET account=excluded.account, client_id=excluded.client_id,
 		client_name=excluded.client_name, projects=excluded.projects, created=excluded.created,
 		last_used=excluded.last_used, expires=excluded.expires,
-		token_digest=excluded.token_digest, refresh_digest=excluded.refresh_digest`,
+		token_digest=excluded.token_digest, refresh_digest=excluded.refresh_digest,
+		level=excluded.level`,
 		g.ID, g.Account, g.ClientID, g.ClientName, strings.Join(g.Projects, ","),
-		tenc(g.Created), tenc(g.LastUsed), tenc(g.Expires), g.TokenDigest, g.RefreshDigest)
+		tenc(g.Created), tenc(g.LastUsed), tenc(g.Expires), g.TokenDigest, g.RefreshDigest, g.Level)
 }
 
 func (r *sqlMCPRepo) DeleteGrant(id string) error {
