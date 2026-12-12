@@ -302,6 +302,9 @@ func printCycle(res *syncer.Result) {
 			fmt.Printf("                  %s (your version kept beside it)\n", safeField(rel, 200))
 		}
 	}
+	if res.HeldDeletes > 0 {
+		fmt.Printf("  held deletes:   %d (over the limit, not synced) — run `bdrive sync --confirm-deletes` to sync them\n", res.HeldDeletes)
+	}
 	fmt.Printf("  files updated:  %d\n", res.Materialized)
 	switch {
 	case res.NoAccess:

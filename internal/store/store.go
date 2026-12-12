@@ -606,6 +606,22 @@ type SyncState struct {
 	// ScopeTag identifies the answer ReadOnly came from. It changes only when
 	// what THIS account can see changes.
 	ScopeTag string `json:"scope_tag,omitempty"`
+	// HeldDeletes is, per mount id, how many deletes the last scan withheld
+	// because they exceeded the mount's large-delete limit. Persisted so
+	// `bdrive status` — which runs no cycle — can ask for --confirm-deletes.
+	HeldDeletes map[string]int `json:"held_deletes,omitempty"`
+}
+
+// SetHeldDeletes records n held deletes for mountID (0 clears the entry).
+func (st *SyncState) SetHeldDeletes(mountID string, n int) {
+	if n == 0 {
+		delete(st.HeldDeletes, mountID)
+		return
+	}
+	if st.HeldDeletes == nil {
+		st.HeldDeletes = map[string]int{}
+	}
+	st.HeldDeletes[mountID] = n
 }
 
 func (s *Store) LoadSync() (SyncState, error) {

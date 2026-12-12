@@ -55,3 +55,11 @@ func TestNormalizeInclude(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteHoldLimit(t *testing.T) {
+	for _, c := range []struct{ set, want int }{{0, DefaultDeleteLimit}, {-1, 0}, {5, 5}} {
+		if got := (Project{DeleteLimit: c.set}).DeleteHoldLimit(); got != c.want {
+			t.Errorf("DeleteLimit %d: got %d, want %d", c.set, got, c.want)
+		}
+	}
+}

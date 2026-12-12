@@ -21,6 +21,7 @@ classDiagram
         +Note string
         +SessionID string
         +Prune bool
+        +ConfirmDeletes bool
         +OnProgress func
         +Cycle(ctx) Result
         +CycleWithScanHint(ctx, hint) Result
@@ -75,6 +76,7 @@ classDiagram
     class Result {
         +LocalOps +PulledOps
         +Conflicts +Adopted +Pruned +Materialized
+        +HeldDeletes int
         +ScanDuration time.Duration
         +ScanFull bool
         +Reverted []string
@@ -114,6 +116,7 @@ classDiagram
         +AccessReason
         +IgnoreAccepted +IgnorePulled
         +ReadOnly +Denied +ScopeTag
+        +HeldDeletes map mount id to n
     }
     class Scoper {
         <<remote — optional capability>>
@@ -425,6 +428,7 @@ classDiagram
         +Include legacy, read-only
         +PostSync local hook command
         +Lazy enabled, threshold, cache_max, pinned
+        +DeleteLimit large-delete hold, 0 = 20, negative = off
     }
     note for Project ".bdrive/config.json — travels with the folder (git clone, copy); presence alone is NOT consent to sync"
     note for Project "PostSync is a shell command this device runs after a cycle applies peers' changes. It lives here and ONLY here: .bdrive is in ReservedDirs and never syncs, so no hub and no teammate can put a command on someone else's machine. The daemon re-reads this file every tick, so an edit takes effect without a restart"
