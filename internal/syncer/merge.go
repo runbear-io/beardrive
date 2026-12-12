@@ -249,6 +249,8 @@ func mergeCSV(base, a, b []byte) ([]byte, bool) {
 	// would move its rows or quoting and journal a second merge for nothing.
 	// Both qualifying means both hold the same rows and differ only in
 	// encoding (quoting, line ends); the larger keeps that formatting edit.
+	// A re-encoded merge drops a side's quoting-only edit, which can cost one
+	// extra merge op later; it converges and loses no row or cell.
 	same := func(side map[string][]string) bool {
 		if len(side) != len(out)-1 {
 			return false
