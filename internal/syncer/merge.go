@@ -16,8 +16,10 @@ package syncer
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/runbear-io/beardrive/internal/journal"
@@ -98,6 +100,9 @@ func (s *Session) tryMerge(path string, mine, theirs journal.Op, all []journal.O
 		return mergedBlob{}, false
 	}
 	out, ok := mergeText(baseBytes, mineBytes, theirsBytes)
+	if strings.HasSuffix(strings.ToLower(path), ".csv") {
+		out, ok = mergeCSVFile(baseBytes, mineBytes, theirsBytes, out, ok)
+	}
 	// Two sides each under the cap can insert past it together; a merge no
 	// device would merge again is left to the conflict copy.
 	if !ok || len(out) > maxMergeBytes {
@@ -111,6 +116,175 @@ func (s *Session) tryMerge(path string, mine, theirs journal.Op, all []journal.O
 		return mergedBlob{}, false
 	}
 	return mergedBlob{blob: sum, size: n}, true
+}
+
+// mergeCSVFile settles a .csv given the line merge's answer. A keyed CSV
+// (one header on all three, unique first column) merges by row key when the
+// line merge fails or would break the keying (two adds of one key); anything
+// else keeps the line merge's answer. ponytail: "first column unique" is a
+// heuristic — a semicolon CSV parses as one column keyed by the whole line,
+// which only costs mid-file inserts their position on the fallback path.
+func mergeCSVFile(base, a, b, lineOut []byte, lineOK bool) ([]byte, bool) {
+	h0, _, k0 := csvKeyed(base)
+	h1, _, k1 := csvKeyed(a)
+	h2, _, k2 := csvKeyed(b)
+	if !k0 || !k1 || !k2 || !slices.Equal(h0, h1) || !slices.Equal(h0, h2) {
+		return lineOut, lineOK
+	}
+	if _, _, k := csvKeyed(lineOut); lineOK && k {
+		return lineOut, true
+	}
+	return mergeCSV(base, a, b)
+}
+
+// csvKeyed parses a CSV with a header row whose first column is a unique key:
+// the rows in file order, and the header.
+func csvKeyed(b []byte) (header []string, rows [][]string, ok bool) {
+	recs, err := csv.NewReader(bytes.NewReader(b)).ReadAll()
+	if err != nil || len(recs) == 0 {
+		return nil, nil, false
+	}
+	seen := map[string]bool{}
+	for _, r := range recs[1:] {
+		if seen[r[0]] {
+			return nil, nil, false
+		}
+		seen[r[0]] = true
+	}
+	return recs[0], recs[1:], true
+}
+
+// mergeCSV merges a keyed CSV row by row and, within a row both sides edited,
+// cell by cell. Same rule as the line merge: different cells merge, one cell
+// (or one new key) given two different values is a conflict, a deleted row
+// the other side edited is a conflict. Surviving rows keep the base order;
+// rows new on either side go after them. Symmetric in a and b, so both
+// devices produce the same bytes.
+func mergeCSV(base, a, b []byte) ([]byte, bool) {
+	hBase, rBase, ok0 := csvKeyed(base)
+	hA, rA, ok1 := csvKeyed(a)
+	hB, rB, ok2 := csvKeyed(b)
+	if !ok0 || !ok1 || !ok2 || !slices.Equal(hBase, hA) || !slices.Equal(hBase, hB) {
+		return nil, false
+	}
+	pos := map[string]int{}
+	for i, r := range rBase {
+		pos[r[0]] = i
+	}
+	index := func(rows [][]string) (map[string][]string, [][]string, bool) {
+		byKey, last := map[string][]string{}, -1
+		var added [][]string
+		for _, r := range rows {
+			byKey[r[0]] = r
+			i, inBase := pos[r[0]]
+			if !inBase {
+				added = append(added, r)
+				continue
+			}
+			if i < last {
+				return nil, nil, false // a side reordered rows: no order to keep
+			}
+			last = i
+		}
+		return byKey, added, true
+	}
+	mA, newA, ok1 := index(rA)
+	mB, newB, ok2 := index(rB)
+	if !ok1 || !ok2 {
+		return nil, false
+	}
+	out := [][]string{hBase}
+	for _, r0 := range rBase {
+		ra, rb := mA[r0[0]], mB[r0[0]]
+		switch {
+		case ra == nil && rb == nil:
+		case ra == nil || rb == nil:
+			if !slices.Equal(r0, ra) && !slices.Equal(r0, rb) {
+				return nil, false // deleted on one side, edited on the other
+			}
+		default:
+			row := make([]string, len(r0))
+			for c := range r0 {
+				switch {
+				case ra[c] == rb[c] || rb[c] == r0[c]:
+					row[c] = ra[c]
+				case ra[c] == r0[c]:
+					row[c] = rb[c]
+				default:
+					return nil, false
+				}
+			}
+			out = append(out, row)
+		}
+	}
+	for _, r := range newA {
+		if rb, both := mB[r[0]]; both && !slices.Equal(r, rb) {
+			return nil, false // one new key, two different rows
+		}
+	}
+	// One side's additions already holding the other's (a merge being merged
+	// again) keep that side's order; otherwise the group that sorts lower by
+	// content goes first.
+	holds := func(x, y [][]string) bool {
+		for _, r := range y {
+			if !slices.ContainsFunc(x, func(q []string) bool { return q[0] == r[0] }) {
+				return false
+			}
+		}
+		return true
+	}
+	first, second := newA, newB
+	aHolds, bHolds := holds(newA, newB), holds(newB, newA)
+	if bHolds && !aHolds || aHolds == bHolds && rowsKey(newB) < rowsKey(newA) {
+		first, second = newB, newA
+	}
+	out = append(out, first...)
+	for _, r := range second {
+		if !slices.ContainsFunc(first, func(q []string) bool { return q[0] == r[0] }) {
+			out = append(out, r)
+		}
+	}
+	// A merge that is just one side's rows (merging into a merge that already
+	// holds the other side) is that side's bytes, untouched — re-encoding
+	// would move its rows or quoting and journal a second merge for nothing.
+	// Both qualifying means both hold the same rows and differ only in
+	// encoding (quoting, line ends); the larger keeps that formatting edit.
+	same := func(side map[string][]string) bool {
+		if len(side) != len(out)-1 {
+			return false
+		}
+		for _, r := range out[1:] {
+			if !slices.Equal(side[r[0]], r) {
+				return false
+			}
+		}
+		return true
+	}
+	sameA, sameB := same(mA), same(mB)
+	switch {
+	case sameA && sameB:
+		if len(b) > len(a) || len(b) == len(a) && bytes.Compare(b, a) > 0 {
+			return b, true
+		}
+		return a, true
+	case sameA:
+		return a, true
+	case sameB:
+		return b, true
+	}
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	w.UseCRLF = bytes.Contains(base, []byte("\r\n"))
+	if w.WriteAll(out) != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+// rowsKey is an unambiguous sort key for a run of rows.
+func rowsKey(rows [][]string) string {
+	b, _ := json.Marshal(rows)
+	return string(b)
 }
 
 func mergeJSONLAppends(base, a, b []byte, mine, theirs journal.Op) ([]byte, bool) {
