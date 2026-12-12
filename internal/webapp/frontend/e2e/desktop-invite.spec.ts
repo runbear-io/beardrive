@@ -2,8 +2,10 @@ import { test, expect, type Page } from "@playwright/test";
 
 // Pick 1 on the Mac app: the Home "Invite a teammate" card. The sidecar's
 // projects carry no org (they come from this machine's mounts), so the card
-// resolves the caller's sole org; the mint goes through the sidecar's
-// /api/orgs/{org}/invites proxy to the harness hub with the device token.
+// resolves the caller's sole org. The org list is stubbed here (page.route),
+// so the sidecar's GET /api/orgs proxy is not exercised; the mint is real: it
+// goes through the sidecar's /api/orgs/{org}/invites proxy to the harness hub,
+// which checks the device token.
 
 const HUB_ID = "11111111-2222-4333-8444-555555555555";
 
@@ -44,7 +46,10 @@ test("solo owner on the Mac app: invite card mints a project join link through t
 
 test("no invite card on the Mac app when the org already has a teammate", async ({ page }) => {
   await withOrg(page, ["e2e@example.com", "mate@example.com"]);
+  const orgs = page.waitForResponse((r) => r.url().endsWith("/api/orgs"));
   await page.goto("/" + HUB_ID);
-  await expect(page.locator(".home-greet")).toBeVisible();
+  await orgs;
+  // Home rendered with files (the feed), so only the teammate hides the card.
+  await expect(page.locator(".home-fe").first()).toBeVisible();
   await expect(page.locator(".home-invite")).toHaveCount(0);
 });
