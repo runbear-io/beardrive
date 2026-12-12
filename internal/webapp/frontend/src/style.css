@@ -2388,7 +2388,8 @@ a.fe-path:hover { color: var(--accent-bright); }
 .home-invite .home-h { font-size: 14px; margin-bottom: 6px; }
 .hi-close { border: 0; background: none; color: var(--text-dim); font-size: 18px; line-height: 1; cursor: pointer; padding: 0 2px; }
 .hi-close:hover { color: var(--text); }
-.hi-sample { margin: 6px 0 10px; opacity: .75; }
+.hi-desc { margin: 0 0 6px; font-size: 13px; color: var(--text-dim); }
+.hi-sample { margin: 6px 0 10px; padding: 0 10px; border: 1px dashed var(--border); border-radius: var(--r-card); }
 .hi-sample .home-fe { border-bottom: 0; }
 .hi-note { margin: 8px 0 0; font-size: 12px; color: var(--text-dim); }
 .home-bars { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 10px; }

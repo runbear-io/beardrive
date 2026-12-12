@@ -1,4 +1,4 @@
-import type { Org } from "../api/types";
+import type { Org, PermLevel } from "../api/types";
 
 // Pick 1 of the 2026-12 GTM plan: once a project has synced its first files,
 // a solo owner sees "Invite a teammate" on Home. It reuses the org invite
@@ -7,8 +7,19 @@ import type { Org } from "../api/types";
 // an invite, and an org that already has a second member has done the thing
 // this prompt asks for, so neither sees it.
 
-export function shouldPromptInvite(org: Org | null | undefined, hasFiles: boolean, dismissed: boolean): boolean {
+export function shouldPromptInvite(
+  org: Org | null | undefined,
+  hasFiles: boolean,
+  dismissed: boolean,
+): org is Org {
   return !!org && hasFiles && !dismissed && org.role === "owner" && (org.members?.length ?? 0) <= 1;
+}
+
+// A new org member gets the project's default level. On an invite-only
+// project (default "none") they would not see it, so the prompt's promise
+// ("their edits show up here") would be false. Unknown yet = do not show.
+export function teammateCanSee(defaultLevel: PermLevel | undefined): boolean {
+  return !!defaultLevel && defaultLevel !== "none";
 }
 
 // "?p=" tells HubApp's /join route which project the invite was sent about,
