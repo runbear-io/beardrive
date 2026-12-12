@@ -398,7 +398,7 @@ func statusCmd() *cobra.Command {
 						fmt.Printf("  reason:   %s\n", safeField(st.AccessReason, 300))
 					}
 					if n := st.HeldDeletes[id]; n > 0 {
-						fmt.Printf("  held:     %d delete(s) not synced (over the limit) — run 'bdrive sync --confirm-deletes' to sync them, or restore the files\n", n)
+						fmt.Printf("  held:     %d delete(s) not synced (over the limit) — run `bdrive sync --confirm-deletes` in %s to sync them, or restore the files\n", n, safeField(folder, 200))
 					}
 				}
 			}
