@@ -177,3 +177,36 @@ func TestLargeDeleteHoldIsSticky(t *testing.T) {
 		t.Fatalf("held deletes leaked: b has %d wiki files, want 25 + index.md", got)
 	}
 }
+
+// A teammate's edit to a held file during the hold survives the confirm: it
+// is newer than the delete this device made, so it comes back instead.
+func TestConfirmedDeleteSparesTeammateEdit(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	b := newDevice(t, "devb", be)
+	seedFiles(t, a.Folder, "wiki", 25)
+	cycle(t, a)
+	cycle(t, b)
+	if err := os.RemoveAll(filepath.Join(a.Folder, "wiki")); err != nil {
+		t.Fatal(err)
+	}
+	cycle(t, a)
+	write(t, b.Folder, "wiki/f03.md", "teammate edit")
+	cycle(t, b)
+	cycle(t, a) // pulls the edit; the file stays missing on a (held)
+
+	a.ConfirmDeletes = true
+	if res := cycle(t, a); res.LocalOps != 24 {
+		t.Fatalf("confirm: LocalOps = %d, want 24", res.LocalOps)
+	}
+	if got := read(t, a.Folder, "wiki/f03.md"); got != "teammate edit" {
+		t.Fatalf("a wiki/f03.md = %q, want the teammate's edit back", got)
+	}
+	cycle(t, b)
+	if got := read(t, b.Folder, "wiki/f03.md"); got != "teammate edit" {
+		t.Fatalf("b wiki/f03.md = %q, the confirm deleted the teammate's edit", got)
+	}
+	if got := dirEntries(t, b.Folder, "wiki"); got != 1 {
+		t.Fatalf("b has %d wiki files, want 1", got)
+	}
+}

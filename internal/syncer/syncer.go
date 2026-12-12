@@ -130,8 +130,11 @@ type Session struct {
 	// reverted names the read-only paths this cycle put back, for Result.
 	reverted []string
 	// deleteLimit is the mount's large-delete threshold for this cycle (0 =
-	// no hold); held is how many deletes the last scan withheld.
+	// no hold); held is how many deletes the last scan withheld. foldTarget
+	// is the replayed state before this cycle's pull, which a confirmed
+	// release checks so it never deletes a teammate's edit made during the hold.
 	deleteLimit, held int
+	foldTarget        map[string]journal.FileState
 
 	// inbound accumulates this cycle's materialized peer paths, for
 	// Result.Inbound. Reset at the top of every cycle — a Session is reused
@@ -635,7 +638,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 	}
 	s.lazy = proj.Lazy
-	s.deleteLimit, s.held = proj.DeleteHoldLimit(), 0
+	s.deleteLimit, s.held, s.foldTarget = proj.DeleteHoldLimit(), 0, nil
+	if opsErr == nil {
+		s.foldTarget = fold.Target
+	}
 	// Fail CLOSED: an unreadable quarantine is not an empty one, and a
 	// scan without it could journal bytes a writer refused to commit.
 	q, qerr := s.Store.LoadQuarantine(s.mountID())
@@ -1616,6 +1622,9 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 	// paths keep their cache entries, so materialize treats them as "missing
 	// locally, the next scan owns it" and neither restores nor deletes
 	// anything; the next scan finds them again.
+	// ponytail: the limit is per scan, so a delete spread over several
+	// watcher batches (or agent turns) of <= limit each is not held; a
+	// rolling window across cycles would close that if it bites.
 	sticky := st.HeldDeletes[s.mountID()] > 0
 	if s.deleteLimit > 0 && !s.ConfirmDeletes && len(gone) > 0 && (sticky || len(gone) > s.deleteLimit) {
 		putBlobs := map[string]int{}
@@ -1638,6 +1647,17 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 		}
 	}
 	for _, rel := range gone {
+		// A held path a teammate changed during the hold: their version is
+		// newer than the one this device deleted, so it comes back (the path
+		// leaves the cache and materialize writes it) instead of losing to a
+		// delete minted at confirm time.
+		if s.ConfirmDeletes {
+			if w, ok := s.foldTarget[rel]; ok && !sameValue(cache[rel].Blob, cache[rel].Link, w.Blob, w.Link) {
+				delete(cache, rel)
+				s.cacheDirty = true
+				continue
+			}
+		}
 		ops = append(ops, nextOp(journal.KindDelete, rel))
 		delete(cache, rel)
 		s.cacheDirty = true
