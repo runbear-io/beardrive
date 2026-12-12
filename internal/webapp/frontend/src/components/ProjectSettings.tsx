@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, getJSON, postJSON } from "../api/http";
 import { modalConfirm, modalPrompt } from "../modal";
 import { copyText } from "../util";
+import { inviteLink } from "../lib/invite";
 import { toast } from "../toast";
 import { useHubRefresh, usePermissions, useShares } from "../hooks/useHub";
 import { PROJECT_ICONS, ProjectIcon } from "./shell";
@@ -481,7 +482,7 @@ function People({ project, org }: { project: Project; org: Org | null }) {
               onClick={async () => {
                 try {
                   const out = await postJSON<{ url: string }>(`/api/orgs/${org.id}/invites`);
-                  const ok = await copyText(out.url + "?p=" + project.id);
+                  const ok = await copyText(inviteLink(out.url, project.id));
                   toast(
                     ok
                       ? "Invite link copied — it opens this project."

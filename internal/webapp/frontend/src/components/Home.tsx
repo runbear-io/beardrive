@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { getJSON } from "../api/http";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getJSON, postJSON } from "../api/http";
 import type {
   CommentThread,
   DirPage,
@@ -29,9 +29,14 @@ import {
   type Attention,
 } from "../lib/home";
 import { agentPrompt } from "../lib/prompt";
+import { dismissInvite, inviteDismissed, inviteLink, shouldPromptInvite, teammateCanSee } from "../lib/invite";
+import { useOrgs, usePermissions } from "../hooks/useHub";
+import { toast } from "../toast";
+import { copyText } from "../util";
 import { ConnectGuide, GuideCode } from "./ConnectGuide";
 import { FolderListing } from "./FolderListing";
 import { Icon } from "./shell";
+import { Button } from "@/components/ui/button";
 
 /* ---- project Home ----
    "What changed and what needs me?" — derived from SQL-backed endpoints:
@@ -70,8 +75,17 @@ export function Home(props: {
   const since = useVisitBaseline(pid);
   const recents = useRecents(pid);
   const [actor, setActor] = useState<Actor>("");
+  // Disabled on purpose: HubApp owns the ["orgs"] fetch, and a disabled
+  // observer reads its cache without ever sending /api/orgs itself.
+  const { data: orgs } = useOrgs(false);
+  const org = orgs?.find((o) => o.id === project.org);
+  const [dismissed, setDismissed] = useState(() => inviteDismissed(pid));
   const loaded = projectSummary !== undefined;
   const hasFiles = (projectSummary?.file_count ?? 0) > 0;
+  const solo = shouldPromptInvite(org, hasFiles, dismissed);
+  // Fetched only for the solo owner who would see the card.
+  const perms = usePermissions(solo ? pid : undefined);
+  const inviteOrg = solo && teammateCanSee(perms.data?.default) ? org : null;
 
   /* Two history pages. The sidebar's since-last-visit page is shared (same
      key, one request) and is the one the change stream refreshes, so a
@@ -264,6 +278,17 @@ export function Home(props: {
         </div>
 
         <aside className="home-side">
+          {inviteOrg && (
+            <InviteCard
+              orgId={inviteOrg.id}
+              pid={pid}
+              onDismiss={() => {
+                dismissInvite(pid);
+                setDismissed(true);
+              }}
+            />
+          )}
+
           <section className="home-sec home-devices" aria-label="Devices">
             <h2 className="home-h">Devices</h2>
             {devices.length === 0 ? (
@@ -354,6 +379,71 @@ export function Home(props: {
         </section>
       )}
     </div>
+  );
+}
+
+/* "Invite a teammate", shown to a solo org owner once the project has files.
+   The sample row is what a teammate's edit will look like in Recent activity
+   (same markup as the feed), so the value is visible before anyone joins. */
+function InviteCard({ orgId, pid, onDismiss }: { orgId: string; pid: string; onDismiss: () => void }) {
+  const qc = useQueryClient();
+  const [link, setLink] = useState<{ url: string; expires: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const create = async () => {
+    setBusy(true);
+    try {
+      const out = await postJSON<{ url: string; expires: string }>(`/api/orgs/${orgId}/invites`);
+      const url = inviteLink(out.url, pid);
+      setLink({ url, expires: out.expires });
+      // Organization settings lists (and revokes) live links; keep it current.
+      qc.invalidateQueries({ queryKey: ["invites", orgId] });
+      const ok = await copyText(url);
+      toast(ok ? "Invite link copied to clipboard." : "Invite link created. Copy it from the card.");
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="home-sec home-invite" aria-label="Invite a teammate">
+      <div className="home-row">
+        <h2 className="home-h">
+          <Icon name="users" />
+          Invite a teammate
+        </h2>
+        <button type="button" className="hi-close" aria-label="Dismiss invite prompt" title="Dismiss" onClick={onDismiss}>
+          ×
+        </button>
+      </div>
+      <p className="hi-desc">Your files are synced. Send a teammate a join link and their edits show up here:</p>
+      <ul className="home-feed hi-sample" aria-label="Example of a teammate's edit">
+        <li className="home-fe">
+          <span className="fe-avatar human" aria-hidden="true">
+            <Icon name="users" />
+          </span>
+          <div className="fe-body">
+            <div>
+              <b className="fe-who">Your teammate</b> <span className="fe-what">edited</span>
+            </div>
+            <span className="fe-path">README.md</span>
+            <span className="fe-dev">their laptop</span>
+          </div>
+          <span className="fe-when">example</span>
+        </li>
+      </ul>
+      {link ? (
+        <GuideCode code={link.url} />
+      ) : (
+        <Button variant="primary" disabled={busy} onClick={create}>
+          {busy ? "Creating…" : "Create join link"}
+        </Button>
+      )}
+      <p className="hi-note">
+        Anyone with the link joins your organization and can open every project in it, not only this one.
+        {link?.expires && ` It works until ${new Date(link.expires).toLocaleDateString()}; revoke it in Organization settings.`}
+      </p>
+    </section>
   );
 }
 
