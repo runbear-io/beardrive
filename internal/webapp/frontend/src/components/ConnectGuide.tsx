@@ -94,7 +94,7 @@ export function ConnectGuide({ project, existing }: { project: Project; existing
   );
 }
 
-export function GuideCode({ code }: { code: string }) {
+export function GuideCode({ code, onCopy }: { code: string; onCopy?: () => void }) {
   const [label, setLabel] = useState("Copy");
   return (
     <pre className="gd-code">
@@ -102,7 +102,9 @@ export function GuideCode({ code }: { code: string }) {
       <button
         className="gd-copy"
         onClick={async () => {
-          setLabel((await copyText(code)) ? "Copied" : "Copy failed");
+          const ok = await copyText(code);
+          if (ok) onCopy?.();
+          setLabel(ok ? "Copied" : "Copy failed");
           setTimeout(() => setLabel("Copy"), 1400);
         }}
       >

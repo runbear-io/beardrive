@@ -31,6 +31,8 @@ import {
 import { agentPrompt } from "../lib/prompt";
 import { dismissInvite, inviteDismissed, inviteLink, shouldPromptInvite, teammateCanSee } from "../lib/invite";
 import { useOrgs, usePermissions } from "../hooks/useHub";
+import { agentSetups, type AgentClient } from "../lib/connectAgent";
+import { track } from "../analytics";
 import { toast } from "../toast";
 import { copyText } from "../util";
 import { ConnectGuide, GuideCode } from "./ConnectGuide";
@@ -62,6 +64,7 @@ export function Home(props: {
   folders: FolderRule[];
   me?: { email: string; name: string };
   comments: boolean;
+  mcp?: boolean; // the hub serves /mcp, so "Connect an agent" has somewhere to point
   existing?: boolean;
   onOpen: (path: string) => void;
   onFullHistory: (path: string) => void;
@@ -150,6 +153,7 @@ export function Home(props: {
     return (
       <div className="home home-empty">
         <ConnectGuide project={project} existing={props.existing} />
+        {props.mcp && <ConnectAgent placement="empty" />}
       </div>
     );
   }
@@ -328,6 +332,8 @@ export function Home(props: {
             </a>
           </section>
 
+          {props.mcp && <ConnectAgent placement="home" />}
+
           {reads.length > 0 && (
             <section className="home-sec home-reads" aria-label="Where reads go">
               <div className="home-row">
@@ -442,6 +448,38 @@ function InviteCard({ orgId, pid, onDismiss }: { orgId: string; pid: string; onD
       <p className="hi-note">
         Anyone with the link joins your organization and can open every project in it, not only this one.
         {link?.expires && ` It works until ${new Date(link.expires).toLocaleDateString()}; revoke it in Organization settings.`}
+      </p>
+    </section>
+  );
+}
+
+/* "Connect an agent": the hub's /mcp door for AI apps with no synced folder.
+   One snippet per client; the client's first connection opens the hub's
+   existing OAuth consent screen. */
+function ConnectAgent({ placement }: { placement: "home" | "empty" }) {
+  const setups = agentSetups(window.location.origin);
+  const [client, setClient] = useState<AgentClient>("claude");
+  const s = setups.find((x) => x.client === client)!;
+  const local = window.location.protocol !== "https:";
+  return (
+    <section className="home-sec home-connect home-agent" aria-labelledby="home-agent-h">
+      <h2 className="home-h" id="home-agent-h">
+        <Icon name="sparkle" />
+        Connect an agent
+      </h2>
+      <p className="gd-desc">Give an AI app this project over MCP, no install or synced folder needed.</p>
+      <div className="hf-seg" role="group" aria-label="Agent app">
+        {setups.map((x) => (
+          <button key={x.client} type="button" aria-pressed={client === x.client} onClick={() => setClient(x.client)}>
+            {x.label}
+          </button>
+        ))}
+      </div>
+      <p className="gd-desc">{s.hint}</p>
+      <GuideCode key={s.client} code={s.code} onCopy={() => track("connect_agent_copied", { client: s.client, placement })} />
+      <p className="ha-note">
+        The first connection opens this hub in your browser to approve it and pick projects.
+        {s.hosted && local && " This hub is not served over https, so this app cannot reach it."}
       </p>
     </section>
   );
