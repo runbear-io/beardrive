@@ -26,7 +26,11 @@ test("solo owner: invite card mints a project join link and can be dismissed", a
 
   const created = page.waitForResponse((r) => r.request().method() === "POST" && /\/api\/orgs\/[^/]+\/invites$/.test(r.url()));
   await card.getByRole("button", { name: "Create join link" }).click();
-  expect((await created).status()).toBe(200);
+  const res = await created;
+  expect(res.status()).toBe(200);
+  const { token } = await res.json();
+  // The hub is shared across specs: revoke what this test minted.
+  const orgId = new URL(res.url()).pathname.split("/")[3];
   await expectToast(page, /Invite link/);
   await expect(card.locator(".gd-code code")).toContainText(new RegExp(`/join/[0-9a-f]+\\?p=${pid}$`));
 
@@ -35,6 +39,7 @@ test("solo owner: invite card mints a project join link and can be dismissed", a
   await page.reload();
   await expect(page.locator(".home-greet")).toBeVisible();
   await expect(page.locator(".home-invite")).toHaveCount(0);
+  expect((await page.request.delete(`/api/orgs/${orgId}/invites/${token}`)).ok()).toBe(true);
 });
 
 test("no invite card when the org already has a teammate", async ({ page }) => {

@@ -441,7 +441,7 @@ function InviteCard({ orgId, pid, onDismiss }: { orgId: string; pid: string; onD
       )}
       <p className="hi-note">
         Anyone with the link joins your organization and can open every project in it, not only this one.
-        {link && ` It works until ${new Date(link.expires).toLocaleDateString()}; revoke it in Organization settings.`}
+        {link?.expires && ` It works until ${new Date(link.expires).toLocaleDateString()}; revoke it in Organization settings.`}
       </p>
     </section>
   );
