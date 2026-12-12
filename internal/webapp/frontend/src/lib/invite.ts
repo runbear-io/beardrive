@@ -15,6 +15,19 @@ export function shouldPromptInvite(
   return !!org && hasFiles && !dismissed && org.role === "owner" && (org.members?.length ?? 0) <= 1;
 }
 
+// The project's org. The Mac app's sidecar lists projects from this
+// machine's mounts, which carry no org (desktopProjects in
+// cmd/bdrive/desktop.go), so there the project is in one of the caller's
+// orgs on the signed-in hub: with exactly one org that is it, with several we
+// cannot tell, and the prompt stays hidden.
+// ponytail: a mount syncing through a hub other than the signed-in one would
+// match that hub's sole org; the /join link then lands on "/" there. Report
+// the org per project from the sidecar if multi-hub Macs show up.
+export function orgOf(orgs: Org[] | undefined, projectOrg: string | undefined): Org | undefined {
+  if (projectOrg) return orgs?.find((o) => o.id === projectOrg);
+  return orgs?.length === 1 ? orgs[0] : undefined;
+}
+
 // A new org member gets the project's default level. On an invite-only
 // project (default "none") they would not see it, so the prompt's promise
 // ("their edits show up here") would be false. Unknown yet = do not show.
