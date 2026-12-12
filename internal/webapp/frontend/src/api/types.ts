@@ -523,6 +523,7 @@ export interface McpGrant {
   id: string;
   client_name?: string;
   projects: string[];
+  level?: "read"; // absent = full access (capped by your own level)
   created: string;
   last_used?: string;
 }

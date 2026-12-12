@@ -36,6 +36,9 @@ Signed in as you@example.com
     ☐ infra           you can edit
     ☐ finance         you can view
 
+  ☐ Read only — it can list, read and search files, but not
+    write, edit, move, delete or restore them.
+
               [ Cancel ]  [ Connect selected projects ]
 ```
 
@@ -43,6 +46,13 @@ Signed in as you@example.com
 and one connection can carry several projects. The agent gets access to
 exactly what you ticked and nothing else — including projects you create
 later, which need a new connection.
+
+**Tick Read only for an agent that should look but not touch.** Left unticked,
+the agent can do whatever you can do in each project. Ticked, every write tool
+(`write`, `edit`, `move`, `delete`, `restore`) refuses with an error saying the
+connection is read-only. To change it later, disconnect and connect again.
+`bdrive mcp list` and the Connected agents page show which connections are
+read-only.
 
 ## What the agent sees
 

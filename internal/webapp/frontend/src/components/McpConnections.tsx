@@ -88,7 +88,8 @@ export function McpConnections({ projects }: { projects: Project[] }) {
             <CardHeader>
               <CardTitle>{g.client_name || "Unnamed client"}</CardTitle>
               <CardDescription>
-                Connected {ago(g.created)} · last used {ago(g.last_used)}
+                {g.level === "read" ? "Read only · " : ""}Connected {ago(g.created)} · last used{" "}
+                {ago(g.last_used)}
               </CardDescription>
             </CardHeader>
             <CardContent>

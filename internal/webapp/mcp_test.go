@@ -54,6 +54,12 @@ func newMCPHub(t *testing.T) *mcpFixture {
 // returns the access token.
 func (f *mcpFixture) connect(who string, projects ...string) string {
 	f.t.Helper()
+	return f.connectWith(who, url.Values{}, projects...)
+}
+
+// connectWith is connect with extra consent-form fields (e.g. read_only).
+func (f *mcpFixture) connectWith(who string, form url.Values, projects ...string) string {
+	f.t.Helper()
 
 	// 1. Dynamic client registration (RFC 7591).
 	regBody, _ := json.Marshal(map[string]any{
@@ -84,7 +90,6 @@ func (f *mcpFixture) connect(who string, projects ...string) string {
 	q.Set("code_challenge_method", "S256")
 	q.Set("state", "xyz")
 
-	form := url.Values{}
 	for _, p := range projects {
 		form.Add("project", p)
 	}
