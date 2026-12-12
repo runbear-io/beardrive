@@ -1159,6 +1159,7 @@ classDiagram
         +ID, Account
         +ClientID, ClientName
         +Projects []string
+        +Level string
         +Created, LastUsed, Expires
         +TokenDigest, RefreshDigest
     }
@@ -1167,6 +1168,7 @@ classDiagram
     class consentPage {
         <<server-rendered HTML>>
         one checkbox per project
+        Read only checkbox
         nothing pre-checked
         shows your level per project
     }
@@ -1176,7 +1178,8 @@ classDiagram
         <<the one choke point>>
         capByGrant(r, projectID, have) string
         not in grant → none
-        else min(have, grant level)
+        read-only grant → min(have, read)
+        else have
     }
     note for capByGrant "Wraps projectPermOf, so it applies to every per-project route at once — including routes written before MCP existed and routes written after. Mutation-tested: disabling it fails 7 tests. Anything reached with an MCP bearer token is capped here or it is not capped at all"
 
@@ -1186,6 +1189,7 @@ classDiagram
         write edit delete move
         history restore
         query describe
+        refuseReadOnly() on every writes tool
     }
     note for mcpTools "mcp.go — list and glob are the ls/tree pair; grep is an on-demand bounded scan (2000 files / 64 MiB / 200 matches), no index to build or invalidate. history and restore are the two BearDrive has that a local filesystem does not, and they are why an agent can undo itself. Bounds are reported in the output, never silent: a truncated grep says so, because a scan that quietly stopped reads to an agent as proof the string is absent"
     note for mcpTools "write and edit given a sha the file has moved on from are not refused outright: checkStale returns staleShaError carrying the full older sha, edit applies its substitution to that version, and both send it as the If-Match base so the upload door merges it with what landed since (mergeStaleUpload). Only the same lines changed two ways still come back as stale."

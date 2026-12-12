@@ -50,14 +50,19 @@ import (
 // account later loses access to grants nothing the moment membership changes,
 // with no revocation step and nothing to keep in sync.
 type MCPGrant struct {
-	ID         string    `json:"id"`
-	Account    string    `json:"account"` // normalized email
-	ClientID   string    `json:"client_id"`
-	ClientName string    `json:"client_name,omitempty"`
-	Projects   []string  `json:"projects"`
-	Created    time.Time `json:"created"`
-	LastUsed   time.Time `json:"last_used,omitempty"`
-	Expires    time.Time `json:"expires,omitempty"`
+	ID         string   `json:"id"`
+	Account    string   `json:"account"` // normalized email
+	ClientID   string   `json:"client_id"`
+	ClientName string   `json:"client_name,omitempty"`
+	Projects   []string `json:"projects"`
+	// Level is a second ceiling, beside Projects: "" is full access (capped,
+	// as always, by the member's own level — every grant made before this
+	// field existed), "read" is the consent screen's "Read only" box. Like
+	// Projects it only ever lowers; see capByGrant.
+	Level    string    `json:"level,omitempty"`
+	Created  time.Time `json:"created"`
+	LastUsed time.Time `json:"last_used,omitempty"`
+	Expires  time.Time `json:"expires,omitempty"`
 	// Digests, never plaintext — the same rule device tokens follow. A
 	// metadata store that leaks gives up who connected what, not the ability
 	// to act as them.
@@ -149,6 +154,7 @@ type mcpCode struct {
 	Account    string   `json:"account,omitempty"`
 	ClientName string   `json:"client_name,omitempty"`
 	Projects   []string `json:"projects,omitempty"`
+	Level      string   `json:"level,omitempty"`
 }
 
 // pendingMCPCode is the PendingGrant kind these live under.
@@ -354,8 +360,27 @@ func (g MCPGrant) covers(projectID string) bool {
 	return false
 }
 
+// readOnly reports whether this grant may only read. Anything but "" or
+// "write" counts as read-only, so a level this binary does not know fails
+// closed rather than open.
+func (g MCPGrant) readOnly() bool { return g.Level != "" && g.Level != PermWrite }
+
+// errReadOnlyGrant is what every write tool answers a read-only connection.
+var errReadOnlyGrant = errors.New("this connection is read-only: it can list, read and search files, " +
+	"but not write, edit, move, delete or restore them. To allow changes, disconnect it and " +
+	"connect again without \"Read only\" ticked")
+
+// refuseReadOnly is the write tools' gate for a read-only grant.
+func refuseReadOnly(ctx context.Context) error {
+	if g, ok := grantFrom(ctx); ok && g.readOnly() {
+		return errReadOnlyGrant
+	}
+	return nil
+}
+
 // capByGrant lowers a resolved permission level to PermNone when the request
-// carries an MCP grant that does not name this project.
+// carries an MCP grant that does not name this project, and to PermRead when
+// the grant is read-only.
 //
 // This is THE enforcement point for the whole feature, and it lives in
 // projectPermOf rather than in the MCP handlers on purpose: proj() routes
@@ -369,10 +394,16 @@ func (g MCPGrant) covers(projectID string) bool {
 // model — only a ceiling on the existing one.
 func capByGrant(r *http.Request, projectID, have string) string {
 	g, ok := grantFrom(r.Context())
-	if !ok || g.covers(projectID) {
+	if !ok {
 		return have
 	}
-	return PermNone
+	if !g.covers(projectID) {
+		return PermNone
+	}
+	if g.readOnly() && atLeast(have, PermWrite) {
+		return PermRead
+	}
+	return have
 }
 
 // ---- routes ----
@@ -599,12 +630,16 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 		ClientID: c.ID, ClientName: c.Name, Projects: projects,
 		Created: time.Now().UTC(),
 	}
+	if r.Form.Get("read_only") != "" {
+		g.Level = PermRead
+	}
 	code := "mcpa_" + randHex(24)
 	expires := time.Now().Add(mcpCodeTTL)
 	payload, err := json.Marshal(mcpCode{
 		GrantID: g.ID, ClientID: c.ID, Redirect: redirect,
 		Challenge: challenge, Expires: expires,
 		Account: g.Account, ClientName: g.ClientName, Projects: g.Projects,
+		Level: g.Level,
 	})
 	if err == nil {
 		err = m.pending.Put(PendingGrant{
@@ -711,7 +746,8 @@ func (m *MCPAuth) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 		// a revoked one can neither block it nor be revived by it.
 		fresh = &MCPGrant{
 			ID: c.GrantID, Account: c.Account, ClientID: c.ClientID,
-			ClientName: c.ClientName, Projects: c.Projects, Created: time.Now().UTC(),
+			ClientName: c.ClientName, Projects: c.Projects, Level: c.Level,
+			Created: time.Now().UTC(),
 		}
 	}
 	m.issue(w, c.GrantID, fresh)
@@ -934,6 +970,9 @@ button.go{background:#1c1917;color:#fafaf9;border-color:#1c1917;font-weight:500}
  button,a.btn{background:#1c1917;border-color:#44403c}}
 button[disabled]{opacity:.45;cursor:not-allowed}
 .empty{padding:1.2rem;text-align:center;color:#78716c}
+.ro{margin-top:1rem;border:1px solid #e7e5e4;align-items:flex-start}
+@media(prefers-color-scheme:dark){.ro{border-color:#292524}}
+.ro small{display:block;color:#78716c}
 </style>
 <div class=card>
 <h1>%s wants to access your projects</h1>
@@ -962,12 +1001,21 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 		}
 	}
 
+	// Unticked by default: full access (capped by your own level) is what a
+	// connection has always meant, and what a client asking to edit expects.
+	// A re-render after a refused POST keeps the user's tick, or fixing the
+	// project pick would silently connect with full access.
+	checked := ""
+	if r.Method == http.MethodPost && r.Form.Get("read_only") != "" {
+		checked = " checked"
+	}
 	fmt.Fprintf(&b, `
-<p class=note>%s will be able to read and change files in the projects you select, acting as you.
-Folders you cannot see stay hidden.</p>
+<label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
+<p class=note>%s will be able to read and change files in the projects you select, acting as you
+(only read, if you tick Read only). Folders you cannot see stay hidden.</p>
 <div class=row><a class=btn href="/">Cancel</a>
 <button class=go type=submit>Connect selected projects</button></div>
-</form></div>`, html.EscapeString(name))
+</form></div>`, checked, html.EscapeString(name))
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

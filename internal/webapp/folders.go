@@ -174,7 +174,10 @@ func (s *Server) pathPermOf(r *http.Request, p Project, filePath string) string 
 	if base == PermAdmin || len(p.Folders) == 0 {
 		return base
 	}
-	return folderLevel(p, email, filePath, base)
+	// A folder rule may RAISE as well as lower, so the grant's ceiling is
+	// applied again after it: a read-only MCP grant stays read-only inside a
+	// writable drop-box folder.
+	return capByGrant(r, p.ID, folderLevel(p, email, filePath, base))
 }
 
 // requirePathPerm answers the request itself when the caller is short of level
@@ -334,7 +337,7 @@ func (s *Server) writablePaths(w http.ResponseWriter, r *http.Request, paths []s
 	}
 	email := normEmail(s.requestUser(r).Email)
 	for _, path := range paths {
-		if !atLeast(folderLevel(p, email, path, base), PermWrite) {
+		if !atLeast(capByGrant(r, p.ID, folderLevel(p, email, path, base)), PermWrite) {
 			http.Error(w, permDenied(PermWrite), http.StatusForbidden)
 			return false
 		}
