@@ -3,6 +3,7 @@ package webapp
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -77,9 +78,8 @@ func TestMCPReadOnlyGrantRefusesEveryWriteTool(t *testing.T) {
 // chosen; the connections list reports it.
 func TestMCPConsentReadOnlyCheckbox(t *testing.T) {
 	f := newMCPHub(t)
-	rec := httptest.NewRecorder()
-	f.connect("alice", f.wiki.ID) // registers a client; reuse its consent URL shape below
-	grants := f.srv.MCP.List("alice@x.io")
+	f.connect("alice", f.wiki.ID)
+	grants := f.srv.MCP.List("alice@x.io") // newest first
 	if len(grants) != 1 || grants[0].Level != "" || grants[0].readOnly() {
 		t.Fatalf("an unticked box must keep full access: %+v", grants)
 	}
@@ -97,6 +97,7 @@ func TestMCPConsentReadOnlyCheckbox(t *testing.T) {
 	q.Set("response_type", "code")
 	q.Set("code_challenge", "x")
 	q.Set("code_challenge_method", "S256")
+	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/oauth/authorize?"+q.Encode(), nil)
 	req.AddCookie(f.cookies["alice"])
 	f.h.ServeHTTP(rec, req)
@@ -106,6 +107,16 @@ func TestMCPConsentReadOnlyCheckbox(t *testing.T) {
 	}
 	if strings.Contains(body, "read_only value=1 checked") {
 		t.Fatal("read-only box is pre-checked")
+	}
+
+	// A POST refused for picking no project keeps the box ticked.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/oauth/authorize?"+q.Encode(), strings.NewReader("read_only=1"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(f.cookies["alice"])
+	f.h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "name=read_only value=1 checked>") {
+		t.Fatalf("refused POST dropped the read-only tick: %d %s", rec.Code, rec.Body)
 	}
 
 	rec = doAs(t, f.h, "GET", "/api/mcp/grants", nil, f.cookies["alice"])
@@ -256,5 +267,17 @@ func TestMigrateAddsMCPGrantLevel(t *testing.T) {
 			s.Close()
 		}
 		t.Fatalf("a schema-4 store missing mcp_grants.level opened: %v", err)
+	}
+}
+
+// A consent code minted by a binary that predates the level carries none, and
+// redeems to a full-access grant.
+func TestMCPOldPendingCodeKeepsFullAccess(t *testing.T) {
+	var c mcpCode
+	if err := json.Unmarshal([]byte(`{"grant_id":"g","account":"a@x.io","projects":["p"]}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if g := (MCPGrant{Projects: c.Projects, Level: c.Level}); g.readOnly() {
+		t.Fatal("a pre-level code produced a read-only grant")
 	}
 }

@@ -1003,13 +1003,19 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 
 	// Unticked by default: full access (capped by your own level) is what a
 	// connection has always meant, and what a client asking to edit expects.
+	// A re-render after a refused POST keeps the user's tick, or fixing the
+	// project pick would silently connect with full access.
+	checked := ""
+	if r.Method == http.MethodPost && r.Form.Get("read_only") != "" {
+		checked = " checked"
+	}
 	fmt.Fprintf(&b, `
-<label class=ro><input type=checkbox name=read_only value=1><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
+<label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
 <p class=note>%s will be able to read and change files in the projects you select, acting as you
 (only read, if you tick Read only). Folders you cannot see stay hidden.</p>
 <div class=row><a class=btn href="/">Cancel</a>
 <button class=go type=submit>Connect selected projects</button></div>
-</form></div>`, html.EscapeString(name))
+</form></div>`, checked, html.EscapeString(name))
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
