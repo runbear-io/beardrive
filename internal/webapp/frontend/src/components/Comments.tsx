@@ -409,11 +409,16 @@ export function CommentPanel(props: {
   // just posted from the page (CommentSurface focuses what it created): a
   // new comment is open, and posting it with Resolved showing used to leave
   // it off screen, as if it had not saved.
+  // Once per focus, though: resolving the focused thread flips which tab it
+  // is on, and following that yanked the reader off Open onto Resolved.
   const focusResolved = !!focus && done.some((t) => t.id === focus);
   const focusOpen = !!focus && open.some((t) => t.id === focus);
+  const followed = useRef<string | null>(null);
   useEffect(() => {
-    if (focusResolved) setTab("resolved");
-    else if (focusOpen) setTab("open");
+    if (!focus) followed.current = null;
+    if (!focus || followed.current === focus || !(focusResolved || focusOpen)) return;
+    followed.current = focus; // only once found: a deep link can land before the threads do
+    setTab(focusResolved ? "resolved" : "open");
   }, [focus, focusResolved, focusOpen]);
   const list = tab === "open" ? open : done;
   const [general, setGeneral] = useState("");

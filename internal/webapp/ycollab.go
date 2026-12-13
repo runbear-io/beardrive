@@ -1470,18 +1470,25 @@ func (s *Server) roomHistory(ctx context.Context, project, sha string) []byte {
 }
 
 func (s *Server) storeRoomHistory(ctx context.Context, project, path, sha string, state []byte) {
+	if s.putRoomHistory(ctx, project, sha, state) {
+		s.storeRoomHead(ctx, project, path, sha, state)
+	}
+}
+
+// putRoomHistory stores state as ydoc/<sha> and reports whether it did.
+func (s *Server) putRoomHistory(ctx context.Context, project, sha string, state []byte) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	be, ok := s.projectBackend(project)
 	if !ok || sha == "" || len(state) > maxHistoryBytes {
-		return
+		return false
 	}
 	if err := be.Put(ctx, historyKey(sha), bytes.NewReader(state), int64(len(state))); err != nil {
 		log.Printf("bdrive: storing room history %s/%s: %v", project, sha, err)
-		return
+		return false
 	}
-	s.storeRoomHead(ctx, project, path, sha, state)
+	return true
 }
 
 // ydoc/head/<path> names the newest state stored for a path — what the next
@@ -1855,6 +1862,10 @@ func (s *Server) finalSnapshot(ctx context.Context, room string) { _ = s.snapsho
 // the document and before it reads the file.
 var snapshotSeam func(room string)
 
+// putDoneSeam, when set by a test, runs inside a snapshot right after the
+// put returns and before the room's head is stored.
+var putDoneSeam func(room string)
+
 // snapshot runs one room's snapshots one at a time. Each pause fires on its own
 // timer goroutine and the room's last peer leaving fires another, so without
 // this two could write and file history in either order: the slower one would
@@ -2040,12 +2051,32 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		s.reconcile(ctx, room, who, text, "", true, string(cur), curSha, final)
 		return
 	}
+	/* The state goes into storage BEFORE the blob it is filed under. The
+	   moment the put lands, another process can open this room (the relay
+	   lets any of them host it), read the new blob and look for its state.
+	   Stored after, it finds none there, seeds the new text as a fresh
+	   insert, and the relay then delivers this room's own insert of the same
+	   text: two copies. Stored first, claimRoomHistory adopts it. Only the
+	   state, never the head: the head names what the FILE is, and the file
+	   is not this yet. A refused put leaves a state filed under content no
+	   file holds, which is what claimRoomHistory already checks for. */
+	// ponytail: a refused put leaves its ydoc/<sha> behind and nothing
+	// collects ydoc/; bounded by the retry backoff, sweep it if storage shows.
+	preSha := sha256Hex([]byte(text))
+	preStored := s.putRoomHistory(ctx, project, preSha, state)
 	snapState := &snapshotPutState{}
 	w := s.putAsWithState(ctx, who, project, path, text, base, snapState)
+	if putDoneSeam != nil {
+		putDoneSeam(room)
+	}
 	switch w.code {
 	case http.StatusOK:
 		if sha := reportedSha(w); sha != "" {
-			s.storeRoomHistory(ctx, project, path, sha, state)
+			if preStored && sha == preSha {
+				s.storeRoomHead(ctx, project, path, sha, state)
+			} else {
+				s.storeRoomHistory(ctx, project, path, sha, state)
+			}
 			s.rooms().rebase(room, sha)
 			wroteSha = sha
 			durableText = text
@@ -2623,6 +2654,22 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			s.rooms().rebaseUnheld(room, sha)
 		}
 	}
+	// put stores the state before the write, as snapshot does, so a process
+	// opening the file the moment it lands adopts it instead of seeding a
+	// second copy; after a 200 for those exact bytes only the head is left.
+	put := func(ctx context.Context, base string) (*memWriter, func(context.Context, string)) {
+		preSha := sha256Hex([]byte(text))
+		preStored := s.putRoomHistory(ctx, project, preSha, state)
+		w := s.putAs(ctx, who, project, path, text, base)
+		return w, func(ctx context.Context, sha string) {
+			if preStored && sha == preSha {
+				s.storeRoomHead(ctx, project, path, sha, state)
+				s.rooms().rebaseUnheld(room, sha)
+				return
+			}
+			settled(ctx, sha)
+		}
+	}
 	// attempt runs under the room's snapshot lock. The caller, a snapshot,
 	// holds it while this function runs; a retry after it returns takes it
 	// again (try).
@@ -2661,20 +2708,20 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, "")
+			w, landed := put(ctx, "")
 			if w.code != http.StatusOK {
 				return false
 			}
-			settled(ctx, reportedSha(w))
+			landed(ctx, reportedSha(w))
 			return true
 		case curSha == base:
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, base)
+			w, landed := put(ctx, base)
 			switch w.code {
 			case http.StatusOK:
-				settled(ctx, reportedSha(w))
+				landed(ctx, reportedSha(w))
 				return true
 			case http.StatusUnprocessableEntity:
 				if !fileHolds(string(cur), text) {

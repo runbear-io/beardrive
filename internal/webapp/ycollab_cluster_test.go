@@ -939,6 +939,83 @@ func TestCollabProcessesConvergeOverRedis(t *testing.T) {
 	convergeAcross(t, a, b, p)
 }
 
+// A process that opens a room just after another process's snapshot landed
+// must build from that snapshot's state, not seed the new text a second time.
+// The flake this pins: the state was stored after the blob, so B found the new
+// file with no state of its own, inserted "from A" fresh, and the relay then
+// delivered A's own insert of it: the line twice.
+func TestCollabRoomOpenedRightAfterAPutDoesNotDoubleIt(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, b, p := newHubPair(t)
+	for _, s := range []*Server{a, b} {
+		s.Collab.Redis = mr.Addr()
+		if err := s.ConnectCollab(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fastRoom(t, 50*time.Millisecond, 500*time.Millisecond)
+	h := a.Handler()
+	if rec := putContent(t, h, "/api/p/"+p.ID+"/upload/content?path=notes.md", "base\n", ""); rec.Code != http.StatusOK {
+		t.Fatalf("seed write: %d", rec.Code)
+	}
+	room := p.ID + "/notes.md"
+	for _, s := range []*Server{a, b} {
+		s.rooms().writer(room, coEditor)
+	}
+	typeVia := func(s *Server, text string) error {
+		return s.ydocs().Apply(context.Background(), room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+			txt := doc.GetText("body")
+			transact(func(txn *crdt.Transaction) { txt.Insert(txn, txt.Len(), text, nil) })
+		})
+	}
+	textOf := func(s *Server) string {
+		if doc := s.ydocs().GetDoc(room); doc != nil {
+			return doc.GetText("body").ToString()
+		}
+		return ""
+	}
+	var once sync.Once
+	opened := make(chan error, 1)
+	putDoneSeam = func(r string) {
+		if r == room {
+			once.Do(func() { opened <- typeVia(b, "") })
+		}
+	}
+	t.Cleanup(func() { putDoneSeam = nil })
+	// Registered after the seam and fastRoom, so it runs before they reset
+	// their globals: no snapshot goroutine is left reading them.
+	t.Cleanup(func() {
+		for _, s := range []*Server{a, b} {
+			s.Close(context.Background())
+			s.rooms().settle()
+		}
+	})
+
+	if err := typeVia(a, "from A\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never snapshotted")
+	}
+	// Give the relay time to deliver A's insert to B, then hold both still.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && textOf(a) != textOf(b) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := textOf(b); got != "base\nfrom A\n" {
+		t.Fatalf("B opened right after A's put spells %q (A %q)", got, textOf(a))
+	}
+	if got := textOf(a); got != "base\nfrom A\n" {
+		t.Fatalf("A spells %q after B opened", got)
+	}
+}
+
 func TestConnectCollabRedisParseErrorOmitsSecrets(t *testing.T) {
 	tests := []struct {
 		name      string
