@@ -43,7 +43,7 @@ func onboardHub(t *testing.T, existing map[string]string, seen *struct {
 			if seen != nil {
 				seen.name, seen.template, seen.created = req.Name, req.Template, !joined
 			}
-			io.WriteString(w, `{"project":{"id":"`+id+`","name":"`+req.Name+`","template":"`+req.Template+`"},"created":`+
+			io.WriteString(w, `{"project":{"id":"`+id+`","name":"`+req.Name+`","org":"o-acme","template":"`+req.Template+`"},"created":`+
 				map[bool]string{true: "false", false: "true"}[joined]+`}`)
 		default:
 			// The first sync cycle talks to /api/p/<id>/store/*; answering 404
@@ -203,6 +203,10 @@ func TestDesktopInitFounder(t *testing.T) {
 	if st["joined"] != false {
 		t.Fatalf("founder path must report joined=false: %v", st)
 	}
+	// The Done screen mints its invite in this org, not the caller's first.
+	if st["org"] != "o-acme" {
+		t.Fatalf("status must carry the project's org: %v", st)
+	}
 	// daemon.Start refuses to re-exec a TEST binary (that was a fork bomb), so
 	// this path exercises the survivable-failure branch too: the connect step
 	// still finishes, and says so.
@@ -290,7 +294,7 @@ func TestDesktopInitJoiner(t *testing.T) {
 	if st["phase"] != "done" {
 		t.Fatalf("phase = %v (%v)", st["phase"], st["error"])
 	}
-	if st["joined"] != true || st["project"] != "99999999-8888-4777-8666-555555555555" {
+	if st["joined"] != true || st["project"] != "99999999-8888-4777-8666-555555555555" || st["org"] != "o-acme" {
 		t.Fatalf("joiner path = %v, want joined=true on the existing project", st)
 	}
 	if _, err := os.Stat(filepath.Join(root, "team", "index.md")); !os.IsNotExist(err) {
