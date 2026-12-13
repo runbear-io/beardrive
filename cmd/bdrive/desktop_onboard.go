@@ -309,6 +309,7 @@ type initProgress struct {
 	Detail  string // one human line for the log strip
 	Err     string
 	Project string
+	Org     string
 	Name    string
 	Root    string
 	Mount   string
@@ -342,7 +343,7 @@ func handleDesktopInitStatus(w http.ResponseWriter, _ *http.Request) {
 	// it to the encoder would copy the lock (go vet refuses it).
 	writeDesktopJSON(w, map[string]any{
 		"phase": onboarding.Phase, "detail": onboarding.Detail, "error": onboarding.Err,
-		"project": onboarding.Project, "name": onboarding.Name, "root": onboarding.Root,
+		"project": onboarding.Project, "org": onboarding.Org, "name": onboarding.Name, "root": onboarding.Root,
 		"mount": onboarding.Mount, "joined": onboarding.Joined, "files": onboarding.Files,
 	})
 }
@@ -391,7 +392,7 @@ func handleDesktopInit(w http.ResponseWriter, r *http.Request) {
 	onboarding.running = true
 	onboarding.Phase, onboarding.Detail = "creating", "creating "+req.Name+"/"
 	onboarding.Name, onboarding.Root, onboarding.Mount = req.Name, filepath.Clean(req.Root), target
-	onboarding.Err, onboarding.Project, onboarding.Joined, onboarding.Files = "", "", false, 0
+	onboarding.Err, onboarding.Project, onboarding.Org, onboarding.Joined, onboarding.Files = "", "", "", false, 0
 	onboarding.mu.Unlock()
 
 	go runDesktopInit(target, req.Name, settings, hooks)
@@ -460,7 +461,7 @@ func runDesktopInit(target, name string, settings config.Settings, hooks bool) {
 		return
 	}
 	onboarding.mu.Lock()
-	onboarding.Project, onboarding.Joined = p.ID, !created
+	onboarding.Project, onboarding.Org, onboarding.Joined = p.ID, p.Org, !created
 	onboarding.mu.Unlock()
 
 	proj, err := config.SaveProject(target, config.Project{Volume: p.Name, Remote: remoteURL})

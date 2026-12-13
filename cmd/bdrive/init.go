@@ -820,6 +820,9 @@ type serverProject struct {
 	// empty project — and also for a hub too old to know the field, which is
 	// why init falls back to seeding locally rather than trusting it blindly.
 	Template string `json:"template"`
+	// Org is the org the hub put the project in; the desktop Done screen
+	// mints its invite there ("" from a hub too old to send it).
+	Org string `json:"org"`
 }
 
 var initClient = &http.Client{Timeout: 10 * time.Second, CheckRedirect: dropTokenOffOrigin}

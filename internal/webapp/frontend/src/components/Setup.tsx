@@ -4,6 +4,8 @@ import { desktopPost, getJSON } from "../api/http";
 import { navigate } from "../nav";
 import { GuideCode } from "./ConnectGuide";
 import { agentPrompt } from "../lib/prompt";
+import { inviteLink, orgOf } from "../lib/invite";
+import type { Org } from "../api/types";
 
 // The desktop app's onboarding (storyboard 2026-08-21, frames 2 and 5-9):
 // welcome → connect a shared folder inside the user's own project → first
@@ -38,6 +40,7 @@ type InitStatus = {
   detail?: string;
   error?: string;
   project?: string;
+  org?: string;
   name?: string;
   root?: string;
   mount?: string;
@@ -320,13 +323,15 @@ function Done({ st }: { st: InitStatus }) {
     setInviting(true);
     setInviteErr("");
     try {
-      const orgs = await getJSON<{ orgs: { id: string }[] }>("/api/orgs");
-      const org = orgs.orgs[0]?.id;
-      if (!org) throw new Error("no organization on this hub");
+      // The project's own org (the sidecar relays it from the hub), never the
+      // first of several: that invite would join the wrong org.
+      const orgs = await getJSON<{ orgs: Org[] }>("/api/orgs");
+      const org = orgOf(orgs.orgs, st.org)?.id;
+      if (!org) throw new Error("could not tell which organization this project is in; invite from its Settings page");
       const r = await desktopPost(`/api/orgs/${org}/invites`, {});
       if (!r.ok) throw new Error((await r.text()).trim());
       const out = (await r.json()) as { url: string };
-      await navigator.clipboard.writeText(out.url);
+      await navigator.clipboard.writeText(st.project ? inviteLink(out.url, st.project) : out.url);
       setCopied("invite");
     } catch (e) {
       setInviteErr((e as Error).message || "could not create an invite link");
