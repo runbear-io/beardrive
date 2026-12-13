@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -610,6 +611,48 @@ type SyncState struct {
 	// because they exceeded the mount's large-delete limit. Persisted so
 	// `bdrive status` — which runs no cycle — can ask for --confirm-deletes.
 	HeldDeletes map[string]int `json:"held_deletes,omitempty"`
+	// RecentDeletes is, per mount id, the deletes recent scans committed, so
+	// the large-delete hold also counts an `rm` spread over several scans.
+	RecentDeletes map[string][]DeleteBatch `json:"recent_deletes,omitempty"`
+}
+
+// DeleteBatch is n deletes one scan committed at At (unix seconds).
+type DeleteBatch struct {
+	At int64 `json:"at"`
+	N  int   `json:"n"`
+}
+
+// RecentDeleteCount drops mountID's batches older than since and returns
+// how many deletes are left in the window.
+func (st *SyncState) RecentDeleteCount(mountID string, since int64) int {
+	var kept []DeleteBatch // a new slice: st may share its backing array with a cached copy
+	n := 0
+	for _, b := range st.RecentDeletes[mountID] {
+		if b.At >= since {
+			kept, n = append(kept, b), n+b.N
+		}
+	}
+	st.setRecentDeletes(mountID, kept)
+	return n
+}
+
+// AddRecentDeletes records n deletes committed at at; ClearRecentDeletes
+// forgets them (a person confirmed).
+func (st *SyncState) AddRecentDeletes(mountID string, at int64, n int) {
+	st.setRecentDeletes(mountID, append(slices.Clip(st.RecentDeletes[mountID]), DeleteBatch{At: at, N: n}))
+}
+
+func (st *SyncState) ClearRecentDeletes(mountID string) { st.setRecentDeletes(mountID, nil) }
+
+func (st *SyncState) setRecentDeletes(mountID string, b []DeleteBatch) {
+	if len(b) == 0 {
+		delete(st.RecentDeletes, mountID)
+		return
+	}
+	if st.RecentDeletes == nil {
+		st.RecentDeletes = map[string][]DeleteBatch{}
+	}
+	st.RecentDeletes[mountID] = b
 }
 
 // SetHeldDeletes records n held deletes for mountID (0 clears the entry).

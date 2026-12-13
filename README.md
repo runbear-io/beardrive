@@ -416,6 +416,9 @@ daemon syncs none of them: an agent's `rm -rf` stays on this device.
 sync them, or put all of the files back to clear the hold. While anything is
 held, every further delete is held too, so restoring only some of the files
 never lets the rest through. A folder rename is not held. Per device (`.bdrive/` never syncs); a negative value turns the hold off.
+Deletes this device committed in the last 10 minutes count toward the limit,
+so an agent that deletes in several small batches is held too. Putting files back
+releases a hold but does not reset the window; `--confirm-deletes` does.
 
 ```jsonc
 "delete_limit": 50

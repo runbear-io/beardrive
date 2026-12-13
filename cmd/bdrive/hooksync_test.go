@@ -524,3 +524,20 @@ func TestSyncHookModeNoSecretsSaysNothing(t *testing.T) {
 		}
 	}
 }
+
+// The held-deletes line names each holding mount and stays out of the turn
+// when nothing is held.
+func TestHookHeldNotice(t *testing.T) {
+	if got := hookHeld([]hookLink{{prefix: "wiki/"}}); got != "" {
+		t.Fatalf("nothing held, got %q", got)
+	}
+	got := hookHeld([]hookLink{{prefix: "", held: 5}, {prefix: "docs/"}, {prefix: "wiki/", held: 1}})
+	for _, want := range []string{"5 deletes in `./`", "1 delete in `wiki/`", "bdrive sync --confirm-deletes"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("notice %q lacks %q", got, want)
+		}
+	}
+	if strings.Contains(got, "docs/") {
+		t.Fatalf("notice names a mount with nothing held: %q", got)
+	}
+}

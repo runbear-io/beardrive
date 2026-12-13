@@ -210,3 +210,127 @@ func TestConfirmedDeleteSparesTeammateEdit(t *testing.T) {
 		t.Fatalf("b has %d wiki files, want 1", got)
 	}
 }
+
+func removeFiles(t *testing.T, folder, dir string, from, to int) {
+	t.Helper()
+	for i := from; i < to; i++ {
+		if err := os.Remove(filepath.Join(folder, dir, fmt.Sprintf("f%02d.md", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// An agent that deletes in batches under the limit, one scan each, is held
+// once the deletes inside the window pass it. The peer keeps the held batch,
+// and --confirm-deletes releases it and starts a fresh window.
+func TestDeleteHoldCountsAcrossScans(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	b := newDevice(t, "devb", be)
+	seedFiles(t, a.Folder, "wiki", 40)
+	cycle(t, a)
+	cycle(t, b)
+
+	for batch, want := range []int{10, 10} { // 10 + 10 = 20: at the limit, not over it
+		removeFiles(t, a.Folder, "wiki", batch*10, batch*10+10)
+		if res := cycle(t, a); res.LocalOps != want || res.HeldDeletes != 0 {
+			t.Fatalf("batch %d: LocalOps=%d HeldDeletes=%d, want %d/0", batch, res.LocalOps, res.HeldDeletes, want)
+		}
+	}
+	removeFiles(t, a.Folder, "wiki", 20, 25) // 25 in the window: over it
+	if res := cycle(t, a); res.LocalOps != 0 || res.HeldDeletes != 5 {
+		t.Fatalf("third batch: LocalOps=%d HeldDeletes=%d, want 0/5", res.LocalOps, res.HeldDeletes)
+	}
+	cycle(t, b)
+	if got := dirEntries(t, b.Folder, "wiki"); got != 20 {
+		t.Fatalf("b has %d wiki files, want 20 (the held 5 stay)", got)
+	}
+
+	a.ConfirmDeletes = true
+	if res := cycle(t, a); res.LocalOps != 5 || res.HeldDeletes != 0 {
+		t.Fatalf("confirm: LocalOps=%d HeldDeletes=%d, want 5/0", res.LocalOps, res.HeldDeletes)
+	}
+	a.ConfirmDeletes = false
+	if st, _ := a.Store.LoadSync(); len(st.RecentDeletes) != 0 {
+		t.Fatalf("confirm kept the window: %v", st.RecentDeletes)
+	}
+	removeFiles(t, a.Folder, "wiki", 25, 40) // 15 after a confirm: a fresh window
+	if res := cycle(t, a); res.LocalOps != 15 || res.HeldDeletes != 0 {
+		t.Fatalf("after confirm: LocalOps=%d HeldDeletes=%d, want 15/0", res.LocalOps, res.HeldDeletes)
+	}
+	cycle(t, b)
+	if got := dirEntries(t, b.Folder, "wiki"); got != 0 {
+		t.Fatalf("b has %d wiki files, want 0", got)
+	}
+}
+
+// Deletes older than the window no longer count, and moves never do.
+func TestDeleteWindowExpiresAndSkipsMoves(t *testing.T) {
+	a := newDevice(t, "deva", nil)
+	seedFiles(t, a.Folder, "wiki", 30)
+	seedFiles(t, a.Folder, "old", 25)
+	cycle(t, a)
+
+	removeFiles(t, a.Folder, "wiki", 0, 15)
+	if res := cycle(t, a); res.LocalOps != 15 {
+		t.Fatalf("LocalOps = %d, want 15", res.LocalOps)
+	}
+	// A rename of 25 files is 25 puts and 25 deletes: none of it counts.
+	if err := os.Rename(filepath.Join(a.Folder, "old"), filepath.Join(a.Folder, "new")); err != nil {
+		t.Fatal(err)
+	}
+	if res := cycle(t, a); res.HeldDeletes != 0 || res.LocalOps != 50 {
+		t.Fatalf("rename: LocalOps=%d HeldDeletes=%d, want 50/0", res.LocalOps, res.HeldDeletes)
+	}
+	// Age the first batch out of the window.
+	st, err := a.Store.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.RecentDeleteCount(a.mountID(), 0); got != 15 {
+		t.Fatalf("window holds %d deletes, want 15", got)
+	}
+	for i := range st.RecentDeletes[a.mountID()] {
+		st.RecentDeletes[a.mountID()][i].At -= int64(deleteWindow.Seconds()) + 1
+	}
+	if err := a.Store.SaveSync(st); err != nil {
+		t.Fatal(err)
+	}
+	removeFiles(t, a.Folder, "wiki", 15, 30)
+	if res := cycle(t, a); res.LocalOps != 15 || res.HeldDeletes != 0 {
+		t.Fatalf("after the window: LocalOps=%d HeldDeletes=%d, want 15/0", res.LocalOps, res.HeldDeletes)
+	}
+}
+
+// The daemon sees an agent's batches as narrow watcher scans, one directory
+// each: the window adds them up the same way.
+func TestDeleteWindowCountsNarrowScans(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	b := newDevice(t, "devb", be)
+	seedFiles(t, a.Folder, "wiki/a", 15)
+	seedFiles(t, a.Folder, "wiki/b", 10)
+	cycle(t, a)
+	cycle(t, b)
+	narrow := func(dir string) *Result {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(a.Folder, dir)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.CycleWithScanHint(context.Background(), &ScanHint{Events: []ScanEvent{{Path: dir, Directory: true}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := narrow("wiki/a"); res.LocalOps != 15 || res.HeldDeletes != 0 {
+		t.Fatalf("wiki/a: LocalOps=%d HeldDeletes=%d, want 15/0", res.LocalOps, res.HeldDeletes)
+	}
+	if res := narrow("wiki/b"); res.LocalOps != 0 || res.HeldDeletes != 10 {
+		t.Fatalf("wiki/b: LocalOps=%d HeldDeletes=%d, want 0/10", res.LocalOps, res.HeldDeletes)
+	}
+	cycle(t, b)
+	if got := dirEntries(t, b.Folder, "wiki/b"); got != 10 {
+		t.Fatalf("held deletes reached b: wiki/b has %d files, want 10", got)
+	}
+}
