@@ -792,9 +792,15 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		s.forgetPeerJournals()
 	}
 
+	// While deletes are held, every scan is full: a narrow scan sees only
+	// part of the held set, so it could neither lower the persisted count
+	// when held files come back (leaving `status` and the agent hook a stale
+	// count, and the hold sticky with nothing missing) nor tell the rest.
+	// ponytail: a full walk per watcher batch during a hold; holds are rare
+	// and short, so narrow-scan held tracking waits until that cost shows.
 	fullScan := hint == nil || hint.Full || joining || scopeMoved ||
 		st.IgnoreAccepted != oldAccepted || st.IgnorePulled != oldPulled ||
-		s.Prune || scanHintTouchesIgnore(hint)
+		s.Prune || scanHintTouchesIgnore(hint) || st.HeldDeletes[s.mountID()] > 0
 	if fullScan {
 		hint = &ScanHint{Full: true, SkipPush: hint != nil && hint.SkipPush}
 	}
@@ -812,8 +818,8 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	}
 	res.RetryPaths = retryPaths
 	// A narrow (hinted) scan sees only part of the held set, so only a full
-	// scan sets the count exactly; a narrow one may only
-	// raise it.
+	// scan sets the count exactly; a narrow one (run only while nothing is
+	// held, see fullScan) may only raise it.
 	res.HeldDeletes = s.held
 	if prev := st.HeldDeletes[s.mountID()]; hint.Full || s.held > prev {
 		if s.held > prev {

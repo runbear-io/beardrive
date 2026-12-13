@@ -152,17 +152,17 @@ func TestLargeDeleteHoldIsSticky(t *testing.T) {
 	}
 
 	// The agent recreates wiki/a with one new file: the watcher names only
-	// that directory, so this scan sees just wiki/a's 12 deletes.
+	// that directory, but a hold makes the scan full, so all 25 stay held.
 	write(t, a.Folder, "wiki/a/index.md", "new")
 	res, err := a.CycleWithScanHint(context.Background(), &ScanHint{Events: []ScanEvent{{Path: "wiki/a", Directory: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.LocalOps != 1 || res.HeldDeletes != 12 {
-		t.Fatalf("narrow scan: LocalOps=%d HeldDeletes=%d, want 1/12", res.LocalOps, res.HeldDeletes)
+	if res.LocalOps != 1 || res.HeldDeletes != 25 || !res.ScanFull {
+		t.Fatalf("hinted scan: LocalOps=%d HeldDeletes=%d ScanFull=%v, want 1/25/true", res.LocalOps, res.HeldDeletes, res.ScanFull)
 	}
 	if st, _ := a.Store.LoadSync(); st.HeldDeletes[a.mountID()] != 25 {
-		t.Fatalf("narrow scan lowered the count: %v", st.HeldDeletes)
+		t.Fatalf("hinted scan changed the count: %v", st.HeldDeletes)
 	}
 
 	// Put back 6 of wiki/b's files: 19 missing is under the limit, still held.
@@ -332,5 +332,34 @@ func TestDeleteWindowCountsNarrowScans(t *testing.T) {
 	cycle(t, b)
 	if got := dirEntries(t, b.Folder, "wiki/b"); got != 10 {
 		t.Fatalf("held deletes reached b: wiki/b has %d files, want 10", got)
+	}
+}
+
+// A watcher scan that sees the held files come back clears the hold: the
+// persisted count (what `status` and the agent hook read) drops to 0 and a
+// later small delete is not held by a stale sticky hold.
+func TestHeldCountDropsOnHintedRestore(t *testing.T) {
+	a := newDevice(t, "deva", sharedRemote(t))
+	seedFiles(t, a.Folder, "wiki", 25)
+	cycle(t, a)
+	if err := os.RemoveAll(filepath.Join(a.Folder, "wiki")); err != nil {
+		t.Fatal(err)
+	}
+	if res := cycle(t, a); res.HeldDeletes != 25 {
+		t.Fatalf("HeldDeletes = %d, want 25", res.HeldDeletes)
+	}
+	seedFiles(t, a.Folder, "wiki", 25)
+	hint := &ScanHint{Events: []ScanEvent{{Path: "wiki", Directory: true}}}
+	if _, err := a.CycleWithScanHint(context.Background(), hint); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := a.Store.LoadSync(); st.HeldDeletes[a.mountID()] != 0 {
+		t.Fatalf("restore left a stale held count: %v", st.HeldDeletes)
+	}
+	if err := os.Remove(filepath.Join(a.Folder, "wiki/f00.md")); err != nil {
+		t.Fatal(err)
+	}
+	if res := cycle(t, a); res.HeldDeletes != 0 || res.LocalOps != 1 {
+		t.Fatalf("small delete after restore: LocalOps=%d HeldDeletes=%d, want 1/0", res.LocalOps, res.HeldDeletes)
 	}
 }

@@ -541,3 +541,37 @@ func TestHookHeldNotice(t *testing.T) {
 		t.Fatalf("notice names a mount with nothing held: %q", got)
 	}
 }
+
+// End to end through runHookSync: the turn after an agent deletes more than
+// the limit says the deletes are held, and the turn after the files come
+// back says nothing.
+func TestSyncHookModeHeldDeletes(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	root := t.TempDir()
+	root, _ = filepath.EvalSymlinks(root)
+	mountAt(t, root, "wiki", "https://hub.example.com/p/p-12345678")
+	dir := filepath.Join(root, "wiki")
+	write := func() {
+		for i := range 25 {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d.md", i)), []byte(fmt.Sprint(i)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write()
+	if got := runHook(t, dir); strings.Contains(got, "confirm-deletes") {
+		t.Fatalf("nothing deleted yet, got a held notice:\n%s", got)
+	}
+	for i := range 25 {
+		if err := os.Remove(filepath.Join(dir, fmt.Sprintf("f%02d.md", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := runHook(t, dir); !strings.Contains(got, "25 deletes") || !strings.Contains(got, "confirm-deletes") {
+		t.Fatalf("hook output lacks the held notice:\n%s", got)
+	}
+	write()
+	if got := runHook(t, dir); strings.Contains(got, "confirm-deletes") {
+		t.Fatalf("files are back, notice still shows:\n%s", got)
+	}
+}
