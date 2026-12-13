@@ -710,7 +710,7 @@ type desktopProjects struct{}
 func (desktopProjects) Load() ([]webapp.Project, error) {
 	var out []webapp.Project
 	for _, m := range desktopMounts() {
-		p := webapp.Project{ID: m.hubID, Name: filepath.Base(m.path)}
+		p := webapp.Project{ID: m.hubID, Name: filepath.Base(m.path), OtherHub: !tokenGoesTo(m.server)}
 		if fi, err := os.Stat(m.path); err == nil {
 			p.Created = fi.ModTime()
 		}
