@@ -81,7 +81,7 @@ export function Home(props: {
   // Disabled on purpose: HubApp owns the ["orgs"] fetch, and a disabled
   // observer reads its cache without ever sending /api/orgs itself.
   const { data: orgs } = useOrgs(false);
-  const org = orgOf(orgs, project.org);
+  const org = orgOf(orgs, project.org, project.other_hub);
   const [dismissed, setDismissed] = useState(() => inviteDismissed(pid));
   const loaded = projectSummary !== undefined;
   const hasFiles = (projectSummary?.file_count ?? 0) > 0;

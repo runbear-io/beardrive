@@ -628,3 +628,34 @@ func TestDesktopFolderRulesProxy(t *testing.T) {
 		t.Fatalf("folder rule proxy = %d (hub saw %q)", resp.StatusCode, ruleSawAuth)
 	}
 }
+
+// TestDesktopProjectsMarkOtherHub: the Mac app's org list comes from the
+// signed-in hub, so a mount syncing through another hub must say so, or the
+// Home invite card mints an invite into the signed-in hub's org for it.
+func TestDesktopProjectsMarkOtherHub(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const signedIn, other = "https://hub-a.example", "https://hub-b.example"
+	const idA, idB = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	mounts := map[string]config.MountInfo{}
+	for mid, remote := range map[string]string{"m-aaaa1111": signedIn + "/p/" + idA, "m-bbbb2222": other + "/p/" + idB} {
+		folder := t.TempDir()
+		if _, err := config.SaveProject(folder, config.Project{ID: mid, Remote: remote}); err != nil {
+			t.Fatal(err)
+		}
+		mounts[mid] = config.MountInfo{Path: folder, Remote: remote}
+	}
+	if err := config.SaveMounts(mounts); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: signedIn, Token: "tok123"}); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ := desktopProjects{}.Load()
+	got := map[string]bool{}
+	for _, p := range ps {
+		got[p.ID] = p.OtherHub
+	}
+	if len(got) != 2 || got[idA] || !got[idB] {
+		t.Fatalf("other_hub per project = %v, want %s=false %s=true", got, idA, idB)
+	}
+}

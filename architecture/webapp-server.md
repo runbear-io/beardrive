@@ -582,6 +582,7 @@ classDiagram
         +Folders FolderRule slice
         +AppFolders AppFolderGrant slice
         +Data bool
+        +OtherHub bool, desktop sidecar only
         +ruleFor(path) longest prefix
     }
     class FolderRule {
