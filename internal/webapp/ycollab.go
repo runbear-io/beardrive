@@ -2060,6 +2060,8 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 	   state, never the head: the head names what the FILE is, and the file
 	   is not this yet. A refused put leaves a state filed under content no
 	   file holds, which is what claimRoomHistory already checks for. */
+	// ponytail: a refused put leaves its ydoc/<sha> behind and nothing
+	// collects ydoc/; bounded by the retry backoff, sweep it if storage shows.
 	preSha := sha256Hex([]byte(text))
 	preStored := s.putRoomHistory(ctx, project, preSha, state)
 	snapState := &snapshotPutState{}
@@ -2652,6 +2654,22 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			s.rooms().rebaseUnheld(room, sha)
 		}
 	}
+	// put stores the state before the write, as snapshot does, so a process
+	// opening the file the moment it lands adopts it instead of seeding a
+	// second copy; after a 200 for those exact bytes only the head is left.
+	put := func(ctx context.Context, base string) (*memWriter, func(context.Context, string)) {
+		preSha := sha256Hex([]byte(text))
+		preStored := s.putRoomHistory(ctx, project, preSha, state)
+		w := s.putAs(ctx, who, project, path, text, base)
+		return w, func(ctx context.Context, sha string) {
+			if preStored && sha == preSha {
+				s.storeRoomHead(ctx, project, path, sha, state)
+				s.rooms().rebaseUnheld(room, sha)
+				return
+			}
+			settled(ctx, sha)
+		}
+	}
 	// attempt runs under the room's snapshot lock. The caller, a snapshot,
 	// holds it while this function runs; a retry after it returns takes it
 	// again (try).
@@ -2690,20 +2708,20 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, "")
+			w, landed := put(ctx, "")
 			if w.code != http.StatusOK {
 				return false
 			}
-			settled(ctx, reportedSha(w))
+			landed(ctx, reportedSha(w))
 			return true
 		case curSha == base:
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, base)
+			w, landed := put(ctx, base)
 			switch w.code {
 			case http.StatusOK:
-				settled(ctx, reportedSha(w))
+				landed(ctx, reportedSha(w))
 				return true
 			case http.StatusUnprocessableEntity:
 				if !fileHolds(string(cur), text) {

@@ -982,6 +982,14 @@ func TestCollabRoomOpenedRightAfterAPutDoesNotDoubleIt(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { putDoneSeam = nil })
+	// Registered after the seam and fastRoom, so it runs before they reset
+	// their globals: no snapshot goroutine is left reading them.
+	t.Cleanup(func() {
+		for _, s := range []*Server{a, b} {
+			s.Close(context.Background())
+			s.rooms().settle()
+		}
+	})
 
 	if err := typeVia(a, "from A\n"); err != nil {
 		t.Fatal(err)
@@ -1005,10 +1013,6 @@ func TestCollabRoomOpenedRightAfterAPutDoesNotDoubleIt(t *testing.T) {
 	}
 	if got := textOf(a); got != "base\nfrom A\n" {
 		t.Fatalf("A spells %q after B opened", got)
-	}
-	for _, s := range []*Server{a, b} {
-		s.Close(context.Background())
-		s.rooms().settle()
 	}
 }
 

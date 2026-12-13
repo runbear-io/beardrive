@@ -122,7 +122,7 @@ test("comment on selected markdown text, then resolve it", async ({ page }) => {
   // Wait for the resolve to land first: checked before it, Open is still
   // selected whatever the panel does next, and the tab check proves nothing.
   await expect(page.locator(".cm-pin")).toHaveCount(0);
-  await expect(page.locator(".cm-panel .cm-tabs [role=tab]", { hasText: "Resolved" })).toContainText("Resolved · 1");
+  await expect(page.locator(".cm-panel .cm-tabs [role=tab]", { hasText: "Resolved" })).toHaveText(/Resolved · 1$/);
   await expect(page.locator(".cm-panel .cm-tabs [aria-selected=true]")).toContainText("Open");
   const after = await threads(page, id, file);
   expect(after[0].resolved).toBe(true);
