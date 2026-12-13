@@ -792,9 +792,15 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		s.forgetPeerJournals()
 	}
 
+	// While deletes are held, every scan is full: a narrow scan sees only
+	// part of the held set, so it could neither lower the persisted count
+	// when held files come back (leaving `status` and the agent hook a stale
+	// count, and the hold sticky with nothing missing) nor tell the rest.
+	// ponytail: a full walk per watcher batch during a hold; holds are rare
+	// and short, so narrow-scan held tracking waits until that cost shows.
 	fullScan := hint == nil || hint.Full || joining || scopeMoved ||
 		st.IgnoreAccepted != oldAccepted || st.IgnorePulled != oldPulled ||
-		s.Prune || scanHintTouchesIgnore(hint)
+		s.Prune || scanHintTouchesIgnore(hint) || st.HeldDeletes[s.mountID()] > 0
 	if fullScan {
 		hint = &ScanHint{Full: true, SkipPush: hint != nil && hint.SkipPush}
 	}
@@ -811,17 +817,13 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		return nil, fmt.Errorf("scan: %w", err)
 	}
 	res.RetryPaths = retryPaths
-	// A narrow (hinted) scan sees only part of the held set, so only a full
-	// scan sets the count exactly; a narrow one may only
-	// raise it.
+	// Exact: a scan runs narrow only while nothing is held (see fullScan).
 	res.HeldDeletes = s.held
-	if prev := st.HeldDeletes[s.mountID()]; hint.Full || s.held > prev {
-		if s.held > prev {
-			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d per %s) — run `bdrive sync --confirm-deletes` to sync them",
-				s.held, s.Folder, s.deleteLimit, deleteWindow)
-		}
-		st.SetHeldDeletes(s.mountID(), s.held)
+	if s.held > st.HeldDeletes[s.mountID()] {
+		log.Printf("beardrive: holding %d deletes in %s (over the limit of %d per %s) — run `bdrive sync --confirm-deletes` to sync them",
+			s.held, s.Folder, s.deleteLimit, deleteWindow)
 	}
+	st.SetHeldDeletes(s.mountID(), s.held)
 	renumberLocalOps := func() {
 		if st.OwnMaxSeq > s.ownMaxSeq {
 			s.ownMaxSeq = st.OwnMaxSeq
