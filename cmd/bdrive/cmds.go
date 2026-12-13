@@ -175,6 +175,7 @@ list in .bdrive/config.json is never pruned against either.`,
 						link.paths = h.paths
 						link.secrets = h.secrets
 						link.lazy = h.lazy
+						link.held = h.held
 						links = append(links, link)
 					}
 					if vdir, err := config.VolumeDir(proj.ID); err == nil {
@@ -210,7 +211,7 @@ list in .bdrive/config.json is never pruned against either.`,
 			return nil
 		},
 	}
-	c.Flags().BoolVar(&confirmDeletes, "confirm-deletes", false, "sync the deletes held because one scan found more than the mount's delete limit (default 20)")
+	c.Flags().BoolVar(&confirmDeletes, "confirm-deletes", false, "sync the deletes held because more than the mount's delete limit (default 20) went missing within 10 minutes")
 	c.Flags().BoolVar(&prune, "prune", false, "also remove from the hub what .bdriveignore now excludes (files stay on disk everywhere)")
 	c.Flags().StringVar(&note, "note", "", "session context stamped onto changes (e.g. an agent session id); shown in history; empty clears")
 	c.Flags().DurationVar(&noteTTL, "note-ttl", 30*time.Minute, "how long the note keeps applying to daemon-committed changes")
