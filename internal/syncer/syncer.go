@@ -817,17 +817,13 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		return nil, fmt.Errorf("scan: %w", err)
 	}
 	res.RetryPaths = retryPaths
-	// A narrow (hinted) scan sees only part of the held set, so only a full
-	// scan sets the count exactly; a narrow one (run only while nothing is
-	// held, see fullScan) may only raise it.
+	// Exact: a scan runs narrow only while nothing is held (see fullScan).
 	res.HeldDeletes = s.held
-	if prev := st.HeldDeletes[s.mountID()]; hint.Full || s.held > prev {
-		if s.held > prev {
-			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d per %s) — run `bdrive sync --confirm-deletes` to sync them",
-				s.held, s.Folder, s.deleteLimit, deleteWindow)
-		}
-		st.SetHeldDeletes(s.mountID(), s.held)
+	if s.held > st.HeldDeletes[s.mountID()] {
+		log.Printf("beardrive: holding %d deletes in %s (over the limit of %d per %s) — run `bdrive sync --confirm-deletes` to sync them",
+			s.held, s.Folder, s.deleteLimit, deleteWindow)
 	}
+	st.SetHeldDeletes(s.mountID(), s.held)
 	renumberLocalOps := func() {
 		if st.OwnMaxSeq > s.ownMaxSeq {
 			s.ownMaxSeq = st.OwnMaxSeq

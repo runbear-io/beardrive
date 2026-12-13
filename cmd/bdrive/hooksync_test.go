@@ -542,9 +542,11 @@ func TestHookHeldNotice(t *testing.T) {
 	}
 }
 
-// End to end through runHookSync: the turn after an agent deletes more than
-// the limit says the deletes are held, and the turn after the files come
-// back says nothing.
+// End to end through runHookSync (its own full cycle, no daemon): the turn
+// after an agent deletes more than the limit says the deletes are held, and
+// the turn after the files come back says nothing. The daemon-vouched path
+// reads the same persisted count; TestHeldCountDropsOnHintedRestore covers
+// that count after a watcher scan.
 func TestSyncHookModeHeldDeletes(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 	root := t.TempDir()
