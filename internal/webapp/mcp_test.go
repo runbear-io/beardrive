@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -734,6 +735,55 @@ func TestMCPLargeFolderDeleteNeedsConfirm(t *testing.T) {
 	out = mustCall(t, cs, "delete", map[string]any{"path": root + "/big/", "confirm": true})
 	if !strings.Contains(out, fmt.Sprintf("deleted %d file(s)", mcpDeleteLimit+1)) {
 		t.Fatalf("confirmed delete = %q", out)
+	}
+}
+
+// Small deletes add up: an agent cannot slip past the limit by deleting a few
+// files per call. confirm releases the hold and starts a fresh window.
+func TestMCPDeletesAcrossCallsNeedConfirm(t *testing.T) {
+	f := newMCPHub(t)
+	cs := f.session(f.connect("alice", f.wiki.ID))
+	root := "/" + f.wiki.ID
+	for i := range 15 {
+		mustCall(t, cs, "write", map[string]any{"path": fmt.Sprintf("%s/a/f%02d.md", root, i), "content": "x"})
+	}
+	for i := range 10 {
+		mustCall(t, cs, "write", map[string]any{"path": fmt.Sprintf("%s/b/f%02d.md", root, i), "content": "x"})
+	}
+	mustCall(t, cs, "delete", map[string]any{"path": root + "/a/"}) // 15: under the limit
+	out, isErr := callTool(t, cs, "delete", map[string]any{"path": root + "/b/"})
+	if !isErr || !strings.Contains(out, "deleted 15 file(s) in the last 10 minutes") {
+		t.Fatalf("second delete = %q, want a refusal naming the window", out)
+	}
+	if ls := mustCall(t, cs, "list", map[string]any{"path": root + "/b"}); !strings.Contains(ls, "f00.md") {
+		t.Fatalf("refused delete removed files: %s", ls)
+	}
+	mustCall(t, cs, "delete", map[string]any{"path": root + "/b/f00.md", "confirm": true})
+	mustCall(t, cs, "delete", map[string]any{"path": root + "/b/"}) // 9 in a fresh window
+}
+
+// Deletes older than the window stop counting, and each key has its own.
+func TestDeleteWindowExpiresPerKey(t *testing.T) {
+	var d deleteWindow
+	now := time.Now()
+	if _, ok := d.admit("g1", mcpDeleteLimit, false, now); !ok {
+		t.Fatal("limit itself refused")
+	}
+	if recent, ok := d.admit("g1", 1, false, now); ok || recent != mcpDeleteLimit {
+		t.Fatalf("over the limit: recent=%d ok=%v", recent, ok)
+	}
+	if _, ok := d.admit("g2", 1, false, now); !ok {
+		t.Fatal("another grant shares the window")
+	}
+	if recent, ok := d.admit("g1", 1, false, now.Add(mcpDeleteWindow)); !ok || recent != 0 {
+		t.Fatalf("after the window: recent=%d ok=%v", recent, ok)
+	}
+	// A confirmed delete, however large, leaves an empty window behind.
+	if _, ok := d.admit("g3", 500, true, now); !ok {
+		t.Fatal("confirm refused")
+	}
+	if recent, ok := d.admit("g3", 1, false, now); !ok || recent != 0 {
+		t.Fatalf("after a confirm: recent=%d ok=%v", recent, ok)
 	}
 }
 

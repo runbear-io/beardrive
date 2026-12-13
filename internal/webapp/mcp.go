@@ -733,12 +733,63 @@ type pathIn struct {
 
 type deleteIn struct {
 	Path    string `json:"path" jsonschema:"Absolute virtual path"`
-	Confirm bool   `json:"confirm,omitempty" jsonschema:"Required to delete more than 20 files at once"`
+	Confirm bool   `json:"confirm,omitempty" jsonschema:"Required to delete more than 20 files within 10 minutes"`
 }
 
 // mcpDeleteLimit is the hub-side twin of the daemon's large-delete hold
-// (config.DefaultDeleteLimit): one folder delete over it needs confirm.
+// (config.DefaultDeleteLimit): more deletes than this within mcpDeleteWindow,
+// in one call or across many, need confirm.
 const mcpDeleteLimit = config.DefaultDeleteLimit
+
+// mcpDeleteWindow matches the daemon's deleteWindow (syncer), so an agent
+// that splits a large delete into small calls is held the same way.
+const mcpDeleteWindow = 10 * time.Minute
+
+// deleteWindow counts each MCP caller's recent deletes, keyed by grant.
+//
+// ponytail: in memory, per hub process. A restart forgets the window, and a
+// caller whose calls land on different processes gets one window per process.
+// Move it to the metadata store if that ever matters; the per-call limit
+// still holds either way. A key holds at most mcpDeleteLimit entries, and a
+// confirm drops it.
+type deleteWindow struct {
+	mu sync.Mutex
+	at map[string][]time.Time // one entry per deleted file
+}
+
+// admit reports how many deletes key made within the window before now, and
+// whether n more may go ahead. Admitted deletes are recorded at once, so two
+// concurrent calls cannot both pass on the same count; a delete that then
+// fails still counts, which only errs toward asking. confirm releases the
+// hold and starts a fresh window without counting the confirmed deletes, as
+// --confirm-deletes does in the daemon.
+func (d *deleteWindow) admit(key string, n int, confirm bool, now time.Time) (recent int, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.at == nil {
+		d.at = map[string][]time.Time{}
+	}
+	kept := d.at[key][:0]
+	for _, t := range d.at[key] {
+		if now.Sub(t) < mcpDeleteWindow {
+			kept = append(kept, t)
+		}
+	}
+	recent = len(kept)
+	if confirm {
+		delete(d.at, key)
+		return recent, true
+	}
+	if recent+n > mcpDeleteLimit {
+		d.at[key] = kept
+		return recent, false
+	}
+	for range n {
+		kept = append(kept, now)
+	}
+	d.at[key] = kept
+	return recent, true
+}
 
 type moveIn struct {
 	From string `json:"from" jsonschema:"Absolute virtual path to move"`
@@ -790,8 +841,9 @@ func (s *Server) addMCPTools(srv *mcp.Server) {
 			"changed the file in the meantime, rather than silently overwriting them.",
 		s.mcpEdit)
 	mcpTool(srv, "delete", "Delete files", writes,
-		"Delete a file, or every file under a path ending in /. A folder delete of more than "+
-			fmt.Sprint(mcpDeleteLimit)+" files is refused unless confirm is true: check with the person first.",
+		"Delete a file, or every file under a path ending in /. Deleting more than "+
+			fmt.Sprint(mcpDeleteLimit)+" files within 10 minutes, in one call or several, is refused "+
+			"unless confirm is true: check with the person first.",
 		s.mcpDelete)
 	mcpTool(srv, "move", "Move or rename file", writes,
 		"Move or rename one file within a project. Refuses if something already exists at the "+
@@ -1904,10 +1956,6 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 		if len(targets) == 0 {
 			return "", fmt.Errorf("nothing under %s", in.Path)
 		}
-		if len(targets) > mcpDeleteLimit && !in.Confirm {
-			return "", fmt.Errorf("%s holds %d files, more than %d; nothing was deleted. "+
-				"Ask the person to confirm, then call delete again with confirm: true", in.Path, len(targets), mcpDeleteLimit)
-		}
 	} else {
 		// "no such file: /p/scratch" directly contradicts the listing that
 		// just showed six files under scratch/. Name the actual fix.
@@ -1920,6 +1968,16 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 			}
 		}
 		targets = []string{rest}
+	}
+	g, _ := grantFrom(ctx) // every /mcp request carries one (handler wraps withGrant)
+	if recent, ok := s.mcpDeletes.admit(g.ID, len(targets), in.Confirm, time.Now()); !ok {
+		if recent == 0 {
+			return "", fmt.Errorf("%s holds %d files, more than %d; nothing was deleted. "+
+				"Ask the person to confirm, then call delete again with confirm: true", in.Path, len(targets), mcpDeleteLimit)
+		}
+		return "", fmt.Errorf("this connection deleted %d file(s) in the last %d minutes; %d more is over the limit of %d, "+
+			"so nothing was deleted. Ask the person to confirm, then call delete again with confirm: true",
+			recent, int(mcpDeleteWindow.Minutes()), len(targets), mcpDeleteLimit)
 	}
 	// ponytail: one /remove call per path rather than a batch endpoint. A
 	// folder delete is rare and human-sized; add a batch route if an agent

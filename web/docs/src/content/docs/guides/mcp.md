@@ -72,10 +72,11 @@ Either the project's name or its id works as that first segment, so
 `/wiki/docs/spec.md` and `/6f4a…/docs/spec.md` are the same file.
 
 It can `list`, `read`, `glob` and `grep` across all of them at once, and
-`write`, `edit`, `delete` and `move` in the ones you can edit. A `delete` of a
-folder holding more than 20 files is refused unless it is called again with
-`confirm: true`, so the agent checks with you first (the limit is fixed on the
-hub). Two more tools have no equivalent on a local filesystem:
+`write`, `edit`, `delete` and `move` in the ones you can edit. If one
+connection deletes more than 20 files within 10 minutes, in one call or in
+several, the delete is refused unless it is called again with `confirm: true`,
+so the agent checks with you first (the limit is fixed on the hub). Two more
+tools have no equivalent on a local filesystem:
 
 - **`history`** — who changed a file, when, and the id of every past version.
 - **`restore`** — put a previous version back.
