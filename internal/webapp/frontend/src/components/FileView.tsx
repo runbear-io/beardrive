@@ -1121,6 +1121,7 @@ function EditPreview(props: Parameters<typeof FileView>[0]) {
     () => (doc ? transformHTML(doc.html, path, apiBase, doc.wikilinks, projectId) : ""),
     [doc, path, apiBase, projectId],
   );
+  const inner = useMemo(() => ({ __html: html }), [html]); // see proseInner below
   if (error) {
     return (
       <div className="empty">
@@ -1135,7 +1136,7 @@ function EditPreview(props: Parameters<typeof FileView>[0]) {
     <div
       id="ed-preview"
       className="fv-prose"
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={inner}
       onClick={(e) => handleLinkClick(e, path, onOpenFile)}
     />
   );
@@ -1205,6 +1206,12 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
   // and yank the reader back to the top mid-read (BEA-155). html and diagrams
   // are exactly what the mounted subtree is made of; a diagram landing late
   // now reports itself too, which is the case the retries were written for.
+  /* One object per markup, not one per render. React 19 compares a div's
+     props by identity, so a fresh {__html} re-assigned innerHTML on EVERY
+     re-render (heat, presence, a comment refetch) with the same string:
+     the prose nodes were replaced and the reader's selection went with
+     them, so the Comment button flashed and vanished. */
+  const proseInner = useMemo(() => ({ __html: diagrams ?? html }), [diagrams, html]);
   const tooLargeRender = error instanceof HttpError && error.status === 413;
   useEffect(() => {
     if (html || tooLargeRender) onRendered?.();
@@ -1253,7 +1260,7 @@ function MarkdownView(props: Parameters<typeof FileView>[0]) {
       <DocHeader doc={doc} heat={heat} />
       <div
         className="fv-prose"
-        dangerouslySetInnerHTML={{ __html: diagrams ?? html }}
+        dangerouslySetInnerHTML={proseInner}
         onClick={(e) => handleLinkClick(e, path, onOpenFile)}
       />
       {wideRail && rail}
