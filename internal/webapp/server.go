@@ -107,6 +107,8 @@ type Server struct {
 	// One mutex per (project, path) so a check-then-write on a file cannot
 	// interleave with another request's. See lockPath.
 	pathLocks sync.Map
+	// Recent MCP deletes per grant, for the large-delete hold (mcp.go).
+	mcpDeletes deleteWindow
 	// The document server, built on first use. See ycollab.go.
 	yOnce sync.Once
 	y     *ygows.Server
