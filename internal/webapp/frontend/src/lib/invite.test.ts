@@ -77,4 +77,5 @@ test("org by project id on the hub; sole org on the Mac app, where projects carr
   assert.equal(orgOf([a], undefined), a);
   assert.equal(orgOf([a, b], undefined), undefined);
   assert.equal(orgOf(undefined, undefined), undefined);
+  assert.equal(orgOf([a], undefined, true), undefined); // mount on another hub
 });

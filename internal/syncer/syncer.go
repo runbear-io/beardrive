@@ -817,8 +817,8 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.HeldDeletes = s.held
 	if prev := st.HeldDeletes[s.mountID()]; hint.Full || s.held > prev {
 		if s.held > prev {
-			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d) — run `bdrive sync --confirm-deletes` to sync them",
-				s.held, s.Folder, s.deleteLimit)
+			log.Printf("beardrive: holding %d deletes in %s (over the limit of %d per %s) — run `bdrive sync --confirm-deletes` to sync them",
+				s.held, s.Folder, s.deleteLimit, deleteWindow)
 		}
 		st.SetHeldDeletes(s.mountID(), s.held)
 	}
@@ -1615,18 +1615,23 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 	}
 	// Large-delete hold. A delete whose content this same scan put back under
 	// another path is half of a move, not a loss, so it always commits (one
-	// delete per put: a rename moves one file). The rest are held when there
-	// are more than the limit — and, once anything is held, every later lost
-	// delete is held too, whatever the count, so a narrow watcher scan or a
-	// partial restore never lets the remainder slip out under the limit. Held
-	// paths keep their cache entries, so materialize treats them as "missing
-	// locally, the next scan owns it" and neither restores nor deletes
-	// anything; the next scan finds them again.
-	// ponytail: the limit is per scan, so a delete spread over several
-	// watcher batches (or agent turns) of <= limit each is not held; a
-	// rolling window across cycles would close that if it bites.
-	sticky := st.HeldDeletes[s.mountID()] > 0
-	if s.deleteLimit > 0 && !s.ConfirmDeletes && len(gone) > 0 && (sticky || len(gone) > s.deleteLimit) {
+	// delete per put: a rename moves one file). The rest are lost deletes,
+	// and they count toward the limit together with the lost deletes this
+	// device committed in the last deleteWindow — so an agent that deletes in
+	// batches of <= limit per scan is held too. Over the limit, this scan's
+	// lost deletes are all held — and, once anything is held, every later
+	// lost delete is held too, whatever the count, so a narrow watcher scan
+	// or a partial restore never lets the remainder slip out under the limit.
+	// Held paths keep their cache entries, so materialize treats them as
+	// "missing locally, the next scan owns it" and neither restores nor
+	// deletes anything; the next scan finds them again.
+	if s.deleteLimit > 0 && s.ConfirmDeletes {
+		st.ClearRecentDeletes(s.mountID()) // a person confirmed: start a fresh window
+	}
+	if s.deleteLimit > 0 && !s.ConfirmDeletes && len(gone) > 0 {
+		sticky := st.HeldDeletes[s.mountID()] > 0
+		now := time.Now()
+		recent := st.RecentDeleteCount(s.mountID(), now.Add(-deleteWindow).Unix())
 		putBlobs := map[string]int{}
 		for _, op := range ops {
 			if op.Kind == journal.KindPut && op.Blob != "" {
@@ -1642,8 +1647,12 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 				lost = append(lost, rel)
 			}
 		}
-		if len(lost) > 0 && (sticky || len(lost) > s.deleteLimit) {
+		switch {
+		case len(lost) == 0:
+		case sticky || recent+len(lost) > s.deleteLimit:
 			s.held, gone = len(lost), moved
+		default:
+			st.AddRecentDeletes(s.mountID(), now.Unix(), len(lost))
 		}
 	}
 	for _, rel := range gone {
@@ -1664,6 +1673,13 @@ func (s *Session) scan(cache map[string]store.CachedFile, st *store.SyncState, s
 	}
 	return ops, retryPaths, nil
 }
+
+// deleteWindow is how far back the large-delete hold counts this device's
+// committed deletes.
+// ponytail: a fixed 10 minutes per device — a slower agent, or one spread over
+// two devices, still slips under the limit; make it a project setting (or
+// count at the hub) if that bites.
+const deleteWindow = 10 * time.Minute
 
 // redefinesApplied reports whether have re-uses the (device, seq) of an op in
 // applied for a DIFFERENT op. That slot is an op's identity within a journal —

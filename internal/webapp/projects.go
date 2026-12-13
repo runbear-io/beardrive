@@ -58,6 +58,10 @@ type Project struct {
 	// frontmatter for data queries (dataindex.go). A project admin turns it
 	// on; it is hub metadata, like Folders, never a file in the project.
 	Data bool `json:"data,omitempty"`
+	// OtherHub is set only by the Mac app's sidecar (desktopProjects): this
+	// mount syncs through a hub other than the signed-in one, so the org list
+	// the app holds is not this project's. Never set or stored by a hub.
+	OtherHub bool `json:"other_hub,omitempty"`
 }
 
 // level is the project's effective default level for org members.

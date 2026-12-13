@@ -1277,12 +1277,19 @@ func (s *Store) SaveChangedFoldsLocked() {
 }
 
 func SyncStateEqual(a, b SyncState) bool {
-	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.OwnMaxSeq == b.OwnMaxSeq && a.ConflictOpCount == b.ConflictOpCount && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied) && maps.Equal(a.HeldDeletes, b.HeldDeletes)
+	return a.Remote == b.Remote && a.Device == b.Device && a.Lamport == b.Lamport && a.PushedOps == b.PushedOps && a.AfterSeq == b.AfterSeq && a.OwnMaxSeq == b.OwnMaxSeq && a.ConflictOpCount == b.ConflictOpCount && a.Access == b.Access && a.AccessReason == b.AccessReason && a.IgnoreAccepted == b.IgnoreAccepted && a.IgnorePulled == b.IgnorePulled && a.ScopeTag == b.ScopeTag && slices.Equal(a.ReadOnly, b.ReadOnly) && slices.Equal(a.Denied, b.Denied) && maps.Equal(a.HeldDeletes, b.HeldDeletes) && maps.EqualFunc(a.RecentDeletes, b.RecentDeletes, slices.Equal)
 }
 func CloneSyncState(st SyncState) SyncState {
 	st.ReadOnly = slices.Clone(st.ReadOnly)
 	st.Denied = slices.Clone(st.Denied)
 	st.HeldDeletes = maps.Clone(st.HeldDeletes)
+	if st.RecentDeletes != nil {
+		rd := make(map[string][]DeleteBatch, len(st.RecentDeletes))
+		for k, v := range st.RecentDeletes {
+			rd[k] = slices.Clone(v)
+		}
+		st.RecentDeletes = rd
+	}
 	return st
 }
 

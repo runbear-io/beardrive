@@ -19,12 +19,14 @@ export function shouldPromptInvite(
 // machine's mounts, which carry no org (desktopProjects in
 // cmd/bdrive/desktop.go), so there the project is in one of the caller's
 // orgs on the signed-in hub: with exactly one org that is it, with several we
-// cannot tell, and the prompt stays hidden.
-// ponytail: a mount syncing through a hub other than the signed-in one would
-// match that hub's sole org; the /join link then lands on "/" there. Report
-// the org per project from the sidecar if multi-hub Macs show up.
-export function orgOf(orgs: Org[] | undefined, projectOrg: string | undefined): Org | undefined {
+// cannot tell, and the prompt stays hidden. A mount that syncs through a
+// different hub (otherHub) is in none of those orgs: an invite minted there
+// would join the wrong org, so it gets no prompt either.
+// ponytail: hidden, not resolved; ask the project's own hub for its org if
+// multi-hub Macs turn out to want the prompt.
+export function orgOf(orgs: Org[] | undefined, projectOrg: string | undefined, otherHub = false): Org | undefined {
   if (projectOrg) return orgs?.find((o) => o.id === projectOrg);
+  if (otherHub) return undefined;
   return orgs?.length === 1 ? orgs[0] : undefined;
 }
 

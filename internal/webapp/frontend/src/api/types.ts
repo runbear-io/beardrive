@@ -90,6 +90,8 @@ export interface Project {
   template?: string;
   /** whether the hub indexes its JSON and Markdown frontmatter for data queries */
   data?: boolean;
+  /** Mac app only: the mount syncs through a hub other than the signed-in one */
+  other_hub?: boolean;
   // The signed-in account's effective level on this project, resolved
   // server-side. A project you cannot read never appears in the list at all,
   // so this is always read or better here.

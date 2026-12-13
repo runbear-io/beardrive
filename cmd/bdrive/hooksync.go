@@ -55,6 +55,7 @@ type hookLink struct {
 	secrets map[string][]secrets.Finding
 	// lazy names where lazy mode keeps files on the hub (see lazyFolders).
 	lazy lazySummary
+	held int // deletes the large-delete hold is keeping back
 }
 
 // hookChangedMax caps the changed-file list the turn pays for. Past it the
@@ -134,6 +135,7 @@ type hookSync struct {
 	paths   []store.InboundEvent
 	secrets map[string][]secrets.Finding
 	lazy    lazySummary
+	held    int
 }
 
 // lazySummary is what the turn is told about files lazy mode keeps on the
@@ -277,6 +279,9 @@ func runHookSync(cmd *cobra.Command, target, sessionID, label string, cycle bool
 		return hookSync{}, false // non-hub remote: nothing to link to
 	}
 	h := hookSync{base: server + "/" + projectID, paths: paths, secrets: found}
+	if st, err := sess.Store.LoadSync(); err == nil {
+		h.held = st.HeldDeletes[sess.MountID]
+	}
 	if proj.Lazy.Enabled {
 		if ix, err := sess.LoadIndex(); err == nil {
 			h.lazy = lazyFolders(ix)
@@ -363,6 +368,9 @@ func emitHookContext(cmd *cobra.Command, links []hookLink) {
 	if found := hookSecrets(links); found != "" {
 		context += " " + found
 	}
+	if held := hookHeld(links); held != "" {
+		context += " " + held
+	}
 
 	out := map[string]any{
 		"hookSpecificOutput": map[string]any{
@@ -429,6 +437,25 @@ func hookAgentPath(l hookLink, path string) (string, bool) {
 	default:
 		return path, true
 	}
+}
+
+// hookHeld tells the turn that the large-delete hold is keeping deletes back,
+// so an agent that just deleted files does not assume they synced.
+func hookHeld(links []hookLink) string {
+	var parts []string
+	for _, l := range links {
+		if l.held > 0 {
+			p := l.prefix
+			if p == "" {
+				p = "./"
+			}
+			parts = append(parts, fmt.Sprintf("%s in `%s`", plural(l.held, "delete"), p))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "BearDrive is holding " + strings.Join(parts, ", ") + " (too many deletes in a short time): they have NOT synced. Ask the user before running `bdrive sync --confirm-deletes`; restoring the files releases the hold."
 }
 
 // hookSecrets tells the turn which synced files looked like they hold
