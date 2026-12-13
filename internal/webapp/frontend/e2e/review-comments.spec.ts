@@ -30,8 +30,11 @@ async function project(page: Page): Promise<string> {
 
 async function ownFile(page: Page, id: string, ext: string, body: string): Promise<string> {
   const name = `review-${Date.now()}-${n++}.${ext}`;
+  // Unique bytes per file: the afterEach removes each file, and a delete plus
+  // a create of the SAME blob within moveWindow is a move (moves.go), so a
+  // rerun's identical file would inherit the last run's threads.
   const r = await page.request.put(`/api/p/${id}/upload/content?path=${encodeURIComponent(name)}`, {
-    data: body,
+    data: `${body}\n<!-- ${name} -->\n`,
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });
   expect(r.ok()).toBeTruthy();
@@ -116,8 +119,11 @@ test("comment on selected markdown text, then resolve it", async ({ page }) => {
 
   await page.locator(".cm-card.active textarea.cm-reply").fill("Changed it.");
   await page.click(".cm-card.active >> text=Reply & resolve");
-  await expect(page.locator(".cm-panel .cm-tabs [aria-selected=true]")).toContainText("Open");
+  // Wait for the resolve to land first: checked before it, Open is still
+  // selected whatever the panel does next, and the tab check proves nothing.
   await expect(page.locator(".cm-pin")).toHaveCount(0);
+  await expect(page.locator(".cm-panel .cm-tabs [role=tab]", { hasText: "Resolved" })).toContainText("Resolved · 1");
+  await expect(page.locator(".cm-panel .cm-tabs [aria-selected=true]")).toContainText("Open");
   const after = await threads(page, id, file);
   expect(after[0].resolved).toBe(true);
   expect(after[0].messages.map((m) => m.body)).toEqual(["Finance says 14%.", "Changed it."]);

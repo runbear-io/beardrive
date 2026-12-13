@@ -75,8 +75,15 @@ test("the Dashboard still flags exactly that set — no threshold drift", async 
   await expect(dots).toHaveCount(FLAGGED.length);
   // The treemap opens at folder level; the flagged files are all in archive/.
   await page.locator('.in-tm-cell[data-dir="archive"]').click();
-  const paths = await page.locator(".in-tm-label", { hasText: "⚠" }).evaluateAll((els) =>
-    els.map((e) => e.getAttribute("data-path")),
-  );
-  expect(paths.sort()).toEqual([...FLAGGED].sort());
+  // The file level is fetched after the click (SQL browse), so poll: a
+  // one-shot read lands before the drilled-in cells have rendered.
+  await expect
+    .poll(async () =>
+      (
+        await page.locator(".in-tm-label", { hasText: "⚠" }).evaluateAll((els) =>
+          els.map((e) => e.getAttribute("data-path")),
+        )
+      ).sort(),
+    )
+    .toEqual([...FLAGGED].sort());
 });
