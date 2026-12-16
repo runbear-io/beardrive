@@ -57,7 +57,10 @@ read-only.
 **An app can ask for read-only itself.** An OAuth client that sends
 `scope=bdrive.projects.read` gets Read only ticked and locked, and the note
 says it will only read. The connection is read-only whatever the form says.
-`scope=bdrive.projects`, or no scope, keeps the default.
+`scope=bdrive.projects`, or no scope, keeps the default. The token response
+names the scope the connection got; a client that must not write should refuse
+any answer other than `bdrive.projects.read`, because a hub too old to know the
+scope ignores it and answers `bdrive.projects`.
 
 ## What the agent sees
 
