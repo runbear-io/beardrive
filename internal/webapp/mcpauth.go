@@ -196,6 +196,39 @@ type mcpCode struct {
 // pendingMCPCode is the PendingGrant kind these live under.
 const pendingMCPCode = "mcp-code"
 
+// pendingMCPCodeRO is the kind a read-only consent's code lives under. A hub
+// binary from before read-only grants looks codes up under pendingMCPCode
+// only, so it cannot find this one and refuses the exchange — rather than
+// redeeming it, dropping the level it does not know, and storing a full grant
+// that every instance would honour long after the deploy finishes.
+const pendingMCPCodeRO = "mcp-code-ro"
+
+// roDigest prefixes the stored token digests of a read-only grant, for the
+// same reason: an older binary indexes the stored digest as-is and looks a
+// bearer token up by its bare hash, so during a rolling deploy it answers a
+// read-only token 401 instead of serving it with full access. This binary
+// tries both, and a prefixed digest is read-only even if Level was lost.
+const roDigest = "ro:"
+
+// credDigest is the stored digest of one of g's tokens.
+func credDigest(g MCPGrant, token string) string {
+	if g.readOnly() {
+		return roDigest + hashToken(token)
+	}
+	return hashToken(token)
+}
+
+// lookupCred finds a grant id by token in one of the digest indexes,
+// reporting whether it matched a read-only digest.
+func lookupCred(index map[string]string, token string) (id string, readOnly, ok bool) {
+	h := hashToken(token)
+	if id, ok = index[h]; ok {
+		return id, false, true
+	}
+	id, ok = index[roDigest+h]
+	return id, true, ok
+}
+
 // NewMCPAuth loads the grants and clients already on disk.
 func NewMCPAuth(repo MCPRepo, pending PendingRepo, session func(*http.Request) (User, bool), projects func(string) []MCPProject) (*MCPAuth, error) {
 	m := &MCPAuth{
@@ -307,13 +340,16 @@ func (m *MCPAuth) Grant(token string) (MCPGrant, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refresh()
-	id, ok := m.byToken[hashToken(token)]
+	id, ro, ok := lookupCred(m.byToken, token)
 	if !ok {
 		return MCPGrant{}, false
 	}
 	g, ok := m.grants[id]
 	if !ok {
 		return MCPGrant{}, false
+	}
+	if ro && !g.readOnly() {
+		g.Level = PermRead
 	}
 	if !g.Expires.IsZero() && time.Now().After(g.Expires) {
 		return MCPGrant{}, false
@@ -673,6 +709,10 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	code := "mcpa_" + randHex(24)
 	expires := time.Now().Add(mcpCodeTTL)
+	kind := pendingMCPCode
+	if g.readOnly() {
+		kind = pendingMCPCodeRO
+	}
 	payload, err := json.Marshal(mcpCode{
 		GrantID: g.ID, ClientID: c.ID, Redirect: redirect,
 		Challenge: challenge, Expires: expires,
@@ -681,7 +721,7 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 	})
 	if err == nil {
 		err = m.pending.Put(PendingGrant{
-			Kind: pendingMCPCode, Key: code, Payload: payload, Expires: expires,
+			Kind: kind, Key: code, Payload: payload, Expires: expires,
 		})
 	}
 	if err != nil {
@@ -753,9 +793,17 @@ func (m *MCPAuth) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 	// Single use, consumed even on failure below — and consumed ATOMICALLY,
 	// so two clients racing one code cannot both win it.
 	row, ok, err := m.pending.Take(pendingMCPCode, code)
+	fromRO := false
+	if !ok && err == nil {
+		row, ok, err = m.pending.Take(pendingMCPCodeRO, code)
+		fromRO = ok
+	}
 	var c mcpCode
 	if ok && err == nil {
 		ok = json.Unmarshal(row.Payload, &c) == nil
+	}
+	if fromRO && c.Level == "" {
+		c.Level = PermRead
 	}
 	if err != nil {
 		log.Printf("beardrive: could not read an MCP consent: %v", err)
@@ -788,7 +836,7 @@ func (m *MCPAuth) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 			Created: time.Now().UTC(),
 		}
 	}
-	m.issue(w, c.GrantID, fresh)
+	m.issue(w, c.GrantID, fresh, fromRO)
 }
 
 func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +844,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 	// Re-read first: a grant revoked on another instance must not be found in
 	// this one's stale map, or issue() would write it straight back.
 	m.refresh()
-	id, ok := m.byFresh[hashToken(r.Form.Get("refresh_token"))]
+	id, ro, ok := lookupCred(m.byFresh, r.Form.Get("refresh_token"))
 	var idle time.Duration
 	if ok {
 		if g, live := m.grants[id]; live {
@@ -822,7 +870,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, http.StatusBadRequest, "invalid_grant", "this connection expired after 30 days unused; reconnect")
 		return
 	}
-	m.issue(w, id, nil)
+	m.issue(w, id, nil, ro)
 }
 
 // issue mints a fresh access/refresh pair for a grant and forgets the old
@@ -830,7 +878,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 // refresh token detectable-and-finite rather than permanent. fresh is a grant
 // a code exchange is creating; it goes in under the same lock that mints its
 // tokens, so no concurrent re-read can drop it in between.
-func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) {
+func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant, readOnly bool) {
 	access := "mcpt_" + randHex(32)
 	refresh := "mcpr_" + randHex(32)
 
@@ -844,9 +892,14 @@ func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) 
 		oauthErr(w, http.StatusBadRequest, "invalid_grant", "grant has been revoked")
 		return
 	}
+	// A credential found under a read-only digest stays read-only, even if
+	// the grant's level did not survive the store.
+	if readOnly && !g.readOnly() {
+		g.Level = PermRead
+	}
 	m.deindex(grantID)
-	g.TokenDigest = hashToken(access)
-	g.RefreshDigest = hashToken(refresh)
+	g.TokenDigest = credDigest(g, access)
+	g.RefreshDigest = credDigest(g, refresh)
 	g.Expires = time.Now().UTC().Add(mcpAccessTTL)
 	m.index(g)
 	m.ver.noteMutation()

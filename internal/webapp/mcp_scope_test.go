@@ -112,3 +112,91 @@ func TestMCPMetadataAdvertisesReadScope(t *testing.T) {
 		}
 	}
 }
+
+// An older hub binary looks codes up under pendingMCPCode and tokens up by
+// their bare hash. A read-only consent must be invisible to both, so during a
+// rolling deploy an old instance refuses it instead of redeeming it as full.
+func TestMCPReadOnlyCredentialsAreFencedFromOlderBinaries(t *testing.T) {
+	f := newMCPHub(t)
+	tok, _ := f.connectScoped("alice", mcpScopeRead, url.Values{}, f.wiki.ID)
+	id := f.srv.MCP.List("alice@x.io")[0].ID
+	f.srv.MCP.mu.Lock()
+	g := f.srv.MCP.grants[id]
+	f.srv.MCP.mu.Unlock()
+	if !strings.HasPrefix(g.TokenDigest, roDigest) || !strings.HasPrefix(g.RefreshDigest, roDigest) {
+		t.Fatalf("read-only digests are not fenced: %q %q", g.TokenDigest, g.RefreshDigest)
+	}
+	f.srv.MCP.mu.Lock()
+	_, oldFinds := f.srv.MCP.byToken[hashToken(tok)]
+	f.srv.MCP.mu.Unlock()
+	if oldFinds {
+		t.Fatal("a bare-hash lookup (an older binary) finds the read-only token")
+	}
+
+	// A prefixed digest is read-only even when the level did not survive.
+	g.Level = ""
+	if err := f.srv.MCP.repo.PutGrant(g); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.MCP.ver.noteMutation()
+	got, ok := f.srv.MCP.Grant(tok)
+	if !ok || !got.readOnly() {
+		t.Fatalf("level-less grant behind a read-only digest: ok=%v %+v", ok, got)
+	}
+
+	// The code itself: stored under the read-only kind, so a Take under the
+	// old kind misses it.
+	c, _ := f.srv.MCP.client(g.ClientID)
+	q := url.Values{}
+	q.Set("client_id", c.ID)
+	q.Set("redirect_uri", c.RedirectURIs[0])
+	q.Set("response_type", "code")
+	q.Set("code_challenge", "x")
+	q.Set("code_challenge_method", "S256")
+	q.Set("scope", mcpScopeRead)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/oauth/authorize?"+q.Encode(), strings.NewReader("project="+f.wiki.ID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(f.cookies["alice"])
+	f.h.ServeHTTP(rec, req)
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+	if code == "" {
+		t.Fatalf("no code: %d %s", rec.Code, rec.Body)
+	}
+	if _, found, err := f.srv.MCP.pending.Take(pendingMCPCode, code); err != nil || found {
+		t.Fatalf("an older binary's lookup found the read-only code: found=%v err=%v", found, err)
+	}
+	if _, found, err := f.srv.MCP.pending.Take(pendingMCPCodeRO, code); err != nil || !found {
+		t.Fatalf("read-only code not under its own kind: found=%v err=%v", found, err)
+	}
+}
+
+// The read-only ceiling takes away writing, never reading: an org owner, who
+// is admin everywhere, still reads a folder a rule closes to everyone else.
+func TestReadOnlyGrantKeepsAnAdminsFolderVisibility(t *testing.T) {
+	f := newMCPHub(t)
+	root := "/" + f.wiki.ID
+	full := f.session(f.connect("alice", f.wiki.ID))
+	mustCall(t, full, "write", map[string]any{"path": root + "/secret/plan.md", "content": "hidden plan\n"})
+	if err := f.srv.Projects.SetFolder(f.wiki.ID, FolderRule{Prefix: "secret/", Default: PermNone}); err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := f.connectScoped("alice", mcpScopeRead, url.Values{}, f.wiki.ID)
+	ro := f.session(tok)
+	if out := mustCall(t, ro, "read", map[string]any{"path": root + "/secret/plan.md"}); !strings.Contains(out, "hidden plan") {
+		t.Fatalf("read-only owner cannot read a restricted folder: %s", out)
+	}
+	if out := mustCall(t, ro, "glob", map[string]any{"pattern": "**/*.md"}); !strings.Contains(out, "plan.md") {
+		t.Fatalf("read-only owner's glob hides a restricted folder: %s", out)
+	}
+	p, _ := f.srv.Projects.Get(f.wiki.ID)
+	r := withGrant(withUser(httptest.NewRequest("GET", "/", nil), User{Email: "alice@x.io"}),
+		MCPGrant{Projects: []string{p.ID}, Level: PermRead})
+	if got := f.srv.pathPermOf(r, p, "secret/plan.md"); got != PermRead {
+		t.Fatalf("read-only owner in a closed folder = %s, want read", got)
+	}
+	if out, isErr := callTool(t, ro, "write", map[string]any{"path": root + "/secret/plan.md", "content": "x\n"}); !isErr {
+		t.Fatalf("read-only owner wrote: %s", out)
+	}
+}
