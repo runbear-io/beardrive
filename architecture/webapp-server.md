@@ -1169,6 +1169,7 @@ classDiagram
         <<server-rendered HTML>>
         one checkbox per project
         Read only checkbox
+        scope bdrive.projects.read → Read only ticked and locked
         nothing pre-checked
         shows your level per project
     }

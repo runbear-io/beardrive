@@ -834,7 +834,8 @@ agent in Claude, ChatGPT, Cursor — anything that speaks
 nothing installed at all. Point the client at `https://your-hub/mcp`; it
 registers itself, sends you to a consent screen on your own hub, and you
 **tick which projects to connect** — and, optionally, **Read only**, which
-makes every write tool refuse. One connection, several projects.
+makes every write tool refuse (a client can also ask for it with
+`scope=bdrive.projects.read`). One connection, several projects.
 
 The agent sees one filesystem, with each connected project as a top-level
 folder (named by its name or its id):

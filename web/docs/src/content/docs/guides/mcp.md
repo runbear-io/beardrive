@@ -54,6 +54,11 @@ connection is read-only. To change it later, disconnect and connect again.
 `bdrive mcp list` and the Connected agents page show which connections are
 read-only.
 
+**An app can ask for read-only itself.** An OAuth client that sends
+`scope=bdrive.projects.read` gets Read only ticked and locked, and the note
+says it will only read. The connection is read-only whatever the form says.
+`scope=bdrive.projects`, or no scope, keeps the default.
+
 ## What the agent sees
 
 One filesystem, with each connected project as a top-level folder, named the

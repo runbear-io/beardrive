@@ -96,6 +96,42 @@ const (
 	mcpCodeTTL    = 10 * time.Minute
 )
 
+// OAuth scopes. mcpScopeFull is what every grant meant before scopes did
+// anything: the member's own level over the picked projects. mcpScopeRead
+// asks for a read-only grant up front, for a client that must never write —
+// the consent screen then shows "Read only" ticked and locked, and the grant
+// is made read-only whatever the form says.
+const (
+	mcpScopeFull = "bdrive.projects"
+	mcpScopeRead = "bdrive.projects.read"
+)
+
+// scopeReadOnly reports whether the authorization request asked for read
+// access only: mcpScopeRead without mcpScopeFull. Read from the URL query on
+// both GET and POST — consent posts back to the same URL — so the form can
+// never widen what the client asked for. No scope, or only scopes this hub
+// does not know, keeps the old meaning (full).
+func scopeReadOnly(r *http.Request) bool {
+	read, full := false, false
+	for _, s := range strings.Fields(r.URL.Query().Get("scope")) {
+		switch s {
+		case mcpScopeRead:
+			read = true
+		case mcpScopeFull:
+			full = true
+		}
+	}
+	return read && !full
+}
+
+// grantScope is the scope a token response reports for a grant.
+func grantScope(g MCPGrant) string {
+	if g.readOnly() {
+		return mcpScopeRead
+	}
+	return mcpScopeFull
+}
+
 // MCPAuth owns grants, registered clients, and the OAuth endpoints.
 type MCPAuth struct {
 	repo MCPRepo
@@ -445,7 +481,7 @@ func (m *MCPAuth) metaResource(w http.ResponseWriter, r *http.Request) {
 		"resource":                 iss + "/mcp",
 		"authorization_servers":    []string{iss},
 		"bearer_methods_supported": []string{"header"},
-		"scopes_supported":         []string{"bdrive.projects"},
+		"scopes_supported":         []string{mcpScopeFull, mcpScopeRead},
 	})
 }
 
@@ -460,7 +496,7 @@ func (m *MCPAuth) metaAS(w http.ResponseWriter, r *http.Request) {
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
-		"scopes_supported":                      []string{"bdrive.projects"},
+		"scopes_supported":                      []string{mcpScopeFull, mcpScopeRead},
 	})
 }
 
@@ -630,7 +666,9 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 		ClientID: c.ID, ClientName: c.Name, Projects: projects,
 		Created: time.Now().UTC(),
 	}
-	if r.Form.Get("read_only") != "" {
+	// The client's scope is a floor the form cannot lift: a request for
+	// mcpScopeRead makes a read-only grant even if the box arrives unticked.
+	if scopeReadOnly(r) || r.Form.Get("read_only") != "" {
 		g.Level = PermRead
 	}
 	code := "mcpa_" + randHex(24)
@@ -824,7 +862,7 @@ func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) 
 		"token_type":    "Bearer",
 		"expires_in":    int(mcpAccessTTL.Seconds()),
 		"refresh_token": refresh,
-		"scope":         "bdrive.projects",
+		"scope":         grantScope(g),
 	})
 }
 
@@ -1009,13 +1047,22 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 	if r.Method == http.MethodPost && r.Form.Get("read_only") != "" {
 		checked = " checked"
 	}
+	// A client that asked for read-only gets the box ticked and locked, and a
+	// note that says only "read". Disabled inputs are not submitted, which is
+	// fine: authorize takes read-only from the scope, not from this box.
+	note := fmt.Sprintf(`%s will be able to read and change files in the projects you select, acting as you
+(only read, if you tick Read only). Folders you cannot see stay hidden.`, html.EscapeString(name))
+	if scopeReadOnly(r) {
+		checked = " checked disabled"
+		note = fmt.Sprintf(`%s asked for read-only access. It will be able to read files in the projects you select,
+acting as you, but not change them. Folders you cannot see stay hidden.`, html.EscapeString(name))
+	}
 	fmt.Fprintf(&b, `
 <label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
-<p class=note>%s will be able to read and change files in the projects you select, acting as you
-(only read, if you tick Read only). Folders you cannot see stay hidden.</p>
+<p class=note>%s</p>
 <div class=row><a class=btn href="/">Cancel</a>
 <button class=go type=submit>Connect selected projects</button></div>
-</form></div>`, checked, html.EscapeString(name))
+</form></div>`, checked, note)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
