@@ -2,6 +2,8 @@ package webapp
 
 import (
 	"encoding/json"
+	"html"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -198,5 +200,54 @@ func TestReadOnlyGrantKeepsAnAdminsFolderVisibility(t *testing.T) {
 	}
 	if out, isErr := callTool(t, ro, "write", map[string]any{"path": root + "/secret/plan.md", "content": "x\n"}); !isErr {
 		t.Fatalf("read-only owner wrote: %s", out)
+	}
+}
+
+// The consent form posts to consentPath, a route an older hub binary does
+// not have, so a page this binary rendered (with Read only on offer) is never
+// submitted to an instance that would ignore it and issue a full grant.
+func TestMCPConsentPostsWhereOlderBinariesCannot(t *testing.T) {
+	f := newMCPHub(t)
+	f.connect("alice", f.wiki.ID)
+	c, _ := f.srv.MCP.client(f.srv.MCP.List("alice@x.io")[0].ClientID)
+	q := url.Values{}
+	q.Set("client_id", c.ID)
+	q.Set("redirect_uri", c.RedirectURIs[0])
+	q.Set("response_type", "code")
+	q.Set("code_challenge", "x")
+	q.Set("code_challenge_method", "S256")
+	q.Set("scope", mcpScopeRead)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/oauth/authorize?"+q.Encode(), nil)
+	req.AddCookie(f.cookies["alice"])
+	f.h.ServeHTTP(rec, req)
+	want := `action="` + html.EscapeString(consentPath+"?"+q.Encode()) + `"`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("consent form does not post to %s: %s", consentPath, rec.Body)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", consentPath+"?"+q.Encode(), strings.NewReader("project="+f.wiki.ID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(f.cookies["alice"])
+	f.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "code=") {
+		t.Fatalf("consent POST: %d %s", rec.Code, rec.Body)
+	}
+	if g := f.srv.MCP.List("alice@x.io"); len(g) != 1 {
+		t.Fatalf("grants before exchange: %+v", g)
+	}
+
+	// An older binary registers the authorize route and the SPA fallback but
+	// not consentPath: the same POST gets no code there.
+	old := http.NewServeMux()
+	old.HandleFunc("POST /oauth/authorize", func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("an old instance would have issued a code")
+	})
+	old.HandleFunc("GET /", func(http.ResponseWriter, *http.Request) {})
+	rec = httptest.NewRecorder()
+	old.ServeHTTP(rec, httptest.NewRequest("POST", consentPath+"?"+q.Encode(), strings.NewReader("project="+f.wiki.ID)))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("old routes answered the consent POST with %d", rec.Code)
 	}
 }

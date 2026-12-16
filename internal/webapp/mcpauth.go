@@ -193,6 +193,14 @@ type mcpCode struct {
 	Level      string   `json:"level,omitempty"`
 }
 
+// consentPath is where the consent form posts. A hub binary from before
+// read-only grants has no route here (it answers 405), so during a rolling
+// deploy a consent page this binary rendered — with Read only ticked, or for
+// a read-only scope — can never be submitted to an old instance that would
+// ignore both and issue a full grant. /oauth/authorize still takes a POST,
+// for pages an old instance rendered: those offer no read-only choice.
+const consentPath = "/oauth/authorize/consent"
+
 // pendingMCPCode is the PendingGrant kind these live under.
 const pendingMCPCode = "mcp-code"
 
@@ -493,6 +501,9 @@ func (m *MCPAuth) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/register", m.register)
 	mux.HandleFunc("GET /oauth/authorize", m.authorize)
 	mux.HandleFunc("POST /oauth/authorize", m.authorize)
+	// The consent form posts here, not to /oauth/authorize. See consentPath.
+	mux.HandleFunc("GET "+consentPath, m.authorize)
+	mux.HandleFunc("POST "+consentPath, m.authorize)
 	mux.HandleFunc("POST /oauth/token", m.token)
 	mux.HandleFunc("GET /api/mcp/grants", m.apiList)
 	mux.HandleFunc("DELETE /api/mcp/grants/{id}", m.apiRevoke)
@@ -1073,7 +1084,7 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 	if warn != nil {
 		fmt.Fprintf(&b, "<p class=warn>%s</p>", html.EscapeString(warn.Error()))
 	}
-	fmt.Fprintf(&b, `<form method=post action="%s">`, html.EscapeString(r.URL.RequestURI()))
+	fmt.Fprintf(&b, `<form method=post action="%s">`, html.EscapeString(consentPath+"?"+r.URL.RawQuery))
 
 	if len(available) == 0 {
 		b.WriteString(`<p class=empty>You have no projects yet. Create one first, then connect.</p>`)
