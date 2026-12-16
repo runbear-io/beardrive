@@ -643,6 +643,13 @@ func mcpToolDef(name, title, desc string, kind toolKind) *mcp.Tool {
 func mcpContentTool[In any](srv *mcp.Server, name, title string, kind toolKind, desc string, fn func(context.Context, In) ([]mcp.Content, error)) {
 	mcp.AddTool(srv, mcpToolDef(name, title, desc, kind),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, noOut, error) {
+			if kind == writes {
+				// One gate for every write tool, by construction: a new
+				// tool registered as `writes` inherits it.
+				if err := refuseReadOnly(ctx); err != nil {
+					return &mcp.CallToolResult{IsError: true, Content: mcpText("%s", err)}, nil, nil
+				}
+			}
 			out, err := fn(ctx, in)
 			if err != nil {
 				return &mcp.CallToolResult{IsError: true, Content: mcpText("%s", err)}, nil, nil
@@ -657,6 +664,13 @@ func mcpContentTool[In any](srv *mcp.Server, name, title string, kind toolKind, 
 func mcpTool[In any](srv *mcp.Server, name, title string, kind toolKind, desc string, fn func(context.Context, In) (string, error)) {
 	mcp.AddTool(srv, mcpToolDef(name, title, desc, kind),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, noOut, error) {
+			if kind == writes {
+				// One gate for every write tool, by construction: a new
+				// tool registered as `writes` inherits it.
+				if err := refuseReadOnly(ctx); err != nil {
+					return &mcp.CallToolResult{IsError: true, Content: mcpText("%s", err)}, nil, nil
+				}
+			}
 			out, err := fn(ctx, in)
 			if err != nil {
 				// An error the agent can act on, not a protocol failure: MCP

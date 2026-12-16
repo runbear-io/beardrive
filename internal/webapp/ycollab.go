@@ -198,7 +198,10 @@ func (s *Server) pathPerm(r *http.Request, p Project, path string) string {
 	if len(p.Folders) == 0 || base == PermAdmin {
 		return base
 	}
-	return folderLevel(p, normEmail(s.requestUser(r).Email), path, base)
+	if s.readOnlyAdmin(r, p) {
+		return PermRead
+	}
+	return capByGrant(r, p.ID, folderLevel(p, normEmail(s.requestUser(r).Email), path, base))
 }
 
 // handleYCollab joins the document for one file.
