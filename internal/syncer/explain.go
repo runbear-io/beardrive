@@ -263,10 +263,14 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 			if errors.Is(perr, errHistoryPaginationIncomplete) {
 				return nil, false, perr
 			}
-		} else if len(prefixOps) > 0 {
-			remoteOps = prefixOps
-			causal = prefixCausal
-			display = prefixDisplay
+		} else {
+			if len(prefixOps) > 0 {
+				remoteOps = prefixOps
+				causal = prefixCausal
+				display = prefixDisplay
+			}
+			// Fall back to directory prefix semantics for unpushed local ops too when the
+			// exact path did not exist on the hub (e.g., an unpushed deleted directory).
 			effectivePrefix = true
 		}
 	}

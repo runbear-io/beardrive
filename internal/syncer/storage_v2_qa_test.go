@@ -961,6 +961,32 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 	hb.mu.Unlock()
 }
 
+func TestStorageV2_UnpushedDeletedDirectoryHistoryMatchedWithPathFlag(t *testing.T) {
+	base := sharedRemote(t)
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-unpushed-dir", hb)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if err := s.Store.AppendOps("dev-unpushed-dir", []journal.Op{
+		{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "dev-unpushed-dir", Kind: journal.KindPut, Path: "docs/a.md", Blob: sha("v1"), Size: 2},
+		{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Mtime: t0.Add(time.Second), Device: "dev-unpushed-dir", Kind: journal.KindDelete, Path: "docs/a.md"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := SessionLogEntries(context.Background(), s, "docs", false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Kind != journal.KindDelete || got[0].Path != "docs/a.md" {
+		t.Fatalf("unpushed deleted directory ops with isPrefix=false = %+v, want [delete docs/a.md, put docs/a.md]", got)
+	}
+}
+
 func TestStorageV2_SiblingMountRecoversReclaimedWritableBlobOffline(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 	be := sharedRemote(t)
