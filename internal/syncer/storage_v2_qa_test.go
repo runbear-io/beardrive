@@ -930,8 +930,8 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 	s := newDevice(t, "dev-log", hb)
 	write(t, s.Folder, "docs/spec.md", "spec")
 
-	// Exact file lookup uses Path= and does not fall back to Prefix=.
-	gotFile, err := SessionLogEntries(context.Background(), s, "docs/spec.md", false, 10)
+	// limit == 0 single-file lookup (restore / MCP) uses Path= only and does not query Prefix=.
+	gotFile, err := SessionLogEntries(context.Background(), s, "docs/spec.md", false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -946,8 +946,8 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 	hb.reqs = nil
 	hb.mu.Unlock()
 
-	// Exact path returning 0 ops falls back to Prefix= once (e.g., removed folder name).
-	gotPrefix, err := SessionLogEntries(context.Background(), s, "docs", false, 10)
+	// Exact path returning 0 ops falls back to Prefix= (e.g., removed folder name).
+	gotPrefix, err := SessionLogEntries(context.Background(), s, "docs", false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1020,6 +1020,71 @@ func TestStorageV2_FileReplacedByDirMergesRemoteExactAndPrefixPlusLocalUnpushed(
 	}
 	if len(got) != 4 {
 		t.Fatalf("got %d ops (%+v), want all 4 (docs file + docs/remote.md + 2 unpushed docs/local.md)", len(got), got)
+	}
+}
+
+func TestStorageV2_DirReplacedByRegularFileStillIncludesHubChildrenOnLog(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	opPriorChild := journal.Op{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/old.md", Blob: sha("child"), Size: 5}
+	opNewFile := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Mtime: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs", Blob: sha("now-file"), Size: 8}
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			if req.Path == "docs" {
+				return remote.HistoryPage{Ops: []journal.Op{opNewFile}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			}
+			if req.Prefix == "docs" {
+				return remote.HistoryPage{Ops: []journal.Op{opPriorChild}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			}
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-dir-to-file", hb)
+	// Write a regular file named "docs" on disk: display log must still query and merge prefix children.
+	write(t, s.Folder, "docs", "now-file")
+
+	got, err := SessionLogEntries(context.Background(), s, "docs", false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Path != "docs" || got[1].Path != "docs/old.md" {
+		t.Fatalf("got %+v, want both regular file docs and prior child docs/old.md", got)
+	}
+}
+
+func TestStorageV2_PrefixLookupFailureFallsBackInsteadOfPartialSuccess(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			if req.Path == "docs" {
+				return remote.HistoryPage{
+					Ops:             []journal.Op{{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "docs", Blob: sha("rem")}},
+					HasCausalOrder:  true,
+					HasDisplayOrder: true,
+				}, nil
+			}
+			if req.Prefix == "docs" {
+				return remote.HistoryPage{}, fmt.Errorf("temporary 502")
+			}
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-pfx-err", hb)
+	if err := s.Store.AppendOps("dev-pfx-err", []journal.Op{
+		{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "dev-pfx-err", Kind: journal.KindPut, Path: "docs/local-fallback.md", Blob: sha("loc"), Size: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := SessionLogEntries(context.Background(), s, "docs", false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "docs/local-fallback.md" {
+		t.Fatalf("expected fallback to full local journal when prefix query failed, got %+v", got)
 	}
 }
 

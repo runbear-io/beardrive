@@ -353,13 +353,16 @@ func TestLogCmd_OnlineSingleFileUsesPathAndDirUsesPrefix(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(queries) != 2 {
-		t.Fatalf("recorded queries = %v, want 2", queries)
+	var sawFilePath, sawDirPrefix bool
+	for _, q := range queries {
+		if strings.Contains(q, "path=docs%2Fspec.md") && !strings.Contains(q, "prefix=") {
+			sawFilePath = true
+		}
+		if strings.Contains(q, "prefix=docs") && !strings.Contains(q, "path=") {
+			sawDirPrefix = true
+		}
 	}
-	if !strings.Contains(queries[0], "path=docs%2Fspec.md") || strings.Contains(queries[0], "prefix=") {
-		t.Fatalf("single-file query = %q, want path=docs%%2Fspec.md without prefix=", queries[0])
-	}
-	if !strings.Contains(queries[1], "prefix=docs") || strings.Contains(queries[1], "path=") {
-		t.Fatalf("dir query = %q, want prefix=docs without path=", queries[1])
+	if !sawFilePath || !sawDirPrefix {
+		t.Fatalf("recorded queries = %v, want both path=docs%%2Fspec.md and prefix=docs", queries)
 	}
 }

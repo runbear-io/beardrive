@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -251,47 +250,60 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 	}
 
 	effectivePrefix := isPrefix
-	remoteOps, causal, display, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
-	if err != nil {
-		if errors.Is(err, errHistoryPaginationIncomplete) {
-			return nil, false, err
-		}
-		return fallback()
-	}
-	if !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		regularOnDisk := false
-		if s.Folder != "" {
-			if fi, serr := os.Lstat(filepath.Join(s.Folder, filepath.FromSlash(pathFilter))); serr == nil && fi.Mode().IsRegular() {
-				regularOnDisk = true
+	var remoteOps []journal.Op
+	var causal, display bool
+	if limit > 0 && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
+		// Display logs follow LogEntries' path contract (exact path + directory children)
+		// regardless of whether the path is currently a file, directory, or absent.
+		exactOps, exactCausal, exactDisplay, err := fetchHistoryPages(ctx, hc, pathFilter, false, limit)
+		if err != nil {
+			if errors.Is(err, errHistoryPaginationIncomplete) {
+				return nil, false, err
 			}
+			return fallback()
 		}
-		if len(remoteOps) == 0 || (limit > 0 && !regularOnDisk) {
+		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+		if perr != nil {
+			if errors.Is(perr, errHistoryPaginationIncomplete) {
+				return nil, false, perr
+			}
+			return fallback()
+		}
+		effectivePrefix = true
+		switch {
+		case len(exactOps) > 0 && len(prefixOps) > 0:
+			remoteOps = append(exactOps, prefixOps...)
+			causal = exactCausal && prefixCausal
+			display = exactDisplay && prefixDisplay
+		case len(exactOps) > 0:
+			remoteOps, causal, display = exactOps, exactCausal, exactDisplay
+		case len(prefixOps) > 0:
+			remoteOps, causal, display = prefixOps, prefixCausal, prefixDisplay
+		}
+	} else {
+		var err error
+		remoteOps, causal, display, err = fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
+		if err != nil {
+			if errors.Is(err, errHistoryPaginationIncomplete) {
+				return nil, false, err
+			}
+			return fallback()
+		}
+		if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
 			prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
 			if perr != nil {
 				if errors.Is(perr, errHistoryPaginationIncomplete) {
 					return nil, false, perr
 				}
-			} else {
-				if len(prefixOps) > 0 {
-					if len(remoteOps) == 0 {
-						remoteOps = prefixOps
-						causal = prefixCausal
-						display = prefixDisplay
-					} else {
-						remoteOps = append(remoteOps, prefixOps...)
-						causal = causal && prefixCausal
-						display = display && prefixDisplay
-					}
-				}
-				// Always match directory children in unpushed local ops when falling back to prefix.
-				effectivePrefix = true
+				return fallback()
 			}
+			if len(prefixOps) > 0 {
+				remoteOps = prefixOps
+				causal = prefixCausal
+				display = prefixDisplay
+			}
+			effectivePrefix = true
 		}
-	}
-	// Match LogEntries directory-prefix semantics for local unpushed ops on log queries
-	// even if only a historical file op matched remotely.
-	if limit > 0 && pathFilter != "" {
-		effectivePrefix = true
 	}
 	// If the hub lacks causal metadata (limit == 0) or display/mtime metadata (limit > 0),
 	// fall back to the local journal for exact ordering.
