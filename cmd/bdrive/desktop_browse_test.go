@@ -258,3 +258,157 @@ func TestDesktopInsightsOfflineFallback(t *testing.T) {
 		t.Fatalf("unexpected local insights fallback payload: %+v (%s)", out, raw)
 	}
 }
+
+func TestDesktopHistoryAndBlobHubFallback(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const mountID = "m-hist-hub"
+	const hubID = "22223333-4444-4555-8666-777788889999"
+
+	oldHistBody := "# Historical Note\n\nRestored from hub on demand.\n"
+	oldSum := sha256.Sum256([]byte(oldHistBody))
+	histSHA := hex.EncodeToString(oldSum[:])
+
+	tamperWantSum := sha256.Sum256([]byte("authentic bytes"))
+	tamperSHA := hex.EncodeToString(tamperWantSum[:])
+
+	var hubOffline bool
+	var historySawAuth, summarySawAuth, emptiedSawAuth, blobSawAuth string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hubOffline {
+			http.Error(w, "hub unavailable", http.StatusBadGateway)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/history":
+			historySawAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"entries":[{"path":"deleted.md","kind":"delete","blob":"`+histSHA+`","time":"2026-12-01T00:00:00Z"}]}`)
+		case "/api/p/" + hubID + "/history/summary":
+			summarySawAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"total":3,"hub":true}`)
+		case "/api/p/" + hubID + "/history/emptied":
+			emptiedSawAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"paths":["deleted.md"]}`)
+		case "/api/p/" + hubID + "/blob":
+			blobSawAuth = r.Header.Get("Authorization")
+			switch r.URL.Query().Get("sha") {
+			case histSHA:
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = io.WriteString(w, oldHistBody)
+			case tamperSHA:
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = io.WriteString(w, "tampered bytes")
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	folder := t.TempDir()
+	curBody := "# Current Local File\n"
+	if err := os.WriteFile(filepath.Join(folder, "current.md"), []byte(curBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: hub.URL + "/p/" + hubID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: hub.URL + "/p/" + hubID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-hist"}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curSum := sha256.Sum256([]byte(curBody))
+	if _, _, err := st.PutBlobBytes([]byte(curBody)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("dev-a", []journal.Op{{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(),
+		Kind: journal.KindPut, Path: "current.md",
+		Blob: hex.EncodeToString(curSum[:]), Size: int64(len(curBody)), Mode: 0o644,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	ts := httptest.NewServer(desktopHandler())
+	defer ts.Close()
+
+	get := func(path string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. Online: /history, /history/summary, /history/emptied proxy to hub.
+	code, body := get("/api/p/" + hubID + "/history")
+	if code != 200 || !strings.Contains(body, `"deleted.md"`) || historySawAuth != "Bearer tok-hist" {
+		t.Fatalf("online /history: code=%d auth=%q body=%s", code, historySawAuth, body)
+	}
+	code, body = get("/api/p/" + hubID + "/history/summary")
+	if code != 200 || !strings.Contains(body, `"hub":true`) || summarySawAuth != "Bearer tok-hist" {
+		t.Fatalf("online /history/summary: code=%d auth=%q body=%s", code, summarySawAuth, body)
+	}
+	code, body = get("/api/p/" + hubID + "/history/emptied")
+	if code != 200 || !strings.Contains(body, `"deleted.md"`) || emptiedSawAuth != "Bearer tok-hist" {
+		t.Fatalf("online /history/emptied: code=%d auth=%q body=%s", code, emptiedSawAuth, body)
+	}
+
+	// 2. Historical blob absent locally fetches on-demand from hub without mutating .bdrive/.
+	code, body = get("/api/p/" + hubID + "/blob?sha=" + histSHA)
+	if code != 200 || body != oldHistBody || blobSawAuth != "Bearer tok-hist" {
+		t.Fatalf("online /blob fallback: code=%d auth=%q body=%q", code, blobSawAuth, body)
+	}
+	stCheck, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasLocal := stCheck.HasBlob(histSHA)
+	_ = stCheck.Close()
+	if hasLocal {
+		t.Fatalf("desktop /blob fallback must not write fetched blob into .bdrive/")
+	}
+
+	// 3. Historical /render?sha=... also serves through volumesBackend hub fallback.
+	code, body = get("/api/p/" + hubID + "/render?sha=" + histSHA + "&path=deleted.md")
+	if code != 200 || !strings.Contains(body, "Historical Note") {
+		t.Fatalf("online /render?sha= fallback: code=%d body=%s", code, body)
+	}
+
+	// 4. Tampered hub blob is rejected via SHA-256 verification.
+	code, body = get("/api/p/" + hubID + "/blob?sha=" + tamperSHA)
+	if code != http.StatusNotFound {
+		t.Fatalf("tampered hub blob should 404, got %d %q", code, body)
+	}
+
+	// 5. Offline (hub 502): /history, /history/summary, /history/emptied fall back locally.
+	hubOffline = true
+	code, body = get("/api/p/" + hubID + "/history")
+	if code != 200 || !strings.Contains(body, `"current.md"`) {
+		t.Fatalf("offline /history fallback: code=%d body=%s", code, body)
+	}
+	if code, body = get("/api/p/" + hubID + "/history/summary"); code != 200 {
+		t.Fatalf("offline /history/summary fallback: code=%d body=%s", code, body)
+	}
+	if code, body = get("/api/p/" + hubID + "/history/emptied"); code != 200 {
+		t.Fatalf("offline /history/emptied fallback: code=%d body=%s", code, body)
+	}
+}

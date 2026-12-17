@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,10 +116,10 @@ var desktopRoutes = []struct {
 	{"GET /api/p/{project}/render", routeLocal, "local bytes, rendered here"},
 	{"GET /api/p/{project}/frame", routeLocal, "signed by this process, for the raw route below"},
 	{"GET /api/p/{project}/raw/{token}/{path...}", routeLocal, "local bytes, for an HTML page's relative files"},
-	{"GET /api/p/{project}/history", routeLocal, "replayed from the local volume store's journals"},
-	{"GET /api/p/{project}/history/summary", routeLocal, "counted from the same local journals the history feed replays"},
-	{"GET /api/p/{project}/history/emptied", routeLocal, "replayed from the same local journals the history feed reads"},
-	{"GET /api/p/{project}/blob", routeLocal, "old versions come from local blobs"},
+	{"GET /api/p/{project}/history", routeProxy, ""},
+	{"GET /api/p/{project}/history/summary", routeProxy, ""},
+	{"GET /api/p/{project}/history/emptied", routeProxy, ""},
+	{"GET /api/p/{project}/blob", routeLocal, "old versions come from local blobs with on-demand hub fallback"},
 	{"POST /api/p/{project}/grep", routeProxy, ""},
 	{"GET /api/p/{project}/store/list", routeLocal, "the local volume store"},
 	{"GET /api/p/{project}/store/object", routeLocal, "the local volume store"},
@@ -227,10 +229,16 @@ func newDesktopHandler() (http.Handler, func() error) {
 			continue // falls through to srv, answered from this machine
 		}
 		h := http.HandlerFunc(proxyProject)
-		if rt.pattern == "GET /api/p/{project}/insights" {
-			h = proxyInsightsOrLocal(localHandler)
-		} else if !strings.HasPrefix(rt.pattern, "GET ") {
-			h = originGuard(h) // every proxied write, exactly as before
+		switch rt.pattern {
+		case "GET /api/p/{project}/insights",
+			"GET /api/p/{project}/history",
+			"GET /api/p/{project}/history/summary",
+			"GET /api/p/{project}/history/emptied":
+			h = proxyOrLocal(localHandler)
+		default:
+			if !strings.HasPrefix(rt.pattern, "GET ") {
+				h = originGuard(h) // every proxied write, exactly as before
+			}
 		}
 		mux.HandleFunc(rt.pattern, h)
 	}
@@ -294,7 +302,7 @@ func (b *bufferedResponseWriter) WriteHeader(statusCode int) {
 	}
 }
 
-func proxyInsightsOrLocal(localHandler http.Handler) http.HandlerFunc {
+func proxyOrLocal(localHandler http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		buf := &bufferedResponseWriter{}
 		proxyProject(buf, r)
@@ -783,7 +791,7 @@ func (b *volumesBackend) split(key string) (*store.Store, string, error) {
 	return st, rest, nil
 }
 
-func (b *volumesBackend) Get(_ context.Context, key string) (io.ReadCloser, error) {
+func (b *volumesBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	st, rest, err := b.split(key)
 	if err != nil {
 		return nil, err
@@ -806,9 +814,122 @@ func (b *volumesBackend) Get(_ context.Context, key string) (io.ReadCloser, erro
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		return st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha)
+		if f, err := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha); err == nil {
+			return f, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		hubID, _, _ := strings.Cut(key, "/")
+		return b.fetchHubBlob(ctx, hubID, sha)
 	}
 	return nil, fs.ErrNotExist // no chunks/ or manifests/ locally
+}
+
+const maxDesktopHubBlobBytes int64 = 256 << 20
+
+type tempFileReadCloser struct {
+	*os.File
+}
+
+func (f *tempFileReadCloser) Close() error {
+	name := f.File.Name()
+	cerr := f.File.Close()
+	rerr := os.Remove(name)
+	if cerr != nil {
+		return cerr
+	}
+	if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return rerr
+	}
+	return nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchHubBlob fetches a pruned/unjoined historical blob on demand from the mount's
+// hub into an ephemeral scratch file and verifies its SHA-256 without mutating .bdrive/.
+func (b *volumesBackend) fetchHubBlob(ctx context.Context, hubID, sha string) (io.ReadCloser, error) {
+	if !isHexSHA256(sha) {
+		return nil, fs.ErrNotExist
+	}
+	m, ok := desktopMounts()[hubID]
+	if !ok || strings.TrimSpace(m.server) == "" {
+		return nil, fs.ErrNotExist
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	u := strings.TrimRight(m.server, "/") + "/api/p/" + url.PathEscape(hubID) + "/blob?sha=" + url.QueryEscape(sha)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	settings, _ := config.LoadSettings()
+	token := os.Getenv("BDRIVE_TOKEN")
+	if token == "" {
+		token = settings.Token
+	}
+	if token != "" && tokenGoesTo(m.server) {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	remote.ApplyClientVersionHeaders(req)
+
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fs.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("hub blob %s: HTTP %d", sha[:12], resp.StatusCode)
+	}
+
+	tmp, err := os.CreateTemp("", "bdrive-desktop-blob-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxDesktopHubBlobBytes+1))
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if n > maxDesktopHubBlobBytes {
+		cleanup()
+		return nil, fmt.Errorf("hub blob %s exceeds %d byte desktop limit", sha[:12], maxDesktopHubBlobBytes)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
+		cleanup()
+		return nil, fmt.Errorf("hub blob digest mismatch: got %s want %s", got, sha)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return &tempFileReadCloser{File: tmp}, nil
 }
 
 func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object, error) {

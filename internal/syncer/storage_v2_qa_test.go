@@ -1628,3 +1628,53 @@ func TestStorageV2_OpenVersionBytesVerifiesDigest(t *testing.T) {
 		t.Fatalf("OpenVersionBytes = %q, want %q", got, wantBytes)
 	}
 }
+
+func TestStorageV2_MergeReadBlobVerifiesDigest(t *testing.T) {
+	want := []byte("authentic three-way merge base\n")
+	wantSHA := sha(string(want))
+	be := sharedRemote(t)
+	s := newDevice(t, "dev-mrb", be)
+
+	if err := be.Put(context.Background(), "blobs/"+wantSHA, bytes.NewReader(want), int64(len(want))); err != nil {
+		t.Fatal(err)
+	}
+	// Worktree holds corrupted content while .bdrive/blobs/ lacks wantSHA.
+	write(t, s.Folder, "note.md", "corrupted worktree content")
+	if err := s.Store.AppendOps("dev-mrb", []journal.Op{{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(), Device: "dev-mrb",
+		Kind: journal.KindPut, Path: "note.md", Blob: wantSHA, Size: int64(len(want)), Mode: 0o644,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Offline: worktree hash mismatch must refuse corrupted local bytes.
+	savedBE := s.Backend
+	s.Backend = nil
+	if got, ok := s.readBlob(wantSHA, 1<<20); ok {
+		t.Fatalf("offline readBlob accepted hash-mismatched worktree bytes: %q", got)
+	}
+
+	// (a2) Online: falls through to hub and returns SHA-256 verified bytes.
+	s.Backend = savedBE
+	got, ok := s.readBlob(wantSHA, 1<<20)
+	if !ok || !bytes.Equal(got, want) {
+		t.Fatalf("online readBlob after worktree mismatch = (%q, %v), want (%q, true)", got, ok, want)
+	}
+
+	// (b) Worktree overwritten past max (without immutable .bdrive/blobs entry): falls through to hub's small blob.
+	write(t, s.Folder, "note.md", strings.Repeat("X", 256))
+	got, ok = s.readBlob(wantSHA, int64(len(want)))
+	if !ok || !bytes.Equal(got, want) {
+		t.Fatalf("online readBlob after oversized worktree = (%q, %v), want (%q, true)", got, ok, want)
+	}
+
+	// (c) Immutable local blob exceeding max returns false cleanly.
+	big := bytes.Repeat([]byte("Z"), 128)
+	bigSHA, _, err := s.Store.PutBlobBytes(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.readBlob(bigSHA, 64); ok {
+		t.Fatalf("readBlob should reject immutable blob exceeding max, got %d bytes", len(got))
+	}
+}

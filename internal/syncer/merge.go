@@ -222,16 +222,25 @@ func commonAncestor(path string, mine, theirs journal.Op, all []journal.Op) (jou
 // readBlob reads content from .bdrive/blobs/, verified active worktree, or
 // bounded on-demand hub fetch, refusing anything past the cap or corrupt.
 func (s *Session) readBlob(sum string, max int64) ([]byte, bool) {
+	if !hexSha(sum) {
+		return nil, false
+	}
 	f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sum)
 	if err == nil {
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, max+1))
-		if err != nil || int64(len(b)) > max {
+		b, rerr := io.ReadAll(io.LimitReader(f, max+1))
+		_ = f.Close()
+		if rerr == nil && int64(len(b)) <= max {
+			h := sha256.Sum256(b)
+			if hex.EncodeToString(h[:]) == sum {
+				return b, true
+			}
+		} else if rerr == nil && int64(len(b)) > max && s.Store.HasBlob(sum) {
 			return nil, false
 		}
-		return b, true
+		// Local worktree content may have been modified concurrently; fall through
+		// to the hub copy below if available.
 	}
-	if s.Backend == nil || !hexSha(sum) {
+	if s.Backend == nil {
 		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
