@@ -233,9 +233,9 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 
 // SessionLogEntries returns volume history newest first: reverse causal
 // order (`journal.Less`) when limit == 0 (restore / MCP callers), or display
-// order (`SortForDisplay`) truncated to limit when limit > 0 (`bdrive log -n`).
+// order (`SortForDisplay`) truncated to limit when limit > 0.
 func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
-	ops, _, err := SessionLogEntriesWithSource(ctx, s, pathFilter, isPrefix, limit)
+	ops, _, err := sessionLogEntries(ctx, s, pathFilter, isPrefix, limit, limit > 0)
 	return ops, err
 }
 
@@ -243,6 +243,19 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 // whether the returned history came from the online hub (true) or the local
 // journal fallback (false).
 func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
+	return sessionLogEntries(ctx, s, pathFilter, isPrefix, limit, limit > 0)
+}
+
+// SessionDisplayLogEntries returns volume history for `bdrive log` (both bounded
+// `-n N` and unbounded `-n 0`), merging exact path and directory-prefix history
+// matching LogEntries' path contract and ordering with SortForDisplay.
+func SessionDisplayLogEntries(ctx context.Context, s *Session, pathFilter string, limit int) ([]journal.Op, error) {
+	isPrefix := strings.HasSuffix(pathFilter, "/")
+	ops, _, err := sessionLogEntries(ctx, s, pathFilter, isPrefix, limit, true)
+	return ops, err
+}
+
+func sessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int, displayMode bool) ([]journal.Op, bool, error) {
 	if s == nil || s.Store == nil {
 		return nil, false, fmt.Errorf("session store is required")
 	}
@@ -251,9 +264,9 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 		if err != nil {
 			return nil, false, err
 		}
-		if limit > 0 {
+		if displayMode {
 			SortForDisplay(all)
-			if len(all) > limit {
+			if limit > 0 && len(all) > limit {
 				all = all[:limit]
 			}
 		}
@@ -268,10 +281,9 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 	effectivePrefix := isPrefix
 	var remoteOps []journal.Op
 	var causal, display bool
-	if limit > 0 && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
+	if displayMode && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
 		// Display logs follow LogEntries' path contract (exact path + directory children,
-		// without rename ancestors) regardless of whether the path is currently a file,
-		// directory, or absent.
+		// without rename ancestors) for both bounded (-n N) and unbounded (-n 0) runs.
 		exactOps, exactCausal, exactDisplay, err := fetchHistoryPages(ctx, hc, pathFilter, false, true, limit)
 		if err != nil {
 			if errors.Is(err, errHistoryPaginationIncomplete) {
@@ -322,9 +334,8 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 			effectivePrefix = true
 		}
 	}
-	// If the hub lacks causal metadata (limit == 0) or display/mtime metadata (limit > 0),
-	// fall back to the local journal for exact ordering.
-	if len(remoteOps) > 0 && ((limit == 0 && !causal) || (limit > 0 && !display)) {
+	// Require causal metadata for causal queries and display/mtime metadata for display logs.
+	if len(remoteOps) > 0 && ((!displayMode && !causal) || (displayMode && !display)) {
 		return fallback()
 	}
 
@@ -361,9 +372,9 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 	for _, op := range remoteOps {
 		addOp(op)
 	}
-	if limit > 0 {
+	if displayMode {
 		SortForDisplay(merged)
-		if len(merged) > limit {
+		if limit > 0 && len(merged) > limit {
 			merged = merged[:limit]
 		}
 		return merged, true, nil

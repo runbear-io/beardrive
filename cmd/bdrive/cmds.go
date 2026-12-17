@@ -3,8 +3,6 @@ package main
 import (
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -432,17 +430,9 @@ func logCmd() *cobra.Command {
 			if sess.Store != nil {
 				defer sess.Store.Close()
 			}
-			isPrefix := false
-			if pathFilter != "" {
-				if strings.HasSuffix(pathFilter, "/") {
-					isPrefix = true
-				} else if fi, serr := os.Stat(filepath.Join(folder, filepath.FromSlash(pathFilter))); serr == nil && fi.IsDir() {
-					isPrefix = true
-				}
-			}
 			// Limit after the display sort, not before: -n 25 means the 25
-			// newest by the time shown, not the 25 highest lamport.
-			entries, err := syncer.SessionLogEntries(cmd.Context(), sess, pathFilter, isPrefix, limit)
+			// newest by the time shown, not the 25 highest lamport; -n 0 means all.
+			entries, err := syncer.SessionDisplayLogEntries(cmd.Context(), sess, pathFilter, limit)
 			if err != nil {
 				return err
 			}

@@ -1126,6 +1126,37 @@ func TestStorageV2_LogPathExcludesHubRenameAncestorsAndPagesPastFiltered(t *test
 	}
 }
 
+func TestStorageV2_UnlimitedDisplayLogMergesExactAndPrefix(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	opNowFile := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Mtime: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs", Blob: sha("now-file"), Size: 8}
+	opPriorChild := journal.Op{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/a.md", Blob: sha("old-child"), Size: 9}
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			switch {
+			case req.Path == "docs":
+				return remote.HistoryPage{Ops: []journal.Op{opNowFile}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			case req.Prefix == "docs":
+				return remote.HistoryPage{Ops: []journal.Op{opPriorChild}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			default:
+				return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+			}
+		},
+	}
+	s := newDevice(t, "dev-unlim-disp", hb)
+	write(t, s.Folder, "docs", "now-file")
+
+	// limit == 0 (`bdrive log -n 0 --path docs`) must merge BOTH exact "docs" and prefix "docs/a.md".
+	got, err := SessionDisplayLogEntries(context.Background(), s, "docs", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Path != "docs" || got[1].Path != "docs/a.md" {
+		t.Fatalf("unlimited display log = %+v, want [docs, docs/a.md]", got)
+	}
+}
+
 func TestStorageV2_SiblingMountRecoversReclaimedWritableBlobOffline(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 	be := sharedRemote(t)
