@@ -495,7 +495,7 @@ func (b *httpBackend) PullSnapshot(ctx context.Context, afterPath string, limit 
 		return page, err
 	}
 	defer resp.Body.Close()
-	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented) && resp.Header.Get("X-Bdrive-Snapshot") == "" {
+	if resp.StatusCode == http.StatusNotImplemented || (resp.StatusCode == http.StatusNotFound && resp.Header.Get("X-Bdrive-Snapshot") == "") {
 		return page, ErrSnapshotUnsupported
 	}
 	if resp.StatusCode == http.StatusBadRequest && resp.Header.Get("X-Bdrive-Snapshot") != "" && afterPath != "" {

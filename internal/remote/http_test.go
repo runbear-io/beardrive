@@ -784,21 +784,19 @@ func TestHTTPBackend_PullSnapshotAndV020Fallback(t *testing.T) {
 		t.Fatalf("unexpected page: %+v", page)
 	}
 
-	// v0.20 hub 404 (even with X-Bdrive-Sync: 2) and 501 without X-Bdrive-Snapshot -> ErrSnapshotUnsupported.
-	for _, m := range []string{"v020-404", "v020-501"} {
+	// v0.20 hub 404 (without X-Bdrive-Snapshot) and any 501 (with or without X-Bdrive-Snapshot) -> ErrSnapshotUnsupported.
+	for _, m := range []string{"v020-404", "v020-501", "v021-501"} {
 		mode.Store(m)
 		if _, err := ss.PullSnapshot(ctx, "", 10); !errors.Is(err, ErrSnapshotUnsupported) {
 			t.Fatalf("%s: err = %v, want ErrSnapshotUnsupported", m, err)
 		}
 	}
 
-	// v0.21 404/501 WITH X-Bdrive-Snapshot: 1 must NOT map to ErrSnapshotUnsupported.
-	for _, m := range []string{"v021-404", "v021-501"} {
-		mode.Store(m)
-		_, err := ss.PullSnapshot(ctx, "", 10)
-		if err == nil || errors.Is(err, ErrSnapshotUnsupported) {
-			t.Fatalf("%s: err = %v, must not be ErrSnapshotUnsupported", m, err)
-		}
+	// v0.21 404 WITH X-Bdrive-Snapshot: 1 (e.g. missing project) must NOT map to ErrSnapshotUnsupported.
+	mode.Store("v021-404")
+	_, err = ss.PullSnapshot(ctx, "", 10)
+	if err == nil || errors.Is(err, ErrSnapshotUnsupported) {
+		t.Fatalf("v021-404: err = %v, must not be ErrSnapshotUnsupported", err)
 	}
 
 	mode.Store("403")

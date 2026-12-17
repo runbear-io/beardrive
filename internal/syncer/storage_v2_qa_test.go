@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1021,5 +1023,83 @@ func TestStorageV2_SiblingMountRecoversReclaimedWritableBlobOffline(t *testing.T
 	}
 	if got := read(t, f2, "shared/doc.txt"); got != body {
 		t.Fatalf("f2 shared/doc.txt = %q, want %q", got, body)
+	}
+}
+
+func TestStorageV2_ColdJoin501SnapshotWithHeaderFallsBackToPull(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	body := "pulled via fallback when snapshot returns 501 with X-Bdrive-Snapshot\n"
+	blobSHA := sha(body)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	const hubID = "11112222-3333-4444-8555-666677770501"
+	var mu sync.Mutex
+	var snapHits, pullHits int
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/scope":
+			http.NotFound(w, r)
+		case "/api/p/" + hubID + "/sync/snapshot":
+			mu.Lock()
+			snapHits++
+			mu.Unlock()
+			w.Header().Set("X-Bdrive-Snapshot", "1")
+			http.Error(w, "op store unavailable on this server", http.StatusNotImplemented)
+		case "/api/p/" + hubID + "/sync/pull":
+			mu.Lock()
+			pullHits++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(remote.PullOpsPage{
+				Ops: []journal.Op{{
+					Seq:     1,
+					Lamport: 1,
+					Time:    t0,
+					Device:  "peer-1",
+					Kind:    journal.KindPut,
+					Path:    "fallback.md",
+					Blob:    blobSHA,
+					Size:    int64(len(body)),
+					Mode:    0o644,
+				}},
+				NextSeq: 5,
+				HasMore: false,
+			})
+		case "/api/p/" + hubID + "/store/object":
+			if r.URL.Query().Get("key") == "blobs/"+blobSHA {
+				_, _ = w.Write([]byte(body))
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-snap501"}); err != nil {
+		t.Fatal(err)
+	}
+	be, err := remote.Open(context.Background(), hub.URL+"/p/"+hubID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	joiner := newDevice(t, "joiner-501", be)
+	res := cycle(t, joiner)
+	if res.Offline {
+		t.Fatalf("expected /sync/pull fallback instead of offline: %v", res.OfflineErr)
+	}
+	if res.PulledOps != 1 {
+		t.Fatalf("PulledOps = %d, want 1", res.PulledOps)
+	}
+	if got := read(t, joiner.Folder, "fallback.md"); got != body {
+		t.Fatalf("fallback.md = %q, want %q", got, body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if snapHits != 1 || pullHits != 1 {
+		t.Fatalf("snapHits=%d pullHits=%d, want 1 and 1", snapHits, pullHits)
 	}
 }
