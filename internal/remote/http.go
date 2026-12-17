@@ -557,6 +557,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 			Mtime    string `json:"mtime"`
 			Kind     string `json:"kind"`
 			Path     string `json:"path"`
+			PathRaw  string `json:"path_raw"`
 			Size     int64  `json:"size"`
 			Blob     string `json:"blob"`
 			Prev     string `json:"prev"`
@@ -581,8 +582,10 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	}
 	ops := make([]journal.Op, 0, len(wire.Entries))
 	headerCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
-	// Require either an explicit causal-order header or complete (op_time + lamport) on every entry.
+	// Require either an explicit X-Bdrive-History-Order: causal header or complete
+	// per-entry metadata (op_time+lamport for causal order; op_time+mtime for display order).
 	allEntriesCausal := len(wire.Entries) > 0
+	allEntriesDisplay := len(wire.Entries) > 0
 	for _, e := range wire.Entries {
 		var ts time.Time
 		if e.OpTime != "" {
@@ -598,7 +601,12 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 		}
 		var mtime time.Time
 		if e.Mtime != "" {
-			mtime, _ = time.Parse(time.RFC3339Nano, e.Mtime)
+			if parsed, err := time.Parse(time.RFC3339Nano, e.Mtime); err == nil {
+				mtime = parsed
+			}
+		}
+		if e.OpTime == "" || ts.IsZero() || mtime.IsZero() {
+			allEntriesDisplay = false
 		}
 		kind := e.Kind
 		switch kind {
@@ -618,7 +626,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 			User:       e.User,
 			UserName:   e.UserName,
 			Kind:       kind,
-			Path:       e.Path,
+			Path:       journal.ResolvePathRaw(e.Path, e.PathRaw),
 			Blob:       e.Blob,
 			Base:       e.Prev,
 			Size:       e.Size,
@@ -630,6 +638,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	page.NextCursor = wire.NextCursor
 	page.CurrentBlob = wire.CurrentBlob
 	page.HasCausalOrder = headerCausal || allEntriesCausal
+	page.HasDisplayOrder = headerCausal || allEntriesDisplay
 	return page, nil
 }
 

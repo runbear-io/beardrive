@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,9 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/store"
+	"github.com/runbear-io/beardrive/internal/webapp"
 )
 
 // ops builds a newest-first log like syncer.LogEntries returns.
@@ -234,5 +238,171 @@ func TestRestoreListUsesOnlineHeadOverStaleLocalWinner(t *testing.T) {
 	}
 	if !strings.HasPrefix(lines[1], "  "+v1[:8]) {
 		t.Fatalf("expected stale local %s NOT marked current, got %q", v1[:8], lines[1])
+	}
+}
+
+func TestRestore_OnlineHubAheadOfLocalWorktree(t *testing.T) {
+	hubHome := t.TempDir()
+	const (
+		owner = "alice@acme.io"
+		token = "tok-restore-ahead"
+	)
+	sum := sha256.Sum256([]byte(token))
+	now := time.Now().UTC()
+	authJSON, _ := json.Marshal(map[string]any{
+		"users":  []map[string]any{{"id": "u-alice", "email": owner, "name": "Alice", "status": "active", "created": now}},
+		"tokens": []map[string]any{{"hash": hex.EncodeToString(sum[:]), "user": "u-alice", "device": "dev-local", "created": now}},
+	})
+	authPath := filepath.Join(hubHome, "auth.json")
+	if err := os.WriteFile(authPath, authJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := webapp.OpenBuiltinAuth(authPath, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgs, err := webapp.OpenOrgDB(filepath.Join(hubHome, "orgs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := orgs.Create("acme", owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects, err := webapp.OpenProjectDB(filepath.Join(hubHome, "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := projects.GetOrCreate("wiki", org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hubStore := filepath.Join(hubHome, "storage")
+	if err := os.MkdirAll(filepath.Join(hubStore, p.ID, "journal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hubStore, p.ID, "blobs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	putHubBlob := func(body []byte) string {
+		s := sha256.Sum256(body)
+		h := hex.EncodeToString(s[:])
+		if err := os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", h), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	blobA := putHubBlob([]byte("version A\n"))
+	lineA, err := journal.Marshal([]journal.Op{{
+		Seq: 1, Lamport: 1, Time: now.Add(-2 * time.Minute), Device: "dev-peer", Kind: journal.KindPut,
+		Path: "doc.md", Blob: blobA, Size: 10, User: owner,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jPath := filepath.Join(hubStore, p.ID, "journal", "dev-peer.jsonl")
+	if err := os.WriteFile(jPath, lineA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backend, err := remote.Open(t.Context(), "file://"+hubStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	hubSrv := &webapp.Server{
+		Root: backend, Projects: projects, Auth: auth,
+		Dir: webapp.LocalDirectory{OrgDB: orgs}, Device: webapp.Identity{ID: "hub", Name: "hub"},
+		Upload: webapp.UploadConfig{Enabled: true},
+	}
+	hub := httptest.NewServer(hubSrv.Handler())
+	defer hub.Close()
+
+	homeLocal := t.TempDir()
+	homePeer := t.TempDir()
+
+	t.Setenv("BDRIVE_HOME", homeLocal)
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+	if _, err := config.SaveProject(folder, config.Project{
+		ID:     "m-rest-ahead",
+		Volume: "wiki",
+		Remote: hub.URL + "/p/" + p.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local syncs once so local worktree and fold_winners sit at version A.
+	scmd := syncCmd()
+	scmd.SetOut(&bytes.Buffer{})
+	scmd.SetErr(&bytes.Buffer{})
+	scmd.SetArgs([]string{folder})
+	if err := scmd.Execute(); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// Peer device syncs and pushes version B through the real hub API while local stays at A.
+	t.Setenv("BDRIVE_HOME", homePeer)
+	peerFolder := t.TempDir()
+	peerFolder, _ = filepath.EvalSymlinks(peerFolder)
+	if _, err := config.SaveProject(peerFolder, config.Project{
+		ID:     "m-peer-ahead",
+		Volume: "wiki-peer",
+		Remote: hub.URL + "/p/" + p.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(peerFolder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	pcmd1 := syncCmd()
+	pcmd1.SetOut(&bytes.Buffer{})
+	pcmd1.SetErr(&bytes.Buffer{})
+	pcmd1.SetArgs([]string{peerFolder})
+	if err := pcmd1.Execute(); err != nil {
+		t.Fatalf("peer initial sync: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(peerFolder, "doc.md"), []byte("version B\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pcmd2 := syncCmd()
+	pcmd2.SetOut(&bytes.Buffer{})
+	pcmd2.SetErr(&bytes.Buffer{})
+	pcmd2.SetArgs([]string{peerFolder})
+	if err := pcmd2.Execute(); err != nil {
+		t.Fatalf("peer push version B: %v", err)
+	}
+
+	// Switch back to local device while its disk and fold_winners still hold version A.
+	t.Setenv("BDRIVE_HOME", homeLocal)
+	// Keep unused putHubBlob helper suppressed only in test: already seeded blobA via jPath.
+	_ = jPath
+
+	// Default `bdrive restore doc.md` must sync/pick A (undoing hub's B), commit it as a new op,
+	// and keep "version A\n" on disk instead of letting B overwrite it.
+	rcmd := restoreCmd()
+	var out bytes.Buffer
+	rcmd.SetOut(&out)
+	rcmd.SetErr(&out)
+	rcmd.SetArgs([]string{filepath.Join(folder, "doc.md")})
+	if err := rcmd.Execute(); err != nil {
+		t.Fatalf("restore when hub ahead: %v\n%s", err, out.String())
+	}
+	got, err := os.ReadFile(filepath.Join(folder, "doc.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "version A\n" {
+		t.Fatalf("disk after restore = %q, want %q", got, "version A\n")
 	}
 }

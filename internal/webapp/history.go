@@ -150,11 +150,12 @@ type historyDevice struct {
 
 // HistoryEntry is one change as the history API reports it.
 type HistoryEntry struct {
-	Time   string `json:"time"`
-	OpTime string `json:"op_time,omitempty"`
-	Mtime  string `json:"mtime,omitempty"`
-	Kind   string `json:"kind"` // add | edit | delete
-	Path string `json:"path"`
+	Time    string `json:"time"`
+	OpTime  string `json:"op_time,omitempty"`
+	Mtime   string `json:"mtime,omitempty"`
+	Kind    string `json:"kind"` // add | edit | delete
+	Path    string `json:"path"`
+	PathRaw string `json:"path_raw,omitempty"`
 	Size int64  `json:"size,omitempty"`
 	Blob string `json:"blob,omitempty"` // sha256; fetch via the blob endpoint
 	// Prev is the content this path last had before the op — across a
@@ -443,7 +444,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		_, live := liveFiles[op.Path]
 		entries[k] = HistoryEntry{
 			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: op.Time.UTC().Format(time.RFC3339Nano), Mtime: formatOptionalRFC3339Nano(op.Mtime), Kind: idx.kindAt(i),
-			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
+			Path: journal.LossyUTF8(op.Path), PathRaw: journal.EncodePathRaw(op.Path), Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
 			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
 		}

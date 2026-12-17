@@ -911,14 +911,16 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
 			if req.Path == "docs/spec.md" {
 				return remote.HistoryPage{
-					Ops:            []journal.Op{{Seq: 1, Lamport: 1, Time: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/spec.md"}},
-					HasCausalOrder: true,
+					Ops:             []journal.Op{{Seq: 1, Lamport: 1, Time: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/spec.md"}},
+					HasCausalOrder:  true,
+					HasDisplayOrder: true,
 				}, nil
 			}
 			if req.Prefix == "docs" {
 				return remote.HistoryPage{
-					Ops:            []journal.Op{{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs/sub.md"}},
-					HasCausalOrder: true,
+					Ops:             []journal.Op{{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs/sub.md"}},
+					HasCausalOrder:  true,
+					HasDisplayOrder: true,
 				}, nil
 			}
 			return remote.HistoryPage{}, nil
@@ -1281,15 +1283,17 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 				switch req.Cursor {
 				case "":
 					return remote.HistoryPage{
-						Ops:            []journal.Op{opCommittedAfter},
-						NextCursor:     "p2",
-						HasCausalOrder: true,
+						Ops:             []journal.Op{opCommittedAfter},
+						NextCursor:      "p2",
+						HasCausalOrder:  true,
+						HasDisplayOrder: true,
 					}, nil
 				case "p2":
 					return remote.HistoryPage{
-						Ops:            []journal.Op{opNewerWriteSameSec, opPrevSec},
-						NextCursor:     "p3",
-						HasCausalOrder: true,
+						Ops:             []journal.Op{opNewerWriteSameSec, opPrevSec},
+						NextCursor:      "p3",
+						HasCausalOrder:  true,
+						HasDisplayOrder: true,
 					}, nil
 				default:
 					return remote.HistoryPage{}, fmt.Errorf("unexpected extra page fetch cursor=%q after leaving commit-second", req.Cursor)
@@ -1359,6 +1363,37 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 		}
 		if _, err := SessionLogEntries(context.Background(), s, "huge.md", false, 0); err == nil {
 			t.Fatalf("expected explicit pagination error when NextCursor exceeds maxHistoryPages, got nil")
+		}
+	})
+
+	t.Run("CausalWithoutDisplayMetadataFallsBackForPositiveLimit", func(t *testing.T) {
+		base := sharedRemote(t)
+		hb := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				return remote.HistoryPage{
+					Ops: []journal.Op{
+						{Seq: 1, Lamport: 1, Time: t0, Device: "dev-zzz", Kind: journal.KindPut, Path: "old-edit.md", Blob: sha("old")},
+						{Seq: 2, Lamport: 2, Time: t0, Device: "dev-aaa", Kind: journal.KindPut, Path: "new-edit.md", Blob: sha("new")},
+					},
+					HasCausalOrder:  true,
+					HasDisplayOrder: false,
+				}, nil
+			},
+		}
+		s := newDevice(t, "dev-disp-fb", hb)
+		if err := s.Store.AppendOps("dev-disp-fb", []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Mtime: t0.Add(-5 * time.Minute), Device: "dev-zzz", Kind: journal.KindPut, Path: "old-edit.md", Blob: sha("old")},
+			{Seq: 2, Lamport: 2, Time: t0, Mtime: t0.Add(-10 * time.Second), Device: "dev-aaa", Kind: journal.KindPut, Path: "new-edit.md", Blob: sha("new")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := SessionLogEntries(context.Background(), s, "", false, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Path != "new-edit.md" {
+			t.Fatalf("positive limit without HasDisplayOrder = %+v, want local Mtime winner new-edit.md", got)
 		}
 	})
 }

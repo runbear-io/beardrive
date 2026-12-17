@@ -151,10 +151,11 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 
 var errHistoryPaginationIncomplete = errors.New("remote history exceeded pagination limit")
 
-func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
+func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, bool, error) {
 	var remoteOps []journal.Op
 	hasNonEmpty := false
 	causal := true
+	display := true
 	cursor := ""
 	validCount := 0
 	var boundaryTime time.Time
@@ -176,12 +177,15 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		}
 		page, err := hc.GetHistory(ctx, req)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if len(page.Ops) > 0 {
 			hasNonEmpty = true
 			if !page.HasCausalOrder {
 				causal = false
+			}
+			if !page.HasDisplayOrder {
+				display = false
 			}
 			for _, op := range page.Ops {
 				if ct := CommitTime(op); !ct.IsZero() {
@@ -194,21 +198,21 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		}
 		remoteOps = append(remoteOps, page.Ops...)
 		if page.NextCursor == "" {
-			return remoteOps, hasNonEmpty && causal, nil
+			return remoteOps, hasNonEmpty && causal, hasNonEmpty && display, nil
 		}
 		if limit > 0 && validCount >= limit && len(page.Ops) > 0 {
 			last := page.Ops[len(page.Ops)-1]
 			if !last.Time.IsZero() && !boundaryTime.IsZero() && last.Time.Truncate(time.Second).Before(boundaryTime.Truncate(time.Second)) {
-				return remoteOps, hasNonEmpty && causal, nil
+				return remoteOps, hasNonEmpty && causal, hasNonEmpty && display, nil
 			}
 		}
 		if _, dup := seenCursors[page.NextCursor]; dup {
-			return nil, false, fmt.Errorf("%w: repeated cursor %q", errHistoryPaginationIncomplete, page.NextCursor)
+			return nil, false, false, fmt.Errorf("%w: repeated cursor %q", errHistoryPaginationIncomplete, page.NextCursor)
 		}
 		seenCursors[page.NextCursor] = struct{}{}
 		cursor = page.NextCursor
 	}
-	return nil, false, fmt.Errorf("%w (%d pages)", errHistoryPaginationIncomplete, maxHistoryPages)
+	return nil, false, false, fmt.Errorf("%w (%d pages)", errHistoryPaginationIncomplete, maxHistoryPages)
 }
 
 // SessionLogEntries returns volume history newest first: reverse causal
@@ -238,7 +242,7 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 	}
 
 	effectivePrefix := isPrefix
-	remoteOps, causal, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
+	remoteOps, causal, display, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
 	if err != nil {
 		if errors.Is(err, errHistoryPaginationIncomplete) {
 			return nil, err
@@ -246,7 +250,7 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 		return fallback()
 	}
 	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		prefixOps, prefixCausal, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
 		if perr != nil {
 			if errors.Is(perr, errHistoryPaginationIncomplete) {
 				return nil, perr
@@ -254,13 +258,13 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 		} else if len(prefixOps) > 0 {
 			remoteOps = prefixOps
 			causal = prefixCausal
+			display = prefixDisplay
 			effectivePrefix = true
 		}
 	}
-	// If the hub lacks causal/display ordering metadata (e.g., legacy v0.20 hub without
-	// op_time/mtime/X-Bdrive-History-Order), fall back to the local journal for both
-	// causal restore ordering (limit == 0) and sub-second/Mtime display sorting (limit > 0).
-	if len(remoteOps) > 0 && !causal {
+	// If the hub lacks causal metadata (limit == 0) or display/mtime metadata (limit > 0),
+	// fall back to the local journal for exact ordering.
+	if len(remoteOps) > 0 && ((limit == 0 && !causal) || (limit > 0 && !display)) {
 		return fallback()
 	}
 

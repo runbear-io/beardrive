@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -903,8 +904,8 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	}
 	if page.Ops[0].Kind != journal.KindPut || page.Ops[0].Device != "dev-a" || page.Ops[0].DeviceName != "Mac" ||
 		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 ||
-		page.Ops[0].Time.Nanosecond() != 123456789 || page.Ops[0].Mtime.Nanosecond() != 500000000 || !page.HasCausalOrder {
-		t.Fatalf("add op mismatch: %+v HasCausalOrder=%v", page.Ops[0], page.HasCausalOrder)
+		page.Ops[0].Time.Nanosecond() != 123456789 || page.Ops[0].Mtime.Nanosecond() != 500000000 || !page.HasCausalOrder || !page.HasDisplayOrder {
+		t.Fatalf("add op mismatch: %+v HasCausalOrder=%v HasDisplayOrder=%v", page.Ops[0], page.HasCausalOrder, page.HasDisplayOrder)
 	}
 	if page.Ops[1].Kind != journal.KindPut || page.Ops[1].Base != "sha-add" || page.Ops[1].Blob != "sha-edit" {
 		t.Fatalf("edit op mismatch: %+v", page.Ops[1])
@@ -965,7 +966,8 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 		t.Fatalf("expected HasCausalOrder=false when op_time and header are missing even with lamport>0")
 	}
 
-	// Without explicit header, complete (op_time + lamport) on every entry still marks HasCausalOrder == true.
+	// Without explicit header, complete (op_time + lamport) on every entry sets HasCausalOrder=true,
+	// while omitting mtime leaves HasDisplayOrder=false so log -n falls back to local Mtime order.
 	completeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00.25Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
@@ -980,8 +982,31 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("complete GetHistory: %v", err)
 	}
-	if !cpage.HasCausalOrder || cpage.Ops[0].Time.Nanosecond() != 250000000 {
-		t.Fatalf("expected HasCausalOrder=true with full op_time+lamport, got %+v", cpage)
+	if !cpage.HasCausalOrder || cpage.HasDisplayOrder || cpage.Ops[0].Time.Nanosecond() != 250000000 {
+		t.Fatalf("expected HasCausalOrder=true HasDisplayOrder=false without mtime/header, got %+v", cpage)
+	}
+
+	// Non-UTF-8 paths recover via path_raw only when lossy(path_raw) matches path; forged path_raw is ignored.
+	rawPath := "caf\xe9\xff.md"
+	rawB64 := journal.EncodePathRaw(rawPath)
+	rawHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		_, _ = fmt.Fprintf(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00Z","kind":"add","path":"caf\ufffd\ufffd.md","path_raw":%q,"blob":"sha-raw","device":{"id":"d1"},"seq":1,"lamport":1},{"time":"2026-12-17T10:01:00Z","op_time":"2026-12-17T10:01:00Z","kind":"add","path":"safe.md","path_raw":"ZXZpbC5tZA==","blob":"sha-forged","device":{"id":"d1"},"seq":2,"lamport":2}]}`, rawB64)
+	}))
+	defer rawHub.Close()
+	rbe, err := Open(ctx, rawHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbe.Close()
+	rpage, err := rbe.(HistoryClient).GetHistory(ctx, HistoryRequest{})
+	if err != nil {
+		t.Fatalf("raw GetHistory: %v", err)
+	}
+	if len(rpage.Ops) != 2 || rpage.Ops[0].Path != rawPath || rpage.Ops[1].Path != "safe.md" {
+		t.Fatalf("path_raw resolution mismatch: got [%q, %q], want [%q, %q]",
+			rpage.Ops[0].Path, rpage.Ops[1].Path, rawPath, "safe.md")
 	}
 }
 

@@ -83,6 +83,14 @@ delete the file here and let the next sync carry it.`,
 			if sess.Store != nil {
 				defer sess.Store.Close()
 			}
+			// Sync before picking/restoring when mutating so the local worktree and
+			// fold_winners match the hub; otherwise restoring A when hub moved A->B
+			// writes identical bytes locally, scan sees no change, and pull overwrites with B.
+			if !list {
+				if _, err := sess.Cycle(cmd.Context()); err != nil {
+					return err
+				}
+			}
 			all, err := syncer.SessionLogEntries(cmd.Context(), sess, rel, false, 0) // newest first
 			if err != nil {
 				return err
