@@ -151,7 +151,18 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 
 var errHistoryPaginationIncomplete = errors.New("remote history exceeded pagination limit")
 
-func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, bool, error) {
+func matchesPathFilter(opPath, pathFilter string, asPrefix bool) bool {
+	if pathFilter == "" {
+		return true
+	}
+	if asPrefix {
+		cleanPrefix := strings.TrimSuffix(pathFilter, "/")
+		return opPath == cleanPrefix || strings.HasPrefix(opPath, cleanPrefix+"/")
+	}
+	return opPath == pathFilter
+}
+
+func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, queryPrefix, matchPrefix bool, limit int) ([]journal.Op, bool, bool, error) {
 	var remoteOps []journal.Op
 	hasNonEmpty := false
 	causal := true
@@ -169,7 +180,7 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 			Cursor: cursor,
 		}
 		if pathFilter != "" {
-			if isPrefix {
+			if queryPrefix {
 				req.Prefix = strings.TrimSuffix(pathFilter, "/")
 			} else {
 				req.Path = pathFilter
@@ -188,6 +199,12 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 				display = false
 			}
 			for _, op := range page.Ops {
+				// /history?path= follows rename chains and returns prior paths; filter to
+				// the requested path (and children when matching prefix) before counting toward limit.
+				if !matchesPathFilter(op.Path, pathFilter, matchPrefix) {
+					continue
+				}
+				remoteOps = append(remoteOps, op)
 				if ct := CommitTime(op); !ct.IsZero() {
 					validCount++
 					if limit > 0 && validCount == limit {
@@ -196,7 +213,6 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 				}
 			}
 		}
-		remoteOps = append(remoteOps, page.Ops...)
 		if page.NextCursor == "" {
 			return remoteOps, hasNonEmpty && causal, hasNonEmpty && display, nil
 		}
@@ -253,16 +269,17 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 	var remoteOps []journal.Op
 	var causal, display bool
 	if limit > 0 && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		// Display logs follow LogEntries' path contract (exact path + directory children)
-		// regardless of whether the path is currently a file, directory, or absent.
-		exactOps, exactCausal, exactDisplay, err := fetchHistoryPages(ctx, hc, pathFilter, false, limit)
+		// Display logs follow LogEntries' path contract (exact path + directory children,
+		// without rename ancestors) regardless of whether the path is currently a file,
+		// directory, or absent.
+		exactOps, exactCausal, exactDisplay, err := fetchHistoryPages(ctx, hc, pathFilter, false, true, limit)
 		if err != nil {
 			if errors.Is(err, errHistoryPaginationIncomplete) {
 				return nil, false, err
 			}
 			return fallback()
 		}
-		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, true, limit)
 		if perr != nil {
 			if errors.Is(perr, errHistoryPaginationIncomplete) {
 				return nil, false, perr
@@ -282,7 +299,7 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 		}
 	} else {
 		var err error
-		remoteOps, causal, display, err = fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
+		remoteOps, causal, display, err = fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, effectivePrefix, limit)
 		if err != nil {
 			if errors.Is(err, errHistoryPaginationIncomplete) {
 				return nil, false, err
@@ -290,7 +307,7 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 			return fallback()
 		}
 		if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-			prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+			prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, true, limit)
 			if perr != nil {
 				if errors.Is(perr, errHistoryPaginationIncomplete) {
 					return nil, false, perr
@@ -316,16 +333,9 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 		st, _ := s.Store.LoadSync()
 		pushedSeq := s.effectivePushedSeq(st)
 		if localOps, err := s.Store.OwnUnpushedOps(s.Device.ID, pushedSeq); err == nil {
-			cleanPrefix := strings.TrimSuffix(pathFilter, "/")
 			for _, op := range localOps {
-				if pathFilter != "" {
-					if effectivePrefix {
-						if op.Path != cleanPrefix && !strings.HasPrefix(op.Path, cleanPrefix+"/") {
-							continue
-						}
-					} else if op.Path != pathFilter {
-						continue
-					}
+				if !matchesPathFilter(op.Path, pathFilter, effectivePrefix) {
+					continue
 				}
 				unpushed = append(unpushed, op)
 			}

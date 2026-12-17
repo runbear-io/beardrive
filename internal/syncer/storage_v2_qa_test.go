@@ -1088,6 +1088,44 @@ func TestStorageV2_PrefixLookupFailureFallsBackInsteadOfPartialSuccess(t *testin
 	}
 }
 
+func TestStorageV2_LogPathExcludesHubRenameAncestorsAndPagesPastFiltered(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	opOldAncestor := journal.Op{Seq: 1, Lamport: 1, Time: t0.Add(time.Minute), Mtime: t0.Add(time.Minute), Device: "peer", Kind: journal.KindPut, Path: "old.md", Blob: sha("old"), Size: 3}
+	opTarget := journal.Op{Seq: 2, Lamport: 2, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "new.md", Blob: sha("new"), Size: 3}
+
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			if req.Path == "new.md" {
+				if req.Cursor == "" {
+					// Hub returns rename-chain ancestor first (newer timestamp), with next page holding new.md.
+					return remote.HistoryPage{
+						Ops:             []journal.Op{opOldAncestor},
+						NextCursor:      "p2",
+						HasCausalOrder:  true,
+						HasDisplayOrder: true,
+					}, nil
+				}
+				return remote.HistoryPage{
+					Ops:             []journal.Op{opTarget},
+					HasCausalOrder:  true,
+					HasDisplayOrder: true,
+				}, nil
+			}
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-rename-filter", hb)
+	got, err := SessionLogEntries(context.Background(), s, "new.md", false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "new.md" || got[0].Blob != sha("new") {
+		t.Fatalf("filtered online log -n 1 = %+v, want [new.md] (excluding old.md rename ancestor)", got)
+	}
+}
+
 func TestStorageV2_SiblingMountRecoversReclaimedWritableBlobOffline(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 	be := sharedRemote(t)
