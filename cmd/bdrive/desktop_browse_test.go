@@ -552,6 +552,24 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 				}}
 			} else if pathFilter == "shared.md" {
 				out["current_blob"] = shaRemote
+			} else if pathFilter == "hub-wins.md" {
+				out["current_blob"] = shaRemote
+				if q.Get("actor") != "agent" {
+					out["entries"] = []desktopHistoryEntry{{
+						Time:    tHubOld.Format(time.RFC3339),
+						OpTime:  tHubOld.Format(time.RFC3339Nano),
+						Kind:    "put",
+						Path:    "hub-wins.md",
+						Size:    11,
+						Blob:    shaRemote,
+						Device:  desktopHistoryDevice{ID: "peer-2"},
+						Seq:     1,
+						Lamport: 20,
+						Live:    true,
+					}}
+				} else {
+					out["entries"] = []desktopHistoryEntry{}
+				}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -580,6 +598,7 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		"shared.md":        "refilled locally",
 		"hub-refilled.md":  "refilled locally",
 		"local-emptied.md": "",
+		"hub-wins.md":      "refilled locally",
 	} {
 		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -618,6 +637,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 4, Lamport: 6, Time: tLocal.Add(-time.Minute), Kind: journal.KindPut, Path: "local-emptied.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
 		// Seq 5: newest unpushed edit on shared.md (updates /history & current_blob).
 		{Seq: 5, Lamport: 7, Time: tLocal, Kind: journal.KindPut, Path: "shared.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
+		// Seq 6: lower-Lamport unpushed edit on hub-wins.md (Lamport 3 < hub Lamport 20; placed older than page1).
+		{Seq: 6, Lamport: 3, Time: now.Add(-15 * time.Minute), Kind: journal.KindPut, Path: "hub-wins.md", Blob: shaRefilled, Size: 16, Mode: 0o644, Session: "sess-1"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -668,21 +689,32 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		seenSeq[k] = true
 	}
 
-	// (b) ?path=shared.md updates current_blob from local unpushed state.
+	// (b) ?path=shared.md updates current_blob from local unpushed state;
+	// ?path=hub-wins.md preserves hub's causally higher Lamport winner (20 > 3), even under ?actor=agent.
 	var pathHist desktopHistoryResponse
 	getJSON("/api/p/"+hubID+"/history?path=shared.md", &pathHist)
 	if pathHist.CurrentBlob == nil || *pathHist.CurrentBlob != shaRefilled {
 		t.Fatalf("path history current_blob = %v, want %s", pathHist.CurrentBlob, shaRefilled)
 	}
+	var hubWinsHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=hub-wins.md", &hubWinsHist)
+	if hubWinsHist.CurrentBlob == nil || *hubWinsHist.CurrentBlob != shaRemote {
+		t.Fatalf("hub-wins current_blob = %v, want hub winner %s", hubWinsHist.CurrentBlob, shaRemote)
+	}
+	var hubWinsFiltered desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=hub-wins.md&actor=agent", &hubWinsFiltered)
+	if hubWinsFiltered.CurrentBlob == nil || *hubWinsFiltered.CurrentBlob != shaRemote {
+		t.Fatalf("filtered hub-wins current_blob = %v, want hub winner %s", hubWinsFiltered.CurrentBlob, shaRemote)
+	}
 
-	// (c) /history/summary adds seq 3,4,5 (1 agent + 2 human = +3 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3,4,5,6 (2 agent + 2 human = +4 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 6 || sum.Agent != 1 || sum.Human != 5 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=6 Agent=1 Human=5 Devices=2", sum)
+	if sum.Total != 7 || sum.Agent != 2 || sum.Human != 5 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=7 Agent=2 Human=5 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 1 || sum.Days[1].Human != 4 {
-		t.Fatalf("today bar = %+v, want Agent=1 Human=4", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 4 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=4", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.

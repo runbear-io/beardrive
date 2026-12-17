@@ -821,7 +821,7 @@ func (b *volumesBackend) Get(ctx context.Context, key string) (io.ReadCloser, er
 			return nil, err
 		}
 		if f, err := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha); err == nil {
-			snap, serr := snapshotVerifiedBlob(f, sha, maxDesktopHubBlobBytes)
+			snap, serr := snapshotVerifiedBlob(f, sha)
 			_ = f.Close()
 			if serr == nil {
 				return snap, nil
@@ -836,8 +836,6 @@ func (b *volumesBackend) Get(ctx context.Context, key string) (io.ReadCloser, er
 	}
 	return nil, fs.ErrNotExist // no chunks/ or manifests/ locally
 }
-
-const maxDesktopHubBlobBytes int64 = 256 << 20
 
 type tempFileReadCloser struct {
 	*os.File
@@ -869,7 +867,7 @@ func isHexSHA256(s string) bool {
 	return true
 }
 
-func snapshotVerifiedBlob(r io.Reader, sha string, limit int64) (io.ReadCloser, error) {
+func snapshotVerifiedBlob(r io.Reader, sha string) (io.ReadCloser, error) {
 	tmp, err := os.CreateTemp("", "bdrive-desktop-blob-*")
 	if err != nil {
 		return nil, err
@@ -880,14 +878,9 @@ func snapshotVerifiedBlob(r io.Reader, sha string, limit int64) (io.ReadCloser, 
 		_ = os.Remove(name)
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(r, limit+1))
-	if err != nil {
+	if _, err := io.Copy(io.MultiWriter(tmp, h), r); err != nil {
 		cleanup()
 		return nil, err
-	}
-	if n > limit {
-		cleanup()
-		return nil, fmt.Errorf("blob %s exceeds %d byte desktop limit", sha[:12], limit)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
 		cleanup()
@@ -912,11 +905,6 @@ func (b *volumesBackend) fetchHubBlob(ctx context.Context, hubID, sha string) (i
 	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
 	}
 	u := strings.TrimRight(m.server, "/") + "/api/p/" + url.PathEscape(hubID) + "/blob?sha=" + url.QueryEscape(sha)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -944,7 +932,7 @@ func (b *volumesBackend) fetchHubBlob(ctx context.Context, hubID, sha string) (i
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("hub blob %s: HTTP %d", sha[:12], resp.StatusCode)
 	}
-	return snapshotVerifiedBlob(resp.Body, sha, maxDesktopHubBlobBytes)
+	return snapshotVerifiedBlob(resp.Body, sha)
 }
 
 func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object, error) {
