@@ -570,6 +570,36 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 				} else {
 					out["entries"] = []desktopHistoryEntry{}
 				}
+			} else if pathFilter == "skewed.md" {
+				out["current_blob"] = shaRemote
+				if cursor == "" {
+					out["entries"] = []desktopHistoryEntry{{
+						Time:    now.Add(-time.Minute).Format(time.RFC3339),
+						OpTime:  now.Add(-time.Minute).Format(time.RFC3339Nano),
+						Kind:    "put",
+						Path:    "skewed.md",
+						Size:    16,
+						Blob:    shaRefilled,
+						Device:  desktopHistoryDevice{ID: "peer-1"},
+						Seq:     1,
+						Lamport: 1,
+						Live:    false,
+					}}
+					out["next_cursor"] = "skewed-p2"
+				} else if cursor == "skewed-p2" {
+					out["entries"] = []desktopHistoryEntry{{
+						Time:    tHubOld.Format(time.RFC3339),
+						OpTime:  tHubOld.Format(time.RFC3339Nano),
+						Kind:    "put",
+						Path:    "skewed.md",
+						Size:    11,
+						Blob:    shaRemote,
+						Device:  desktopHistoryDevice{ID: "peer-2"},
+						Seq:     1,
+						Lamport: 50,
+						Live:    true,
+					}}
+				}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -599,6 +629,7 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		"hub-refilled.md":  "refilled locally",
 		"local-emptied.md": "",
 		"hub-wins.md":      "refilled locally",
+		"skewed.md":        "refilled locally",
 	} {
 		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -639,6 +670,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 5, Lamport: 7, Time: tLocal, Kind: journal.KindPut, Path: "shared.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
 		// Seq 6: lower-Lamport unpushed edit on hub-wins.md (Lamport 3 < hub Lamport 20; placed older than page1).
 		{Seq: 6, Lamport: 3, Time: now.Add(-15 * time.Minute), Kind: journal.KindPut, Path: "hub-wins.md", Blob: shaRefilled, Size: 16, Mode: 0o644, Session: "sess-1"},
+		// Seq 7: unpushed edit on skewed.md (Lamport 10 < hub page-2 Lamport 50; placed older than page1).
+		{Seq: 7, Lamport: 10, Time: now.Add(-12 * time.Minute), Kind: journal.KindPut, Path: "skewed.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -706,15 +739,20 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	if hubWinsFiltered.CurrentBlob == nil || *hubWinsFiltered.CurrentBlob != shaRemote {
 		t.Fatalf("filtered hub-wins current_blob = %v, want hub winner %s", hubWinsFiltered.CurrentBlob, shaRemote)
 	}
+	var skewedHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=skewed.md", &skewedHist)
+	if skewedHist.CurrentBlob == nil || *skewedHist.CurrentBlob != shaRemote {
+		t.Fatalf("skewed current_blob = %v, want page-2 hub winner %s", skewedHist.CurrentBlob, shaRemote)
+	}
 
-	// (c) /history/summary adds seq 3,4,5,6 (2 agent + 2 human = +4 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3,4,5,6,7 (2 agent + 3 human = +5 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 7 || sum.Agent != 2 || sum.Human != 5 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=7 Agent=2 Human=5 Devices=2", sum)
+	if sum.Total != 8 || sum.Agent != 2 || sum.Human != 6 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=8 Agent=2 Human=6 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 4 {
-		t.Fatalf("today bar = %+v, want Agent=2 Human=4", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 5 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=5", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.

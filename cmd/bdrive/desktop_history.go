@@ -312,18 +312,42 @@ func hasHistoryQueryFilter(q url.Values) bool {
 	return false
 }
 
-func hubCausalWinnerForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) (journal.Op, bool) {
+const maxDesktopCausalPages = 200
+
+func hubCausalWinnerForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) (journal.Op, bool, bool) {
 	if hubResp != nil && hubResp.NextCursor == "" && !hasHistoryQueryFilter(q) {
-		return causalWinnerEntryForPath(hubResp.Entries, reqPath)
+		best, found := causalWinnerEntryForPath(hubResp.Entries, reqPath)
+		return best, found, true
 	}
-	var probe desktopHistoryResponse
-	if fetchHubProjectJSON(ctx, hubID, "/history?path="+url.QueryEscape(reqPath)+"&n=100", &probe) {
-		return causalWinnerEntryForPath(probe.Entries, reqPath)
+	var best journal.Op
+	found := false
+	cursor := ""
+	seenCursors := make(map[string]bool)
+	for page := 0; page < maxDesktopCausalPages; page++ {
+		pathQ := "/history?path=" + url.QueryEscape(reqPath) + "&n=500"
+		if cursor != "" {
+			pathQ += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var probe desktopHistoryResponse
+		if !fetchHubProjectJSON(ctx, hubID, pathQ, &probe) {
+			return journal.Op{}, false, false
+		}
+		if pageBest, ok := causalWinnerEntryForPath(probe.Entries, reqPath); ok {
+			if !found || journal.Less(best, pageBest) {
+				best = pageBest
+				found = true
+			}
+		}
+		if probe.NextCursor == "" {
+			return best, found, true
+		}
+		if seenCursors[probe.NextCursor] {
+			return journal.Op{}, false, false
+		}
+		seenCursors[probe.NextCursor] = true
+		cursor = probe.NextCursor
 	}
-	if hubResp != nil {
-		return causalWinnerEntryForPath(hubResp.Entries, reqPath)
-	}
-	return journal.Op{}, false
+	return journal.Op{}, false, false
 }
 
 func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.HandlerFunc {
@@ -415,8 +439,8 @@ func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.Han
 				}
 			}
 			if hasLocal {
-				bestHub, hasHub := hubCausalWinnerForPath(r.Context(), r.PathValue("project"), reqPath, q, &hubResp)
-				if !hasHub || journal.Less(bestHub, bestLocal) {
+				bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), r.PathValue("project"), reqPath, q, &hubResp)
+				if complete && (!hasHub || journal.Less(bestHub, bestLocal)) {
 					hubResp.CurrentBlob = localResp.CurrentBlob
 					updatedBlob = true
 				}
@@ -733,7 +757,7 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 		}
 
 		for p, op := range latestByPath {
-			if bestHub, hasHub := hubCausalWinnerForPath(r.Context(), hubID, p, nil, nil); hasHub && journal.Less(op, bestHub) {
+			if bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), hubID, p, nil, nil); !complete || (hasHub && journal.Less(op, bestHub)) {
 				continue
 			}
 			if op.Kind != journal.KindPut || op.Link != "" || op.Size > 0 {

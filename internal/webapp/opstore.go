@@ -3435,8 +3435,12 @@ func (s *OpStore) unsealSnapshotCursor(ctx context.Context, project string, vis 
 	return cur, nil
 }
 
-func snapshotOpFromFileInfo(path string, fi FileInfo) journal.Op {
-	return journal.Op{
+func snapshotOpFromFileInfo(path string, fi FileInfo, deleted bool) journal.Op {
+	kind := journal.KindPut
+	if deleted {
+		kind = journal.KindDelete
+	}
+	op := journal.Op{
 		Seq:        fi.Seq,
 		Lamport:    fi.Lamport,
 		Time:       fi.Time,
@@ -3445,13 +3449,16 @@ func snapshotOpFromFileInfo(path string, fi FileInfo) journal.Op {
 		Author:     fi.Author,
 		User:       fi.User,
 		UserName:   fi.UserName,
-		Kind:       journal.KindPut,
+		Kind:       kind,
 		Path:       path,
-		Blob:       fi.Blob,
-		Size:       fi.Size,
-		Mode:       fi.Mode,
-		Link:       fi.Link,
 	}
+	if !deleted {
+		op.Blob = fi.Blob
+		op.Size = fi.Size
+		op.Mode = fi.Mode
+		op.Link = fi.Link
+	}
+	return op
 }
 
 // SnapshotFiles returns one paginated slice of currently live files anchored to
@@ -3497,7 +3504,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 
 	var nextCur snapshotCursor
 	if cur.Phase == "raw" {
-		raws, err := s.listRawLiveFilesWith(ctx, tx, project, vis)
+		raws, err := s.listRawSnapshotFilesWith(ctx, tx, project, vis)
 		if err != nil {
 			return SnapshotFilesResult{}, err
 		}
@@ -3512,7 +3519,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 				nextCur = snapshotCursor{Phase: "raw", HasAfter: true, After: lastRaw}
 				break
 			}
-			res.Ops = append(res.Ops, snapshotOpFromFileInfo(r.path, r.fi))
+			res.Ops = append(res.Ops, snapshotOpFromFileInfo(r.path, r.fi, r.deleted))
 			lastRaw = []byte(r.path)
 		}
 		if !res.HasMore {
@@ -3530,7 +3537,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 			}
 			var b strings.Builder
 			args := []any{project}
-			b.WriteString(`SELECT ` + liveFileCols + `, path FROM project_files WHERE project = ? AND deleted = 0`)
+			b.WriteString(`SELECT ` + liveFileCols + `, deleted, path FROM project_files WHERE project = ?`)
 			appendExcludeRawPathSQL(&b, &args)
 			if cur.HasAfter {
 				b.WriteString(` AND path > ?`)
@@ -3546,19 +3553,21 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 			}
 			sqlCount := 0
 			type pfRow struct {
-				path   string
-				rawKey string
-				fi     FileInfo
+				path    string
+				rawKey  string
+				fi      FileInfo
+				deleted bool
 			}
 			var pageRows []pfRow
 			for rows.Next() {
 				var pKey, opTime, rawKey string
 				var mode int64
+				var delInt int
 				var fi FileInfo
 				if err := rows.Scan(
 					&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
 					&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
-					&rawKey,
+					&delInt, &rawKey,
 				); err != nil {
 					rows.Close()
 					return SnapshotFilesResult{}, err
@@ -3568,7 +3577,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 				}
 				fi.Mode = uint32(mode)
 				sqlCount++
-				pageRows = append(pageRows, pfRow{path: decodeSQLPathKey(pKey), rawKey: rawKey, fi: fi})
+				pageRows = append(pageRows, pfRow{path: decodeSQLPathKey(pKey), rawKey: rawKey, fi: fi, deleted: delInt != 0})
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
@@ -3586,7 +3595,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 					res.HasMore = true
 					break
 				}
-				res.Ops = append(res.Ops, snapshotOpFromFileInfo(row.path, row.fi))
+				res.Ops = append(res.Ops, snapshotOpFromFileInfo(row.path, row.fi, row.deleted))
 				cur = snapshotCursor{Phase: "utf8", HasAfter: true, After: []byte(row.rawKey)}
 				nextCur = cur
 			}
@@ -6372,6 +6381,12 @@ type rawLiveEntry struct {
 	fi   FileInfo
 }
 
+type rawSnapshotEntry struct {
+	path    string
+	fi      FileInfo
+	deleted bool
+}
+
 func appendExcludeRawPathSQL(b *strings.Builder, args *[]any) {
 	b.WriteString(` AND (path < ? OR path >= ?)`)
 	*args = append(*args, rawPathSQLPrefix, rawPathSQLUpper)
@@ -6382,24 +6397,55 @@ func (s *OpStore) listRawLiveFiles(ctx context.Context, project string, vis path
 }
 
 func (s *OpStore) listRawLiveFilesWith(ctx context.Context, q opQuerier, project string, vis pathFilter) ([]rawLiveEntry, error) {
-	rows, err := q.QueryContext(ctx,
-		s.q(`SELECT `+liveFileCols+` FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ?`),
-		project, rawPathSQLPrefix, rawPathSQLUpper,
-	)
+	entries, err := s.listRawFilesWith(ctx, q, project, vis, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]rawLiveEntry, len(entries))
+	for i, e := range entries {
+		out[i] = rawLiveEntry{path: e.path, fi: e.fi}
+	}
+	return out, nil
+}
+
+func (s *OpStore) listRawSnapshotFilesWith(ctx context.Context, q opQuerier, project string, vis pathFilter) ([]rawSnapshotEntry, error) {
+	return s.listRawFilesWith(ctx, q, project, vis, true)
+}
+
+func (s *OpStore) listRawFilesWith(ctx context.Context, q opQuerier, project string, vis pathFilter, includeDeleted bool) ([]rawSnapshotEntry, error) {
+	var b strings.Builder
+	b.WriteString(`SELECT ` + liveFileCols + `, deleted FROM project_files WHERE project = ?`)
+	if !includeDeleted {
+		b.WriteString(` AND deleted = 0`)
+	}
+	b.WriteString(` AND path >= ? AND path < ?`)
+	rows, err := q.QueryContext(ctx, s.q(b.String()), project, rawPathSQLPrefix, rawPathSQLUpper)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []rawLiveEntry
+	var out []rawSnapshotEntry
 	for rows.Next() {
-		p, fi, err := scanLiveFileRow(rows)
-		if err != nil {
+		var pKey, opTime string
+		var mode int64
+		var delInt int
+		var fi FileInfo
+		if err := rows.Scan(
+			&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
+			&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+			&delInt,
+		); err != nil {
 			return nil, err
 		}
+		if opTime != "" {
+			fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		}
+		fi.Mode = uint32(mode)
+		p := decodeSQLPathKey(pKey)
 		if vis.hides() && !vis.canRead(p) {
 			continue
 		}
-		out = append(out, rawLiveEntry{path: p, fi: fi})
+		out = append(out, rawSnapshotEntry{path: p, fi: fi, deleted: delInt != 0})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

@@ -102,7 +102,7 @@ func TestSyncSnapshot_PaginationHeadersAndRawPaths(t *testing.T) {
 		t.Fatalf("push: %d %s", pushRec.Code, pushRec.Body)
 	}
 
-	// Paginate with limit=2 across all 6 live files (2 raw + 4 utf8).
+	// Paginate with limit=2 across all 7 snapshot entries (2 raw + 4 live utf8 + 1 deleted tombstone gone.md).
 	seen := map[string]journal.Op{}
 	cursor := ""
 	pages := 0
@@ -136,8 +136,8 @@ func TestSyncSnapshot_PaginationHeadersAndRawPaths(t *testing.T) {
 		if out.OwnMaxSeq == nil || *out.OwnMaxSeq != 8 {
 			t.Fatalf("page %d own_max_seq=%v, want 8", pages, out.OwnMaxSeq)
 		}
-		if len(out.Ops) != 2 {
-			t.Fatalf("page %d len(ops)=%d, want 2 (%+v)", pages, len(out.Ops), out.Ops)
+		if (out.HasMore && len(out.Ops) != 2) || (!out.HasMore && (len(out.Ops) < 1 || len(out.Ops) > 2)) {
+			t.Fatalf("page %d len(ops)=%d has_more=%v, unexpected (%+v)", pages, len(out.Ops), out.HasMore, out.Ops)
 		}
 		for _, op := range out.Ops {
 			if _, dup := seen[op.Path]; dup {
@@ -157,11 +157,11 @@ func TestSyncSnapshot_PaginationHeadersAndRawPaths(t *testing.T) {
 		cursor = out.NextPath
 	}
 
-	if len(seen) != 6 {
-		t.Fatalf("collected %d live files, want 6: %v", len(seen), seen)
+	if len(seen) != 7 {
+		t.Fatalf("collected %d snapshot entries, want 7: %v", len(seen), seen)
 	}
-	if _, ok := seen["gone.md"]; ok {
-		t.Fatal("deleted file gone.md appeared in snapshot")
+	if goneOp, ok := seen["gone.md"]; !ok || goneOp.Kind != journal.KindDelete || goneOp.Lamport != 4 || goneOp.Seq != 4 || goneOp.Blob != "" || goneOp.Size != 0 {
+		t.Fatalf("deleted tombstone gone.md = %+v (present=%v), want KindDelete Lamport=4 Seq=4", goneOp, ok)
 	}
 	if op, ok := seen[rawNonUTF8]; !ok || op.Blob != sha1 {
 		t.Fatalf("missing or wrong non-UTF-8 path: %+v", op)

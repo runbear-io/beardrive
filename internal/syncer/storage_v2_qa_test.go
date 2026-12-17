@@ -1678,3 +1678,100 @@ func TestStorageV2_MergeReadBlobVerifiesDigest(t *testing.T) {
 		t.Fatalf("readBlob should reject immutable blob exceeding max, got %d bytes", len(got))
 	}
 }
+
+func TestStorageV2_SnapshotPreservesDeleteTombstoneAgainstStaleOfflinePut(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	keepBody := "live file kept on hub\n"
+	keepSHA := sha(keepBody)
+	staleBody := "stale offline resurrection attempt\n"
+	staleSHA := sha(staleBody)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	const hubID = "11112222-3333-4444-8555-666677770502"
+	var mu sync.Mutex
+	var deliverStalePull bool
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/scope":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"scope":"tag-tomb"}`)
+		case "/api/p/" + hubID + "/sync/snapshot":
+			w.Header().Set("X-Bdrive-Snapshot", "1")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(remote.SyncSnapshotPage{
+				Ops: []journal.Op{
+					{Seq: 9, Lamport: 9, Time: t0, Device: "peer-a", Kind: journal.KindPut, Path: "keep.md", Blob: keepSHA, Size: int64(len(keepBody)), Mode: 0o644},
+					{Seq: 10, Lamport: 10, Time: t0.Add(time.Second), Device: "peer-a", Kind: journal.KindDelete, Path: "gone.md"},
+				},
+				Seq:        10,
+				MaxLamport: 10,
+				ScopeTag:   "tag-tomb",
+				HasMore:    false,
+			})
+		case "/api/p/" + hubID + "/sync/pull":
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			sendStale := deliverStalePull
+			mu.Unlock()
+			var ops []journal.Op
+			nextSeq := int64(10)
+			if sendStale {
+				nextSeq = 11
+				ops = []journal.Op{{
+					Seq: 1, Lamport: 2, Time: t0.Add(2 * time.Minute),
+					Device: "peer-offline", Kind: journal.KindPut, Path: "gone.md",
+					Blob: staleSHA, Size: int64(len(staleBody)), Mode: 0o644,
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(remote.PullOpsPage{Ops: ops, NextSeq: nextSeq, HasMore: false, ScopeTag: "tag-tomb"})
+		case "/api/p/" + hubID + "/store/object":
+			switch r.URL.Query().Get("key") {
+			case "blobs/" + keepSHA:
+				_, _ = w.Write([]byte(keepBody))
+			case "blobs/" + staleSHA:
+				_, _ = w.Write([]byte(staleBody))
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-tomb"}); err != nil {
+		t.Fatal(err)
+	}
+	be, err := remote.Open(context.Background(), hub.URL+"/p/"+hubID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	joiner := newDevice(t, "joiner-tomb", be)
+	res1 := cycle(t, joiner)
+	if res1.Offline {
+		t.Fatalf("snapshot join offline: %v", res1.OfflineErr)
+	}
+	if read(t, joiner.Folder, "keep.md") != keepBody {
+		t.Fatalf("keep.md mismatch after snapshot")
+	}
+	if exists(t, joiner.Folder, "gone.md") {
+		t.Fatalf("gone.md exists right after snapshot join")
+	}
+
+	// Now offline peer pushes a lower-Lamport put (Lamport 2 < delete Lamport 10).
+	mu.Lock()
+	deliverStalePull = true
+	mu.Unlock()
+	res2 := cycle(t, joiner)
+	if res2.Offline {
+		t.Fatalf("second cycle offline: %v", res2.OfflineErr)
+	}
+	if exists(t, joiner.Folder, "gone.md") {
+		t.Fatalf("stale offline put resurrected deleted file gone.md")
+	}
+	if read(t, joiner.Folder, "keep.md") != keepBody {
+		t.Fatalf("keep.md changed unexpectedly")
+	}
+}
