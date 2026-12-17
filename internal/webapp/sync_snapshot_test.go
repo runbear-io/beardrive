@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -496,4 +497,71 @@ func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
 		t.Fatalf("rawPath Entries = %+v, want path_raw=%q resolving to %q",
 			hqRaw.Entries, journal.EncodePathRaw(rawPath), rawPath)
 	}
+}
+
+func TestOpStore_SnapshotFiles_PreservesMtime(t *testing.T) {
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, driver string) {
+		ctx := context.Background()
+		proj := fmt.Sprintf("proj-snap-mtime-%s-%d", driver, time.Now().UnixNano())
+		commitT := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		utf8Mtime := commitT.Add(-10 * 24 * time.Hour)
+		rawMtime := commitT.Add(-5 * 24 * time.Hour)
+		rawPath := "notes/legacy-\xff-mtime.md"
+
+		batch := []journal.Op{
+			{
+				Seq: 1, Lamport: 1, Time: commitT, Mtime: utf8Mtime,
+				Device: "dev-a", Kind: journal.KindPut, Path: "src/ref.md",
+				Blob: strings.Repeat("a", 64), Size: 5, Mode: 0o644,
+			},
+			{
+				Seq: 2, Lamport: 2, Time: commitT.Add(time.Second), Mtime: rawMtime,
+				Device: "dev-a", Kind: journal.KindPut, Path: rawPath,
+				Blob: strings.Repeat("b", 64), Size: 6, Mode: 0o644,
+			},
+			{
+				Seq: 3, Lamport: 3, Time: commitT.Add(2 * time.Second),
+				Device: "dev-a", Kind: journal.KindPut, Path: "no-mtime.md",
+				Blob: strings.Repeat("c", 64), Size: 7, Mode: 0o644,
+			},
+			{
+				Seq: 4, Lamport: 4, Time: commitT.Add(3 * time.Second), Mtime: commitT.Add(-time.Hour),
+				Device: "dev-a", Kind: journal.KindPut, Path: "gone.md",
+				Blob: strings.Repeat("d", 64), Size: 4, Mode: 0o644,
+			},
+			{
+				Seq: 5, Lamport: 5, Time: commitT.Add(4 * time.Second),
+				Device: "dev-a", Kind: journal.KindDelete, Path: "gone.md",
+			},
+		}
+		if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+			Project:    proj,
+			JournalDev: "dev-a",
+			MarkBackfil: true,
+			Ops:        batch,
+		}); err != nil {
+			t.Fatalf("CommitOps: %v", err)
+		}
+
+		res, err := ops.SnapshotFiles(ctx, proj, "", "", 100, pathFilter{})
+		if err != nil {
+			t.Fatalf("SnapshotFiles: %v", err)
+		}
+		byPath := make(map[string]journal.Op, len(res.Ops))
+		for _, op := range res.Ops {
+			byPath[op.Path] = op
+		}
+		if got := byPath["src/ref.md"]; !got.Mtime.Equal(utf8Mtime) {
+			t.Fatalf("src/ref.md Mtime = %v, want %v", got.Mtime, utf8Mtime)
+		}
+		if got := byPath[rawPath]; !got.Mtime.Equal(rawMtime) {
+			t.Fatalf("rawPath Mtime = %v, want %v", got.Mtime, rawMtime)
+		}
+		if got := byPath["no-mtime.md"]; !got.Mtime.IsZero() {
+			t.Fatalf("no-mtime.md Mtime = %v, want zero", got.Mtime)
+		}
+		if got := byPath["gone.md"]; got.Kind != journal.KindDelete || !got.Mtime.IsZero() {
+			t.Fatalf("gone.md = %+v, want delete tombstone with zero Mtime", got)
+		}
+	})
 }

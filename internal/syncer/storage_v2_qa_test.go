@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1773,5 +1774,113 @@ func TestStorageV2_SnapshotPreservesDeleteTombstoneAgainstStaleOfflinePut(t *tes
 	}
 	if read(t, joiner.Folder, "keep.md") != keepBody {
 		t.Fatalf("keep.md changed unexpectedly")
+	}
+}
+
+func TestStorageV2_ColdJoinPreservesMtimeForStale(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	refBody := "reference spec content\n"
+	guideBody := "guide referencing src/ref.md\n"
+	refSHA := sha(refBody)
+	guideSHA := sha(guideBody)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// Commit order is inverted from Mtime: src/ref.md was committed later (now-1h)
+	// than docs/guide.md (now-2h), while its file Mtime is older (now-10d < now-5d).
+	ops := []journal.Op{
+		{
+			Seq: 1, Lamport: 1, Time: now.Add(-2 * time.Hour), Mtime: now.Add(-5 * 24 * time.Hour),
+			Device: "peer-a", Kind: journal.KindPut, Path: "docs/guide.md",
+			Blob: guideSHA, Size: int64(len(guideBody)), Mode: 0o644,
+		},
+		{
+			Seq: 2, Lamport: 2, Time: now.Add(-1 * time.Hour), Mtime: now.Add(-10 * 24 * time.Hour),
+			Device: "peer-a", Kind: journal.KindPut, Path: "src/ref.md",
+			Blob: refSHA, Size: int64(len(refBody)), Mode: 0o644,
+		},
+	}
+
+	const hubID = "11112222-3333-4444-8555-666677770503"
+	var serveSnapshot atomic.Bool
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/scope":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"scope":"tag-mtime"}`)
+		case "/api/p/" + hubID + "/sync/snapshot":
+			if !serveSnapshot.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-Bdrive-Snapshot", "1")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(remote.SyncSnapshotPage{
+				Ops:        ops,
+				Seq:        2,
+				MaxLamport: 2,
+				ScopeTag:   "tag-mtime",
+				HasMore:    false,
+			})
+		case "/api/p/" + hubID + "/sync/pull":
+			w.Header().Set("Content-Type", "application/json")
+			afterSeq := r.URL.Query().Get("after_seq")
+			var out []journal.Op
+			if afterSeq == "" || afterSeq == "0" {
+				out = ops
+			}
+			_ = json.NewEncoder(w).Encode(remote.PullOpsPage{Ops: out, NextSeq: 2, HasMore: false, ScopeTag: "tag-mtime"})
+		case "/api/p/" + hubID + "/store/object":
+			switch r.URL.Query().Get("key") {
+			case "blobs/" + refSHA:
+				_, _ = w.Write([]byte(refBody))
+			case "blobs/" + guideSHA:
+				_, _ = w.Write([]byte(guideBody))
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-mtime"}); err != nil {
+		t.Fatal(err)
+	}
+	be, err := remote.Open(context.Background(), hub.URL+"/p/"+hubID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	// 1. Incremental pull joiner (no /sync/snapshot header -> /sync/pull).
+	puller := newDevice(t, "joiner-pull", be)
+	if res := cycle(t, puller); res.Offline {
+		t.Fatalf("pull join offline: %v", res.OfflineErr)
+	}
+
+	// 2. Snapshot cold-joiner (/sync/snapshot enabled).
+	serveSnapshot.Store(true)
+	snapper := newDevice(t, "joiner-snap", be)
+	if res := cycle(t, snapper); res.Offline {
+		t.Fatalf("snapshot join offline: %v", res.OfflineErr)
+	}
+
+	pullTimes, err := puller.Store.PathDisplayTimes()
+	if err != nil {
+		t.Fatalf("pull PathDisplayTimes: %v", err)
+	}
+	snapTimes, err := snapper.Store.PathDisplayTimes()
+	if err != nil {
+		t.Fatalf("snap PathDisplayTimes: %v", err)
+	}
+	for _, p := range []string{"src/ref.md", "docs/guide.md"} {
+		if !pullTimes[p].Equal(snapTimes[p]) {
+			t.Fatalf("PathDisplayTimes[%s]: pull=%v snap=%v, want equal", p, pullTimes[p], snapTimes[p])
+		}
+	}
+	if !snapTimes["src/ref.md"].Before(snapTimes["docs/guide.md"]) {
+		t.Fatalf("expected src/ref.md (%v) before docs/guide.md (%v) so guide is not marked stale",
+			snapTimes["src/ref.md"], snapTimes["docs/guide.md"])
 	}
 }

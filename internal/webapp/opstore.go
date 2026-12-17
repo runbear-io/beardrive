@@ -3484,6 +3484,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 	defer tx.Rollback()
 
 	var res SnapshotFilesResult
+	var wins [][]byte
 	err = tx.QueryRowContext(ctx, s.q(`SELECT seq, max_lamport FROM project_seq WHERE project = ?`), project).Scan(&res.Seq, &res.MaxLamport)
 	if errors.Is(err, sql.ErrNoRows) {
 		res.Seq, res.MaxLamport = 0, 0
@@ -3520,6 +3521,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 				break
 			}
 			res.Ops = append(res.Ops, snapshotOpFromFileInfo(r.path, r.fi, r.deleted))
+			wins = append(wins, r.win)
 			lastRaw = []byte(r.path)
 		}
 		if !res.HasMore {
@@ -3537,7 +3539,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 			}
 			var b strings.Builder
 			args := []any{project}
-			b.WriteString(`SELECT ` + liveFileCols + `, deleted, path FROM project_files WHERE project = ?`)
+			b.WriteString(`SELECT ` + liveFileCols + `, deleted, path, win FROM project_files WHERE project = ?`)
 			appendExcludeRawPathSQL(&b, &args)
 			if cur.HasAfter {
 				b.WriteString(` AND path > ?`)
@@ -3557,17 +3559,19 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 				rawKey  string
 				fi      FileInfo
 				deleted bool
+				win     []byte
 			}
 			var pageRows []pfRow
 			for rows.Next() {
 				var pKey, opTime, rawKey string
 				var mode int64
 				var delInt int
+				var win []byte
 				var fi FileInfo
 				if err := rows.Scan(
 					&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
 					&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
-					&delInt, &rawKey,
+					&delInt, &rawKey, &win,
 				); err != nil {
 					rows.Close()
 					return SnapshotFilesResult{}, err
@@ -3577,7 +3581,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 				}
 				fi.Mode = uint32(mode)
 				sqlCount++
-				pageRows = append(pageRows, pfRow{path: decodeSQLPathKey(pKey), rawKey: rawKey, fi: fi, deleted: delInt != 0})
+				pageRows = append(pageRows, pfRow{path: decodeSQLPathKey(pKey), rawKey: rawKey, fi: fi, deleted: delInt != 0, win: append([]byte(nil), win...)})
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
@@ -3596,6 +3600,7 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 					break
 				}
 				res.Ops = append(res.Ops, snapshotOpFromFileInfo(row.path, row.fi, row.deleted))
+				wins = append(wins, row.win)
 				cur = snapshotCursor{Phase: "utf8", HasAfter: true, After: []byte(row.rawKey)}
 				nextCur = cur
 			}
@@ -3605,6 +3610,9 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 		}
 	}
 
+	if err := s.populateSnapshotMtimesTx(ctx, tx, project, res.Ops, wins); err != nil {
+		return SnapshotFilesResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return SnapshotFilesResult{}, err
 	}
@@ -3616,6 +3624,107 @@ func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPat
 		res.NextPath = tok
 	}
 	return res, nil
+}
+
+// populateSnapshotMtimesTx resolves original file modification times (mtime) for
+// live snapshot put ops inside the caller's read snapshot transaction.
+func (s *OpStore) populateSnapshotMtimesTx(ctx context.Context, tx *sql.Tx, project string, ops []journal.Op, wins [][]byte) error {
+	var putIdx []int
+	for i := range ops {
+		if ops[i].Kind == journal.KindPut && i < len(wins) && len(wins[i]) > 0 {
+			putIdx = append(putIdx, i)
+		}
+	}
+	if len(putIdx) == 0 {
+		return nil
+	}
+
+	if s.d == dialectPostgres {
+		type mtimeKey struct {
+			path string
+			win  string
+		}
+		mtimes := make(map[mtimeKey]time.Time, len(putIdx))
+		const chunk = 250
+		for start := 0; start < len(putIdx); start += chunk {
+			end := min(start+chunk, len(putIdx))
+			part := putIdx[start:end]
+			var b strings.Builder
+			args := make([]any, 0, 1+2*len(part))
+			args = append(args, project)
+			b.WriteString(`SELECT path, path_raw, win, mtime FROM journal_ops WHERE project = ? AND mtime <> '' AND (path, win) IN (`)
+			for j, idx := range part {
+				if j > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(`(?, ?)`)
+				pUTF8, _ := encodeOpPath(ops[idx].Path)
+				args = append(args, pUTF8, wins[idx])
+			}
+			b.WriteByte(')')
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var jPath, jPathRaw, mtimeStr string
+				var jWin []byte
+				if err := rows.Scan(&jPath, &jPathRaw, &jWin, &mtimeStr); err != nil {
+					rows.Close()
+					return err
+				}
+				mt, err := time.Parse(time.RFC3339Nano, mtimeStr)
+				if err != nil {
+					continue
+				}
+				mtimes[mtimeKey{path: decodeOpPath(jPath, jPathRaw), win: string(jWin)}] = mt
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+		for _, idx := range putIdx {
+			if mt, ok := mtimes[mtimeKey{path: ops[idx].Path, win: string(wins[idx])}]; ok {
+				ops[idx].Mtime = mt
+			}
+		}
+		return nil
+	}
+
+	stmt, err := tx.PrepareContext(ctx, s.q(`SELECT path_raw, mtime FROM journal_ops WHERE project = ? AND path = ? AND win = ? AND mtime <> ''`))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, idx := range putIdx {
+		pUTF8, _ := encodeOpPath(ops[idx].Path)
+		rows, err := stmt.QueryContext(ctx, project, pUTF8, wins[idx])
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var jPathRaw, mtimeStr string
+			if err := rows.Scan(&jPathRaw, &mtimeStr); err != nil {
+				rows.Close()
+				return err
+			}
+			if decodeOpPath(pUTF8, jPathRaw) != ops[idx].Path {
+				continue
+			}
+			if mt, perr := time.Parse(time.RFC3339Nano, mtimeStr); perr == nil {
+				ops[idx].Mtime = mt
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	return nil
 }
 
 // PullOpsResult holds one paginated slice of committed ops ordered by server_seq.
@@ -6385,6 +6494,7 @@ type rawSnapshotEntry struct {
 	path    string
 	fi      FileInfo
 	deleted bool
+	win     []byte
 }
 
 func appendExcludeRawPathSQL(b *strings.Builder, args *[]any) {
@@ -6414,7 +6524,7 @@ func (s *OpStore) listRawSnapshotFilesWith(ctx context.Context, q opQuerier, pro
 
 func (s *OpStore) listRawFilesWith(ctx context.Context, q opQuerier, project string, vis pathFilter, includeDeleted bool) ([]rawSnapshotEntry, error) {
 	var b strings.Builder
-	b.WriteString(`SELECT ` + liveFileCols + `, deleted FROM project_files WHERE project = ?`)
+	b.WriteString(`SELECT ` + liveFileCols + `, deleted, win FROM project_files WHERE project = ?`)
 	if !includeDeleted {
 		b.WriteString(` AND deleted = 0`)
 	}
@@ -6429,11 +6539,12 @@ func (s *OpStore) listRawFilesWith(ctx context.Context, q opQuerier, project str
 		var pKey, opTime string
 		var mode int64
 		var delInt int
+		var win []byte
 		var fi FileInfo
 		if err := rows.Scan(
 			&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
 			&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
-			&delInt,
+			&delInt, &win,
 		); err != nil {
 			return nil, err
 		}
@@ -6445,7 +6556,7 @@ func (s *OpStore) listRawFilesWith(ctx context.Context, q opQuerier, project str
 		if vis.hides() && !vis.canRead(p) {
 			continue
 		}
-		out = append(out, rawSnapshotEntry{path: p, fi: fi, deleted: delInt != 0})
+		out = append(out, rawSnapshotEntry{path: p, fi: fi, deleted: delInt != 0, win: append([]byte(nil), win...)})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

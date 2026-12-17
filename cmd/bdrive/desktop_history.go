@@ -839,6 +839,8 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 			hadContent := false
 			for i := len(combined) - 1; i >= 0; i-- {
 				cop := combined[i]
+				// Match hub HistoryEmptied / handleHistoryEmptied: only a delete of p ends
+				// history; non-empty puts anywhere in p's move chain (inSegments) count.
 				if cop.Path == p && cop.Kind == journal.KindDelete {
 					break
 				}
