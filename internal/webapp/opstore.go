@@ -4445,7 +4445,7 @@ func (s *OpStore) formatHistoryResult(ctx context.Context, project string, match
 			Time: it.op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: kindStr,
 			Path: it.op.Path, Size: it.op.Size, Blob: it.op.Blob, Prev: it.histPrev,
 			User: it.op.User, UserName: it.op.UserName, Author: it.op.Author,
-			Device: dev, Note: it.op.Note, Session: it.op.Session, Seq: it.op.Seq,
+			Device: dev, Note: it.op.Note, Session: it.op.Session, Seq: it.op.Seq, Lamport: it.op.Lamport,
 			Live: liveMap[it.op.Path],
 		}
 	}

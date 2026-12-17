@@ -845,7 +845,8 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 					"device": {"id": "dev-a", "name": "Mac", "os": "darwin"},
 					"note": "init",
 					"session": "sess-1",
-					"seq": 1
+					"seq": 1,
+					"lamport": 42
 				},
 				{
 					"time": "2026-12-17T10:01:00Z",
@@ -898,7 +899,7 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 		t.Fatalf("unexpected page metadata: %+v", page)
 	}
 	if page.Ops[0].Kind != journal.KindPut || page.Ops[0].Device != "dev-a" || page.Ops[0].DeviceName != "Mac" ||
-		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 {
+		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 {
 		t.Fatalf("add op mismatch: %+v", page.Ops[0])
 	}
 	if page.Ops[1].Kind != journal.KindPut || page.Ops[1].Base != "sha-add" || page.Ops[1].Blob != "sha-edit" {

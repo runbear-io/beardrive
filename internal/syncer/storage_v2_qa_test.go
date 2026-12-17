@@ -1103,3 +1103,59 @@ func TestStorageV2_ColdJoin501SnapshotWithHeaderFallsBackToPull(t *testing.T) {
 		t.Fatalf("snapHits=%d pullHits=%d, want 1 and 1", snapHits, pullHits)
 	}
 }
+
+func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("OnlineCausalOrderForRestoreRespectsLamportOverSkewedClock", func(t *testing.T) {
+		base := sharedRemote(t)
+		shaA := sha("version A")
+		shaB := sha("version B")
+		shaC := sha("version C")
+
+		// A has a skewed clock +10m in the future, B and C follow causally via Lamport.
+		opA := journal.Op{Seq: 1, Lamport: 1, Time: t0.Add(10 * time.Minute), Device: "dev-skewed", Kind: journal.KindPut, Path: "doc.md", Blob: shaA, Size: 9}
+		opB := journal.Op{Seq: 1, Lamport: 2, Time: t0.Add(1 * time.Minute), Device: "dev-peer", Kind: journal.KindPut, Path: "doc.md", Blob: shaB, Size: 9}
+		opC := journal.Op{Seq: 2, Lamport: 3, Time: t0.Add(2 * time.Minute), Device: "dev-peer", Kind: journal.KindPut, Path: "doc.md", Blob: shaC, Size: 9}
+
+		hb := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				// Return hub wall-clock newest-first order: A, C, B.
+				return remote.HistoryPage{Ops: []journal.Op{opA, opC, opB}}, nil
+			},
+		}
+		s := newDevice(t, "dev-local", hb)
+		got, err := SessionLogEntries(context.Background(), s, "doc.md", false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 3 || got[0].Blob != shaC || got[1].Blob != shaB || got[2].Blob != shaA {
+			t.Fatalf("causal restore order = [%s, %s, %s], want [C=%s, B=%s, A=%s]",
+				shortSha(got[0].Blob), shortSha(got[1].Blob), shortSha(got[2].Blob), shortSha(shaC), shortSha(shaB), shortSha(shaA))
+		}
+	})
+
+	t.Run("OfflineFallbackLimitAppliesAfterDisplaySort", func(t *testing.T) {
+		s := newDevice(t, "dev-off", nil)
+		shaOlderClock := sha("higher lamport, older clock")
+		shaNewerClock := sha("lower lamport, newer clock")
+
+		if err := s.Store.AppendOps("dev-off", []journal.Op{
+			// Lamport 1 but newest wall-clock & edit time.
+			{Seq: 1, Lamport: 1, Time: t0.Add(10 * time.Minute), Mtime: t0.Add(10 * time.Minute), Device: "dev-off", Kind: journal.KindPut, Path: "newest-display.md", Blob: shaNewerClock, Size: 5},
+			// Lamport 2 but older wall-clock & edit time.
+			{Seq: 2, Lamport: 2, Time: t0.Add(1 * time.Minute), Mtime: t0.Add(1 * time.Minute), Device: "dev-off", Kind: journal.KindPut, Path: "older-display.md", Blob: shaOlderClock, Size: 5},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := SessionLogEntries(context.Background(), s, "", false, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Path != "newest-display.md" {
+			t.Fatalf("offline log -n 1 = %+v, want newest-display.md", got)
+		}
+	})
+}

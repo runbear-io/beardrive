@@ -186,22 +186,36 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 	return remoteOps, nil
 }
 
-// SessionLogEntries returns volume history newest first. When online against
-// a hub implementing remote.HistoryClient, it paginates hub history and merges
-// any local unpushed ops; otherwise it falls back cleanly to local Store ops.
+// SessionLogEntries returns volume history newest first: reverse causal
+// order (`journal.Less`) when limit == 0 (restore / MCP callers), or display
+// order (`SortForDisplay`) truncated to limit when limit > 0 (`bdrive log -n`).
 func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
 	if s == nil || s.Store == nil {
 		return nil, fmt.Errorf("session store is required")
 	}
+	fallback := func() ([]journal.Op, error) {
+		all, err := LogEntries(s.Store, pathFilter, 0)
+		if err != nil {
+			return nil, err
+		}
+		if limit > 0 {
+			SortForDisplay(all)
+			if len(all) > limit {
+				all = all[:limit]
+			}
+		}
+		return all, nil
+	}
+
 	hc, ok := s.Backend.(remote.HistoryClient)
 	if !ok || s.Backend == nil {
-		return LogEntries(s.Store, pathFilter, limit)
+		return fallback()
 	}
 
 	effectivePrefix := isPrefix
 	remoteOps, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
 	if err != nil {
-		return LogEntries(s.Store, pathFilter, limit)
+		return fallback()
 	}
 	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
 		if prefixOps, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit); perr == nil && len(prefixOps) > 0 {
@@ -250,19 +264,16 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 	for _, op := range remoteOps {
 		addOp(op)
 	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		ti, tj := merged[i].Time, merged[j].Time
-		if !ti.Equal(tj) {
-			return ti.After(tj)
+	if limit > 0 {
+		SortForDisplay(merged)
+		if len(merged) > limit {
+			merged = merged[:limit]
 		}
-		if merged[i].Device == merged[j].Device && merged[i].Seq != merged[j].Seq {
-			return merged[i].Seq > merged[j].Seq
-		}
-		return false
-	})
-	if limit > 0 && len(merged) > limit {
-		merged = merged[:limit]
+		return merged, nil
 	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		return journal.Less(merged[j], merged[i])
+	})
 	return merged, nil
 }
 

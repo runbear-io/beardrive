@@ -449,3 +449,33 @@ func TestOpStore_SnapshotFiles_BoundariesAndHiddenSkipLoop(t *testing.T) {
 		t.Fatalf("vis page 2 = %+v, want [z.md] with HasMore=false", vp2)
 	}
 }
+
+func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
+	ops, err := OpenOpStore("sqlite", filepath.Join(t.TempDir(), "ops-lamport.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ops.Close()
+
+	ctx := context.Background()
+	const proj = "p-hist-lamport"
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
+		Project:    proj,
+		JournalDev: "dev-a",
+		Ops: []journal.Op{{
+			Seq: 1, Lamport: 99, Time: t0, Device: "dev-a", Kind: journal.KindPut,
+			Path: "notes/a.md", Blob: strings.Repeat("a", 64), Size: 5, Mode: 0o644,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hq, err := ops.QueryHistory(ctx, proj, "notes/a.md", "", 10, histFilter{}, journal.Op{}, false, pathFilter{}, nil, nil)
+	if err != nil {
+		t.Fatalf("QueryHistory: %v", err)
+	}
+	if len(hq.Entries) != 1 || hq.Entries[0].Lamport != 99 {
+		t.Fatalf("Entries = %+v, want 1 entry with Lamport=99", hq.Entries)
+	}
+}

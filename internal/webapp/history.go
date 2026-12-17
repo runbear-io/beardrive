@@ -174,8 +174,9 @@ type HistoryEntry struct {
 	Session string `json:"session,omitempty"`
 	// Seq is the op's sequence number in its device's journal: with
 	// device.id it names one op uniquely, which Time (whole seconds) cannot.
-	Seq  int64 `json:"seq,omitempty"`
-	Live bool  `json:"live"`
+	Seq     int64 `json:"seq,omitempty"`
+	Lamport int64 `json:"lamport,omitempty"`
+	Live    bool  `json:"live"`
 }
 
 // histLess is the display order of the history feed: newest wall-clock time
@@ -441,7 +442,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: idx.kindAt(i),
 			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
-			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Live: live,
+			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
 		}
 	}
 	out := map[string]any{"entries": entries}

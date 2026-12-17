@@ -569,6 +569,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 			Note    string `json:"note"`
 			Session string `json:"session"`
 			Seq     int64  `json:"seq"`
+			Lamport int64  `json:"lamport"`
 		} `json:"entries"`
 		NextCursor  string `json:"next_cursor"`
 		CurrentBlob string `json:"current_blob"`
@@ -591,6 +592,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 		}
 		ops = append(ops, journal.Op{
 			Seq:        e.Seq,
+			Lamport:    e.Lamport,
 			Time:       ts,
 			Device:     e.Device.ID,
 			DeviceName: e.Device.Name,
