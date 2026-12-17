@@ -1118,6 +1118,12 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 	}
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	if v := resp.Header.Get("X-Bdrive-History-Order"); v != "" {
+		w.Header().Set("X-Bdrive-History-Order", v)
+	}
+	if v := resp.Header.Get("X-Bdrive-History-Display"); v != "" {
+		w.Header().Set("X-Bdrive-History-Display", v)
+	}
 	w.WriteHeader(resp.StatusCode)
 	if isEventStream(resp) {
 		// io.Copy alone buffers: an SSE frame is ~100 bytes and the response

@@ -490,6 +490,9 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 			q := r.URL.Query()
 			devFilter := q.Get("device")
 			pathFilter := q.Get("path")
+			if pathFilter != "legacy-hub.md" {
+				w.Header().Set("X-Bdrive-History-Order", "causal")
+			}
 			cursor := q.Get("cursor")
 			n := 100
 			if rawN := q.Get("n"); rawN != "" {
@@ -542,14 +545,15 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 			}
 			if pathFilter == "local-emptied.md" {
 				out["entries"] = []desktopHistoryEntry{{
-					Time:   tHubOld.Format(time.RFC3339),
-					OpTime: tHubOld.Format(time.RFC3339Nano),
-					Kind:   "add",
-					Path:   "local-emptied.md",
-					Size:   18,
-					Blob:   shaWasEmptied,
-					Device: desktopHistoryDevice{ID: "peer-1"},
-					Seq:    1,
+					Time:    tHubOld.Format(time.RFC3339),
+					OpTime:  tHubOld.Format(time.RFC3339Nano),
+					Kind:    "add",
+					Path:    "local-emptied.md",
+					Size:    18,
+					Blob:    shaWasEmptied,
+					Device:  desktopHistoryDevice{ID: "peer-1"},
+					Seq:     1,
+					Lamport: 1,
 				}}
 			} else if pathFilter == "shared.md" {
 				out["current_blob"] = shaRemote
@@ -630,6 +634,19 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 					Lamport: 40,
 					Live:    true,
 				}}
+			} else if pathFilter == "legacy-hub.md" {
+				// Legacy hub response: lacks X-Bdrive-History-Order header, op_time, and lamport.
+				out["current_blob"] = shaRemote
+				out["entries"] = []desktopHistoryEntry{{
+					Time:   tHubOld.Format(time.RFC3339),
+					Kind:   "put",
+					Path:   "legacy-hub.md",
+					Size:   11,
+					Blob:   shaRemote,
+					Device: desktopHistoryDevice{ID: "peer-legacy"},
+					Seq:    1,
+					Live:   true,
+				}}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -706,6 +723,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 8, Lamport: 30, Time: now.Add(-11 * time.Minute), Kind: journal.KindDelete, Path: "local-deleted.md"},
 		// Seq 9: lower-Lamport unpushed edit on non-UTF-8 rawPath (Lamport 12 < hub Lamport 40).
 		{Seq: 9, Lamport: 12, Time: now.Add(-10 * time.Minute), Kind: journal.KindPut, Path: rawPath, Blob: shaRefilled, Size: 16, Mode: 0o644},
+		// Seq 10: unpushed edit on legacy-hub.md where hub lacks causal order metadata; must preserve hub current_blob.
+		{Seq: 10, Lamport: 99, Time: now.Add(-9 * time.Minute), Kind: journal.KindPut, Path: "legacy-hub.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -788,15 +807,20 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	if rawHist.CurrentBlob == nil || *rawHist.CurrentBlob != shaRemote {
 		t.Fatalf("non-UTF-8 path current_blob = %v, want hub winner %s", rawHist.CurrentBlob, shaRemote)
 	}
+	var legacyHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=legacy-hub.md", &legacyHist)
+	if legacyHist.CurrentBlob == nil || *legacyHist.CurrentBlob != shaRemote {
+		t.Fatalf("legacy-hub current_blob = %v, want preserved hub %s", legacyHist.CurrentBlob, shaRemote)
+	}
 
-	// (c) /history/summary adds seq 3..9 (2 agent + 5 human = +7 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3..10 (2 agent + 6 human = +8 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 10 || sum.Agent != 2 || sum.Human != 8 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=10 Agent=2 Human=8 Devices=2", sum)
+	if sum.Total != 11 || sum.Agent != 2 || sum.Human != 9 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=11 Agent=2 Human=9 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 7 {
-		t.Fatalf("today bar = %+v, want Agent=2 Human=7", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 8 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=8", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.

@@ -120,10 +120,10 @@ func unpushedLocalState(vb *volumesBackend, hubID string) (*store.Store, []journ
 	return st, ops, true
 }
 
-func fetchHubProjectJSON(ctx context.Context, hubID, pathAndQuery string, dst any) bool {
+func fetchHubProjectJSONWithHeader(ctx context.Context, hubID, pathAndQuery string, dst any) (http.Header, bool) {
 	m, ok := desktopMounts()[hubID]
 	if !ok || strings.TrimSpace(m.server) == "" {
-		return false
+		return nil, false
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,7 +134,7 @@ func fetchHubProjectJSON(ctx context.Context, hubID, pathAndQuery string, dst an
 	u := strings.TrimRight(m.server, "/") + "/api/p/" + url.PathEscape(hubID) + pathAndQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	settings, _ := config.LoadSettings()
 	token := os.Getenv("BDRIVE_TOKEN")
@@ -148,17 +148,43 @@ func fetchHubProjectJSON(ctx context.Context, hubID, pathAndQuery string, dst an
 
 	resp, err := initClient.Do(req)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
+		return nil, false
+	}
+	if json.Unmarshal(body, dst) != nil {
+		return nil, false
+	}
+	return resp.Header, true
+}
+
+func fetchHubProjectJSON(ctx context.Context, hubID, pathAndQuery string, dst any) bool {
+	_, ok := fetchHubProjectJSONWithHeader(ctx, hubID, pathAndQuery, dst)
+	return ok
+}
+
+func historyHasCausalMetadata(hdr http.Header, entries []desktopHistoryEntry) bool {
+	if hdr != nil && hdr.Get("X-Bdrive-History-Order") == "causal" {
+		return true
+	}
+	if len(entries) == 0 {
 		return false
 	}
-	return json.Unmarshal(body, dst) == nil
+	for _, e := range entries {
+		if e.Lamport <= 0 || e.OpTime == "" {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339Nano, e.OpTime); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // dedupUnpushedWithHub filters out ops that were already pushed to the hub
@@ -284,8 +310,11 @@ func historyEntryToOp(e desktopHistoryEntry) journal.Op {
 	}
 }
 
-func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) ([]journal.Op, bool) {
+func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse, hubHdr http.Header) ([]journal.Op, bool) {
 	if hubResp != nil && hubResp.NextCursor == "" && !hasHistoryQueryFilter(q) {
+		if !historyHasCausalMetadata(hubHdr, hubResp.Entries) {
+			return nil, false
+		}
 		ops := make([]journal.Op, 0, len(hubResp.Entries))
 		for _, e := range hubResp.Entries {
 			ops = append(ops, historyEntryToOp(e))
@@ -301,7 +330,8 @@ func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Valu
 			pathQ += "&cursor=" + url.QueryEscape(cursor)
 		}
 		var probe desktopHistoryResponse
-		if !fetchHubProjectJSON(ctx, hubID, pathQ, &probe) {
+		hdr, ok := fetchHubProjectJSONWithHeader(ctx, hubID, pathQ, &probe)
+		if !ok || !historyHasCausalMetadata(hdr, probe.Entries) {
 			return nil, false
 		}
 		for _, e := range probe.Entries {
@@ -348,8 +378,8 @@ func hasHistoryQueryFilter(q url.Values) bool {
 
 const maxDesktopCausalPages = 200
 
-func hubCausalWinnerForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) (journal.Op, bool, bool) {
-	ops, complete := hubHistoryOpsForPath(ctx, hubID, reqPath, q, hubResp)
+func hubCausalWinnerForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse, hubHdr http.Header) (journal.Op, bool, bool) {
+	ops, complete := hubHistoryOpsForPath(ctx, hubID, reqPath, q, hubResp, hubHdr)
 	if !complete {
 		return journal.Op{}, false, false
 	}
@@ -446,7 +476,7 @@ func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.Han
 				}
 			}
 			if hasLocal {
-				bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), r.PathValue("project"), reqPath, q, &hubResp)
+				bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), r.PathValue("project"), reqPath, q, &hubResp, buf.header)
 				if complete && (!hasHub || journal.Less(bestHub, bestLocal)) {
 					if bestLocal.Kind == journal.KindDelete || bestLocal.Link != "" {
 						empty := ""
@@ -770,7 +800,7 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 		}
 
 		for p, op := range latestByPath {
-			hubOps, complete := hubHistoryOpsForPath(r.Context(), hubID, p, nil, nil)
+			hubOps, complete := hubHistoryOpsForPath(r.Context(), hubID, p, nil, nil, nil)
 			if !complete {
 				continue
 			}
