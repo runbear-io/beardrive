@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding"
@@ -32,10 +35,11 @@ import (
 )
 
 var (
-	errRedefinesOp    = errors.New("op conflicts with an already-committed slot")
-	errTruncatesOps   = errors.New("journal drops committed ops")
-	errInvalidOp      = errors.New("op contains unsupported characters")
-	errDirtyLeaseBusy = errors.New("dirty data queue lease held by another worker")
+	errRedefinesOp           = errors.New("op conflicts with an already-committed slot")
+	errTruncatesOps          = errors.New("journal drops committed ops")
+	errInvalidOp             = errors.New("op contains unsupported characters")
+	errDirtyLeaseBusy        = errors.New("dirty data queue lease held by another worker")
+	errInvalidSnapshotCursor = errors.New("invalid snapshot cursor")
 )
 
 type redefinesOpError struct {
@@ -71,6 +75,8 @@ type OpStore struct {
 	leaseSeq         atomic.Uint64
 	bucketFlight     singleflight.Group
 	dirsFlight       singleflight.Group
+	cursorKeyMu      sync.Mutex
+	cursorKey        []byte
 	testBackfillHook func()
 }
 
@@ -383,6 +389,10 @@ func (s *OpStore) migrate() error {
 		{"table", "hub_revisions", `CREATE TABLE IF NOT EXISTS hub_revisions (
 			revision TEXT PRIMARY KEY,
 			last_active_ms BIGINT NOT NULL
+		)`},
+		{"table", "op_keys", `CREATE TABLE IF NOT EXISTS op_keys (
+			name TEXT PRIMARY KEY,
+			key_bytes BYTEA NOT NULL
 		)`},
 	}
 
@@ -3304,6 +3314,301 @@ func (s *OpStore) ExistingLivePaths(ctx context.Context, project string, paths [
 	return out, nil
 }
 
+// SnapshotFilesResult holds one paginated slice of live project files
+// anchored to a single snapshot transaction (seq, max_lamport, own_max_seq).
+type SnapshotFilesResult struct {
+	Ops          []journal.Op
+	NextPath     string
+	HasMore      bool
+	Seq          int64
+	MaxLamport   int64
+	OwnMaxSeq    int64
+	HasOwnMaxSeq bool
+}
+
+type snapshotCursor struct {
+	Phase    string `json:"ph"`
+	HasAfter bool   `json:"h,omitempty"`
+	After    []byte `json:"a,omitempty"`
+}
+
+const snapshotCursorKeyName = "snapshot-cursor-v1"
+
+func snapshotCursorAAD(project string, vis pathFilter) []byte {
+	tag := vis.tag
+	if tag == "" && vis.on {
+		tag = scopeTag(vis.project, vis.email, vis.base)
+	}
+	return []byte(project + "\x00" + tag + "\x00" + vis.email)
+}
+
+func (s *OpStore) loadOrInitSnapshotKey(ctx context.Context) ([]byte, error) {
+	s.cursorKeyMu.Lock()
+	if len(s.cursorKey) == 32 {
+		k := s.cursorKey
+		s.cursorKeyMu.Unlock()
+		return k, nil
+	}
+	s.cursorKeyMu.Unlock()
+
+	var key []byte
+	err := s.r.QueryRowContext(ctx, s.q(`SELECT key_bytes FROM op_keys WHERE name = ?`), snapshotCursorKeyName).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		gen := make([]byte, 32)
+		if _, rerr := rand.Read(gen); rerr != nil {
+			return nil, rerr
+		}
+		if _, werr := s.w.ExecContext(ctx, s.q(`INSERT INTO op_keys (name, key_bytes) VALUES (?, ?) ON CONFLICT (name) DO NOTHING`), snapshotCursorKeyName, gen); werr != nil {
+			return nil, werr
+		}
+		err = s.r.QueryRowContext(ctx, s.q(`SELECT key_bytes FROM op_keys WHERE name = ?`), snapshotCursorKeyName).Scan(&key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("invalid snapshot cursor key length %d", len(key))
+	}
+	s.cursorKeyMu.Lock()
+	s.cursorKey = key
+	s.cursorKeyMu.Unlock()
+	return key, nil
+}
+
+func (s *OpStore) sealSnapshotCursor(ctx context.Context, project string, vis pathFilter, cur snapshotCursor) (string, error) {
+	key, err := s.loadOrInitSnapshotKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	plain, err := json.Marshal(cur)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plain, snapshotCursorAAD(project, vis))
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func (s *OpStore) unsealSnapshotCursor(ctx context.Context, project string, vis pathFilter, token string) (snapshotCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return snapshotCursor{}, errInvalidSnapshotCursor
+	}
+	key, err := s.loadOrInitSnapshotKey(ctx)
+	if err != nil {
+		return snapshotCursor{}, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return snapshotCursor{}, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return snapshotCursor{}, err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return snapshotCursor{}, errInvalidSnapshotCursor
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ct, snapshotCursorAAD(project, vis))
+	if err != nil {
+		return snapshotCursor{}, errInvalidSnapshotCursor
+	}
+	var cur snapshotCursor
+	if err := json.Unmarshal(plain, &cur); err != nil {
+		return snapshotCursor{}, errInvalidSnapshotCursor
+	}
+	if cur.Phase != "raw" && cur.Phase != "utf8" {
+		return snapshotCursor{}, errInvalidSnapshotCursor
+	}
+	return cur, nil
+}
+
+func snapshotOpFromFileInfo(path string, fi FileInfo) journal.Op {
+	return journal.Op{
+		Seq:        fi.Seq,
+		Lamport:    fi.Lamport,
+		Time:       fi.Time,
+		Device:     fi.DeviceID,
+		DeviceName: fi.Device,
+		Author:     fi.Author,
+		User:       fi.User,
+		UserName:   fi.UserName,
+		Kind:       journal.KindPut,
+		Path:       path,
+		Blob:       fi.Blob,
+		Size:       fi.Size,
+		Mode:       fi.Mode,
+		Link:       fi.Link,
+	}
+}
+
+// SnapshotFiles returns one paginated slice of currently live files anchored to
+// a single read-only snapshot transaction alongside project_seq (seq, max_lamport)
+// and (when deviceID != "") JournalHead (own_max_seq).
+func (s *OpStore) SnapshotFiles(ctx context.Context, project, deviceID, afterPath string, limit int, vis pathFilter) (SnapshotFilesResult, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 5000
+	}
+	cur := snapshotCursor{Phase: "raw"}
+	if afterPath != "" {
+		var err error
+		cur, err = s.unsealSnapshotCursor(ctx, project, vis, afterPath)
+		if err != nil {
+			return SnapshotFilesResult{}, err
+		}
+	}
+
+	tx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return SnapshotFilesResult{}, err
+	}
+	defer tx.Rollback()
+
+	var res SnapshotFilesResult
+	err = tx.QueryRowContext(ctx, s.q(`SELECT seq, max_lamport FROM project_seq WHERE project = ?`), project).Scan(&res.Seq, &res.MaxLamport)
+	if errors.Is(err, sql.ErrNoRows) {
+		res.Seq, res.MaxLamport = 0, 0
+	} else if err != nil {
+		return SnapshotFilesResult{}, err
+	}
+
+	if deviceID != "" {
+		maxSeq, _, _, found, herr := s.journalHeadWith(ctx, tx, project, deviceID)
+		if herr != nil {
+			return SnapshotFilesResult{}, herr
+		}
+		res.HasOwnMaxSeq = true
+		if found {
+			res.OwnMaxSeq = maxSeq
+		}
+	}
+
+	var nextCur snapshotCursor
+	if cur.Phase == "raw" {
+		raws, err := s.listRawLiveFilesWith(ctx, tx, project, vis)
+		if err != nil {
+			return SnapshotFilesResult{}, err
+		}
+		afterStr := string(cur.After)
+		var lastRaw []byte
+		for _, r := range raws {
+			if cur.HasAfter && r.path <= afterStr {
+				continue
+			}
+			if len(res.Ops) >= limit {
+				res.HasMore = true
+				nextCur = snapshotCursor{Phase: "raw", HasAfter: true, After: lastRaw}
+				break
+			}
+			res.Ops = append(res.Ops, snapshotOpFromFileInfo(r.path, r.fi))
+			lastRaw = []byte(r.path)
+		}
+		if !res.HasMore {
+			cur = snapshotCursor{Phase: "utf8"}
+		}
+	}
+
+	if !res.HasMore && cur.Phase == "utf8" {
+		nextCur = snapshotCursor{Phase: "utf8", HasAfter: cur.HasAfter, After: cur.After}
+		for {
+			rem := limit - len(res.Ops)
+			batchLimit := rem + 1
+			if vis.hides() && batchLimit < 64 {
+				batchLimit = 64
+			}
+			var b strings.Builder
+			args := []any{project}
+			b.WriteString(`SELECT ` + liveFileCols + `, path FROM project_files WHERE project = ? AND deleted = 0`)
+			appendExcludeRawPathSQL(&b, &args)
+			if cur.HasAfter {
+				b.WriteString(` AND path > ?`)
+				args = append(args, string(cur.After))
+			}
+			appendVisiblePathSQL(&b, &args, "path", vis)
+			b.WriteString(` ORDER BY path ASC LIMIT ?`)
+			args = append(args, batchLimit)
+
+			rows, err := tx.QueryContext(ctx, s.q(b.String()), args...)
+			if err != nil {
+				return SnapshotFilesResult{}, err
+			}
+			sqlCount := 0
+			type pfRow struct {
+				path   string
+				rawKey string
+				fi     FileInfo
+			}
+			var pageRows []pfRow
+			for rows.Next() {
+				var pKey, opTime, rawKey string
+				var mode int64
+				var fi FileInfo
+				if err := rows.Scan(
+					&pKey, &fi.Blob, &fi.Size, &mode, &fi.Link, &opTime,
+					&fi.User, &fi.UserName, &fi.Author, &fi.Device, &fi.DeviceID, &fi.Lamport, &fi.Seq,
+					&rawKey,
+				); err != nil {
+					rows.Close()
+					return SnapshotFilesResult{}, err
+				}
+				if opTime != "" {
+					fi.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+				}
+				fi.Mode = uint32(mode)
+				sqlCount++
+				pageRows = append(pageRows, pfRow{path: decodeSQLPathKey(pKey), rawKey: rawKey, fi: fi})
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return SnapshotFilesResult{}, err
+			}
+			rows.Close()
+
+			for _, row := range pageRows {
+				if vis.hides() && !vis.canRead(row.path) {
+					cur = snapshotCursor{Phase: "utf8", HasAfter: true, After: []byte(row.rawKey)}
+					nextCur = cur
+					continue
+				}
+				if len(res.Ops) >= limit {
+					res.HasMore = true
+					break
+				}
+				res.Ops = append(res.Ops, snapshotOpFromFileInfo(row.path, row.fi))
+				cur = snapshotCursor{Phase: "utf8", HasAfter: true, After: []byte(row.rawKey)}
+				nextCur = cur
+			}
+			if res.HasMore || sqlCount < batchLimit {
+				break
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return SnapshotFilesResult{}, err
+	}
+	if res.HasMore {
+		tok, err := s.sealSnapshotCursor(ctx, project, vis, nextCur)
+		if err != nil {
+			return SnapshotFilesResult{}, err
+		}
+		res.NextPath = tok
+	}
+	return res, nil
+}
+
 // PullOpsResult holds one paginated slice of committed ops ordered by server_seq.
 type PullOpsResult struct {
 	Ops     []journal.Op
@@ -5672,12 +5977,26 @@ func (s *OpStore) JournalExists(ctx context.Context, project, jdev string) (bool
 
 // JournalHead returns the current dev head metadata for (project, jdev).
 func (s *OpStore) JournalHead(ctx context.Context, project, jdev string) (maxSeq, totalBytes int64, shaHex string, found bool, err error) {
-	err = s.r.QueryRowContext(ctx, s.q(`SELECT max_dev_seq, total_bytes, sha_hex
-		FROM journal_dev_heads WHERE project = ? AND journal_dev = ?`), project, jdev).Scan(&maxSeq, &totalBytes, &shaHex)
-	if errors.Is(err, sql.ErrNoRows) {
+	return s.journalHeadWith(ctx, s.r, project, jdev)
+}
+
+func (s *OpStore) journalHeadWith(ctx context.Context, q opQuerier, project, jdev string) (maxSeq, totalBytes int64, shaHex string, found bool, err error) {
+	rows, err := q.QueryContext(ctx, s.q(`SELECT max_dev_seq, total_bytes, sha_hex
+		FROM journal_dev_heads WHERE project = ? AND journal_dev = ?`), project, jdev)
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if rerr := rows.Err(); rerr != nil {
+			return 0, 0, "", false, rerr
+		}
 		return 0, 0, "", false, nil
 	}
-	if err != nil {
+	if err := rows.Scan(&maxSeq, &totalBytes, &shaHex); err != nil {
+		return 0, 0, "", false, err
+	}
+	if err := rows.Err(); err != nil {
 		return 0, 0, "", false, err
 	}
 	return maxSeq, totalBytes, shaHex, true, nil
@@ -6056,7 +6375,11 @@ func appendExcludeRawPathSQL(b *strings.Builder, args *[]any) {
 }
 
 func (s *OpStore) listRawLiveFiles(ctx context.Context, project string, vis pathFilter) ([]rawLiveEntry, error) {
-	rows, err := s.r.QueryContext(ctx,
+	return s.listRawLiveFilesWith(ctx, s.r, project, vis)
+}
+
+func (s *OpStore) listRawLiveFilesWith(ctx context.Context, q opQuerier, project string, vis pathFilter) ([]rawLiveEntry, error) {
+	rows, err := q.QueryContext(ctx,
 		s.q(`SELECT `+liveFileCols+` FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ?`),
 		project, rawPathSQLPrefix, rawPathSQLUpper,
 	)
