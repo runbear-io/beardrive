@@ -4259,7 +4259,7 @@ func (s *OpStore) scanHistoryPath(ctx context.Context, project, path string, cha
 	var b strings.Builder
 	pUTF8, _ := encodeOpPath(path)
 	args := []any{project, pUTF8}
-	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
+	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, mtime, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
 		FROM journal_ops WHERE project = ? AND path = ?`)
 	appendHistWhere(&b, &args, f, cur, haveCur)
 	b.WriteString(` ORDER BY op_unix DESC, op_nsec DESC, win DESC`)
@@ -4281,7 +4281,7 @@ func slashPrefixRange(prefix string) (lo, hi string, ok bool) {
 func (s *OpStore) scanHistoryGeneral(ctx context.Context, project, path string, chain []segment, prefix string, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
 	var b strings.Builder
 	args := []any{project}
-	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
+	b.WriteString(`SELECT journal_dev, device, dev_seq, lamport, op_time, mtime, kind, path, path_raw, blob, base, size, mode, link, user_email, user_name, author, note, session, device_name, hist_kind, hist_prev
 		FROM journal_ops WHERE project = ?`)
 	if path != "" && len(chain) > 0 {
 		b.WriteString(` AND path IN (`)
@@ -4356,10 +4356,10 @@ func (s *OpStore) execHistoryScan(ctx context.Context, query string, args []any,
 	}
 	for rows.Next() {
 		var it histOpItem
-		var opTime, pathRaw string
+		var opTime, mtime, pathRaw string
 		var mode, hk int64
 		if err := rows.Scan(
-			&it.from, &it.op.Device, &it.op.Seq, &it.op.Lamport, &opTime, &it.op.Kind, &it.op.Path, &pathRaw,
+			&it.from, &it.op.Device, &it.op.Seq, &it.op.Lamport, &opTime, &mtime, &it.op.Kind, &it.op.Path, &pathRaw,
 			&it.op.Blob, &it.op.Base, &it.op.Size, &mode, &it.op.Link, &it.op.User, &it.op.UserName,
 			&it.op.Author, &it.op.Note, &it.op.Session, &it.op.DeviceName, &hk, &it.histPrev,
 		); err != nil {
@@ -4371,6 +4371,9 @@ func (s *OpStore) execHistoryScan(ctx context.Context, query string, args []any,
 		}
 		it.op.Mode = uint32(mode)
 		it.op.Time, _ = time.Parse(time.RFC3339Nano, opTime)
+		if mtime != "" {
+			it.op.Mtime, _ = time.Parse(time.RFC3339Nano, mtime)
+		}
 		it.histKind = uint8(hk)
 
 		if !vis.canRead(it.op.Path) {
@@ -4442,7 +4445,7 @@ func (s *OpStore) formatHistoryResult(ctx context.Context, project string, match
 			kindStr = "delete"
 		}
 		entries[k] = HistoryEntry{
-			Time: it.op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: it.op.Time.UTC().Format(time.RFC3339Nano), Kind: kindStr,
+			Time: it.op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: it.op.Time.UTC().Format(time.RFC3339Nano), Mtime: formatOptionalRFC3339Nano(it.op.Mtime), Kind: kindStr,
 			Path: it.op.Path, Size: it.op.Size, Blob: it.op.Blob, Prev: it.histPrev,
 			User: it.op.User, UserName: it.op.UserName, Author: it.op.Author,
 			Device: dev, Note: it.op.Note, Session: it.op.Session, Seq: it.op.Seq, Lamport: it.op.Lamport,

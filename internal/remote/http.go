@@ -554,6 +554,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 		Entries []struct {
 			Time     string `json:"time"`
 			OpTime   string `json:"op_time"`
+			Mtime    string `json:"mtime"`
 			Kind     string `json:"kind"`
 			Path     string `json:"path"`
 			Size     int64  `json:"size"`
@@ -579,18 +580,25 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 		return page, err
 	}
 	ops := make([]journal.Op, 0, len(wire.Entries))
-	hasCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
+	headerCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
+	// Require either an explicit causal-order header or complete (op_time + lamport) on every entry.
+	allEntriesCausal := len(wire.Entries) > 0
 	for _, e := range wire.Entries {
 		var ts time.Time
 		if e.OpTime != "" {
-			ts, _ = time.Parse(time.RFC3339Nano, e.OpTime)
-			hasCausal = true
+			if parsed, err := time.Parse(time.RFC3339Nano, e.OpTime); err == nil {
+				ts = parsed
+			}
+		}
+		if ts.IsZero() || e.Lamport <= 0 {
+			allEntriesCausal = false
 		}
 		if ts.IsZero() && e.Time != "" {
 			ts, _ = time.Parse(time.RFC3339Nano, e.Time)
 		}
-		if e.Lamport > 0 {
-			hasCausal = true
+		var mtime time.Time
+		if e.Mtime != "" {
+			mtime, _ = time.Parse(time.RFC3339Nano, e.Mtime)
 		}
 		kind := e.Kind
 		switch kind {
@@ -603,6 +611,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 			Seq:        e.Seq,
 			Lamport:    e.Lamport,
 			Time:       ts,
+			Mtime:      mtime,
 			Device:     e.Device.ID,
 			DeviceName: e.Device.Name,
 			Author:     e.Author,
@@ -620,7 +629,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	page.Ops = ops
 	page.NextCursor = wire.NextCursor
 	page.CurrentBlob = wire.CurrentBlob
-	page.HasCausalOrder = hasCausal
+	page.HasCausalOrder = headerCausal || allEntriesCausal
 	return page, nil
 }
 

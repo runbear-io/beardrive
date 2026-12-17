@@ -152,6 +152,7 @@ type historyDevice struct {
 type HistoryEntry struct {
 	Time   string `json:"time"`
 	OpTime string `json:"op_time,omitempty"`
+	Mtime  string `json:"mtime,omitempty"`
 	Kind   string `json:"kind"` // add | edit | delete
 	Path string `json:"path"`
 	Size int64  `json:"size,omitempty"`
@@ -441,7 +442,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		}
 		_, live := liveFiles[op.Path]
 		entries[k] = HistoryEntry{
-			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: op.Time.UTC().Format(time.RFC3339Nano), Kind: idx.kindAt(i),
+			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: op.Time.UTC().Format(time.RFC3339Nano), Mtime: formatOptionalRFC3339Nano(op.Mtime), Kind: idx.kindAt(i),
 			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
 			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
@@ -458,6 +459,13 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("X-Bdrive-History-Order", "causal")
 	writeJSON(w, out)
+}
+
+func formatOptionalRFC3339Nano(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hdr http.Header, vis pathFilter) (string, bool) {

@@ -460,11 +460,12 @@ func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
 	ctx := context.Background()
 	const proj = "p-hist-lamport"
 	t0 := time.Date(2026, 12, 10, 12, 0, 0, 987654321, time.UTC)
+	m0 := time.Date(2026, 12, 10, 11, 59, 59, 123456789, time.UTC)
 	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
 		Project:    proj,
 		JournalDev: "dev-a",
 		Ops: []journal.Op{{
-			Seq: 1, Lamport: 99, Time: t0, Device: "dev-a", Kind: journal.KindPut,
+			Seq: 1, Lamport: 99, Time: t0, Mtime: m0, Device: "dev-a", Kind: journal.KindPut,
 			Path: "notes/a.md", Blob: strings.Repeat("a", 64), Size: 5, Mode: 0o644,
 		}},
 	}); err != nil {
@@ -475,7 +476,7 @@ func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHistory: %v", err)
 	}
-	if len(hq.Entries) != 1 || hq.Entries[0].Lamport != 99 || hq.Entries[0].OpTime != t0.Format(time.RFC3339Nano) {
-		t.Fatalf("Entries = %+v, want Lamport=99 and OpTime=%s", hq.Entries, t0.Format(time.RFC3339Nano))
+	if len(hq.Entries) != 1 || hq.Entries[0].Lamport != 99 || hq.Entries[0].OpTime != t0.Format(time.RFC3339Nano) || hq.Entries[0].Mtime != m0.Format(time.RFC3339Nano) {
+		t.Fatalf("Entries = %+v, want Lamport=99, OpTime=%s, Mtime=%s", hq.Entries, t0.Format(time.RFC3339Nano), m0.Format(time.RFC3339Nano))
 	}
 }

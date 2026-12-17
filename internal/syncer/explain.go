@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
@@ -149,22 +150,17 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 
 func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
 	var remoteOps []journal.Op
-	causal := false
+	hasNonEmpty := false
+	causal := true
 	cursor := ""
+	validCount := 0
+	var boundaryTime time.Time
 	const maxHistoryPages = 500
 	for pageNum := 0; pageNum < maxHistoryPages; pageNum++ {
-		pageLimit := 500
-		if limit > 0 {
-			remaining := limit - len(remoteOps)
-			if remaining <= 0 {
-				break
-			}
-			if remaining < pageLimit {
-				pageLimit = remaining
-			}
-		}
+		// Always fetch full pages even when limit > 0 so same-commit-second ties
+		// ordered by Mtime in SortForDisplay are not cut off by hub-side commit-time slicing.
 		req := remote.HistoryRequest{
-			Limit:  pageLimit,
+			Limit:  500,
 			Cursor: cursor,
 		}
 		if pathFilter != "" {
@@ -178,23 +174,33 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		if err != nil {
 			return nil, false, err
 		}
-		if page.HasCausalOrder {
-			causal = true
-		} else {
+		if len(page.Ops) > 0 {
+			hasNonEmpty = true
+			if !page.HasCausalOrder {
+				causal = false
+			}
 			for _, op := range page.Ops {
-				if op.Lamport > 0 {
-					causal = true
-					break
+				if ct := CommitTime(op); !ct.IsZero() {
+					validCount++
+					if limit > 0 && validCount == limit {
+						boundaryTime = ct
+					}
 				}
 			}
 		}
 		remoteOps = append(remoteOps, page.Ops...)
-		if page.NextCursor == "" || (limit > 0 && len(remoteOps) >= limit) {
+		if page.NextCursor == "" {
 			break
+		}
+		if limit > 0 && validCount >= limit && len(page.Ops) > 0 {
+			last := page.Ops[len(page.Ops)-1]
+			if !last.Time.IsZero() && !boundaryTime.IsZero() && last.Time.Truncate(time.Second).Before(boundaryTime.Truncate(time.Second)) {
+				break
+			}
 		}
 		cursor = page.NextCursor
 	}
-	return remoteOps, causal, nil
+	return remoteOps, hasNonEmpty && causal, nil
 }
 
 // SessionLogEntries returns volume history newest first: reverse causal

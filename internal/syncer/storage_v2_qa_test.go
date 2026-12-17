@@ -911,12 +911,14 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
 			if req.Path == "docs/spec.md" {
 				return remote.HistoryPage{
-					Ops: []journal.Op{{Seq: 1, Lamport: 1, Time: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/spec.md"}},
+					Ops:            []journal.Op{{Seq: 1, Lamport: 1, Time: t0, Device: "peer", Kind: journal.KindPut, Path: "docs/spec.md"}},
+					HasCausalOrder: true,
 				}, nil
 			}
 			if req.Prefix == "docs" {
 				return remote.HistoryPage{
-					Ops: []journal.Op{{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs/sub.md"}},
+					Ops:            []journal.Op{{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs/sub.md"}},
+					HasCausalOrder: true,
 				}, nil
 			}
 			return remote.HistoryPage{}, nil
@@ -1122,7 +1124,7 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 			Backend: base,
 			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
 				// Return hub wall-clock newest-first order: A, C, B.
-				return remote.HistoryPage{Ops: []journal.Op{opA, opC, opB}}, nil
+				return remote.HistoryPage{Ops: []journal.Op{opA, opC, opB}, HasCausalOrder: true}, nil
 			},
 		}
 		s := newDevice(t, "dev-local", hb)
@@ -1211,6 +1213,96 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 		if len(gotFallback) != 2 || gotFallback[0].Blob != shaLate {
 			t.Fatalf("legacy fallback causal order = [%s, %s], want local Lamport winner first",
 				shortSha(gotFallback[0].Blob), shortSha(gotFallback[1].Blob))
+		}
+	})
+
+	t.Run("PartialLamportWithoutOpTimeFallsBackForRestore", func(t *testing.T) {
+		base := sharedRemote(t)
+		shaEarly := sha("partial lamport early")
+		shaLate := sha("partial lamport late")
+
+		// Hub omitted op_time/header so HasCausalOrder is false even though Lamport > 0 is populated.
+		// Remote order returned wrong device tie-break because whole-second Time lost nanoseconds.
+		partialHB := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				return remote.HistoryPage{
+					Ops: []journal.Op{
+						{Seq: 1, Lamport: 5, Time: t0, Device: "dev-zzz", Kind: journal.KindPut, Path: "partial.md", Blob: shaEarly, Size: 2},
+						{Seq: 1, Lamport: 5, Time: t0, Device: "dev-aaa", Kind: journal.KindPut, Path: "partial.md", Blob: shaLate, Size: 2},
+					},
+					HasCausalOrder: false,
+				}, nil
+			},
+		}
+		s := newDevice(t, "dev-part", partialHB)
+		if err := s.Store.AppendOps("dev-part", []journal.Op{
+			{Seq: 1, Lamport: 5, Time: t0.Add(100 * time.Millisecond), Device: "dev-zzz", Kind: journal.KindPut, Path: "partial.md", Blob: shaEarly, Size: 2},
+			{Seq: 1, Lamport: 5, Time: t0.Add(500 * time.Millisecond), Device: "dev-aaa", Kind: journal.KindPut, Path: "partial.md", Blob: shaLate, Size: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := SessionLogEntries(context.Background(), s, "partial.md", false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0].Blob != shaLate || got[1].Blob != shaEarly {
+			t.Fatalf("partial fallback order = [%s, %s], want local sub-second winner [late=%s, early=%s]",
+				shortSha(got[0].Blob), shortSha(got[1].Blob), shortSha(shaLate), shortSha(shaEarly))
+		}
+	})
+
+	t.Run("OnlineLimitSortsSameCommitSecondByMtimeAcrossPages", func(t *testing.T) {
+		base := sharedRemote(t)
+		shaOlderMtime := sha("older mtime committed last")
+		shaNewerMtime := sha("newer mtime same commit second")
+
+		// Page 1 returns ops committed at t0 (hub orders dev-zzz before dev-aaa by reverse journal.Less).
+		// Page 2 holds another op in the same commit-second whose Mtime is actually newest!
+		opCommittedAfter := journal.Op{
+			Seq: 2, Lamport: 2, Time: t0, Mtime: t0.Add(-5 * time.Minute),
+			Device: "dev-zzz", Kind: journal.KindPut, Path: "old-edit.md", Blob: shaOlderMtime, Size: 3,
+		}
+		opNewerWriteSameSec := journal.Op{
+			Seq: 1, Lamport: 1, Time: t0, Mtime: t0.Add(-10 * time.Second),
+			Device: "dev-aaa", Kind: journal.KindPut, Path: "new-edit.md", Blob: shaNewerMtime, Size: 3,
+		}
+		opPrevSec := journal.Op{
+			Seq: 1, Lamport: 0, Time: t0.Add(-2 * time.Second), Mtime: t0.Add(-2 * time.Second),
+			Device: "dev-aaa", Kind: journal.KindPut, Path: "older.md", Blob: sha("prev sec"), Size: 3,
+		}
+
+		hb := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				if req.Limit < 500 {
+					return remote.HistoryPage{}, fmt.Errorf("expected full lookahead page limit 500, got %d", req.Limit)
+				}
+				switch req.Cursor {
+				case "":
+					return remote.HistoryPage{
+						Ops:            []journal.Op{opCommittedAfter},
+						NextCursor:     "p2",
+						HasCausalOrder: true,
+					}, nil
+				case "p2":
+					return remote.HistoryPage{
+						Ops:            []journal.Op{opNewerWriteSameSec, opPrevSec},
+						NextCursor:     "p3",
+						HasCausalOrder: true,
+					}, nil
+				default:
+					return remote.HistoryPage{}, fmt.Errorf("unexpected extra page fetch cursor=%q after leaving commit-second", req.Cursor)
+				}
+			},
+		}
+		s := newDevice(t, "dev-log-mtime", hb)
+		got, err := SessionLogEntries(context.Background(), s, "", false, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Path != "new-edit.md" {
+			t.Fatalf("online log -n 1 = %+v, want new-edit.md ordered first by Mtime", got)
 		}
 	})
 }

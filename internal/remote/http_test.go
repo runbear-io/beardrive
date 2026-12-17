@@ -831,11 +831,13 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
 		_, _ = w.Write([]byte(`{
 			"entries": [
 				{
 					"time": "2026-12-17T10:00:00Z",
 					"op_time": "2026-12-17T10:00:00.123456789Z",
+					"mtime": "2026-12-17T09:59:59.5Z",
 					"kind": "add",
 					"path": "docs/a.md",
 					"size": 10,
@@ -901,7 +903,7 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	}
 	if page.Ops[0].Kind != journal.KindPut || page.Ops[0].Device != "dev-a" || page.Ops[0].DeviceName != "Mac" ||
 		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 ||
-		page.Ops[0].Time.Nanosecond() != 123456789 || !page.HasCausalOrder {
+		page.Ops[0].Time.Nanosecond() != 123456789 || page.Ops[0].Mtime.Nanosecond() != 500000000 || !page.HasCausalOrder {
 		t.Fatalf("add op mismatch: %+v HasCausalOrder=%v", page.Ops[0], page.HasCausalOrder)
 	}
 	if page.Ops[1].Kind != journal.KindPut || page.Ops[1].Base != "sha-add" || page.Ops[1].Blob != "sha-edit" {
@@ -942,6 +944,44 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	}
 	if lpage.HasCausalOrder {
 		t.Fatalf("expected HasCausalOrder=false for legacy v0.20 hub response, got true")
+	}
+
+	// Partial response without X-Bdrive-History-Order where lamport is present but op_time is missing -> HasCausalOrder == false.
+	partialHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer partialHub.Close()
+	pbe, err := Open(ctx, partialHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pbe.Close()
+	ppage, err := pbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("partial GetHistory: %v", err)
+	}
+	if ppage.HasCausalOrder {
+		t.Fatalf("expected HasCausalOrder=false when op_time and header are missing even with lamport>0")
+	}
+
+	// Without explicit header, complete (op_time + lamport) on every entry still marks HasCausalOrder == true.
+	completeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00.25Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer completeHub.Close()
+	cbe, err := Open(ctx, completeHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cbe.Close()
+	cpage, err := cbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("complete GetHistory: %v", err)
+	}
+	if !cpage.HasCausalOrder || cpage.Ops[0].Time.Nanosecond() != 250000000 {
+		t.Fatalf("expected HasCausalOrder=true with full op_time+lamport, got %+v", cpage)
 	}
 }
 
