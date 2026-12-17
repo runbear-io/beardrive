@@ -83,25 +83,52 @@ delete the file here and let the next sync carry it.`,
 			if sess.Store != nil {
 				defer sess.Store.Close()
 			}
-			// Sync before picking/restoring when mutating so the local worktree and
-			// fold_winners match the hub; otherwise restoring A when hub moved A->B
-			// writes identical bytes locally, scan sees no change, and pull overwrites with B.
-			var preOffline bool
-			var preOfflineErr error
-			if !list {
-				if res, cerr := sess.Cycle(cmd.Context()); cerr != nil {
-					return cerr
-				} else if res != nil {
-					preOffline = res.Offline
-					preOfflineErr = res.OfflineErr
+			// Align local worktree and fold_winners with online history before picking a
+			// version when mutating (!list): abort if pre-sync did not complete (Offline,
+			// RateLimited, NoAccess, UpgradeRequired) while /history answered, and retry
+			// sync if the hub advanced between Cycle and SessionLogEntriesWithSource.
+			var all []journal.Op
+			if list {
+				var lerr error
+				all, lerr = syncer.SessionLogEntries(cmd.Context(), sess, rel, false, 0)
+				if lerr != nil {
+					return lerr
 				}
-			}
-			all, fromRemote, err := syncer.SessionLogEntriesWithSource(cmd.Context(), sess, rel, false, 0) // newest first
-			if err != nil {
-				return err
-			}
-			if !list && preOffline && fromRemote {
-				return fmt.Errorf("sync with hub failed before restore (%v); refusing to mix online history with an unpulled local worktree", preOfflineErr)
+			} else {
+				const maxConvergeAttempts = 3
+				converged := false
+				for attempt := 0; attempt < maxConvergeAttempts; attempt++ {
+					preRes, cerr := sess.Cycle(cmd.Context())
+					if cerr != nil {
+						return cerr
+					}
+					syncErr := preRestoreSyncFailure(preRes)
+					var fromRemote bool
+					all, fromRemote, err = syncer.SessionLogEntriesWithSource(cmd.Context(), sess, rel, false, 0)
+					if err != nil {
+						return err
+					}
+					if !fromRemote {
+						converged = true
+						break
+					}
+					if syncErr != nil {
+						return fmt.Errorf("sync with hub failed before restore (%w); refusing to mix online history with an unpulled local worktree", syncErr)
+					}
+					var localWinBlob string
+					if win, ok, lerr := sess.Store.LookupWinner(rel); lerr != nil {
+						return lerr
+					} else if ok && win.Kind == journal.KindPut {
+						localWinBlob = win.Blob
+					}
+					if currentBlob(all, rel) == localWinBlob {
+						converged = true
+						break
+					}
+				}
+				if !converged {
+					return fmt.Errorf("hub history for %s changed concurrently before restore; retry", rel)
+				}
 			}
 			versions := versionsOf(all, rel)
 			if len(versions) == 0 {
@@ -158,6 +185,24 @@ delete the file here and let the next sync carry it.`,
 	}
 	c.Flags().BoolVar(&list, "list", false, "list this file's versions instead of restoring one")
 	return c
+}
+
+func preRestoreSyncFailure(res *syncer.Result) error {
+	if res == nil {
+		return nil
+	}
+	switch {
+	case res.Offline:
+		return fmt.Errorf("offline: %v", res.OfflineErr)
+	case res.RateLimited:
+		return fmt.Errorf("rate limited: %v", res.RateLimitErr)
+	case res.NoAccess:
+		return fmt.Errorf("access denied: %v", res.AccessErr)
+	case res.UpgradeRequired:
+		return fmt.Errorf("upgrade required: %v", res.UpgradeErr)
+	default:
+		return nil
+	}
 }
 
 // hashFileAt is the content address of what is on disk right now — the same

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/store"
+	"github.com/runbear-io/beardrive/internal/syncer"
 	"github.com/runbear-io/beardrive/internal/webapp"
 )
 
@@ -495,5 +497,257 @@ func TestRestore_AbortsWhenPreSyncOfflineAndHistoryOnline(t *testing.T) {
 	body, rerr := os.ReadFile(filepath.Join(folder, "f.md"))
 	if rerr != nil || string(body) != "v1" {
 		t.Fatalf("disk after refused restore = (%q, %v), want untouched v1", body, rerr)
+	}
+}
+
+func TestRestore_AbortsOnRateLimited429PreSyncWhenHistoryOnline(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+	if err := os.WriteFile(filepath.Join(folder, "f.md"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const hubID = "11112222-3333-4444-8555-66667777bbbb"
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/p/"+hubID+"/history" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Bdrive-History-Order", "causal")
+			w.Header().Set("X-Bdrive-History-Display", "mtime")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": []map[string]any{
+					{
+						"time": "2026-12-10T12:01:00Z", "op_time": t0.Add(time.Minute).Format(time.RFC3339Nano),
+						"mtime": t0.Add(time.Minute).Format(time.RFC3339Nano),
+						"kind": "edit", "path": "f.md", "size": 2, "blob": v2, "prev": v1,
+						"device": map[string]any{"id": "dev-peer"}, "seq": 1, "lamport": 2,
+					},
+					{
+						"time": "2026-12-10T12:00:00Z", "op_time": t0.Format(time.RFC3339Nano),
+						"mtime": t0.Format(time.RFC3339Nano),
+						"kind": "add", "path": "f.md", "size": 2, "blob": v1,
+						"device": map[string]any{"id": "dev-local"}, "seq": 1, "lamport": 1,
+					},
+				},
+			})
+			return
+		}
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+	}))
+	defer hub.Close()
+
+	proj, err := config.SaveProject(folder, config.Project{
+		ID:     "m-rest-429",
+		Volume: "wiki-429",
+		Remote: hub.URL + "/p/" + hubID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-429"}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := config.LoadDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vdir, err := config.VolumeDir(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps(dev.ID, []journal.Op{{
+		Seq: 1, Lamport: 1, Time: t0, Device: dev.ID, Kind: journal.KindPut,
+		Path: "f.md", Blob: v1, Size: 2, Mode: 0o644,
+	}}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{PushedSeq: 1}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	rcmd := restoreCmd()
+	var out bytes.Buffer
+	rcmd.SetOut(&out)
+	rcmd.SetErr(&out)
+	rcmd.SetArgs([]string{filepath.Join(folder, "f.md")})
+	err = rcmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected rate-limited pre-sync restore refusal error, got err=%v\n%s", err, out.String())
+	}
+}
+
+func TestRestore_ResyncsWhenHubAdvancesBetweenPreSyncAndHistory(t *testing.T) {
+	hubHome := t.TempDir()
+	const (
+		owner = "alice@acme.io"
+		token = "tok-restore-race"
+	)
+	sum := sha256.Sum256([]byte(token))
+	now := time.Now().UTC()
+	authJSON, _ := json.Marshal(map[string]any{
+		"users":  []map[string]any{{"id": "u-alice", "email": owner, "name": "Alice", "status": "active", "created": now}},
+		"tokens": []map[string]any{{"hash": hex.EncodeToString(sum[:]), "user": "u-alice", "device": "dev-local", "created": now}},
+	})
+	authPath := filepath.Join(hubHome, "auth.json")
+	if err := os.WriteFile(authPath, authJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := webapp.OpenBuiltinAuth(authPath, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgs, err := webapp.OpenOrgDB(filepath.Join(hubHome, "orgs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := orgs.Create("acme", owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects, err := webapp.OpenProjectDB(filepath.Join(hubHome, "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := projects.GetOrCreate("wiki", org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hubStore := filepath.Join(hubHome, "storage")
+	if err := os.MkdirAll(filepath.Join(hubStore, p.ID, "journal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hubStore, p.ID, "blobs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sA := sha256.Sum256([]byte("version A\n"))
+	blobA := hex.EncodeToString(sA[:])
+	if err := os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", blobA), []byte("version A\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lineA, err := journal.Marshal([]journal.Op{{
+		Seq: 1, Lamport: 1, Time: now.Add(-2 * time.Minute), Device: "dev-seed", Kind: journal.KindPut,
+		Path: "doc.md", Blob: blobA, Size: 10, User: owner,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hubStore, p.ID, "journal", "dev-seed.jsonl"), lineA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backend, err := remote.Open(t.Context(), "file://"+hubStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	hubSrv := &webapp.Server{
+		Root: backend, Projects: projects, Auth: auth,
+		Dir: webapp.LocalDirectory{OrgDB: orgs}, Device: webapp.Identity{ID: "hub", Name: "hub"},
+		Upload: webapp.UploadConfig{Enabled: true},
+	}
+
+	var peerSess *syncer.Session
+	var peerFolder string
+	var injected atomic.Bool
+	baseHandler := hubSrv.Handler()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// On the first /history call (right after local's pre-restore Cycle completed at A),
+		// simulate a concurrent peer pushing A -> B before returning /history!
+		if strings.HasSuffix(r.URL.Path, "/history") && peerSess != nil && injected.CompareAndSwap(false, true) {
+			if err := os.WriteFile(filepath.Join(peerFolder, "doc.md"), []byte("version B\n"), 0o644); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if _, err := peerSess.Cycle(r.Context()); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer hub.Close()
+
+	homeLocal := t.TempDir()
+	homePeer := t.TempDir()
+
+	// Set up peer session with open Backend, synced to A.
+	t.Setenv("BDRIVE_HOME", homePeer)
+	peerFolder = t.TempDir()
+	peerFolder, _ = filepath.EvalSymlinks(peerFolder)
+	if _, err := config.SaveProject(peerFolder, config.Project{
+		ID:     "m-peer-race",
+		Volume: "wiki-peer",
+		Remote: hub.URL + "/p/" + p.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(peerFolder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	var sessErr error
+	peerSess, _, sessErr = openSession(t.Context(), peerFolder, true)
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	defer closeSession(peerSess)
+	if _, err := peerSess.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to local mount synced at A.
+	t.Setenv("BDRIVE_HOME", homeLocal)
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+	if _, err := config.SaveProject(folder, config.Project{
+		ID:     "m-local-race",
+		Volume: "wiki-local",
+		Remote: hub.URL + "/p/" + p.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	scmd := syncCmd()
+	scmd.SetOut(&bytes.Buffer{})
+	scmd.SetErr(&bytes.Buffer{})
+	scmd.SetArgs([]string{folder})
+	if err := scmd.Execute(); err != nil {
+		t.Fatalf("local initial sync: %v", err)
+	}
+
+	rcmd := restoreCmd()
+	var out bytes.Buffer
+	rcmd.SetOut(&out)
+	rcmd.SetErr(&out)
+	rcmd.SetArgs([]string{filepath.Join(folder, "doc.md")})
+	if err := rcmd.Execute(); err != nil {
+		t.Fatalf("restore across concurrent hub advance: %v\n%s", err, out.String())
+	}
+	got, err := os.ReadFile(filepath.Join(folder, "doc.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "version A\n" {
+		t.Fatalf("disk after converged restore = %q, want %q", got, "version A\n")
 	}
 }
