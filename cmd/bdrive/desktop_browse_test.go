@@ -856,6 +856,9 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 	sumEmpty := sha256.Sum256(nil)
 	shaEmpty := hex.EncodeToString(sumEmpty[:])
 
+	tHopSplit := now.Add(-20 * time.Minute)
+	tCreateSplit := now.Add(-10 * time.Minute)
+
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -864,6 +867,10 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 			switch r.URL.Query().Get("path") {
 			case "moved-target.md":
 				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Segments: &[]desktopHistorySegment{
+						{Path: "moved-target.md", From: now.Add(-15 * time.Minute).Format(time.RFC3339Nano)},
+						{Path: "other.md", To: now.Add(-15 * time.Minute).Format(time.RFC3339Nano)},
+					},
 					Entries: []desktopHistoryEntry{
 						{
 							Time:    now.Add(-10 * time.Minute).Format(time.RFC3339),
@@ -892,6 +899,10 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 				})
 			case "moved-unpushed.md":
 				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Segments: &[]desktopHistorySegment{
+						{Path: "moved-unpushed.md", From: now.Add(-15 * time.Minute).Format(time.RFC3339Nano)},
+						{Path: "other2.md", To: now.Add(-15 * time.Minute).Format(time.RFC3339Nano)},
+					},
 					Entries: []desktopHistoryEntry{
 						{
 							Time:    now.Add(-10 * time.Minute).Format(time.RFC3339),
@@ -918,6 +929,66 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 						},
 					},
 				})
+			case "split-move.md":
+				// Split-cycle move: DEL old @ t=-20m, PUT split-move.md @ t=-10m -> hop = -20m.
+				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Segments: &[]desktopHistorySegment{
+						{Path: "split-move.md", From: tHopSplit.Format(time.RFC3339Nano)},
+						{Path: "split-old.md", To: tHopSplit.Format(time.RFC3339Nano)},
+					},
+					Entries: []desktopHistoryEntry{
+						{
+							Time:    tCreateSplit.Format(time.RFC3339),
+							OpTime:  tCreateSplit.Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "split-move.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-3"},
+							Seq:     2,
+							Lamport: 30,
+							Live:    true,
+						},
+						{
+							Time:    tHopSplit.Format(time.RFC3339),
+							OpTime:  tHopSplit.Format(time.RFC3339Nano),
+							Kind:    "delete",
+							Path:    "split-old.md",
+							Device:  desktopHistoryDevice{ID: "peer-3"},
+							Seq:     1,
+							Lamport: 29,
+						},
+					},
+				})
+			case "legacy-ancestor.md":
+				// Legacy hub without Segments, carrying an ancestor path -> fail closed.
+				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Entries: []desktopHistoryEntry{
+						{
+							Time:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "legacy-ancestor.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-4"},
+							Seq:     2,
+							Lamport: 40,
+							Live:    true,
+						},
+						{
+							Time:    now.Add(-15 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-15 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "legacy-old.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-4"},
+							Seq:     1,
+							Lamport: 39,
+						},
+					},
+				})
 			default:
 				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{Entries: []desktopHistoryEntry{}})
 			}
@@ -930,7 +1001,7 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 	defer hub.Close()
 
 	folder := t.TempDir()
-	for _, name := range []string{"moved-target.md", "moved-unpushed.md"} {
+	for _, name := range []string{"moved-target.md", "moved-unpushed.md", "split-move.md", "legacy-ancestor.md"} {
 		if err := os.WriteFile(filepath.Join(folder, name), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -956,13 +1027,19 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 		// Case A: pushed earlier non-empty put on moved-target.md (excluded by hub's inSegments after move-in).
 		{Seq: 1, Lamport: 1, Time: now.Add(-2 * time.Hour), Kind: journal.KindPut, Path: "moved-target.md", Blob: shaOld, Size: 12, Mode: 0o644},
 		{Seq: 2, Lamport: 15, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "moved-target.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
-		// Case B: unpushed pre-move non-empty put before hub move-in at now-10m, plus unpushed empty put at now-1m.
+		// Case B: unpushed pre-move non-empty put before hub segment From=-15m, plus unpushed empty put at -1m.
 		{Seq: 3, Lamport: 2, Time: now.Add(-2 * time.Hour), Kind: journal.KindPut, Path: "moved-unpushed.md", Blob: shaOld, Size: 12, Mode: 0o644},
 		{Seq: 4, Lamport: 25, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "moved-unpushed.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
+		// Case C: split-cycle move (DEL old @ -20m, PUT split-move.md @ -10m): unpushed write at -15m IS within From=-20m segment, then emptied at -1m -> EMPTIED.
+		{Seq: 5, Lamport: 31, Time: now.Add(-15 * time.Minute), Kind: journal.KindPut, Path: "split-move.md", Blob: shaOld, Size: 12, Mode: 0o644},
+		{Seq: 6, Lamport: 32, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "split-move.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
+		// Case D: legacy hub without Segments + ancestor in hubOps -> fail closed (preserve hub's emptied=false).
+		{Seq: 7, Lamport: 41, Time: now.Add(-2 * time.Hour), Kind: journal.KindPut, Path: "legacy-ancestor.md", Blob: shaOld, Size: 12, Mode: 0o644},
+		{Seq: 8, Lamport: 42, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "legacy-ancestor.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveSync(store.SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 25, SnapshotSeeded: true}); err != nil {
+	if err := st.SaveSync(store.SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 42, SnapshotSeeded: true}); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.Close()
@@ -982,8 +1059,8 @@ func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Paths) != 0 {
-		t.Fatalf("emptied = %v, want empty (pre-move puts must not taint moved empty files)", out.Paths)
+	if !slices.Equal(out.Paths, []string{"split-move.md"}) {
+		t.Fatalf("emptied = %v, want [split-move.md]", out.Paths)
 	}
 }
 

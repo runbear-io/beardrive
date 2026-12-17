@@ -52,10 +52,63 @@ type desktopHistoryEntry struct {
 	Live     bool                 `json:"live"`
 }
 
+type desktopHistorySegment struct {
+	Path    string `json:"path"`
+	PathRaw string `json:"path_raw,omitempty"`
+	From    string `json:"from,omitempty"`
+	To      string `json:"to,omitempty"`
+}
+
+type desktopMoveSegment struct {
+	Path string
+	From time.Time
+	To   time.Time
+}
+
+func parseDesktopHistorySegments(raw *[]desktopHistorySegment) ([]desktopMoveSegment, bool, bool) {
+	if raw == nil {
+		return nil, false, true
+	}
+	out := make([]desktopMoveSegment, 0, len(*raw))
+	for _, s := range *raw {
+		seg := desktopMoveSegment{Path: journal.ResolvePathRaw(s.Path, s.PathRaw)}
+		if s.From != "" {
+			t, err := time.Parse(time.RFC3339Nano, s.From)
+			if err != nil {
+				return nil, true, false
+			}
+			seg.From = t
+		}
+		if s.To != "" {
+			t, err := time.Parse(time.RFC3339Nano, s.To)
+			if err != nil {
+				return nil, true, false
+			}
+			seg.To = t
+		}
+		out = append(out, seg)
+	}
+	return out, true, true
+}
+
+func inDesktopSegments(segs []desktopMoveSegment, p string, at time.Time) bool {
+	for _, s := range segs {
+		switch {
+		case s.Path != p:
+		case !s.From.IsZero() && at.Before(s.From):
+		case !s.To.IsZero() && !at.Before(s.To):
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 type desktopHistoryResponse struct {
-	Entries     []desktopHistoryEntry `json:"entries"`
-	CurrentBlob *string               `json:"current_blob,omitempty"`
-	NextCursor  string                `json:"next_cursor,omitempty"`
+	Entries     []desktopHistoryEntry    `json:"entries"`
+	CurrentBlob *string                  `json:"current_blob,omitempty"`
+	NextCursor  string                   `json:"next_cursor,omitempty"`
+	Segments    *[]desktopHistorySegment `json:"segments,omitempty"`
 }
 
 type desktopHistDay struct {
@@ -311,17 +364,28 @@ func historyEntryToOp(e desktopHistoryEntry) journal.Op {
 }
 
 func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse, hubHdr http.Header) ([]journal.Op, bool) {
+	ops, _, _, complete := hubHistoryPathData(ctx, hubID, reqPath, q, hubResp, hubHdr)
+	return ops, complete
+}
+
+func hubHistoryPathData(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse, hubHdr http.Header) ([]journal.Op, []desktopMoveSegment, bool, bool) {
 	if hubResp != nil && hubResp.NextCursor == "" && !hasHistoryQueryFilter(q) {
 		if !historyHasCausalMetadata(hubHdr, hubResp.Entries) {
-			return nil, false
+			return nil, nil, false, false
+		}
+		segs, hasSegs, segsOK := parseDesktopHistorySegments(hubResp.Segments)
+		if !segsOK {
+			return nil, nil, false, false
 		}
 		ops := make([]journal.Op, 0, len(hubResp.Entries))
 		for _, e := range hubResp.Entries {
 			ops = append(ops, historyEntryToOp(e))
 		}
-		return ops, true
+		return ops, segs, hasSegs, true
 	}
 	var all []journal.Op
+	var segs []desktopMoveSegment
+	var hasSegs bool
 	cursor := ""
 	seenCursors := make(map[string]bool)
 	for page := 0; page < maxDesktopCausalPages; page++ {
@@ -332,21 +396,28 @@ func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Valu
 		var probe desktopHistoryResponse
 		hdr, ok := fetchHubProjectJSONWithHeader(ctx, hubID, pathQ, &probe)
 		if !ok || !historyHasCausalMetadata(hdr, probe.Entries) {
-			return nil, false
+			return nil, nil, false, false
+		}
+		if page == 0 {
+			var segsOK bool
+			segs, hasSegs, segsOK = parseDesktopHistorySegments(probe.Segments)
+			if !segsOK {
+				return nil, nil, false, false
+			}
 		}
 		for _, e := range probe.Entries {
 			all = append(all, historyEntryToOp(e))
 		}
 		if probe.NextCursor == "" {
-			return all, true
+			return all, segs, hasSegs, true
 		}
 		if seenCursors[probe.NextCursor] {
-			return nil, false
+			return nil, nil, false, false
 		}
 		seenCursors[probe.NextCursor] = true
 		cursor = probe.NextCursor
 	}
-	return nil, false
+	return nil, nil, false, false
 }
 
 func causalWinnerOpForPath(ops []journal.Op, reqPath string) (journal.Op, bool) {
@@ -788,7 +859,7 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 		}
 
 		for p, op := range latestByPath {
-			hubOps, complete := hubHistoryOpsForPath(r.Context(), hubID, p, nil, nil, nil)
+			hubOps, segs, hasSegs, complete := hubHistoryPathData(r.Context(), hubID, p, nil, nil, nil)
 			if !complete {
 				continue
 			}
@@ -799,27 +870,37 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 				delete(emptiedSet, p)
 				continue
 			}
-			// Derive the move-in start bound for p from hubOps: if p has ancestor
-			// entries under another path, local unpushed ops on p strictly before
-			// p's earliest hub op belong to an earlier unrelated file at p and fall
-			// outside hub's inSegments window. Already-pushed ops are already
-			// present (with move-chain + visibility filtering applied) in hubOps.
-			hasHubAncestor := false
-			var minHubPTime time.Time
-			for _, hop := range hubOps {
-				if hop.Path != p {
-					hasHubAncestor = true
-				} else if !hop.Time.IsZero() && (minHubPTime.IsZero() || hop.Time.Before(minHubPTime)) {
-					minHubPTime = hop.Time
+			var localOps []journal.Op
+			if hasSegs {
+				seenSegPath := make(map[string]bool, len(segs))
+				for _, seg := range segs {
+					if seenSegPath[seg.Path] {
+						continue
+					}
+					seenSegPath[seg.Path] = true
+					for _, lop := range unpushedByPath[seg.Path] {
+						if inDesktopSegments(segs, lop.Path, lop.Time) {
+							localOps = append(localOps, lop)
+						}
+					}
 				}
+			} else {
+				hasHubAncestor := false
+				for _, hop := range hubOps {
+					if hop.Path != p {
+						hasHubAncestor = true
+						break
+					}
+				}
+				if hasHubAncestor {
+					// Legacy hub without move segments: fail closed rather than guessing boundaries.
+					continue
+				}
+				localOps = unpushedByPath[p]
 			}
-			localOps := unpushedByPath[p]
 			seenOps := make(map[desktopOpKey]bool, len(hubOps)+len(localOps))
 			combined := make([]journal.Op, 0, len(hubOps)+len(localOps))
 			for _, lop := range localOps {
-				if hasHubAncestor && !minHubPTime.IsZero() && !lop.Time.IsZero() && lop.Time.Before(minHubPTime) {
-					continue
-				}
 				if lop.Seq > 0 {
 					seenOps[desktopOpKey{device: lop.Device, seq: lop.Seq}] = true
 				}

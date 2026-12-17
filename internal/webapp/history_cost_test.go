@@ -131,3 +131,89 @@ func TestHistoryEmptiedIgnoresHiddenHistory(t *testing.T) {
 		t.Fatalf("alice (admin) sees %v, want [public/x.md]", got)
 	}
 }
+
+func TestHistoryPathReturnsVisibleMoveSegments(t *testing.T) {
+	seedMoves := func(f *fakeRemote, base, tDel, tCreate time.Time) {
+		// Split-cycle move: DEL old.md @ tDel, PUT new.md @ tCreate -> hop() = min(tDel, tCreate) = tDel.
+		f.putAt("dev1", "old.md", "moved payload", base.Add(-time.Minute))
+		f.delAt("dev1", "old.md", tDel)
+		f.putAt("dev1", "new.md", "moved payload", tCreate)
+
+		// Move from restricted folder into public folder so bob must not learn secret/orig.md segment.
+		f.putAt("dev1", "secret/orig.md", "secret payload", base.Add(-time.Minute))
+		f.delAt("dev1", "secret/orig.md", tDel)
+		f.putAt("dev1", "public.md", "secret payload", tCreate)
+	}
+
+	assertSplit := func(t *testing.T, segs []HistorySegment, tDel time.Time) {
+		t.Helper()
+		if len(segs) != 2 || segs[0].Path != "new.md" || segs[1].Path != "old.md" {
+			t.Fatalf("new.md segments = %+v, want [new.md, old.md]", segs)
+		}
+		gotFrom, err := time.Parse(time.RFC3339Nano, segs[0].From)
+		if err != nil || !gotFrom.Equal(tDel) {
+			t.Fatalf("new.md From = %q (%v), want split-cycle hop tDel=%s", segs[0].From, err, tDel.Format(time.RFC3339Nano))
+		}
+		gotTo, err := time.Parse(time.RFC3339Nano, segs[1].To)
+		if err != nil || !gotTo.Equal(tDel) {
+			t.Fatalf("old.md To = %q (%v), want split-cycle hop tDel=%s", segs[1].To, err, tDel.Format(time.RFC3339Nano))
+		}
+	}
+
+	t.Run("opstore", func(t *testing.T) {
+		h, _, cookies, p, root := permHubAt(t)
+		f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+		base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		tDel, tCreate := base, base.Add(10*time.Second)
+		seedMoves(f, base, tDel, tCreate)
+
+		rule := map[string]any{"prefix": "secret", "default": PermNone}
+		if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/folders", rule, cookies["alice"]); rec.Code != 200 {
+			t.Fatalf("set rule: %d %s", rec.Code, rec.Body)
+		}
+
+		decodeSegs := func(who, path string) []HistorySegment {
+			t.Helper()
+			rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/history?path="+path, nil, cookies[who])
+			if rec.Code != 200 {
+				t.Fatalf("GET history?path=%s as %s: %d %s", path, who, rec.Code, rec.Body)
+			}
+			var out struct {
+				Segments []HistorySegment `json:"segments"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode segments: %v", err)
+			}
+			return out.Segments
+		}
+
+		assertSplit(t, decodeSegs("alice", "new.md"), tDel)
+		bobPublic := decodeSegs("bob", "public.md")
+		if len(bobPublic) != 1 || bobPublic[0].Path != "public.md" {
+			t.Fatalf("bob public.md segments = %+v, want only [public.md]", bobPublic)
+		}
+		if bobSecret := decodeSegs("bob", "secret/orig.md"); len(bobSecret) != 0 {
+			t.Fatalf("bob secret/orig.md segments = %+v, want empty", bobSecret)
+		}
+	})
+
+	t.Run("jsonl", func(t *testing.T) {
+		srv, p, root := newHub(t, false, nil)
+		f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+		base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		tDel, tCreate := base, base.Add(10*time.Second)
+		seedMoves(f, base, tDel, tCreate)
+
+		rec := do(t, srv.Handler(), "GET", "/api/p/"+p.ID+"/history?path=new.md", nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET history?path=new.md: %d %s", rec.Code, rec.Body)
+		}
+		var out struct {
+			Segments []HistorySegment `json:"segments"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode segments: %v", err)
+		}
+		assertSplit(t, out.Segments, tDel)
+	})
+}

@@ -148,6 +148,32 @@ type historyDevice struct {
 	OS   string `json:"os,omitempty"`
 }
 
+type HistorySegment struct {
+	Path    string `json:"path"`
+	PathRaw string `json:"path_raw,omitempty"`
+	From    string `json:"from,omitempty"`
+	To      string `json:"to,omitempty"`
+}
+
+func visibleHistorySegments(chain []segment, path string, vis pathFilter) []HistorySegment {
+	if path == "" || !vis.canRead(path) {
+		return []HistorySegment{}
+	}
+	out := make([]HistorySegment, 0, len(chain))
+	for _, seg := range chain {
+		if !vis.canRead(seg.Path) {
+			continue
+		}
+		out = append(out, HistorySegment{
+			Path:    journal.LossyUTF8(seg.Path),
+			PathRaw: journal.EncodePathRaw(seg.Path),
+			From:    formatOptionalRFC3339Nano(seg.From),
+			To:      formatOptionalRFC3339Nano(seg.To),
+		})
+	}
+	return out
+}
+
 // HistoryEntry is one change as the history API reports it.
 type HistoryEntry struct {
 	Time    string `json:"time"`
@@ -332,6 +358,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
 				out["current_blob"] = blob
 			}
+			out["segments"] = visibleHistorySegments(qres.Chain, path, vis)
 		}
 		if qres.NextCursor != "" {
 			out["next_cursor"] = qres.NextCursor
@@ -455,6 +482,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
 			out["current_blob"] = blob
 		}
+		out["segments"] = visibleHistorySegments(chain, path, vis)
 	}
 	if next != "" {
 		out["next_cursor"] = next

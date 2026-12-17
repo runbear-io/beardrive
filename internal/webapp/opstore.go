@@ -4336,6 +4336,7 @@ func (s *OpStore) followFilesBatch(ctx context.Context, project string, reqs []F
 type HistoryQueryResult struct {
 	Entries    []HistoryEntry
 	NextCursor string
+	Chain      []segment
 }
 
 type histOpItem struct {
@@ -4362,7 +4363,9 @@ func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string
 		if err != nil {
 			return HistoryQueryResult{}, err
 		}
-		return s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices), nil
+		res := s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices)
+		res.Chain = chain
+		return res, nil
 	}
 
 	// Build SQL filter clause with bound arguments for project-wide / prefix / multi-hop queries.
@@ -4370,7 +4373,9 @@ func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string
 	if err != nil {
 		return HistoryQueryResult{}, err
 	}
-	return s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices), nil
+	res := s.formatHistoryResult(ctx, project, matched, hasMore, n, devVisible, devices)
+	res.Chain = chain
+	return res, nil
 }
 
 func (s *OpStore) scanHistoryPath(ctx context.Context, project, path string, chain []segment, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter) ([]histOpItem, bool, error) {
