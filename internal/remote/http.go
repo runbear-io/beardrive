@@ -525,6 +525,9 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	q := url.Values{}
 	if req.Path != "" {
 		q.Set("path", req.Path)
+		if req.ExactPath {
+			q.Set("exact", "1")
+		}
 	} else if req.Prefix != "" {
 		q.Set("prefix", req.Prefix)
 	}

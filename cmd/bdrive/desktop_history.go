@@ -439,7 +439,7 @@ func hasHistoryQueryFilter(q url.Values) bool {
 	if q == nil {
 		return true
 	}
-	for _, key := range []string{"cursor", "q", "user", "actor", "device", "since", "until"} {
+	for _, key := range []string{"cursor", "q", "user", "actor", "device", "since", "until", "exact"} {
 		if q.Get(key) != "" {
 			return true
 		}

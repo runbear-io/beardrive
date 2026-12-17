@@ -184,6 +184,7 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 				req.Prefix = strings.TrimSuffix(pathFilter, "/")
 			} else {
 				req.Path = pathFilter
+				req.ExactPath = true
 			}
 		}
 		page, err := hc.GetHistory(ctx, req)

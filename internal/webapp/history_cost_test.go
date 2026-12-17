@@ -217,3 +217,112 @@ func TestHistoryPathReturnsVisibleMoveSegments(t *testing.T) {
 		assertSplit(t, out.Segments, tDel)
 	})
 }
+
+func TestHistoryExactPathIgnoresMoveChain(t *testing.T) {
+	runScenario := func(t *testing.T, getAs func(who, target string) (int, []byte)) {
+		t.Helper()
+		decodeEntries := func(who, target string) []HistoryEntry {
+			code, body := getAs(who, target)
+			if code != 200 {
+				t.Fatalf("GET %s as %s = %d %s", target, who, code, body)
+			}
+			var out struct {
+				Entries []HistoryEntry `json:"entries"`
+			}
+			if err := json.Unmarshal(body, &out); err != nil {
+				t.Fatalf("decode %s: %v", target, err)
+			}
+			return out.Entries
+		}
+
+		// Default ?path=new.md follows the move chain (shows old.md, excludes pre-move new.md symlink).
+		chainEntries := decodeEntries("alice", "/history?path=new.md")
+		var sawOldChain, sawPreLinkChain, sawPostEditChain bool
+		for _, e := range chainEntries {
+			switch {
+			case e.Path == "old.md":
+				sawOldChain = true
+			case e.Path == "new.md" && e.Size == 0:
+				sawPreLinkChain = true
+			case e.Path == "new.md" && e.Size > 0:
+				sawPostEditChain = true
+			}
+		}
+		if !sawOldChain || sawPreLinkChain || !sawPostEditChain {
+			t.Fatalf("chain ?path=new.md got old=%v preLink=%v postEdit=%v, want true/false/true (%+v)",
+				sawOldChain, sawPreLinkChain, sawPostEditChain, chainEntries)
+		}
+
+		// ?path=new.md&exact=1 returns ALL visible commits at new.md (including pre-move) and excludes old.md.
+		exactEntries := decodeEntries("alice", "/history?path=new.md&exact=1")
+		if len(exactEntries) != 3 {
+			t.Fatalf("?path=new.md&exact=1 len=%d, want 3 (%+v)", len(exactEntries), exactEntries)
+		}
+		for _, e := range exactEntries {
+			if e.Path != "new.md" {
+				t.Fatalf("?path=new.md&exact=1 leaked ancestor %+v", e)
+			}
+		}
+
+		// Validation errors (missing ?path= or invalid ?exact= value).
+		if code, body := getAs("alice", "/history?exact=1"); code != 400 {
+			t.Fatalf("?exact=1 without path = %d %s, want 400", code, body)
+		}
+		if code, body := getAs("alice", "/history?path=new.md&exact=bogus"); code != 400 {
+			t.Fatalf("?path=new.md&exact=bogus = %d %s, want 400", code, body)
+		}
+	}
+
+	seedProject := func(f *fakeRemote) {
+		t0 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		// Prior symlink at new.md (non-blob, so everBlob remains false and old.md -> new.md move still pairs).
+		f.append("dev1", journal.Op{
+			Kind: journal.KindPut, Path: "new.md", Link: "pre-target.md", Time: t0.Add(-10 * time.Minute),
+		})
+		f.putAt("dev1", "old.md", "initial old", t0.Add(-5*time.Minute))
+		f.move("dev1", "old.md", "new.md", "initial old", t0)
+		f.putAt("dev1", "new.md", "updated new content", t0.Add(time.Minute))
+		f.putAt("dev1", "secret/hidden.md", "classified", t0.Add(2*time.Minute))
+	}
+
+	t.Run("opstore", func(t *testing.T) {
+		h, _, cookies, p, root := permHubAt(t)
+		f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+		seedProject(f)
+		rule := map[string]any{"prefix": "secret", "default": PermNone}
+		if rec := doAs(t, h, "PUT", "/api/p/"+p.ID+"/folders", rule, cookies["alice"]); rec.Code != 200 {
+			t.Fatalf("set rule: %d %s", rec.Code, rec.Body)
+		}
+		getAs := func(who, target string) (int, []byte) {
+			rec := doAs(t, h, "GET", "/api/p/"+p.ID+target, nil, cookies[who])
+			return rec.Code, rec.Body.Bytes()
+		}
+		runScenario(t, getAs)
+
+		// Restricted reader sees 0 entries for hidden exact path.
+		rec := doAs(t, h, "GET", "/api/p/"+p.ID+"/history?path=secret/hidden.md&exact=1", nil, cookies["bob"])
+		if rec.Code != 200 {
+			t.Fatalf("bob hidden exact = %d %s", rec.Code, rec.Body)
+		}
+		var out struct {
+			Entries []HistoryEntry `json:"entries"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Entries) != 0 {
+			t.Fatalf("bob leaked hidden exact entries: %+v", out.Entries)
+		}
+	})
+
+	t.Run("jsonl", func(t *testing.T) {
+		srv, p, root := newHub(t, false, nil)
+		f := newFakeRemoteAt(t, filepath.Join(root, p.ID))
+		seedProject(f)
+		getAs := func(_ string, target string) (int, []byte) {
+			rec := do(t, srv.Handler(), "GET", "/api/p/"+p.ID+target, nil)
+			return rec.Code, rec.Body.Bytes()
+		}
+		runScenario(t, getAs)
+	})
+}

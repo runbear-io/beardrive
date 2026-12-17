@@ -1884,3 +1884,58 @@ func TestStorageV2_ColdJoinPreservesMtimeForStale(t *testing.T) {
 			snapTimes["src/ref.md"], snapTimes["docs/guide.md"])
 	}
 }
+
+func TestStorageV2_SessionLogEntriesSendsExactForPath(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	opPreMove := journal.Op{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "new.md", Link: "pre-link", Mode: 0o777}
+	opAncestor := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Minute), Mtime: t0.Add(time.Minute), Device: "peer", Kind: journal.KindPut, Path: "old.md", Blob: sha("old"), Size: 3}
+	opMovedIn := journal.Op{Seq: 3, Lamport: 3, Time: t0.Add(2 * time.Minute), Mtime: t0.Add(2 * time.Minute), Device: "peer", Kind: journal.KindPut, Path: "new.md", Blob: sha("old"), Size: 3}
+
+	var sawExact bool
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			if req.Path == "new.md" {
+				if req.ExactPath {
+					sawExact = true
+					return remote.HistoryPage{
+						Ops:             []journal.Op{opMovedIn, opPreMove},
+						HasCausalOrder:  true,
+						HasDisplayOrder: true,
+					}, nil
+				}
+				return remote.HistoryPage{
+					Ops:             []journal.Op{opMovedIn, opAncestor},
+					HasCausalOrder:  true,
+					HasDisplayOrder: true,
+				}, nil
+			}
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-exact-path", hb)
+
+	dispOps, err := SessionDisplayLogEntries(context.Background(), s, "new.md", 0)
+	if err != nil {
+		t.Fatalf("SessionDisplayLogEntries: %v", err)
+	}
+	if !sawExact {
+		t.Fatalf("expected HistoryRequest.ExactPath=true for path query")
+	}
+	if len(dispOps) != 2 || dispOps[0].Seq != 3 || dispOps[1].Seq != 1 {
+		t.Fatalf("display exact log ops = %+v, want [Seq 3, Seq 1]", dispOps)
+	}
+
+	sawExact = false
+	sessOps, err := SessionLogEntries(context.Background(), s, "new.md", false, 0)
+	if err != nil {
+		t.Fatalf("SessionLogEntries: %v", err)
+	}
+	if !sawExact {
+		t.Fatalf("expected SessionLogEntries to send ExactPath=true for path query")
+	}
+	if len(sessOps) != 2 || sessOps[0].Seq != 3 || sessOps[1].Seq != 1 {
+		t.Fatalf("session exact log ops = %+v, want [Seq 3, Seq 1]", sessOps)
+	}
+}

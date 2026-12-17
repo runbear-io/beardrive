@@ -4350,10 +4350,14 @@ type histOpItem struct {
 func (s *OpStore) QueryHistory(ctx context.Context, project, path, prefix string, n int, f histFilter, cur journal.Op, haveCur bool, vis pathFilter, devVisible func(string) bool, devices *DeviceRegistry) (HistoryQueryResult, error) {
 	var chain []segment
 	if path != "" {
-		var err error
-		chain, err = s.ChainSegments(ctx, project, path)
-		if err != nil {
-			return HistoryQueryResult{}, err
+		if f.exact {
+			chain = []segment{{Path: path}}
+		} else {
+			var err error
+			chain, err = s.ChainSegments(ctx, project, path)
+			if err != nil {
+				return HistoryQueryResult{}, err
+			}
 		}
 	}
 

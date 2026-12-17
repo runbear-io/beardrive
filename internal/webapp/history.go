@@ -331,6 +331,10 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if f.exact && path == "" {
+		http.Error(w, "exact requires ?path=", http.StatusBadRequest)
+		return
+	}
 	if rs.ops != nil {
 		project := r.PathValue("project")
 		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -381,7 +385,11 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 	// is already sorted by journal.Less, so this costs no extra I/O.
 	var chain []segment
 	if path != "" {
-		chain = chainSegments(idx.moveIndex(), path)
+		if f.exact {
+			chain = []segment{{Path: path}}
+		} else {
+			chain = chainSegments(idx.moveIndex(), path)
+		}
 	}
 	var cur journal.Op
 	haveCur := false
@@ -537,6 +545,7 @@ func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hd
 type histFilter struct {
 	needle, user, actor, device string
 	since, until                time.Time
+	exact                       bool
 }
 
 func parseHistFilter(q url.Values) (histFilter, error) {
@@ -545,6 +554,13 @@ func parseHistFilter(q url.Values) (histFilter, error) {
 		user:   q.Get("user"),
 		actor:  q.Get("actor"),
 		device: q.Get("device"),
+	}
+	switch q.Get("exact") {
+	case "", "0", "false":
+	case "1", "true":
+		f.exact = true
+	default:
+		return f, fmt.Errorf("invalid exact")
 	}
 	if f.actor != "" && f.actor != "agent" && f.actor != "human" {
 		return f, fmt.Errorf("invalid actor")
@@ -617,6 +633,10 @@ func (s *Server) handleHistorySummary(v *volume, w http.ResponseWriter, r *http.
 	f, err := parseHistFilter(q)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if f.exact {
+		http.Error(w, "exact requires ?path=", http.StatusBadRequest)
 		return
 	}
 	days := 7

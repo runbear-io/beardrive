@@ -265,10 +265,11 @@ type SnapshotSyncer interface {
 // HistoryRequest queries paginated project history from the hub.
 // Path and Prefix are mutually exclusive.
 type HistoryRequest struct {
-	Path   string
-	Prefix string
-	Limit  int
-	Cursor string
+	Path      string
+	Prefix    string
+	ExactPath bool
+	Limit     int
+	Cursor    string
 }
 
 // HistoryPage holds one paginated batch of history entries mapped to journal.Op.
