@@ -426,7 +426,7 @@ func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.Han
 
 		reqPath := q.Get("path")
 		updatedBlob := false
-		if reqPath != "" && localResp.CurrentBlob != nil {
+		if reqPath != "" {
 			var bestLocal journal.Op
 			hasLocal := false
 			for _, op := range unpushed {
@@ -441,7 +441,13 @@ func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.Han
 			if hasLocal {
 				bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), r.PathValue("project"), reqPath, q, &hubResp)
 				if complete && (!hasHub || journal.Less(bestHub, bestLocal)) {
-					hubResp.CurrentBlob = localResp.CurrentBlob
+					if bestLocal.Kind == journal.KindDelete || bestLocal.Link != "" {
+						empty := ""
+						hubResp.CurrentBlob = &empty
+					} else {
+						blob := bestLocal.Blob
+						hubResp.CurrentBlob = &blob
+					}
 					updatedBlob = true
 				}
 			}

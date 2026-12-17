@@ -600,6 +600,20 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 						Live:    true,
 					}}
 				}
+			} else if pathFilter == "local-deleted.md" {
+				out["current_blob"] = shaRemote
+				out["entries"] = []desktopHistoryEntry{{
+					Time:    tHubOld.Format(time.RFC3339),
+					OpTime:  tHubOld.Format(time.RFC3339Nano),
+					Kind:    "put",
+					Path:    "local-deleted.md",
+					Size:    11,
+					Blob:    shaRemote,
+					Device:  desktopHistoryDevice{ID: "peer-1"},
+					Seq:     1,
+					Lamport: 4,
+					Live:    true,
+				}}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -672,6 +686,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 6, Lamport: 3, Time: now.Add(-15 * time.Minute), Kind: journal.KindPut, Path: "hub-wins.md", Blob: shaRefilled, Size: 16, Mode: 0o644, Session: "sess-1"},
 		// Seq 7: unpushed edit on skewed.md (Lamport 10 < hub page-2 Lamport 50; placed older than page1).
 		{Seq: 7, Lamport: 10, Time: now.Add(-12 * time.Minute), Kind: journal.KindPut, Path: "skewed.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
+		// Seq 8: unpushed delete on local-deleted.md (Lamport 30 > hub Lamport 4; placed older than page1).
+		{Seq: 8, Lamport: 30, Time: now.Add(-11 * time.Minute), Kind: journal.KindDelete, Path: "local-deleted.md"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -744,15 +760,20 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	if skewedHist.CurrentBlob == nil || *skewedHist.CurrentBlob != shaRemote {
 		t.Fatalf("skewed current_blob = %v, want page-2 hub winner %s", skewedHist.CurrentBlob, shaRemote)
 	}
+	var deletedHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=local-deleted.md", &deletedHist)
+	if deletedHist.CurrentBlob == nil || *deletedHist.CurrentBlob != "" {
+		t.Fatalf("local-deleted current_blob = %v, want empty string", deletedHist.CurrentBlob)
+	}
 
-	// (c) /history/summary adds seq 3,4,5,6,7 (2 agent + 3 human = +5 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3..8 (2 agent + 4 human = +6 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 8 || sum.Agent != 2 || sum.Human != 6 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=8 Agent=2 Human=6 Devices=2", sum)
+	if sum.Total != 9 || sum.Agent != 2 || sum.Human != 7 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=9 Agent=2 Human=7 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 5 {
-		t.Fatalf("today bar = %+v, want Agent=2 Human=5", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 6 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=6", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.
