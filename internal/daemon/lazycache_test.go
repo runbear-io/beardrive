@@ -68,7 +68,10 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Pinned and small files are on disk: their blobs are old too, and kept.
+	// Pinned and small files are materialized on disk in the worktree, so under
+	// Worktree-as-Store they are reclaimed from .bdrive/blobs/ rather than kept
+	// there. Stage or age them if present to confirm reclamation leaves them
+	// absent from blobs/ while still readable from disk.
 	for _, f := range []string{"pin/big4", "small"} {
 		old := time.Now().Add(-5 * time.Hour)
 		_ = os.Chtimes(bStore.BlobPath(ix.Files[f].Blob), old, old)
@@ -83,10 +86,17 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 	if _, _, err := PruneVolumeBlobs(bStore, 10*time.Minute, false); err != nil {
 		t.Fatal(err)
 	}
-	for f, want := range map[string]bool{"big1": false, "big2": true, "big3": true, "pin/big4": true, "small": true} {
+	for f, want := range map[string]bool{"big1": false, "big2": true, "big3": true, "pin/big4": false, "small": false} {
 		if got := bStore.HasBlob(ix.Files[f].Blob); got != want {
 			t.Errorf("%s cached=%v, want %v", f, got, want)
 		}
+	}
+	for _, f := range []string{"pin/big4", "small"} {
+		rc, src, err := bs.Open(ctx, ix, f)
+		if err != nil || src != syncer.FromDisk {
+			t.Fatalf("open %s after blob reclaim: src=%s err=%v", f, src, err)
+		}
+		rc.Close()
 	}
 	// The evicted file is still a file of the project: no delete, and a
 	// read fetches it back.

@@ -16,9 +16,13 @@ package syncer
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/textmerge"
@@ -215,15 +219,43 @@ func commonAncestor(path string, mine, theirs journal.Op, all []journal.Op) (jou
 	return best, found
 }
 
-// readBlob reads a stored blob, refusing anything past the cap.
+// readBlob reads content from .bdrive/blobs/, verified active worktree, or
+// bounded on-demand hub fetch, refusing anything past the cap or corrupt.
 func (s *Session) readBlob(sum string, max int64) ([]byte, bool) {
-	rc, err := s.Store.OpenBlob(sum)
+	if !hexSha(sum) {
+		return nil, false
+	}
+	f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sum)
+	if err == nil {
+		b, rerr := io.ReadAll(io.LimitReader(f, max+1))
+		_ = f.Close()
+		if rerr == nil && int64(len(b)) <= max {
+			h := sha256.Sum256(b)
+			if hex.EncodeToString(h[:]) == sum {
+				return b, true
+			}
+		} else if rerr == nil && int64(len(b)) > max && s.Store.HasBlob(sum) {
+			return nil, false
+		}
+		// Local worktree content may have been modified concurrently; fall through
+		// to the hub copy below if available.
+	}
+	if s.Backend == nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rc, err := s.Backend.Get(ctx, "blobs/"+sum)
 	if err != nil {
 		return nil, false
 	}
 	defer rc.Close()
 	b, err := io.ReadAll(io.LimitReader(rc, max+1))
 	if err != nil || int64(len(b)) > max {
+		return nil, false
+	}
+	h := sha256.Sum256(b)
+	if hex.EncodeToString(h[:]) != sum {
 		return nil, false
 	}
 	return b, true

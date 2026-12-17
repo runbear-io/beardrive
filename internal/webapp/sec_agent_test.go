@@ -26,6 +26,7 @@ import (
 	"unicode"
 
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 // sec12agDo is doAs plus request headers — the sync client's device identity
@@ -348,7 +349,7 @@ func sec12agReadLogEnv(t *testing.T) (run func(event string), folder, spool stri
 	if err := os.WriteFile(filepath.Join(bhome, "mounts.json"), mounts, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	spool = filepath.Join(bhome, "volumes", mount, "reads.jsonl")
+	spool = filepath.Join(bhome, "volumes", mount)
 
 	env := append(envWithout("HOME", "BDRIVE_HOME"), "HOME="+home, "BDRIVE_HOME="+bhome)
 	run = func(event string) {
@@ -361,13 +362,36 @@ func sec12agReadLogEnv(t *testing.T) (run func(event string), folder, spool stri
 	return run, folder, spool
 }
 
-func sec12agSpool(t *testing.T, spool string) string {
+func sec12agSpool(t *testing.T, vdir string) string {
 	t.Helper()
-	b, err := os.ReadFile(spool)
+	if _, err := os.Stat(vdir); err != nil {
+		return ""
+	}
+	st, err := store.Open(vdir)
 	if err != nil {
 		return ""
 	}
-	return string(b)
+	defer st.Close()
+	evs, err := st.PendingReads()
+	if err != nil {
+		return ""
+	}
+	paths := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		paths = append(paths, ev.Path)
+	}
+	return strings.Join(paths, "\n")
+}
+
+func sec12agClearSpool(t *testing.T, vdir string) {
+	t.Helper()
+	st, err := store.Open(vdir)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	_, _ = st.PendingReads()
+	_ = st.ClearPendingReads()
 }
 
 // TestSec_ReadLog_PlantedContentCannotForgeReads.
@@ -396,7 +420,7 @@ func TestSec_ReadLog_PlantedContentCannotForgeReads(t *testing.T) {
 	if got := sec12agSpool(t, spool); !strings.Contains(got, "notes/real.md") {
 		t.Fatalf("control: an honest grep result did not log a read: %q", got)
 	}
-	os.Remove(spool)
+	sec12agClearSpool(t, spool)
 
 	// The same grep, multiline (`grep -U`, or any search tool that prints
 	// context lines unprefixed): only the first output line carries the

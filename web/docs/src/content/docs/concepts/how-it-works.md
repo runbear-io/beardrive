@@ -6,14 +6,11 @@ description: Journals, blobs, deterministic replay, and why no locking service i
 Data flows in two hops, and the local volume store is the pivot.
 
 ```
-working folder  ←materialize/scan→  local volume store  ←push/pull→  object store
- (real files)                       ~/.bdrive/volumes/<volume-id>       s3:// gs:// file://
-                                    ├─ blobs/   content-addressed (sha256)
-                                    ├─ journal/ one append-only op log per device
-                                    ├─ state-<mount-id>.json  per-mount materialization cache
-                                    ├─ inbound-<mount-id>.jsonl per-mount inbound spool
-                                    ├─ paused-<mount-id>       per-mount pause marker
-                                    └─ sync.json   lamport clock + push cursor
+working folder  ←materialize/scan→  local volume store  ←push/pull→  hub / object store
+ (real files)                       ~/.bdrive/volumes/<volume-id>       https:// (or s3:// gs:// file://)
+                                    ├─ db/volume.db   SQLite WAL (ops, fold state, mount caches, spools, sync state)
+                                    ├─ blobs/         unpushed, unmaterialized, and lazy-cached blobs (sha256)
+                                    └─ paused-<mount-id>  per-mount pause marker
 ```
 
 Multiple worktrees for the same project share the volume store at `~/.bdrive/volumes/<volume-id>`.
@@ -119,7 +116,8 @@ These hold by design, and the integration tests exist to keep them holding:
 
 - **Materialize never clobbers dirty files.** A file whose size or mtime differs
   from the state cache changed mid-cycle and is left for the next scan.
-- **All state files are written atomically** — temp file plus rename.
+- **All state updates are transactional or atomic** — SQLite WAL transactions
+  for `db/volume.db`, and temp file plus rename for config and marker files.
 - **Cycles are serialized by a volume flock**, so the daemon and one-shot
   `bdrive sync` coexist.
 - **Errors degrade rather than fail.** Pull and push errors mark the cycle
@@ -128,6 +126,11 @@ These hold by design, and the integration tests exist to keep them holding:
 
 ## Retention
 
-Content is content-addressed and blobs are retained forever, which is what makes
-history complete: any past version can be viewed or downloaded, and reverting to
-one is just re-putting an old blob as a new op.
+Content is content-addressed and retained on the hub/remote forever, which is
+what makes history complete: any past version can be viewed or downloaded, and
+reverting to one is just re-putting an old blob as a new op. Locally, once
+files are materialized into every active worktree and pushed, redundant copies in
+`blobs/` are reclaimed and live reads come directly from the working folder (with
+older versions fetched from the hub on demand). Against a hub, cold joins seed
+live state via `/sync/snapshot` and local op history stays bounded while CLI
+history commands query the hub.

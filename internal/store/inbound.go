@@ -1,28 +1,17 @@
 package store
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
 
 // The inbound spool queues the paths a cycle materialized from peers, until
 // the agent hook (`bdrive sync --hook`) drains it into the turn's context —
-// "these changed since your last turn, re-read before editing". It is a spool
-// rather than a field on Result because the daemon usually materializes the
-// peer's change seconds before the turn starts, so the hook's own cycle
-// reports nothing: the record has to outlive the cycle that made it.
-//
-// syncer.Result.Inbound carries the same events and is NOT a duplicate to be
-// deleted. The post_sync hook fires from the cycle that materialized, so it
-// wants the batch in-process; DrainInbound is destructive and single-consumer,
-// so a second drainer would silently empty the agent hook's context about half
-// the time. Different lifetimes, different consumers — keep both.
+// "these changed since your last turn, re-read before editing".
 
 // InboundEvent is one path a cycle wrote or removed on a peer's behalf
 // (mount-relative).
@@ -32,73 +21,14 @@ type InboundEvent struct {
 	Time    time.Time `json:"time"`
 }
 
-// inboundSpoolMax caps the spool: a machine with no agent hooks never drains,
-// so past the cap new events are dropped rather than growing without bound.
-const inboundSpoolMax = 1 << 20
-
-// inboundDrainMax bounds one drained batch; the hook renders far fewer.
+// inboundDrainMax bounds one drained batch and caps undrained rows per mount.
 const inboundDrainMax = 4096
 
-func (s *Store) inboundSpoolPath() string { return filepath.Join(s.dir, "inbound.jsonl") }
-func (s *Store) inboundDrainPath() string { return filepath.Join(s.dir, "inbound-draining.jsonl") }
+// inboundBatchSize bounds one SQLite drain promotion batch.
+const inboundBatchSize = 1024
 
-func (s *Store) inboundMountPaths(mountID string) (spool, drain string, err error) {
-	if mountID == "" {
-		return s.inboundSpoolPath(), s.inboundDrainPath(), nil
-	}
-	if mountID == "." || mountID == ".." || strings.ContainsAny(mountID, `/\`) {
-		return "", "", fmt.Errorf("invalid mount id %q", mountID)
-	}
-	return filepath.Join(s.dir, "inbound-"+mountID+".jsonl"),
-		filepath.Join(s.dir, "inbound-draining-"+mountID+".jsonl"), nil
-}
-
-func (s *Store) logInboundPath(spool, rel string, deleted bool) error {
-	unlock, err := lockSpool(spool)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if fi, err := os.Stat(spool); err == nil && fi.Size() > inboundSpoolMax {
-		return nil // spool full: drop, never grow unbounded
-	}
-	line, err := json.Marshal(InboundEvent{Path: rel, Deleted: deleted, Time: time.Now().UTC()})
-	if err != nil {
-		return err
-	}
-	// 0600: the spool is a list of this project's file paths.
-	f, err := os.OpenFile(spool, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
-}
-
-// LogInbound appends one materialized path to the legacy spool for backward
-// compatibility with callers and installations that do not have a mount id.
-func (s *Store) LogInbound(rel string, deleted bool) error {
-	spool, _, err := s.inboundMountPaths("")
-	if err != nil {
-		return err
-	}
-	return s.logInboundPath(spool, rel, deleted)
-}
-
-// LogInboundForMount appends one materialized path to the mount's spool.
-func (s *Store) LogInboundForMount(mountID, rel string, deleted bool) error {
-	spool, _, err := s.inboundMountPaths(mountID)
-	if err != nil {
-		return err
-	}
-	return s.logInboundPath(spool, rel, deleted)
-}
-
-// lockSpool serializes one spool's appends with its drain. The drain runs
-// outside the volume flock while a daemon on the same mount may be appending,
-// and an append that opened the spool before the drain renamed it would
-// otherwise land in the drain file after it was read, and be removed with it.
+// lockSpool is used during legacy migration to synchronize against any older
+// process holding a legacy spool lock.
 func lockSpool(spool string) (func(), error) {
 	f, err := os.OpenFile(spool+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -114,47 +44,164 @@ func lockSpool(spool string) (func(), error) {
 	}, nil
 }
 
-// drainInboundPaths rotates one spool aside, reads the queued batch, and
-// clears the drain file. Events logged during the drain wait for it and land
-// in a fresh spool.
-func (s *Store) drainInboundPaths(spool, drain string) ([]InboundEvent, error) {
-	unlock, err := lockSpool(spool)
+func validateOptionalMountID(mountID string) error {
+	if mountID == "" {
+		return nil
+	}
+	return validMountID(mountID)
+}
+
+func (s *Store) logInboundMount(mountID, rel string, deleted bool) error {
+	if err := validateOptionalMountID(mountID); err != nil {
+		return err
+	}
+	if rel == "" {
+		return nil
+	}
+	if err := s.EnsureMigrated(); err != nil {
+		return err
+	}
+
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM inbound_spool WHERE mount_id = ? AND draining = 0`, mountID).Scan(&count); err != nil {
+		return err
+	}
+	if count >= inboundDrainMax {
+		return nil
+	}
+	delInt := 0
+	if deleted {
+		delInt = 1
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO inbound_spool(mount_id, path, deleted, ts_ns, draining) VALUES (?, ?, ?, ?, 0)`,
+		mountID, rel, delInt, time.Now().UTC().UnixNano(),
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	chmodDBSidecars(s.dbDir())
+	return nil
+}
+
+// LogInbound appends one materialized path to the legacy spool for backward
+// compatibility with callers and installations that do not have a mount id.
+func (s *Store) LogInbound(rel string, deleted bool) error {
+	return s.logInboundMount("", rel, deleted)
+}
+
+// LogInboundForMount appends one materialized path to the mount's spool.
+func (s *Store) LogInboundForMount(mountID, rel string, deleted bool) error {
+	return s.logInboundMount(mountID, rel, deleted)
+}
+
+func (s *Store) drainInboundMount(mountID string) ([]InboundEvent, error) {
+	if err := validateOptionalMountID(mountID); err != nil {
 		return nil, err
 	}
-	defer unlock()
-	if _, err := os.Stat(drain); os.IsNotExist(err) {
-		if err := os.Rename(spool, drain); err != nil {
-			if os.IsNotExist(err) {
-				return nil, nil // nothing queued
-			}
+	if err := s.EnsureMigrated(); err != nil {
+		return nil, err
+	}
+
+	var raw []InboundEvent
+	for len(raw) < inboundDrainMax {
+		batch, err := s.drainInboundBatch(mountID, min(inboundBatchSize, inboundDrainMax-len(raw)))
+		if err != nil {
 			return nil, err
 		}
-	}
-	data, err := os.ReadFile(drain)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+		if len(batch) == 0 {
+			break
 		}
-		// Unreadable: drop it rather than wedging every future drain behind
-		// it. Losing a turn's list is the cheaper failure.
-		os.Remove(drain)
+		raw = append(raw, batch...)
+		if len(batch) < inboundBatchSize {
+			break
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	return mergeInboundEvents(raw), nil
+}
+
+func (s *Store) drainInboundBatch(mountID string, limit int) ([]InboundEvent, error) {
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
+	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(drain)
+	defer func() { _ = tx.Rollback() }()
 
-	var events []InboundEvent
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var e InboundEvent
-		if json.Unmarshal(line, &e) != nil || e.Path == "" {
-			continue // torn or corrupt line; drop it
-		}
-		events = append(events, e)
+	// Promote up to limit undrained rows into draining=1 (while also draining
+	// any pre-existing draining=1 rows from an interrupted migration/drain).
+	if _, err := tx.Exec(`UPDATE inbound_spool SET draining = 1
+		WHERE id IN (
+			SELECT id FROM inbound_spool
+			WHERE mount_id = ? AND draining = 0
+			ORDER BY id ASC
+			LIMIT ?
+		)`, mountID, limit); err != nil {
+		return nil, err
 	}
-	return mergeInboundEvents(events), nil
+
+	rows, err := tx.Query(`SELECT id, path, deleted, ts_ns FROM inbound_spool
+		WHERE mount_id = ? AND draining = 1
+		ORDER BY id ASC
+		LIMIT ?`, mountID, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	var ids []int64
+	var events []InboundEvent
+	for rows.Next() {
+		var id, tsNS int64
+		var p string
+		var del int
+		if err := rows.Scan(&id, &p, &del, &tsNS); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		if p != "" {
+			events = append(events, InboundEvent{
+				Path:    p,
+				Deleted: del != 0,
+				Time:    time.Unix(0, tsNS).UTC(),
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(ids) > 0 {
+		delStmt, err := tx.Prepare(`DELETE FROM inbound_spool WHERE id = ?`)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			if _, err := delStmt.Exec(id); err != nil {
+				_ = delStmt.Close()
+				return nil, err
+			}
+		}
+		_ = delStmt.Close()
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	chmodDBSidecars(s.dbDir())
+	return events, nil
 }
 
 func mergeInboundEvents(groups ...[]InboundEvent) []InboundEvent {
@@ -227,7 +274,7 @@ func (s *Store) legacyOwnerForgotten(mountID string) bool {
 
 // DrainInbound returns the queued batch from the legacy spool.
 func (s *Store) DrainInbound() ([]InboundEvent, error) {
-	return s.drainInboundPaths(s.inboundSpoolPath(), s.inboundDrainPath())
+	return s.drainInboundMount("")
 }
 
 // DrainInboundForMount drains a mount-specific spool. Legacy spool events are
@@ -236,23 +283,18 @@ func (s *Store) DrainInboundForMount(mountID string) ([]InboundEvent, error) {
 	if mountID == "" {
 		return s.DrainInbound()
 	}
-	spool, drain, err := s.inboundMountPaths(mountID)
-	if err != nil {
+	if err := validMountID(mountID); err != nil {
 		return nil, err
 	}
-	mountEvents, err := s.drainInboundPaths(spool, drain)
+	mountEvents, err := s.drainInboundMount(mountID)
 	if err != nil {
 		return nil, err
 	}
 	var legacyEvents []InboundEvent
 	if mountID == filepath.Base(s.dir) || s.legacyOwnerForgotten(mountID) {
-		_, spoolErr := os.Stat(s.inboundSpoolPath())
-		_, drainErr := os.Stat(s.inboundDrainPath())
-		if spoolErr == nil || drainErr == nil {
-			legacyEvents, err = s.DrainInbound()
-			if err != nil {
-				return nil, err
-			}
+		legacyEvents, err = s.drainInboundMount("")
+		if err != nil {
+			return nil, err
 		}
 	}
 	return mergeInboundEvents(mountEvents, legacyEvents), nil

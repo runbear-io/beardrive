@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -1023,6 +1024,7 @@ func TestWorkerSuppressesLateMaterializationEchoes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer st.Close()
 			dev, err := config.LoadDevice()
 			if err != nil {
 				t.Fatal(err)
@@ -1150,20 +1152,35 @@ func TestWorkerSuppressesLateMaterializationEchoes(t *testing.T) {
 			}
 			unblock()
 			if concurrentEdit {
+				roots := map[string]string{m.mountID: m.folder}
 				waitFor("concurrent edits journaled and pushed", func() bool {
 					ops, err := st.DeviceOps(dev.ID)
 					if err != nil {
 						return false
 					}
 					syncState, err := st.LoadSync()
-					if err != nil || syncState.PushedOps != int64(len(ops)) {
+					if err != nil {
+						return false
+					}
+					unpushed, err := st.OwnUnpushedCount(dev.ID, syncState.PushedSeq)
+					if err != nil || unpushed != 0 || syncState.PushedSeq == 0 {
 						return false
 					}
 					found := make(map[string]bool)
 					for _, op := range ops {
 						if op.Path == "notes.md" || op.Path == "peer/user.md" {
-							data, err := os.ReadFile(st.BlobPath(op.Blob))
-							found[op.Path] = op.Kind == journal.KindPut && err == nil && string(data) == "concurrent user edit\n"
+							if op.Kind != journal.KindPut || syncState.PushedSeq < op.Seq {
+								found[op.Path] = false
+								continue
+							}
+							f, err := st.OpenVersionContent(roots, op.Blob)
+							if err != nil {
+								found[op.Path] = false
+								continue
+							}
+							data, rerr := io.ReadAll(f)
+							_ = f.Close()
+							found[op.Path] = rerr == nil && string(data) == "concurrent user edit\n"
 						}
 					}
 					return found["notes.md"] && found["peer/user.md"]
@@ -1437,8 +1454,9 @@ func writeJSON(w http.ResponseWriter, v any) {
 // --- fixture ----------------------------------------------------------------
 
 type watchFixture struct {
-	folder string
-	volDir string
+	folder  string
+	volDir  string
+	mountID string
 }
 
 func watchMount(t *testing.T, hub *fakeHub) watchFixture {
@@ -1461,7 +1479,7 @@ func watchMount(t *testing.T, hub *fakeHub) watchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return watchFixture{folder: folder, volDir: vdir}
+	return watchFixture{folder: folder, volDir: vdir, mountID: p.ID}
 }
 
 func watchRun(t *testing.T, m watchFixture) chan error {

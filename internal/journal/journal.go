@@ -98,10 +98,7 @@ type pathRaw struct {
 }
 
 func (o Op) MarshalJSON() ([]byte, error) {
-	w := pathRaw{opWire: opWire(o), Base: o.Base}
-	if !utf8.ValidString(o.Path) {
-		w.PathRaw = base64.StdEncoding.EncodeToString([]byte(o.Path))
-	}
+	w := pathRaw{opWire: opWire(o), Base: o.Base, PathRaw: EncodePathRaw(o.Path)}
 	return json.Marshal(w)
 }
 
@@ -128,19 +125,39 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 func (w pathRaw) op() Op {
 	o := Op(w.opWire)
 	o.Base = w.Base
-	if w.PathRaw != "" {
+	o.Path = ResolvePathRaw(o.Path, w.PathRaw)
+	return o
+}
+
+// EncodePathRaw returns base64(p) when p is not valid UTF-8, or "" otherwise.
+func EncodePathRaw(p string) string {
+	if utf8.ValidString(p) {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString([]byte(p))
+}
+
+// ResolvePathRaw recovers the byte-exact path when pathRaw is valid base64 whose
+// lossy per-byte U+FFFD conversion equals utf8Path; otherwise returns utf8Path.
+func ResolvePathRaw(utf8Path, pathRawB64 string) string {
+	if pathRawB64 != "" {
 		// path_raw is only ever the byte-exact SOURCE of the path field, so it
 		// is applied only when it re-encodes to the path the line already
 		// carries. Applied unconditionally, one line named two different files
 		// — this reader materialized path_raw, a reader without this field
 		// materialized `path`, and the writer picked which devices in a mixed
 		// fleet saw which.
-		if raw, err := base64.StdEncoding.DecodeString(w.PathRaw); err == nil &&
-			lossy(string(raw)) == o.Path {
-			o.Path = string(raw)
+		if raw, err := base64.StdEncoding.DecodeString(pathRawB64); err == nil &&
+			lossy(string(raw)) == utf8Path {
+			return string(raw)
 		}
 	}
-	return o
+	return utf8Path
+}
+
+// LossyUTF8 rewrites each invalid UTF-8 byte in s as U+FFFD, matching encoding/json.
+func LossyUTF8(s string) string {
+	return lossy(s)
 }
 
 // lossy is what encoding/json does to a string that is not valid UTF-8: each

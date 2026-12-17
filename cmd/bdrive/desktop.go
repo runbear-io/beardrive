@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,7 +61,9 @@ func desktopCmd() *cobra.Command {
 			}
 			fmt.Printf("BearDrive Desktop on http://%s\n", ln.Addr())
 			startReadReporter(cmd.Context())
-			return http.Serve(ln, desktopHandler())
+			h, closeHandler := newDesktopHandler()
+			defer closeHandler()
+			return http.Serve(ln, h)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8990", "loopback listen address")
@@ -112,10 +116,10 @@ var desktopRoutes = []struct {
 	{"GET /api/p/{project}/render", routeLocal, "local bytes, rendered here"},
 	{"GET /api/p/{project}/frame", routeLocal, "signed by this process, for the raw route below"},
 	{"GET /api/p/{project}/raw/{token}/{path...}", routeLocal, "local bytes, for an HTML page's relative files"},
-	{"GET /api/p/{project}/history", routeLocal, "replayed from the local volume store's journals"},
-	{"GET /api/p/{project}/history/summary", routeLocal, "counted from the same local journals the history feed replays"},
-	{"GET /api/p/{project}/history/emptied", routeLocal, "replayed from the same local journals the history feed reads"},
-	{"GET /api/p/{project}/blob", routeLocal, "old versions come from local blobs"},
+	{"GET /api/p/{project}/history", routeProxy, ""},
+	{"GET /api/p/{project}/history/summary", routeProxy, ""},
+	{"GET /api/p/{project}/history/emptied", routeProxy, ""},
+	{"GET /api/p/{project}/blob", routeLocal, "old versions come from local blobs with on-demand hub fallback"},
 	{"POST /api/p/{project}/grep", routeProxy, ""},
 	{"GET /api/p/{project}/store/list", routeLocal, "the local volume store"},
 	{"GET /api/p/{project}/store/object", routeLocal, "the local volume store"},
@@ -129,6 +133,7 @@ var desktopRoutes = []struct {
 	{"POST /api/p/{project}/store/append", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
 	{"POST /api/p/{project}/sync/push", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
 	{"GET /api/p/{project}/sync/pull", routeLocal, "local volume returns 404 so OpSyncer falls back cleanly; never proxied"},
+	{"GET /api/p/{project}/sync/snapshot", routeLocal, "local volume returns 404 so SnapshotSyncer falls back cleanly; never proxied"},
 	{"POST /api/p/{project}/store/sign", routeLocal, "refused: the local backend presigns nothing, and a device syncing this Mac talks to its hub directly"},
 	{"POST /api/p/{project}/restore", routeProxy, ""},
 	{"POST /api/p/{project}/remove", routeProxy, ""},
@@ -184,11 +189,17 @@ var desktopRoutes = []struct {
 }
 
 func desktopHandler() http.Handler {
+	h, _ := newDesktopHandler()
+	return h
+}
+
+func newDesktopHandler() (http.Handler, func() error) {
 	// Sign-ins from here are the app's, not the CLI's: the hub records
 	// "<host> (BearDrive Desktop)" for the device.
 	appLabel = "BearDrive Desktop"
+	vb := &volumesBackend{stores: map[string]*store.Store{}}
 	srv := &webapp.Server{
-		Root:     &volumesBackend{stores: map[string]*store.Store{}},
+		Root:     vb,
 		Projects: mustProjects(),
 		Volume:   "BearDrive",
 		Refresh:  2 * time.Second,
@@ -218,10 +229,19 @@ func desktopHandler() http.Handler {
 			continue // falls through to srv, answered from this machine
 		}
 		h := http.HandlerFunc(proxyProject)
-		if rt.pattern == "GET /api/p/{project}/insights" {
-			h = proxyInsightsOrLocal(localHandler)
-		} else if !strings.HasPrefix(rt.pattern, "GET ") {
-			h = originGuard(h) // every proxied write, exactly as before
+		switch rt.pattern {
+		case "GET /api/p/{project}/insights":
+			h = proxyOrLocal(localHandler)
+		case "GET /api/p/{project}/history":
+			h = proxyHistoryOrLocal(vb, localHandler)
+		case "GET /api/p/{project}/history/summary":
+			h = proxyHistorySummaryOrLocal(vb, localHandler)
+		case "GET /api/p/{project}/history/emptied":
+			h = proxyHistoryEmptiedOrLocal(vb, localHandler)
+		default:
+			if !strings.HasPrefix(rt.pattern, "GET ") {
+				h = originGuard(h) // every proxied write, exactly as before
+			}
 		}
 		mux.HandleFunc(rt.pattern, h)
 	}
@@ -256,7 +276,7 @@ func desktopHandler() http.Handler {
 	mux.HandleFunc("POST /api/desktop/p/{project}/resume", guarded(desktopResume))
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
 	mux.Handle("/", localHandler)
-	return mux
+	return mux, vb.Close
 }
 
 type bufferedResponseWriter struct {
@@ -285,7 +305,7 @@ func (b *bufferedResponseWriter) WriteHeader(statusCode int) {
 	}
 }
 
-func proxyInsightsOrLocal(localHandler http.Handler) http.HandlerFunc {
+func proxyOrLocal(localHandler http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		buf := &bufferedResponseWriter{}
 		proxyProject(buf, r)
@@ -722,11 +742,22 @@ func (desktopProjects) Load() ([]webapp.Project, error) {
 func (desktopProjects) Put(webapp.Project) error { return errors.New("desktop projects are read-only") }
 func (desktopProjects) Delete(string) error      { return errors.New("desktop projects are read-only") }
 
+func desktopMountRoots(volDir string) map[string]string {
+	roots := make(map[string]string)
+	for _, m := range desktopMountList() {
+		if m.volDir == volDir && m.path != "" && config.IsMount(m.path) {
+			roots[m.id] = m.path
+		}
+	}
+	return roots
+}
+
 // volumesBackend maps the hub storage layout the webapp reads
 // (<project-id>/journal/<device>.jsonl, <project-id>/blobs/<sha>) onto the
-// machine's local volume stores, which shard blobs as blobs/<aa>/<sha>.
-// Strictly read-only: Put refuses, and nothing here ever touches a journal —
-// the daemon stays the volume store's only writer.
+// machine's local volume stores (SQLite ops in db/volume.db, blobs/<aa>/<sha>,
+// and verified active worktree files). Strictly read-only: Put refuses, and
+// nothing here ever mutates sync state — the daemon stays the volume store's
+// only writer.
 type volumesBackend struct {
 	mu     sync.Mutex
 	stores map[string]*store.Store // hub project id → opened store
@@ -763,7 +794,7 @@ func (b *volumesBackend) split(key string) (*store.Store, string, error) {
 	return st, rest, nil
 }
 
-func (b *volumesBackend) Get(_ context.Context, key string) (io.ReadCloser, error) {
+func (b *volumesBackend) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	st, rest, err := b.split(key)
 	if err != nil {
 		return nil, err
@@ -771,11 +802,137 @@ func (b *volumesBackend) Get(_ context.Context, key string) (io.ReadCloser, erro
 	switch {
 	case strings.HasPrefix(rest, "journal/") && strings.HasSuffix(rest, ".jsonl"):
 		dev := strings.TrimSuffix(strings.TrimPrefix(rest, "journal/"), ".jsonl")
-		return os.Open(st.JournalPath(dev))
+		data, _, err := st.DeviceJournalBytes(dev)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) == 0 {
+			return nil, fs.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
 	case strings.HasPrefix(rest, "blobs/"):
-		return st.OpenBlob(strings.TrimPrefix(rest, "blobs/"))
+		sha := strings.TrimPrefix(rest, "blobs/")
+		if !isHexSHA256(sha) {
+			return nil, fs.ErrNotExist
+		}
+		if f, err := st.OpenBlob(sha); err == nil {
+			return f, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if f, err := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha); err == nil {
+			snap, serr := snapshotVerifiedBlob(f, sha)
+			_ = f.Close()
+			if serr == nil {
+				return snap, nil
+			}
+			// Mutable worktree bytes may have changed concurrently after
+			// FindMaterializedBlob verified them; fall back to the hub copy.
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		hubID, _, _ := strings.Cut(key, "/")
+		return b.fetchHubBlob(ctx, hubID, sha)
 	}
 	return nil, fs.ErrNotExist // no chunks/ or manifests/ locally
+}
+
+type tempFileReadCloser struct {
+	*os.File
+}
+
+func (f *tempFileReadCloser) Close() error {
+	name := f.File.Name()
+	cerr := f.File.Close()
+	rerr := os.Remove(name)
+	if cerr != nil {
+		return cerr
+	}
+	if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return rerr
+	}
+	return nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func snapshotVerifiedBlob(r io.Reader, sha string) (io.ReadCloser, error) {
+	tmp, err := os.CreateTemp("", "bdrive-desktop-blob-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), r); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
+		cleanup()
+		return nil, fmt.Errorf("blob digest mismatch: got %s want %s", got, sha)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return &tempFileReadCloser{File: tmp}, nil
+}
+
+// fetchHubBlob fetches a pruned/unjoined historical blob on demand from the mount's
+// hub into an ephemeral scratch file and verifies its SHA-256 without mutating .bdrive/.
+func (b *volumesBackend) fetchHubBlob(ctx context.Context, hubID, sha string) (io.ReadCloser, error) {
+	if !isHexSHA256(sha) {
+		return nil, fs.ErrNotExist
+	}
+	m, ok := desktopMounts()[hubID]
+	if !ok || strings.TrimSpace(m.server) == "" {
+		return nil, fs.ErrNotExist
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	u := strings.TrimRight(m.server, "/") + "/api/p/" + url.PathEscape(hubID) + "/blob?sha=" + url.QueryEscape(sha)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	settings, _ := config.LoadSettings()
+	token := os.Getenv("BDRIVE_TOKEN")
+	if token == "" {
+		token = settings.Token
+	}
+	if token != "" && tokenGoesTo(m.server) {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	remote.ApplyClientVersionHeaders(req)
+
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fs.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("hub blob %s: HTTP %d", sha[:12], resp.StatusCode)
+	}
+	return snapshotVerifiedBlob(resp.Body, sha)
 }
 
 func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object, error) {
@@ -790,18 +947,16 @@ func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object
 		}
 		return nil, err
 	}
-	devs, err := st.Devices()
+	stats, err := st.JournalStats()
 	if err != nil {
 		return nil, err
 	}
-	var out []remote.Object
-	for _, dev := range devs {
-		fi, err := os.Stat(st.JournalPath(dev))
-		if err != nil {
-			continue // vanished mid-list; next refresh catches up
-		}
+	out := make([]remote.Object, 0, len(stats))
+	for _, s := range stats {
 		out = append(out, remote.Object{
-			Key: hubID + "/journal/" + dev + ".jsonl", Size: fi.Size(), Modified: fi.ModTime(),
+			Key:      hubID + "/journal/" + s.Device + ".jsonl",
+			Size:     s.Size,
+			Modified: s.LatestTime,
 		})
 	}
 	return out, nil
@@ -816,7 +971,18 @@ func (b *volumesBackend) Exists(_ context.Context, key string) (bool, error) {
 		return false, err
 	}
 	if sha, ok := strings.CutPrefix(rest, "blobs/"); ok {
-		return st.HasBlob(sha), nil
+		if st.HasBlob(sha) {
+			return true, nil
+		}
+		f, ferr := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha)
+		if ferr != nil {
+			if errors.Is(ferr, fs.ErrNotExist) {
+				return false, nil
+			}
+			return false, ferr
+		}
+		_ = f.Close()
+		return true, nil
 	}
 	rc, err := b.Get(context.Background(), key)
 	if err != nil {
@@ -830,7 +996,20 @@ func (b *volumesBackend) Put(context.Context, string, io.Reader, int64) error {
 	return errors.New("the desktop viewer is read-only")
 }
 
-func (b *volumesBackend) Close() error { return nil }
+func (b *volumesBackend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var firstErr error
+	for hubID, st := range b.stores {
+		if st != nil {
+			if err := st.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		delete(b.stores, hubID)
+	}
+	return firstErr
+}
 
 // originGuard refuses browser writes that did not come from our own page.
 // Loopback is reachable by any website the user has open, and a cross-site
@@ -939,6 +1118,12 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 	}
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	if v := resp.Header.Get("X-Bdrive-History-Order"); v != "" {
+		w.Header().Set("X-Bdrive-History-Order", v)
+	}
+	if v := resp.Header.Get("X-Bdrive-History-Display"); v != "" {
+		w.Header().Set("X-Bdrive-History-Display", v)
+	}
 	w.WriteHeader(resp.StatusCode)
 	if isEventStream(resp) {
 		// io.Copy alone buffers: an SSE frame is ~100 bytes and the response

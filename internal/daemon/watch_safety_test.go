@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -47,6 +48,7 @@ func startWatchSafetyWorker(t *testing.T, m watchFixture, remoteInterval time.Du
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	dev, err := config.LoadDevice()
 	if err != nil {
 		t.Fatal(err)
@@ -119,13 +121,26 @@ func (w *watchSafetyWorker) log() string {
 	return string(data)
 }
 
+func (w *watchSafetyWorker) readVersion(blob string) ([]byte, error) {
+	f, err := w.st.OpenVersionContent(map[string]string{w.m.mountID: w.m.folder}, blob)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 func (w *watchSafetyWorker) pushed(path, kind, contents string) bool {
 	ops, err := w.st.DeviceOps(w.device)
 	if err != nil {
 		return false
 	}
 	state, err := w.st.LoadSync()
-	if err != nil || state.PushedOps != int64(len(ops)) {
+	if err != nil {
+		return false
+	}
+	unpushed, err := w.st.OwnUnpushedCount(w.device, state.PushedSeq)
+	if err != nil || unpushed != 0 {
 		return false
 	}
 	for i := len(ops) - 1; i >= 0; i-- {
@@ -133,13 +148,13 @@ func (w *watchSafetyWorker) pushed(path, kind, contents string) bool {
 		if op.Path != path {
 			continue
 		}
-		if op.Kind != kind {
+		if op.Kind != kind || state.PushedSeq < op.Seq {
 			return false
 		}
 		if kind == journal.KindDelete {
 			return true
 		}
-		data, err := os.ReadFile(w.st.BlobPath(op.Blob))
+		data, err := w.readVersion(op.Blob)
 		return err == nil && string(data) == contents
 	}
 	return false
@@ -266,7 +281,7 @@ func watchMountWithRemote(t *testing.T, remote string) watchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return watchFixture{folder: folder, volDir: vdir}
+	return watchFixture{folder: folder, volDir: vdir, mountID: p.ID}
 }
 
 func seedRemoteNotes(t *testing.T, hub *fakeHub) string {
@@ -365,7 +380,7 @@ func TestWorkerRemoteOnlyWakeDoesNotDiscoverUnhintedLocalFile(t *testing.T) {
 	if len(peerOps) != 1 || peerOps[0].Path != "notes.md" || peerOps[0].Kind != journal.KindPut {
 		t.Fatalf("persisted peer journal = %+v, want one notes.md put", peerOps)
 	}
-	peerBytes, err := os.ReadFile(w.st.BlobPath(peerOps[0].Blob))
+	peerBytes, err := w.readVersion(peerOps[0].Blob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +600,7 @@ func TestWorkerRemoteWakePreservesPendingLocalEdit(t *testing.T) {
 			if op.Kind != journal.KindPut || op.Path != "notes.md" {
 				continue
 			}
-			data, err := os.ReadFile(w.st.BlobPath(op.Blob))
+			data, err := w.readVersion(op.Blob)
 			if err == nil && string(data) == localContents {
 				return true
 			}
@@ -712,7 +727,7 @@ func TestWorkerRemoteTimerPreservesQueuedLocalChanges(t *testing.T) {
 			if op.Kind != journal.KindPut || op.Path != "first.md" {
 				continue
 			}
-			data, err := os.ReadFile(w.st.BlobPath(op.Blob))
+			data, err := w.readVersion(op.Blob)
 			return err == nil && string(data) == firstContents
 		}
 		return false
@@ -726,7 +741,7 @@ func TestWorkerRemoteTimerPreservesQueuedLocalChanges(t *testing.T) {
 		for _, op := range ops {
 			switch {
 			case op.Kind == journal.KindPut && op.Path == "notes.md":
-				data, err := os.ReadFile(w.st.BlobPath(op.Blob))
+				data, err := w.readVersion(op.Blob)
 				edit = edit || (err == nil && string(data) == localContents)
 			case op.Kind == journal.KindDelete && op.Path == "remove.md":
 				deleted = true

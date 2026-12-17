@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
+	_ "modernc.org/sqlite"
 )
 
 const lazyTestThreshold = 1024
@@ -408,10 +410,15 @@ func TestQuarantineUnreadableFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, a.Folder, "notes.md", "refused")
-	p := filepath.Join(a.Store.Dir(), "quarantine-"+a.mountID()+".json")
-	if err := os.WriteFile(p, []byte("{not json"), 0o600); err != nil {
+	db, err := sql.Open("sqlite", filepath.Join(a.Store.Dir(), "db", "volume.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`DROP TABLE quarantine`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
 	if _, err := a.Cycle(context.Background()); err == nil {
 		t.Fatal("a cycle with an unreadable quarantine must fail")
 	}

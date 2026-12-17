@@ -1,10 +1,9 @@
 package syncer
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -23,19 +22,6 @@ func drift(t *testing.T, s *Session) (added, modified, removed int) {
 		t.Fatal(err)
 	}
 	return a, m, r
-}
-
-func fileSum(t *testing.T, p string) string {
-	t.Helper()
-	b, err := os.ReadFile(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "(absent)"
-		}
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
 }
 
 // TestDriftSeesUnscannedWork is the bug BEA-106 reports: with no cycle in
@@ -82,9 +68,16 @@ func TestDriftWritesNothing(t *testing.T) {
 	write(t, a.Folder, "index.md", "one")
 	cycle(t, a)
 
-	statePath := filepath.Join(a.Store.Dir(), "state-m1.json")
-	journalPath := a.Store.JournalPath(a.Device.ID)
-	beforeState, beforeJournal := fileSum(t, statePath), fileSum(t, journalPath)
+	beforeCacheGen := queryCacheGen(t, a.Store, "m1")
+	beforeFoldGen := queryFoldGen(t, a.Store)
+	beforeOps, err := a.Store.DeviceOps(a.Device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSync, err := a.Store.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	write(t, a.Folder, "index.md", "one\ntwo")
 	write(t, a.Folder, "brand-new.md", "new")
@@ -100,11 +93,25 @@ func TestDriftWritesNothing(t *testing.T) {
 	if len(cache) != nCache {
 		t.Fatalf("Drift mutated the cache it was handed: %d entries, was %d", len(cache), nCache)
 	}
-	if got := fileSum(t, statePath); got != beforeState {
-		t.Fatal("Drift rewrote the state cache")
+	if got := queryCacheGen(t, a.Store, "m1"); got != beforeCacheGen {
+		t.Fatalf("Drift bumped cache_gen %d -> %d", beforeCacheGen, got)
 	}
-	if got := fileSum(t, journalPath); got != beforeJournal {
-		t.Fatal("Drift wrote to the device journal")
+	if got := queryFoldGen(t, a.Store); got != beforeFoldGen {
+		t.Fatalf("Drift bumped fold_gen %d -> %d", beforeFoldGen, got)
+	}
+	afterOps, err := a.Store.DeviceOps(a.Device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(afterOps, beforeOps) {
+		t.Fatal("Drift wrote to the device ops")
+	}
+	afterSync, err := a.Store.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(afterSync, beforeSync) {
+		t.Fatal("Drift mutated SyncState")
 	}
 	// Nothing was committed, so the very next cycle still has both changes.
 	if res := cycle(t, a); res.LocalOps != 2 {

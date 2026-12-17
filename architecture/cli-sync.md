@@ -35,6 +35,7 @@ classDiagram
         +LoadIndex() Index
         +EnsureContent(ctx, rel, want) error
         +Open(ctx, ix, rel) reader, Source
+        +OpenVersionBytes(ctx, rel, sha, maxBytes) []byte, error
         -lazy config.Lazy
         -lazyUnmaterialized(rel, want, cache) bool
         -pushChunked(ctx, blob) bytes
@@ -62,10 +63,11 @@ classDiagram
     }
     Session ..> Index : read side of lazy mode
     note for Index "Lazy mode (on-demand files). lazyUnmaterialized is the one rule: lazy on, size over Lazy.Threshold, outside every Pinned folder, and NOT in the mount's state cache. pull's fetch list, backfillOps and materialize all skip such a path, so it is neither downloaded nor written. That is also the whole delete-safety argument: the scan mints a delete only for a path in the state cache that is missing from disk, and a lazy path never enters the cache, so a missing lazy file is never a delete on any scan path (full, watcher hint, restart). A cached (on-disk) path keeps syncing as before, updates included: lazy mode never removes a file from disk. Index/Open/EnsureContent are the read side used by bdrive cat/ls/grep and the local bdrive mcp: disk, then the blob store (sha-addressed, so a hit needs no request), then fetchOneBlob from the hub. They take no lock and write no journal or cache; EnsureContent touches the blob mtime as the LRU clock"
-    note for Session "syncer also exposes LogEntries (causal order, what bdrive restore walks) plus CommitTime / DisplayTime / SortForDisplay — the order bdrive log prints: newest-first by when a change was journaled (CommitTime), tie-broken by the file's own write time (DisplayTime) so one scan reads by edit time"
-    note for Session "Restore writes a historical blob back into the working folder as an ordinary edit (fetching it from the hub when this device never held it) — the next Cycle journals it like any other change; it takes no lock and appends to no journal itself"
-    note for Session "internal/syncer — re-derive the clock → scan → pull peer journals & own_max_seq → post-pull renumber & commit local ops (incl. adopt on join) → re-assert withdrawn ops → preserve conflicts → refresh rules → prune → materialize → push blobs then own journal"
-    note for Session "The cycle OPENS by folding every op already in this volume's journal dir through absorbLamport. Nothing else re-derives st.Lamport — the pull absorbs only its NEW tail, and a settled peer journal yields none — so a device whose sync.json fell below the journals beside it stayed there forever, and since Less orders on lamport before time, every op it wrote lost replay: pushed for real, then overwritten by materialize in the same cycle (BEA-196). Derived AFTER `joining` is read, or a device whose first cycle crashed stops being a joiner and adoption changes"
+    note for Session "syncer also exposes LogEntries (local) and SessionLogEntries(ctx, sess, pathFilter, isPrefix, limit) (merges remote.HistoryClient with local OwnUnpushedOps, falling back to local ops) plus CommitTime / DisplayTime / SortForDisplay — the order bdrive log prints: newest-first by when a change was journaled (CommitTime), tie-broken by the file's own write time (DisplayTime) so one scan reads by edit time"
+    note for Session "Restore writes a historical blob back into the working folder as an ordinary edit (resolving .bdrive/blobs/, verified worktree files via FindMaterializedBlob, or on-demand hub fetch) — the next Cycle journals it like any other change; it takes no lock and appends to no journal itself. OpenVersionBytes uses the same three-tier lookup with a maxBytes bound for local MCP restore."
+    note for Session "internal/syncer — re-derive the clock from FoldMeta → scan (HashFileVerified + StageBlobFileVerified) → pull (/sync/snapshot on cold join, else /sync/pull or peer journals) → post-pull rebase & commit local ops (incl. adopt on join) → re-assert withdrawn ops (staging verified worktree bytes) → preserve conflicts → refresh rules → prune → materialize → push blobs then own journal → reclaim materialized/pushed blobs after finish() commits → bounded PruneOldOps when opSyncActive"
+    note for Session "The cycle OPENS by reading FoldMeta().MaxLamport from db/volume.db (plus Scan/Pull updates). Nothing falls behind a stale sync.json because fold_winners and fold_meta live transactionally with ops in SQLite; after mountJoining is resolved, st.Lamport absorbs MaxLamport. Derived AFTER `joining` is read, or a device whose first cycle crashed stops being a joiner and adoption changes"
+    note for Session "Cold join over OpSyncer (st.AfterSeq == 0 and totalOps == 0 and !needForget): pullOpSyncer calls /sync/snapshot (SnapshotSyncer.PullSnapshot, falling back to /sync/pull?after_seq=0 on ErrSnapshotUnsupported), commits ApplySnapshotOps atomically (is_remote=1, AfterSeq=anchorSeq, SnapshotSeeded=true, PushedSeq/OwnMaxSeq/device_heads updated), then pulls /sync/pull?after_seq=anchorSeq. Once opSyncActive==true, PruneOldOps bounds pushed ops past maxLocalHistoryOps (10_000) in batches of 5_000 while preserving unpushed own ops, fold_winners, LatestIgnorePut, and monotonic device_heads."
     note for Session "pull returns TWO lists: newly seen ops, and `gone` — ops a peer deleted from a journal this device had already applied. A peer cannot un-say what we already hold: stillHold re-signs each still-held put into OUR journal (reassertNote). Pull resumes at a byte offset by prefix-matching the local journal copy, so a peer's growing journal is read once"
     note for Session "Bounds and hardening applied throughout: sizeBound/pullBound cap a fetch against the op's declared size, maxPeerJournals caps how many peers one cycle reads, absorbLamport/tickLamport refuse an absurd peer clock and saturate instead of wrapping, safeMode masks a materialized file to 0777 &^ 0022 (no setuid/setgid, no group/other write), and safeDevice + os.SameFile keep a peer's device id from naming this device's own journal file"
     note for Session "Cycle is now a thin wrapper: cycleLocked does today's work under the volume flock, then firePostSync spawns the folder's post_sync command AFTER the lock drops, so a hook that runs a bdrive command starts working instead of blocking on the flock the cycle still holds. Splitting the body out is what makes that a property of the code rather than a rule every call site remembers"
@@ -110,10 +112,10 @@ classDiagram
     class SyncState {
         +string Remote
         +string Device
-        +Lamport +PushedOps +AfterSeq +OwnMaxSeq +ConflictOpCount +Access
+        +Lamport +PushedOps +PushedSeq +AfterSeq +OwnMaxSeq +ConflictOpCount +Access
         +AccessReason
         +IgnoreAccepted +IgnorePulled
-        +ReadOnly +Denied +ScopeTag
+        +ReadOnly +Denied +ScopeTag +SnapshotSeeded
     }
     class Scoper {
         <<remote — optional capability>>
@@ -190,29 +192,32 @@ classDiagram
 
     class Store {
         -dir volume dir
-        +PutBlob / PutBlobFileVerified / MaterializeBlobToTemp / OpenBlob / HasBlob
-        +PruneLocalBlobs / PruneLocalBlobsForDevice / PlanPruneLocalBlobsForDevice
-        +EvictLazyBlobs(candidates, cap, minAge, dryRun)
-        +AppendOps / DeviceOps / AllOps / JournalPrefixAt
-        +ReplayFold() FoldResult
-        +OwnOpCount / OwnOpsFrom
-        +FoldPeerAppend / EvictPeerJournals
+        -db *dbHolder SQLite WAL w 1-conn and r 2-conn
+        +Close() error
+        +Checkpoint(mode) error
+        +EnsureMigrated() error
+        +PutBlob / PutBlobFileVerified / StageBlobFileVerified
+        +MaterializeFileVerified / FindMaterializedBlob / OpenVersionContent
+        +OpenBlob / HasBlob
+        +PruneBlobsWithPolicy / RemoveUnreferencedBlob / EvictLazyBlobs
+        +AppendOps / AppendRemoteOps / RebaseUnpushedOpsForSeq / ApplySnapshotOps
+        +OwnUnpushedOps / OwnUnpushedCount / OpsForPaths / PruneOldOps
+        +FoldMeta / MaxLamport / LookupWinner / ReplayFoldReadOnly / ReplayFold
+        +PathDisplayTimes / DeviceJournalBytes / JournalStats / ListMountIDs
+        +EvictPeerJournals / LoadPeerCursor / SavePeerCursor / DeletePeerCursor
         +IgnoreFingerprintMatches / SetIgnoreFingerprint
-        +LoadCache / LoadCacheReadOnly / SaveCache mountID
+        +LoadCache / LoadCacheReadOnly / SaveCache / ApplyCacheDelta mountID
         +HasCache mountID
         +LoadSync / SaveSync / SyncStateEqual
         +SaveNote / LoadNote
-        +LogRead(rel, session) read spool
-        +PendingReads dedup on path+session
-        +LogInbound / DrainInbound
+        +LogRead / PendingReads / ClearPendingReads
         +LogInboundForMount / DrainInboundForMount
         +LoadSecrets / SaveSecrets mountID
-        +Lock() / TryLock() flock
+        +Lock() / TryLock() / LockWithin() flock
     }
-    note for Store "secrets-mount-id.json is the credential-finding record: what `bdrive status` prints and what the agent hook appends a sentence about. Like the inbound spool it outlives the cycle that wrote it — the daemon scans the write seconds before the turn starts — but unlike it, it is STATE and is never drained: a finding stands until the file changes without it"
-    note for Store "internal/store: ~/.bdrive/volumes/volume-id holds shared content-addressed blobs, per-device journal copies, and sync.json; state-mount-id.json, paused-mount-id, note-mount-id.json, secrets-mount-id.json, and inbound-mount-id.jsonl are per-mount (free funcs Paused/SetPaused and PausedMount/SetPausedMount, no flock)"
-    note for Store "inbound-mount-id.jsonl (with legacy inbound.jsonl fallback) is the read spool's twin, running the other way: materialize appends every path it wrote or removed for a peer, and `sync --hook` drains it into the turn's context (re-read before editing). Appends and the drain share an flock on the spool's .lock sidecar, since the drain runs outside the volume lock beside a daemon that may be appending. A spool and not a Result field because the daemon usually materializes the change seconds before the turn starts, so the hook's own cycle sees nothing. Capped, best-effort, never fails a cycle. Result.Inbound now carries the SAME events for the post_sync hook and is not a duplicate to delete: that consumer fires from the cycle itself, and a second drainer would silently empty the agent hook's context"
-    note for Store "The fold-cache keeps the replayed target, op count, lamport high-water mark, and ignore winner together; ReplayFold reuses unchanged journal folds instead of re-reading and sorting every device on every cycle. LoadCacheReadOnly supplies the immutable map used by echo suppression without cloning large mount caches."
+    note for Store "internal/store: ~/.bdrive/volumes/volume-id stores volume state in db/volume.db (0700 db/, 0600 sidecars, modernc.org/sqlite WAL with 16MiB writer + 2x2MiB reader page caches). blobs/ retains only unpushed own ops, unmaterialized active sibling needs, LatestIgnorePut, and bounded lazy LRU reads (Worktree-as-Store: materialized blobs are reclaimed after finish() commits and served from active worktrees via FindMaterializedBlob with SHA-256 verification). paused-mount-id, pulled, lock, and daemon.* stay lightweight volume files."
+    note for Store "Startup and migration: Store.Open initializes schema in under 10ms without blocking; daemon/CLI call EnsureMigrated (under outer volume flock using re-entrant flockHeld tracking so Lock/TryLock/LockWithin never self-deadlock) to stream legacy journal/*.jsonl, state*.json, sync.json, and spools into SQLite and archive them to legacy-v020.bak/ (cleaned after 7d on non-dry-run prune). Lock ordering is strictly flock(lock) OUTER -> SQLite BEGIN IMMEDIATE INNER."
+    note for Store "Zero-copy steady state: LoadCacheReadOnly returns an immutable cache_gen-stamped map and syncer commits cycle diffs via ApplyCacheDelta; FoldMeta + LookupWinner avoid loading 146k rows on steady-state cycles. HashFileVerified / StageBlobFileVerified / OpenBlob call FADV_DONTNEED on Linux before Close for >=256 KiB reads. gc --apply runs Checkpoint(TRUNCATE) and Store.Close() checkpoints and closes pools cleanly."
 
     class secretLog {
         <<syncer/secrets.go>>
@@ -222,7 +227,7 @@ classDiagram
         +set / drop per path
     }
     note for secretLog "internal/secrets' six rules, run on the path EVERY file takes. Only on the branches that just called PutBlobFile — the cheap size+mtime path never re-reads a file — and it reads the BLOB, i.e. the exact bytes that were hashed and journaled, so a line number can never describe content no op captured"
-    note for secretLog "WARN ONLY: the op is journaled and pushed exactly as before. Holding it would strand the file behind a false positive and break the cycle's degrade-to-offline posture. Merged PER PATH into secrets-mount-id.json and written in finish only when dirty — nearly every cycle scans zero files, so a whole-set rewrite would erase the warning seconds after it appeared. A save error is logged, never returned: advisory telemetry gets no veto over convergence"
+    note for secretLog "WARN ONLY: the op is journaled and pushed exactly as before. Holding it would strand the file behind a false positive and break the cycle's degrade-to-offline posture. Persisted per path in the SQLite secrets table (db/volume.db) and saved in finish only when dirty — nearly every cycle scans zero files, so a whole-set rewrite would erase the warning seconds after it appeared. A save error is logged, never returned: advisory telemetry gets no veto over convergence"
 
     class Op {
         +Seq +Lamport +Time +Device
@@ -351,11 +356,11 @@ classDiagram
     Explain ..> Entry : not-synced lines
     walkFolder --> Filter : SkipUp / PruneDir / addNestedMount
     Session --> secretLog : scan flags, finish persists
-    secretLog --> Store : reads the blob, writes secrets-mount-id.json
+    secretLog --> Store : reads the blob/sample, persists secrets in db/volume.db
     Session ..> Op : commits, replays
     Session --> Result
-    Store o-- Op : journal files
-    Store *-- SyncState : sync.json
+    Store o-- Op : SQLite ops + fold_winners
+    Store *-- SyncState : sync_state in db/volume.db
     Session --> SyncState : reads the floor, records what it accepted
     Scoper <|.. Backend : the hub backend answers, a raw bucket has no account to answer for
     Session ..> Scoper : loadScope, once per cycle before scan
@@ -384,13 +389,13 @@ classDiagram
         resume autostart mcp
         lazy pin unpin cat ls gc
     }
-    note for Commands "On-demand files: lazy / pin / unpin edit the per-device Lazy block of .bdrive/config.json (init --lazy sets it before the first download). cat / ls and the local stdio `bdrive mcp` (no subcommand; mcplocal.go) share projectView: findProject, the volume store, syncer.Index, and Session.Open — never ResolveMount, never a lock. mcp tools mirror the hub MCP's names. write/edit/restore are a real compare-and-swap: the 'current' read fetches a lazy file's hub version first (so a concurrent edit merges), Session.Writable refuses paths that would never sync (ignored, read-only, denied, nested project), and put swaps the staged file in atomically (renamex_np RENAME_SWAP / renameat2 RENAME_EXCHANGE) UNDER THE VOLUME FLOCK, checks what it displaced and swaps back on a mismatch. Before the swap it QUARANTINES its bytes (Store.LoadQuarantine/SaveQuarantine, quarantine-<mount>.json; the scan never journals a file whose content is a quarantined sha, and any other content there syncs and ends the entry), releasing only on a known-safe outcome — so a failed swap back or a crash leaves the refused bytes on disk but never synced, and nothing is ever written over the path to undo it; a displaced inode is never unlinked (kept in .bdrive/displaced, surfaced as a visible *.bdrive-mcp-late-* file if written after the swap). No atomic exchange = no overwrite. Session.Open serves disk only for files this device would upload, else the journaled version. grep and the mcp grep add lazyGrep after the local pass: the blob cache for held versions, then remote.Grepper pages for the rest, with stderr/bracket notes for what was not searched. grepLocal scans working files in parallel batches, emitting in path order"
+    note for Commands "On-demand files: lazy / pin / unpin edit the per-device Lazy block of .bdrive/config.json (init --lazy sets it before the first download). cat / ls and the local stdio `bdrive mcp` (no subcommand; mcplocal.go) share projectView: findProject, the volume store, syncer.Index, and Session.Open — never ResolveMount, never a lock. mcp tools mirror the hub MCP's names. history and restore use SessionLogEntries (hub HistoryClient + unpushed local ops, local fallback); mcp restore reads bytes via Session.OpenVersionBytes (OpenBlob, verified worktree via FindMaterializedBlob, or hub). write/edit/restore are a real compare-and-swap: the 'current' read fetches a lazy file's hub version first (so a concurrent edit merges), Session.Writable refuses paths that would never sync (ignored, read-only, denied, nested project), and put swaps the staged file in atomically (renamex_np RENAME_SWAP / renameat2 RENAME_EXCHANGE) UNDER THE VOLUME FLOCK, checks what it displaced and swaps back on a mismatch. Before the swap it QUARANTINES its bytes (Store.LoadQuarantine/SaveQuarantine in db/volume.db; the scan never journals a file whose content is a quarantined sha, and any other content there syncs and ends the entry), releasing only on a known-safe outcome — so a failed swap back or a crash leaves the refused bytes on disk but never synced, and nothing is ever written over the path to undo it; a displaced inode is never unlinked (kept in .bdrive/displaced, surfaced as a visible *.bdrive-mcp-late-* file if written after the swap). No atomic exchange = no overwrite. Session.Open serves disk only for files this device would upload, else the journaled version. grep and the mcp grep add lazyGrep after the local pass: the blob cache for held versions, then remote.Grepper pages for the rest, with stderr/bracket notes for what was not searched. grepLocal scans working files in parallel batches, emitting in path order"
     note for Commands "mcp list / mcp revoke &lt;id&gt; is the terminal half of the hub's Connected agents page — the same /api/mcp/grants routes, reached with the saved device token. A revocation is a security control, so it must not depend on a browser being available"
-    note for Commands "desktop is hidden and spawned by the BearDrive Desktop app: a loopback-only webapp.Server over this machine's volume stores (Desktop:true ⇒ PermRead for everyone), with sync control, sign-in and onboarding under /api/desktop/*"
+    note for Commands "desktop is hidden and spawned by the BearDrive Desktop app: a loopback-only webapp.Server over this machine's volume stores (Desktop:true ⇒ PermRead for everyone), with sync control, sign-in and onboarding under /api/desktop/*. volumesBackend serves DeviceJournalBytes / JournalStats from db/volume.db and resolves blobs via OpenBlob with FindMaterializedBlob worktree fallback, closing opened stores on shutdown."
     note for Commands "desktopRoutes classifies every per-project hub route as local (with a required reason) or proxied, and desktopHandler REGISTERS FROM IT — so &quot;classified as proxied&quot; and &quot;actually proxied&quot; cannot drift. It exists because the desktop mux falls through to a local server, which makes forgetting a route invisible: the local registry answers plausibly and wrongly. TestDesktopRoutesClassified fails on any hub route not listed, reading the hub's own list from webapp.APIRoutes"
     note for Commands "comments lists the hub's review threads (GET /api/p/&lt;id&gt;/comments) and acts on them (reply / resolve / reopen, any unique id prefix). The one thing it adds over the API is LOCAL: locateQuote finds each thread's quoted text in this device's copy of the file — both sides reduced to what survives rendering (no whitespace, markdown emphasis characters or tags, entities decoded, case folded), the occurrence whose recorded prefix/suffix agree best wins — and prints path:line, so an agent goes straight to it. Every comment string is reviewer-authored and goes through safeField line by line"
-    note for Commands "cmd/bdrive — thin cobra layer; init is the front door (one command: login + hooks + sync + link), stop pauses"
-    note for Commands "grep searches file CONTENTS in the working folder via syncer.SyncedFiles — LoadProject not ResolveMount (a read must not enroll the device), no session, no flock, and the volume store is opened only if it already exists, so a search creates nothing. Exit 1 on no match is a status, not an error (errNoMatch + SilenceErrors). stale copies that whole posture and swaps the predicate: it extracts path-shaped references from synced markdown, keeps only the ones resolving into the SyncedFiles set, and flags a doc whose reference was written later. It dates a path from the JOURNAL, not os.Stat — materialize stamps a peer's file with this device's mtime, so mtime comparison reports nothing on a freshly cloned machine — folding st.AllOps() to the max syncer.DisplayTime per path, which drops a forged future stamp instead of dating that path to year 1. Unlike grep it exits 0 either way: advisory output, not a gate"
+    note for Commands "cmd/bdrive — thin cobra layer; init is the front door (one command: login + hooks + sync + link), stop pauses. status uses LoadCacheReadOnly, OwnUnpushedCount(dev, PushedSeq), and MaxLamport; log and restore use SessionLogEntries (restore checks LookupWinner); gc --apply calls PruneVolumeBlobs (Worktree-as-Store policy) + Checkpoint(TRUNCATE) + Store.Close."
+    note for Commands "grep searches file CONTENTS in the working folder via syncer.SyncedFiles — LoadProject not ResolveMount (a read must not enroll the device), no session, no flock, and the volume store is opened only if it already exists, so a search creates nothing. Exit 1 on no match is a status, not an error (errNoMatch + SilenceErrors). stale copies that whole posture and swaps the predicate: it extracts path-shaped references from synced markdown, keeps only the ones resolving into the SyncedFiles set, and flags a doc whose reference was written later. It dates a path from st.PathDisplayTimes() in db/volume.db, not os.Stat — materialize stamps a peer's file with this device's mtime, so mtime comparison reports nothing on a freshly cloned machine — taking the max clamped DisplayTime per path across fold_winners and retained ops, which drops a forged future stamp instead of dating that path to year 1. Unlike grep it exits 0 either way: advisory output, not a gate"
     note for Commands "Every peer-authored string status / log / whoami print goes through safeField first — a teammate's file name is attacker-controlled text landing in your terminal, and an escape sequence there rewrites the line above it. grep runs BOTH the path and the matched line through it — a matched line is a teammate's file content, the widest version of that surface. login now does PKCE on the loopback callback (no compat arm) and both its client and init's refuse to follow a redirect off the hub's origin with the device token attached"
 
     class Templates {

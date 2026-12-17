@@ -216,6 +216,8 @@ var (
 	ErrJournalPrefixMismatch    = errors.New("journal prefix mismatch")
 	ErrUpgradeRequired          = errors.New("server requires upgraded bdrive CLI (brew upgrade beardrive)")
 	ErrOpSyncUnsupported        = errors.New("sync/pull not supported by server")
+	ErrSnapshotUnsupported      = errors.New("sync/snapshot not supported by server")
+	ErrSnapshotCursorInvalid    = errors.New("snapshot cursor invalidated")
 )
 
 // PushOpsResult summarizes one atomic /sync/push commit on the hub.
@@ -241,6 +243,47 @@ type PullOpsPage struct {
 type OpSyncer interface {
 	PushOps(ctx context.Context, device string, ops []journal.Op) (PushOpsResult, error)
 	PullOps(ctx context.Context, afterSeq int64, limit int) (PullOpsPage, error)
+}
+
+// SyncSnapshotPage holds one paginated batch of live files returned by /sync/snapshot.
+type SyncSnapshotPage struct {
+	Ops        []journal.Op `json:"ops"`
+	NextPath   string       `json:"next_path"`
+	HasMore    bool         `json:"has_more"`
+	Seq        int64        `json:"seq"`
+	MaxLamport int64        `json:"max_lamport"`
+	ScopeTag   string       `json:"scope_tag"`
+	OwnMaxSeq  int64        `json:"own_max_seq,omitempty"`
+}
+
+// SnapshotSyncer seeds cold joins with a paginated snapshot of live project files
+// anchored to a single server_seq and max_lamport.
+type SnapshotSyncer interface {
+	PullSnapshot(ctx context.Context, afterPath string, limit int) (SyncSnapshotPage, error)
+}
+
+// HistoryRequest queries paginated project history from the hub.
+// Path and Prefix are mutually exclusive.
+type HistoryRequest struct {
+	Path      string
+	Prefix    string
+	ExactPath bool
+	Limit     int
+	Cursor    string
+}
+
+// HistoryPage holds one paginated batch of history entries mapped to journal.Op.
+type HistoryPage struct {
+	Ops             []journal.Op
+	NextCursor      string
+	CurrentBlob     string
+	HasCausalOrder  bool
+	HasDisplayOrder bool
+}
+
+// HistoryClient queries paginated history directly from a hub.
+type HistoryClient interface {
+	GetHistory(ctx context.Context, req HistoryRequest) (HistoryPage, error)
 }
 
 // JournalAppendRequest extends one device's journal only if its stored prefix

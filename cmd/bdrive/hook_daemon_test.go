@@ -71,14 +71,12 @@ func committed(t *testing.T, proj config.Project) []journal.Op {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(vdir, "journal", thisDevice(t)+".jsonl"))
-	if os.IsNotExist(err) {
-		return nil
-	}
+	st, err := store.Open(vdir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops, err := journal.Parse(data)
+	defer st.Close()
+	ops, err := st.DeviceOps(thisDevice(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +93,7 @@ func storedNote(t *testing.T, proj config.Project) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	return st.LoadNoteForMount(proj.ID)
 }
 
@@ -238,6 +237,7 @@ func TestHookWaitsForTheDaemonCycleInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	unlock, err := st.Lock() // the daemon's cycle
 	if err != nil {
 		t.Fatal(err)
@@ -276,6 +276,7 @@ func TestHookCyclesWhenTheDaemonCycleOutlastsTheWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	unlock, err := st.Lock()
 	if err != nil {
 		t.Fatal(err)
@@ -305,11 +306,16 @@ func TestDaemonCurrentHoldsTheVolumeLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	release, ok := daemonCurrent(st, proj.ID)
 	if !ok {
 		t.Fatal("daemonCurrent = false beside a current daemon")
 	}
-	other, _ := store.Open(vdir)
+	other, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
 	if unlock, locked := other.LockWithin(50 * time.Millisecond); locked {
 		unlock()
 		t.Fatal("a cycle could take the volume lock while the hook was reading")
@@ -452,6 +458,7 @@ func TestHooksAboveAMountDoNotWaitForTheDaemonCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	unlock, err := st.Lock() // the daemon's cycle, outlasting both hooks
 	if err != nil {
 		t.Fatal(err)

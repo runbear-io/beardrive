@@ -27,7 +27,7 @@ import (
 // History attribute to it.
 func secfx8MyOps(t *testing.T, s *Session) []journal.Op {
 	t.Helper()
-	ops, err := journal.ReadFile(s.Store.JournalPath(s.Device.ID))
+	ops, err := s.Store.DeviceOps(s.Device.ID)
 	if err != nil {
 		t.Fatalf("read own journal: %v", err)
 	}

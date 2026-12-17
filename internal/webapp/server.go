@@ -2315,6 +2315,11 @@ func (s *Server) Handler() http.Handler {
 	if !s.Desktop {
 		mux.HandleFunc("POST /api/p/{project}/sync/push", proj(PermWrite, s.handleSyncPush))
 		mux.HandleFunc("GET /api/p/{project}/sync/pull", proj(PermRead, s.handleSyncPull))
+		snapshotHandler := proj(PermRead, s.handleSyncSnapshot)
+		mux.HandleFunc("GET /api/p/{project}/sync/snapshot", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Bdrive-Snapshot", "1")
+			snapshotHandler(w, r)
+		})
 	}
 
 	// The MCP door and its OAuth endpoints. Registered before the SPA catch-all

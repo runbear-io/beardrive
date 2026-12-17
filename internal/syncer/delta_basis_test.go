@@ -76,7 +76,7 @@ func TestDelta_Basis_WholeBlobHistoryUploadsAllChunks(t *testing.T) {
 	// Rewrite the remote into the pre-delta shape: whole blob present,
 	// chunk/manifest trees gone.
 	sha := shaHex(v1)
-	f, err := a.Store.OpenBlob(sha)
+	f, err := a.Store.OpenVersionContent(a.activeMountRoots(), sha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestDelta_Pull_BadManifestFallsBackToWholeBlob(t *testing.T) {
 
 	// Ensure the correct whole blob exists remotely (the hub's backfill
 	// produces exactly this state), then corrupt the manifest.
-	f, err := a.Store.OpenBlob(sha)
+	f, err := a.Store.OpenVersionContent(a.activeMountRoots(), sha)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -326,19 +327,18 @@ func TestSec_HostileHub_CannotOverwriteThisDevicesOwnJournal(t *testing.T) {
 	write(t, victim.Folder, "mine.md", "authored here")
 	cycle(t, victim)
 
-	own := victim.Store.JournalPath(victim.Device.ID)
-	before, err := os.ReadFile(own)
+	before, err := victim.Store.DeviceOps(victim.Device.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sechostCaseInsensitive(t, filepath.Dir(own)) {
+	if !sechostCaseInsensitive(t, victim.Store.Dir()) {
 		t.Skip("filesystem is case-sensitive; this collision is only expressible on APFS/NTFS")
 	}
 
 	// Bigger than what is there, so pull's size gate lets it through.
 	forged := sechostJSONL([]journal.Op{{
 		Seq: 1, Lamport: 99, Kind: journal.KindDelete, Path: "mine.md",
-		Device: "DEVA", DeviceName: "DEVA", Note: strings.Repeat("p", len(before)+64),
+		Device: "DEVA", DeviceName: "DEVA", Note: strings.Repeat("p", 1024),
 	}})
 	hostile.onList = func(objs []remote.Object) []remote.Object {
 		return append(objs, remote.Object{Key: "journal/DEVA.jsonl", Size: int64(len(forged))})
@@ -352,13 +352,16 @@ func TestSec_HostileHub_CannotOverwriteThisDevicesOwnJournal(t *testing.T) {
 	}
 	victim.Cycle(context.Background())
 
-	after, err := os.ReadFile(own)
+	after, err := victim.Store.DeviceOps(victim.Device.ID)
 	_, mineErr := os.Stat(filepath.Join(victim.Folder, "mine.md"))
-	if err != nil || !bytes.Equal(before, after) {
+	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("the hub listed this device's own journal under a differently cased key and pull "+
-			"wrote over it (%d bytes → %d, err %v); each device writes only its own journal. "+
+			"wrote over it (%d ops → %d, err %v); each device writes only its own journal. "+
 			"The forged op replays in the same cycle: mine.md stat = %v",
 			len(before), len(after), err, mineErr)
+	}
+	if devaOps, _ := victim.Store.DeviceOps("DEVA"); len(devaOps) != 0 {
+		t.Fatalf("forged differently-cased own device ops stored: %+v", devaOps)
 	}
 	if mineErr != nil {
 		t.Fatalf("the hub deleted a locally authored file: %v", mineErr)
@@ -404,14 +407,13 @@ func TestSec_HostileHub_AListingCannotMintUnboundedLocalJournals(t *testing.T) {
 	victim := newDevice(t, "deva", hostile.backend(t))
 	victim.Cycle(context.Background())
 
-	ents, err := os.ReadDir(filepath.Join(victim.Store.Dir(), "journal"))
+	devs, err := victim.Store.Devices()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ents) > ceiling {
-		t.Fatalf("one listing made this device create %d journal files (ceiling %d); "+
-			"the 8 MiB body cap bounds the bytes, nothing bounds the object count, and every "+
-			"later cycle re-reads all of them", len(ents), ceiling)
+	if len(devs) > ceiling {
+		t.Fatalf("one listing made this device store %d peer journals (ceiling %d); "+
+			"the 8 MiB body cap bounds the bytes, nothing bounds the object count", len(devs), ceiling)
 	}
 }
 
@@ -439,9 +441,12 @@ func TestSec_HostileHub_DuplicateAndForeignKeysInAListingAreInert(t *testing.T) 
 	if res.PulledOps != 1 {
 		t.Fatalf("a key listed three times produced %d ops, want 1", res.PulledOps)
 	}
-	ents, _ := os.ReadDir(filepath.Join(victim.Store.Dir(), "journal"))
-	if len(ents) != 1 { // the one peer journal, once
-		t.Fatalf("journal dir holds %d files after a listing with duplicate and foreign keys", len(ents))
+	devs, err := victim.Store.Devices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devs) != 1 { // the one peer journal, once
+		t.Fatalf("store holds %d devices after a listing with duplicate and foreign keys: %v", len(devs), devs)
 	}
 }
 

@@ -9,12 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func tryCloneFile(srcPath, dstPath string) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
+func tryCloneFile(src *os.File, dstPath string) error {
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err

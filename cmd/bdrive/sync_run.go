@@ -41,8 +41,10 @@ func startSync(ctx context.Context, folder string, proj config.Project, foregrou
 	if err != nil {
 		return err
 	}
-	if _, err := store.Open(vdir); err != nil {
+	if st, err := store.Open(vdir); err != nil {
 		return err
+	} else {
+		_ = st.Close()
 	}
 	// init is the one gesture that (re)consents to syncing: clear any pause
 	// left by `bdrive stop` so the daemon and the agent hooks run again.

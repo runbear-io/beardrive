@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,7 +145,9 @@ func TestConnectWithDivergentLocalContent(t *testing.T) {
 			t.Fatalf("%s: joining made conflict copies: %v", s.Device.ID, c)
 		}
 	}
-	// The superseded content is still in history, on both devices.
+	// The superseded content is still in history, on both devices, and is
+	// recoverable via remote blob + Restore.
+	staleBlob := sha("stale local version")
 	for _, s := range []*Session{a, b} {
 		ops, err := s.Store.AllOps()
 		if err != nil {
@@ -152,15 +155,23 @@ func TestConnectWithDivergentLocalContent(t *testing.T) {
 		}
 		var found bool
 		for _, op := range ops {
-			if op.Path == "docs/guide.md" && s.Store.HasBlob(op.Blob) {
-				if body, err := os.ReadFile(s.Store.BlobPath(op.Blob)); err == nil && string(body) == "stale local version" {
-					found = true
-				}
+			if op.Path == "docs/guide.md" && op.Blob == staleBlob {
+				found = true
+				break
 			}
 		}
 		if !found {
 			t.Fatalf("%s: the joiner's version is not recoverable from history", s.Device.ID)
 		}
+	}
+	if ok, err := be.Exists(context.Background(), "blobs/"+staleBlob); err != nil || !ok {
+		t.Fatalf("superseded blob missing on remote: ok=%v err=%v", ok, err)
+	}
+	if err := b.Restore(context.Background(), "docs/guide.md", staleBlob); err != nil {
+		t.Fatalf("restore superseded version: %v", err)
+	}
+	if got := read(t, b.Folder, "docs/guide.md"); got != "stale local version" {
+		t.Fatalf("restored docs/guide.md = %q, want %q", got, "stale local version")
 	}
 }
 

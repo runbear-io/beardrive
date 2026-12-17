@@ -224,6 +224,7 @@ With no argument, prints the current setting.`,
 			fmt.Fprintf(out, "\n  cache cap: %s\n", humanBytes(l.CacheBytes()))
 			if v, err := openView(cmd.Context(), root, false); err == nil {
 				n, b := v.ix.LazyCount()
+				v.close()
 				fmt.Fprintf(out, "  on the hub only: %s (%s) — read with bdrive cat, bdrive grep or bdrive mcp\n",
 					plural(n, "file"), humanBytes(b))
 			}

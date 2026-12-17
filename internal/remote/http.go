@@ -477,6 +477,175 @@ func (b *httpBackend) PullOps(ctx context.Context, afterSeq int64, limit int) (P
 	return page, err
 }
 
+func (b *httpBackend) PullSnapshot(ctx context.Context, afterPath string, limit int) (SyncSnapshotPage, error) {
+	var page SyncSnapshotPage
+	q := url.Values{}
+	if afterPath != "" {
+		q.Set("after_path", afterPath)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.syncEndpoint("snapshot", q), nil)
+	if err != nil {
+		return page, err
+	}
+	resp, err := b.do(req)
+	if err != nil {
+		return page, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotImplemented || (resp.StatusCode == http.StatusNotFound && resp.Header.Get("X-Bdrive-Snapshot") == "") {
+		return page, ErrSnapshotUnsupported
+	}
+	if resp.StatusCode == http.StatusBadRequest && resp.Header.Get("X-Bdrive-Snapshot") != "" && afterPath != "" {
+		return page, ErrSnapshotCursorInvalid
+	}
+	if resp.StatusCode != http.StatusOK {
+		return page, httpError(resp)
+	}
+	// Limit snapshot page to 64 MiB (matching PullOps).
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&page)
+	if err == nil {
+		b.scopeMu.Lock()
+		staleTag := b.scopeValid && page.ScopeTag != b.scopeVal.Tag
+		b.scopeMu.Unlock()
+		if staleTag {
+			b.invalidateScope()
+		}
+	}
+	return page, err
+}
+
+func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (HistoryPage, error) {
+	var page HistoryPage
+	if req.Path != "" && req.Prefix != "" {
+		return page, fmt.Errorf("history request cannot specify both path and prefix")
+	}
+	q := url.Values{}
+	if req.Path != "" {
+		q.Set("path", req.Path)
+		if req.ExactPath {
+			q.Set("exact", "1")
+		}
+	} else if req.Prefix != "" {
+		q.Set("prefix", req.Prefix)
+	}
+	if req.Limit > 0 {
+		q.Set("n", strconv.Itoa(req.Limit))
+	}
+	if req.Cursor != "" {
+		q.Set("cursor", req.Cursor)
+	}
+	u := b.base + "/api/p/" + b.project + "/history"
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return page, err
+	}
+	resp, err := b.do(httpReq)
+	if err != nil {
+		return page, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return page, httpError(resp)
+	}
+	var wire struct {
+		Entries []struct {
+			Time     string `json:"time"`
+			OpTime   string `json:"op_time"`
+			Mtime    string `json:"mtime"`
+			Kind     string `json:"kind"`
+			Path     string `json:"path"`
+			PathRaw  string `json:"path_raw"`
+			Size     int64  `json:"size"`
+			Blob     string `json:"blob"`
+			Prev     string `json:"prev"`
+			User     string `json:"user"`
+			UserName string `json:"user_name"`
+			Author   string `json:"author"`
+			Device   struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				OS   string `json:"os"`
+			} `json:"device"`
+			Note    string `json:"note"`
+			Session string `json:"session"`
+			Seq     int64  `json:"seq"`
+			Lamport int64  `json:"lamport"`
+		} `json:"entries"`
+		NextCursor  string `json:"next_cursor"`
+		CurrentBlob string `json:"current_blob"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&wire); err != nil {
+		return page, err
+	}
+	ops := make([]journal.Op, 0, len(wire.Entries))
+	headerCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
+	headerDisplay := resp.Header.Get("X-Bdrive-History-Display") == "mtime"
+	// Require either explicit capability headers (X-Bdrive-History-Order: causal /
+	// X-Bdrive-History-Display: mtime) or complete per-entry metadata.
+	allEntriesCausal := len(wire.Entries) > 0
+	allEntriesDisplay := len(wire.Entries) > 0
+	for _, e := range wire.Entries {
+		var ts time.Time
+		if e.OpTime != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, e.OpTime); err == nil {
+				ts = parsed
+			}
+		}
+		if ts.IsZero() || e.Lamport <= 0 {
+			allEntriesCausal = false
+		}
+		if ts.IsZero() && e.Time != "" {
+			ts, _ = time.Parse(time.RFC3339Nano, e.Time)
+		}
+		var mtime time.Time
+		if e.Mtime != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, e.Mtime); err == nil {
+				mtime = parsed
+			}
+		}
+		if e.OpTime == "" || ts.IsZero() || mtime.IsZero() {
+			allEntriesDisplay = false
+		}
+		kind := e.Kind
+		switch kind {
+		case "add", "edit", journal.KindPut:
+			kind = journal.KindPut
+		case journal.KindDelete:
+			kind = journal.KindDelete
+		}
+		ops = append(ops, journal.Op{
+			Seq:        e.Seq,
+			Lamport:    e.Lamport,
+			Time:       ts,
+			Mtime:      mtime,
+			Device:     e.Device.ID,
+			DeviceName: e.Device.Name,
+			Author:     e.Author,
+			User:       e.User,
+			UserName:   e.UserName,
+			Kind:       kind,
+			Path:       journal.ResolvePathRaw(e.Path, e.PathRaw),
+			Blob:       e.Blob,
+			Base:       e.Prev,
+			Size:       e.Size,
+			Note:       e.Note,
+			Session:    e.Session,
+		})
+	}
+	page.Ops = ops
+	page.NextCursor = wire.NextCursor
+	page.CurrentBlob = wire.CurrentBlob
+	page.HasCausalOrder = headerCausal || allEntriesCausal
+	page.HasDisplayOrder = headerDisplay || allEntriesDisplay
+	return page, nil
+}
+
 func (b *httpBackend) List(ctx context.Context, prefix string) ([]Object, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		b.endpoint("list", url.Values{"prefix": {prefix}}), nil)
