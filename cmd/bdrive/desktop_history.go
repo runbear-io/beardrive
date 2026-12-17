@@ -756,7 +756,7 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 			return
 		}
 		hubID := r.PathValue("project")
-		st, unpushed, hasUnpushed := unpushedLocalState(vb, hubID)
+		_, unpushed, hasUnpushed := unpushedLocalState(vb, hubID)
 		if !hasUnpushed {
 			writeBuffered(w, buf, buf.body.Bytes(), false)
 			return
@@ -778,24 +778,12 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 		}
 
 		latestByPath := make(map[string]journal.Op)
-		var emptyCandidates []string
+		unpushedByPath := make(map[string][]journal.Op)
 		for _, op := range unpushed {
+			unpushedByPath[op.Path] = append(unpushedByPath[op.Path], op)
 			cur, ok := latestByPath[op.Path]
 			if !ok || journal.Less(cur, op) {
 				latestByPath[op.Path] = op
-			}
-		}
-		for p, op := range latestByPath {
-			if op.Kind == journal.KindPut && op.Link == "" && op.Size == 0 {
-				emptyCandidates = append(emptyCandidates, p)
-			}
-		}
-		localByPath := make(map[string][]journal.Op, len(emptyCandidates))
-		if len(emptyCandidates) > 0 {
-			if ops, err := st.OpsForPaths(emptyCandidates); err == nil {
-				for _, op := range ops {
-					localByPath[op.Path] = append(localByPath[op.Path], op)
-				}
 			}
 		}
 
@@ -811,11 +799,27 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 				delete(emptiedSet, p)
 				continue
 			}
-			// Merge local and hub ops causally (deduped by device+seq), then check
-			// whether p had non-empty content after its last delete on p.
-			seenOps := make(map[desktopOpKey]bool, len(hubOps)+len(localByPath[p]))
-			combined := make([]journal.Op, 0, len(hubOps)+len(localByPath[p]))
-			for _, lop := range localByPath[p] {
+			// Derive the move-in start bound for p from hubOps: if p has ancestor
+			// entries under another path, local unpushed ops on p strictly before
+			// p's earliest hub op belong to an earlier unrelated file at p and fall
+			// outside hub's inSegments window. Already-pushed ops are already
+			// present (with move-chain + visibility filtering applied) in hubOps.
+			hasHubAncestor := false
+			var minHubPTime time.Time
+			for _, hop := range hubOps {
+				if hop.Path != p {
+					hasHubAncestor = true
+				} else if !hop.Time.IsZero() && (minHubPTime.IsZero() || hop.Time.Before(minHubPTime)) {
+					minHubPTime = hop.Time
+				}
+			}
+			localOps := unpushedByPath[p]
+			seenOps := make(map[desktopOpKey]bool, len(hubOps)+len(localOps))
+			combined := make([]journal.Op, 0, len(hubOps)+len(localOps))
+			for _, lop := range localOps {
+				if hasHubAncestor && !minHubPTime.IsZero() && !lop.Time.IsZero() && lop.Time.Before(minHubPTime) {
+					continue
+				}
 				if lop.Seq > 0 {
 					seenOps[desktopOpKey{device: lop.Device, seq: lop.Seq}] = true
 				}

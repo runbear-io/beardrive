@@ -845,6 +845,148 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	}
 }
 
+func TestDesktopHistoryEmptiedFiltersPreMoveHistory(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const mountID = "m-emptied-premove"
+	const hubID = "33334444-5555-4666-8777-888899990002"
+
+	now := time.Now().UTC().Truncate(time.Second)
+	sumOld := sha256.Sum256([]byte("old content!"))
+	shaOld := hex.EncodeToString(sumOld[:])
+	sumEmpty := sha256.Sum256(nil)
+	shaEmpty := hex.EncodeToString(sumEmpty[:])
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/history":
+			w.Header().Set("X-Bdrive-History-Order", "causal")
+			switch r.URL.Query().Get("path") {
+			case "moved-target.md":
+				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Entries: []desktopHistoryEntry{
+						{
+							Time:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "moved-target.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-1"},
+							Seq:     2,
+							Lamport: 10,
+							Live:    true,
+						},
+						{
+							Time:    now.Add(-15 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-15 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "other.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-1"},
+							Seq:     1,
+							Lamport: 9,
+						},
+					},
+				})
+			case "moved-unpushed.md":
+				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{
+					Entries: []desktopHistoryEntry{
+						{
+							Time:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "moved-unpushed.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-2"},
+							Seq:     2,
+							Lamport: 20,
+							Live:    true,
+						},
+						{
+							Time:    now.Add(-15 * time.Minute).Format(time.RFC3339),
+							OpTime:  now.Add(-15 * time.Minute).Format(time.RFC3339Nano),
+							Kind:    "add",
+							Path:    "other2.md",
+							Size:    0,
+							Blob:    shaEmpty,
+							Device:  desktopHistoryDevice{ID: "peer-2"},
+							Seq:     1,
+							Lamport: 19,
+						},
+					},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(desktopHistoryResponse{Entries: []desktopHistoryEntry{}})
+			}
+		case "/api/p/" + hubID + "/history/emptied":
+			_ = json.NewEncoder(w).Encode(desktopHistoryEmptied{Paths: []string{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	folder := t.TempDir()
+	for _, name := range []string{"moved-target.md", "moved-unpushed.md"} {
+		if err := os.WriteFile(filepath.Join(folder, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: hub.URL + "/p/" + hubID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: hub.URL + "/p/" + hubID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-premove"}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("dev-a", []journal.Op{
+		// Case A: pushed earlier non-empty put on moved-target.md (excluded by hub's inSegments after move-in).
+		{Seq: 1, Lamport: 1, Time: now.Add(-2 * time.Hour), Kind: journal.KindPut, Path: "moved-target.md", Blob: shaOld, Size: 12, Mode: 0o644},
+		{Seq: 2, Lamport: 15, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "moved-target.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
+		// Case B: unpushed pre-move non-empty put before hub move-in at now-10m, plus unpushed empty put at now-1m.
+		{Seq: 3, Lamport: 2, Time: now.Add(-2 * time.Hour), Kind: journal.KindPut, Path: "moved-unpushed.md", Blob: shaOld, Size: 12, Mode: 0o644},
+		{Seq: 4, Lamport: 25, Time: now.Add(-time.Minute), Kind: journal.KindPut, Path: "moved-unpushed.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 25, SnapshotSeeded: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	ts := httptest.NewServer(desktopHandler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/p/" + hubID + "/history/emptied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /history/emptied status = %d", resp.StatusCode)
+	}
+	var out desktopHistoryEmptied
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Paths) != 0 {
+		t.Fatalf("emptied = %v, want empty (pre-move puts must not taint moved empty files)", out.Paths)
+	}
+}
+
 func TestDesktopWorktreeBlobImmutableSnapshot(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 	const mountID = "m-immutable-wt"
