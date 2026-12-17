@@ -150,8 +150,9 @@ type historyDevice struct {
 
 // HistoryEntry is one change as the history API reports it.
 type HistoryEntry struct {
-	Time string `json:"time"`
-	Kind string `json:"kind"` // add | edit | delete
+	Time   string `json:"time"`
+	OpTime string `json:"op_time,omitempty"`
+	Kind   string `json:"kind"` // add | edit | delete
 	Path string `json:"path"`
 	Size int64  `json:"size,omitempty"`
 	Blob string `json:"blob,omitempty"` // sha256; fetch via the blob endpoint
@@ -333,6 +334,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		if qres.NextCursor != "" {
 			out["next_cursor"] = qres.NextCursor
 		}
+		w.Header().Set("X-Bdrive-History-Order", "causal")
 		writeJSON(w, out)
 		return
 	}
@@ -439,7 +441,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		}
 		_, live := liveFiles[op.Path]
 		entries[k] = HistoryEntry{
-			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: idx.kindAt(i),
+			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: op.Time.UTC().Format(time.RFC3339Nano), Kind: idx.kindAt(i),
 			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
 			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
@@ -454,6 +456,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 	if next != "" {
 		out["next_cursor"] = next
 	}
+	w.Header().Set("X-Bdrive-History-Order", "causal")
 	writeJSON(w, out)
 }
 

@@ -553,6 +553,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	var wire struct {
 		Entries []struct {
 			Time     string `json:"time"`
+			OpTime   string `json:"op_time"`
 			Kind     string `json:"kind"`
 			Path     string `json:"path"`
 			Size     int64  `json:"size"`
@@ -578,10 +579,18 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 		return page, err
 	}
 	ops := make([]journal.Op, 0, len(wire.Entries))
+	hasCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
 	for _, e := range wire.Entries {
 		var ts time.Time
-		if e.Time != "" {
+		if e.OpTime != "" {
+			ts, _ = time.Parse(time.RFC3339Nano, e.OpTime)
+			hasCausal = true
+		}
+		if ts.IsZero() && e.Time != "" {
 			ts, _ = time.Parse(time.RFC3339Nano, e.Time)
+		}
+		if e.Lamport > 0 {
+			hasCausal = true
 		}
 		kind := e.Kind
 		switch kind {
@@ -611,6 +620,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	page.Ops = ops
 	page.NextCursor = wire.NextCursor
 	page.CurrentBlob = wire.CurrentBlob
+	page.HasCausalOrder = hasCausal
 	return page, nil
 }
 

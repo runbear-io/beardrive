@@ -273,9 +273,10 @@ type HistoryRequest struct {
 
 // HistoryPage holds one paginated batch of history entries mapped to journal.Op.
 type HistoryPage struct {
-	Ops         []journal.Op
-	NextCursor  string
-	CurrentBlob string
+	Ops            []journal.Op
+	NextCursor     string
+	CurrentBlob    string
+	HasCausalOrder bool
 }
 
 // HistoryClient queries paginated history directly from a hub.

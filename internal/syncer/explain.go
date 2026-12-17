@@ -147,8 +147,9 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 	return false
 }
 
-func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
+func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
 	var remoteOps []journal.Op
+	causal := false
 	cursor := ""
 	const maxHistoryPages = 500
 	for pageNum := 0; pageNum < maxHistoryPages; pageNum++ {
@@ -175,7 +176,17 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		}
 		page, err := hc.GetHistory(ctx, req)
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if page.HasCausalOrder {
+			causal = true
+		} else {
+			for _, op := range page.Ops {
+				if op.Lamport > 0 {
+					causal = true
+					break
+				}
+			}
 		}
 		remoteOps = append(remoteOps, page.Ops...)
 		if page.NextCursor == "" || (limit > 0 && len(remoteOps) >= limit) {
@@ -183,7 +194,7 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		}
 		cursor = page.NextCursor
 	}
-	return remoteOps, nil
+	return remoteOps, causal, nil
 }
 
 // SessionLogEntries returns volume history newest first: reverse causal
@@ -213,15 +224,19 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 	}
 
 	effectivePrefix := isPrefix
-	remoteOps, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
+	remoteOps, causal, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
 	if err != nil {
 		return fallback()
 	}
 	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		if prefixOps, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit); perr == nil && len(prefixOps) > 0 {
+		if prefixOps, prefixCausal, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit); perr == nil && len(prefixOps) > 0 {
 			remoteOps = prefixOps
+			causal = prefixCausal
 			effectivePrefix = true
 		}
+	}
+	if limit == 0 && len(remoteOps) > 0 && !causal {
+		return fallback()
 	}
 
 	var unpushed []journal.Op

@@ -459,7 +459,7 @@ func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
 
 	ctx := context.Background()
 	const proj = "p-hist-lamport"
-	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 987654321, time.UTC)
 	if _, err := ops.CommitOps(ctx, CommitOpsRequest{
 		Project:    proj,
 		JournalDev: "dev-a",
@@ -475,7 +475,7 @@ func TestOpStore_QueryHistory_IncludesLamport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHistory: %v", err)
 	}
-	if len(hq.Entries) != 1 || hq.Entries[0].Lamport != 99 {
-		t.Fatalf("Entries = %+v, want 1 entry with Lamport=99", hq.Entries)
+	if len(hq.Entries) != 1 || hq.Entries[0].Lamport != 99 || hq.Entries[0].OpTime != t0.Format(time.RFC3339Nano) {
+		t.Fatalf("Entries = %+v, want Lamport=99 and OpTime=%s", hq.Entries, t0.Format(time.RFC3339Nano))
 	}
 }

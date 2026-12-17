@@ -835,6 +835,7 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 			"entries": [
 				{
 					"time": "2026-12-17T10:00:00Z",
+					"op_time": "2026-12-17T10:00:00.123456789Z",
 					"kind": "add",
 					"path": "docs/a.md",
 					"size": 10,
@@ -899,8 +900,9 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 		t.Fatalf("unexpected page metadata: %+v", page)
 	}
 	if page.Ops[0].Kind != journal.KindPut || page.Ops[0].Device != "dev-a" || page.Ops[0].DeviceName != "Mac" ||
-		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 {
-		t.Fatalf("add op mismatch: %+v", page.Ops[0])
+		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 ||
+		page.Ops[0].Time.Nanosecond() != 123456789 || !page.HasCausalOrder {
+		t.Fatalf("add op mismatch: %+v HasCausalOrder=%v", page.Ops[0], page.HasCausalOrder)
 	}
 	if page.Ops[1].Kind != journal.KindPut || page.Ops[1].Base != "sha-add" || page.Ops[1].Blob != "sha-edit" {
 		t.Fatalf("edit op mismatch: %+v", page.Ops[1])
@@ -921,6 +923,25 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	status.Store(http.StatusForbidden)
 	if _, err := hc.GetHistory(ctx, HistoryRequest{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("403 err = %v, want ErrForbidden", err)
+	}
+
+	// Legacy v0.20 hub omitting lamport, op_time, and X-Bdrive-History-Order -> HasCausalOrder == false.
+	legacyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1}]}`)
+	}))
+	defer legacyHub.Close()
+	lbe, err := Open(ctx, legacyHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lbe.Close()
+	lpage, err := lbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("legacy GetHistory: %v", err)
+	}
+	if lpage.HasCausalOrder {
+		t.Fatalf("expected HasCausalOrder=false for legacy v0.20 hub response, got true")
 	}
 }
 

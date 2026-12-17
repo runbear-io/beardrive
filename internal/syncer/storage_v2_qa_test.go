@@ -1158,4 +1158,59 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 			t.Fatalf("offline log -n 1 = %+v, want newest-display.md", got)
 		}
 	})
+
+	t.Run("SameLamportSameSecondNanoTieBreakAndLegacyFallback", func(t *testing.T) {
+		base := sharedRemote(t)
+		shaEarly := sha("same second earlier ns")
+		shaLate := sha("same second later ns")
+
+		// Same Lamport and same whole second, only nanoseconds break ties (zzz comes before aaa in time,
+		// so device-id order would invert it if nanoseconds were lost).
+		opEarly := journal.Op{Seq: 1, Lamport: 5, Time: t0.Add(100 * time.Millisecond), Device: "dev-zzz", Kind: journal.KindPut, Path: "ns.md", Blob: shaEarly, Size: 2}
+		opLate := journal.Op{Seq: 1, Lamport: 5, Time: t0.Add(500 * time.Millisecond), Device: "dev-aaa", Kind: journal.KindPut, Path: "ns.md", Blob: shaLate, Size: 2}
+
+		hb := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				return remote.HistoryPage{Ops: []journal.Op{opEarly, opLate}, HasCausalOrder: true}, nil
+			},
+		}
+		s := newDevice(t, "dev-ns", hb)
+		got, err := SessionLogEntries(context.Background(), s, "ns.md", false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0].Blob != shaLate || got[1].Blob != shaEarly {
+			t.Fatalf("nano tie-break = [%s, %s], want [late=%s, early=%s]",
+				shortSha(got[0].Blob), shortSha(got[1].Blob), shortSha(shaLate), shortSha(shaEarly))
+		}
+
+		// Legacy v0.20 hub (Lamport=0, HasCausalOrder=false) with limit==0 must fall back to local journal.
+		legacyHB := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				return remote.HistoryPage{
+					Ops: []journal.Op{
+						{Seq: 1, Lamport: 0, Time: t0.Add(10 * time.Minute), Device: "dev-skewed", Kind: journal.KindPut, Path: "ns.md", Blob: shaEarly, Size: 2},
+					},
+					HasCausalOrder: false,
+				}, nil
+			},
+		}
+		sLegacy := newDevice(t, "dev-leg", legacyHB)
+		if err := sLegacy.Store.AppendOps("dev-leg", []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0.Add(10 * time.Minute), Device: "dev-skewed", Kind: journal.KindPut, Path: "ns.md", Blob: shaEarly, Size: 2},
+			{Seq: 2, Lamport: 2, Time: t0.Add(1 * time.Minute), Device: "dev-leg", Kind: journal.KindPut, Path: "ns.md", Blob: shaLate, Size: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gotFallback, err := SessionLogEntries(context.Background(), sLegacy, "ns.md", false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(gotFallback) != 2 || gotFallback[0].Blob != shaLate {
+			t.Fatalf("legacy fallback causal order = [%s, %s], want local Lamport winner first",
+				shortSha(gotFallback[0].Blob), shortSha(gotFallback[1].Blob))
+		}
+	})
 }
