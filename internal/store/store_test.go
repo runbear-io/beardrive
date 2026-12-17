@@ -1073,3 +1073,56 @@ func TestStampVolumeRemoteInsertsMissingSyncStateRow(t *testing.T) {
 		t.Fatalf("ReadVolumeRemote = (%q, %v), want %q", got, err, want)
 	}
 }
+
+func TestStoreUnpushedLocalOps(t *testing.T) {
+	vdir := t.TempDir()
+	s, err := Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Fresh store with no Device stamped returns all is_remote=0 ops.
+	if err := s.AppendOps("dev-a", []journal.Op{
+		{Seq: 1, Lamport: 1, Kind: journal.KindPut, Path: "a.md"},
+		{Seq: 2, Lamport: 2, Kind: journal.KindPut, Path: "b.md"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendRemoteOps("peer-1", []journal.Op{
+		{Seq: 1, Lamport: 3, Device: "peer-1", Kind: journal.KindPut, Path: "p.md"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := s.UnpushedLocalOps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 || ops[0].Seq != 1 || ops[1].Seq != 2 {
+		t.Fatalf("fresh UnpushedLocalOps = %+v, want seq 1,2", ops)
+	}
+
+	// Once Device and PushedSeq=1 are saved, only seq > 1 is returned.
+	if err := s.SaveSync(SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 3}); err != nil {
+		t.Fatal(err)
+	}
+	ops, err = s.UnpushedLocalOps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 1 || ops[0].Seq != 2 || ops[0].Path != "b.md" {
+		t.Fatalf("partial UnpushedLocalOps = %+v, want seq 2", ops)
+	}
+
+	// When PushedSeq catches up to 2, UnpushedLocalOps is empty.
+	if err := s.SaveSync(SyncState{Device: "dev-a", PushedSeq: 2, Lamport: 3}); err != nil {
+		t.Fatal(err)
+	}
+	ops, err = s.UnpushedLocalOps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 {
+		t.Fatalf("synced UnpushedLocalOps = %+v, want empty", ops)
+	}
+}

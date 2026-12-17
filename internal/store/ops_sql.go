@@ -930,6 +930,35 @@ func (s *Store) OwnUnpushedCount(device string, pushedSeq int64) (int64, error) 
 	return cnt, err
 }
 
+// UnpushedLocalOps returns locally minted ops not yet confirmed pushed to the hub.
+func (s *Store) UnpushedLocalOps() ([]journal.Op, error) {
+	if err := s.EnsureMigrated(); err != nil {
+		return nil, err
+	}
+	st, err := s.LoadSync()
+	if err != nil {
+		return nil, err
+	}
+	if st.Device != "" {
+		pushedSeq := s.effectivePushedSeq(st.Device, st)
+		return s.OwnUnpushedOps(st.Device, pushedSeq)
+	}
+	rows, err := s.db.r.Query(`SELECT ` + opSelectCols + ` FROM ops WHERE is_remote = 0 ORDER BY seq ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []journal.Op
+	for rows.Next() {
+		op, err := scanOpRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, op)
+	}
+	return out, rows.Err()
+}
+
 // OpsForPaths returns all local/retained ops touching any path in paths via idx_ops_path.
 func (s *Store) OpsForPaths(paths []string) ([]journal.Op, error) {
 	if len(paths) == 0 {

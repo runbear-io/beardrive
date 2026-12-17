@@ -230,11 +230,14 @@ func newDesktopHandler() (http.Handler, func() error) {
 		}
 		h := http.HandlerFunc(proxyProject)
 		switch rt.pattern {
-		case "GET /api/p/{project}/insights",
-			"GET /api/p/{project}/history",
-			"GET /api/p/{project}/history/summary",
-			"GET /api/p/{project}/history/emptied":
+		case "GET /api/p/{project}/insights":
 			h = proxyOrLocal(localHandler)
+		case "GET /api/p/{project}/history":
+			h = proxyHistoryOrLocal(vb, localHandler)
+		case "GET /api/p/{project}/history/summary":
+			h = proxyHistorySummaryOrLocal(vb, localHandler)
+		case "GET /api/p/{project}/history/emptied":
+			h = proxyHistoryEmptiedOrLocal(vb, localHandler)
 		default:
 			if !strings.HasPrefix(rt.pattern, "GET ") {
 				h = originGuard(h) // every proxied write, exactly as before
@@ -809,13 +812,22 @@ func (b *volumesBackend) Get(ctx context.Context, key string) (io.ReadCloser, er
 		return io.NopCloser(bytes.NewReader(data)), nil
 	case strings.HasPrefix(rest, "blobs/"):
 		sha := strings.TrimPrefix(rest, "blobs/")
+		if !isHexSHA256(sha) {
+			return nil, fs.ErrNotExist
+		}
 		if f, err := st.OpenBlob(sha); err == nil {
 			return f, nil
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
 		if f, err := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha); err == nil {
-			return f, nil
+			snap, serr := snapshotVerifiedBlob(f, sha, maxDesktopHubBlobBytes)
+			_ = f.Close()
+			if serr == nil {
+				return snap, nil
+			}
+			// Mutable worktree bytes may have changed concurrently after
+			// FindMaterializedBlob verified them; fall back to the hub copy.
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
@@ -855,6 +867,37 @@ func isHexSHA256(s string) bool {
 		}
 	}
 	return true
+}
+
+func snapshotVerifiedBlob(r io.Reader, sha string, limit int64) (io.ReadCloser, error) {
+	tmp, err := os.CreateTemp("", "bdrive-desktop-blob-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(r, limit+1))
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if n > limit {
+		cleanup()
+		return nil, fmt.Errorf("blob %s exceeds %d byte desktop limit", sha[:12], limit)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
+		cleanup()
+		return nil, fmt.Errorf("blob digest mismatch: got %s want %s", got, sha)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return &tempFileReadCloser{File: tmp}, nil
 }
 
 // fetchHubBlob fetches a pruned/unjoined historical blob on demand from the mount's
@@ -901,35 +944,7 @@ func (b *volumesBackend) fetchHubBlob(ctx context.Context, hubID, sha string) (i
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("hub blob %s: HTTP %d", sha[:12], resp.StatusCode)
 	}
-
-	tmp, err := os.CreateTemp("", "bdrive-desktop-blob-*")
-	if err != nil {
-		return nil, err
-	}
-	cleanup := func() {
-		name := tmp.Name()
-		_ = tmp.Close()
-		_ = os.Remove(name)
-	}
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxDesktopHubBlobBytes+1))
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	if n > maxDesktopHubBlobBytes {
-		cleanup()
-		return nil, fmt.Errorf("hub blob %s exceeds %d byte desktop limit", sha[:12], maxDesktopHubBlobBytes)
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
-		cleanup()
-		return nil, fmt.Errorf("hub blob digest mismatch: got %s want %s", got, sha)
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		cleanup()
-		return nil, err
-	}
-	return &tempFileReadCloser{File: tmp}, nil
+	return snapshotVerifiedBlob(resp.Body, sha, maxDesktopHubBlobBytes)
 }
 
 func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object, error) {

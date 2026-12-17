@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -342,6 +347,9 @@ func TestDesktopHistoryAndBlobHubFallback(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.SaveSync(store.SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 1, SnapshotSeeded: true}); err != nil {
+		t.Fatal(err)
+	}
 	_ = st.Close()
 
 	ts := httptest.NewServer(desktopHandler())
@@ -410,5 +418,341 @@ func TestDesktopHistoryAndBlobHubFallback(t *testing.T) {
 	}
 	if code, body = get("/api/p/" + hubID + "/history/emptied"); code != 200 {
 		t.Fatalf("offline /history/emptied fallback: code=%d body=%s", code, body)
+	}
+}
+
+func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const mountID = "m-hist-merge"
+	const hubID = "33334444-5555-4666-8777-888899990000"
+
+	now := time.Now().UTC().Truncate(time.Second)
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	tHubNew := now.Add(-20 * time.Minute)
+	tLocal := now.Add(-5 * time.Minute) // newest: local unpushed edit
+	tHubOld := now.Add(-2 * time.Hour)  // older than tHubNew
+
+	sumRemote := sha256.Sum256([]byte("remote body"))
+	shaRemote := hex.EncodeToString(sumRemote[:])
+	sumWasEmptied := sha256.Sum256([]byte("had content before"))
+	shaWasEmptied := hex.EncodeToString(sumWasEmptied[:])
+	sumRefilled := sha256.Sum256([]byte("refilled locally"))
+	shaRefilled := hex.EncodeToString(sumRefilled[:])
+	sumEmpty := sha256.Sum256(nil)
+	shaEmpty := hex.EncodeToString(sumEmpty[:])
+
+	hubEntries := []desktopHistoryEntry{
+		{
+			Time:    tHubNew.Format(time.RFC3339),
+			OpTime:  tHubNew.Format(time.RFC3339Nano),
+			Kind:    "edit",
+			Path:    "shared.md",
+			Size:    11,
+			Blob:    shaRemote,
+			Device:  desktopHistoryDevice{ID: "peer-1"},
+			Seq:     2,
+			Lamport: 4,
+			Live:    true,
+		},
+		// Already pushed copy of local dev-a seq=2 (race dedup test: hub summary already counts it).
+		{
+			Time:    now.Add(-30 * time.Minute).Format(time.RFC3339),
+			OpTime:  now.Add(-30 * time.Minute).Format(time.RFC3339Nano),
+			Kind:    "add",
+			Path:    "already-pushed.md",
+			Size:    5,
+			Blob:    shaRemote,
+			Device:  desktopHistoryDevice{ID: "dev-a"},
+			Seq:     2,
+			Lamport: 2,
+			Live:    true,
+		},
+		{
+			Time:    tHubOld.Format(time.RFC3339),
+			OpTime:  tHubOld.Format(time.RFC3339Nano),
+			Kind:    "add",
+			Path:    "old-hub.md",
+			Size:    11,
+			Blob:    shaRemote,
+			Device:  desktopHistoryDevice{ID: "peer-1"},
+			Seq:     1,
+			Lamport: 1,
+			Live:    true,
+		},
+	}
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/p/" + hubID + "/history":
+			q := r.URL.Query()
+			devFilter := q.Get("device")
+			pathFilter := q.Get("path")
+			cursor := q.Get("cursor")
+			n := 100
+			if rawN := q.Get("n"); rawN != "" {
+				if parsed, err := strconv.Atoi(rawN); err == nil && parsed >= 1 {
+					n = parsed
+				}
+			}
+			var curEntry desktopHistoryEntry
+			hasCur := false
+			if cursor != "" {
+				if rawCur, err := base64.RawURLEncoding.DecodeString(cursor); err == nil {
+					var c struct {
+						T string `json:"t"`
+						L int64  `json:"l"`
+						S int64  `json:"s"`
+						D string `json:"d"`
+					}
+					if json.Unmarshal(rawCur, &c) == nil {
+						curEntry = desktopHistoryEntry{
+							OpTime:  c.T,
+							Lamport: c.L,
+							Seq:     c.S,
+							Device:  desktopHistoryDevice{ID: c.D},
+						}
+						hasCur = true
+					}
+				}
+			}
+			var filtered []desktopHistoryEntry
+			for _, e := range hubEntries {
+				if devFilter != "" && e.Device.ID != devFilter {
+					continue
+				}
+				if pathFilter != "" && e.Path != pathFilter {
+					continue
+				}
+				if hasCur && histEntryCompare(curEntry, e) >= 0 {
+					continue
+				}
+				filtered = append(filtered, e)
+			}
+			var next string
+			if len(filtered) > n {
+				next = encodeHistEntryCursor(filtered[n-1])
+				filtered = filtered[:n]
+			}
+			out := map[string]any{"entries": filtered}
+			if next != "" {
+				out["next_cursor"] = next
+			}
+			if pathFilter == "local-emptied.md" {
+				out["entries"] = []desktopHistoryEntry{{
+					Time:   tHubOld.Format(time.RFC3339),
+					OpTime: tHubOld.Format(time.RFC3339Nano),
+					Kind:   "add",
+					Path:   "local-emptied.md",
+					Size:   18,
+					Blob:   shaWasEmptied,
+					Device: desktopHistoryDevice{ID: "peer-1"},
+					Seq:    1,
+				}}
+			} else if pathFilter == "shared.md" {
+				out["current_blob"] = shaRemote
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case "/api/p/" + hubID + "/history/summary":
+			_ = json.NewEncoder(w).Encode(desktopHistorySummary{
+				Total:   3,
+				Agent:   0,
+				Human:   3,
+				Devices: 2,
+				Days: []desktopHistDay{
+					{Date: yesterday, Agent: 0, Human: 1},
+					{Date: today, Agent: 0, Human: 2},
+				},
+			})
+		case "/api/p/" + hubID + "/history/emptied":
+			_ = json.NewEncoder(w).Encode(desktopHistoryEmptied{
+				Paths: []string{"hub-refilled.md"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	folder := t.TempDir()
+	for name, content := range map[string]string{
+		"shared.md":        "refilled locally",
+		"hub-refilled.md":  "refilled locally",
+		"local-emptied.md": "",
+	} {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: hub.URL + "/p/" + hubID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: hub.URL + "/p/" + hubID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-merge"}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutBlobBytes([]byte("refilled locally")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutBlobBytes(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("dev-a", []journal.Op{
+		// Seq 1..2: seq=1 is confirmed pushed, seq=2 was pushed mid-race before PushedSeq updated.
+		{Seq: 1, Lamport: 1, Time: now.Add(-time.Hour), Kind: journal.KindPut, Path: "init.md", Blob: shaRemote, Size: 11, Mode: 0o644},
+		{Seq: 2, Lamport: 2, Time: now.Add(-30 * time.Minute), Kind: journal.KindPut, Path: "already-pushed.md", Blob: shaRemote, Size: 5, Mode: 0o644},
+		// Seq 3: unpushed local refill of hub-refilled.md (should remove from /history/emptied).
+		{Seq: 3, Lamport: 5, Time: tLocal.Add(-2 * time.Minute), Kind: journal.KindPut, Path: "hub-refilled.md", Blob: shaRefilled, Size: 16, Mode: 0o644, Session: "sess-1"},
+		// Seq 4: unpushed local emptying of pre-snapshot file local-emptied.md (should add to /history/emptied).
+		{Seq: 4, Lamport: 6, Time: tLocal.Add(-time.Minute), Kind: journal.KindPut, Path: "local-emptied.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
+		// Seq 5: newest unpushed edit on shared.md (updates /history & current_blob).
+		{Seq: 5, Lamport: 7, Time: tLocal, Kind: journal.KindPut, Path: "shared.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{Device: "dev-a", PushedSeq: 1, Lamport: 7, SnapshotSeeded: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	ts := httptest.NewServer(desktopHandler())
+	defer ts.Close()
+
+	getJSON := func(path string, dst any) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET %s = %d: %s", path, resp.StatusCode, raw)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("decode %s: %v (%s)", path, err, raw)
+		}
+	}
+
+	// (a) Page 1 with n=2 merges newest unpushed ops first and sets next_cursor.
+	var page1 desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?n=2", &page1)
+	if len(page1.Entries) != 2 || page1.Entries[0].Path != "shared.md" || page1.Entries[0].Device.ID != "dev-a" ||
+		page1.Entries[1].Path != "local-emptied.md" || page1.NextCursor == "" {
+		t.Fatalf("merged page1 = %+v", page1)
+	}
+
+	// Page 2 with next_cursor seamlessly continues to seq=3, then hub entries, without duplicates.
+	var page2 desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?n=3&cursor="+url.QueryEscape(page1.NextCursor), &page2)
+	if len(page2.Entries) == 0 || page2.Entries[0].Path != "hub-refilled.md" {
+		t.Fatalf("merged page2 = %+v", page2)
+	}
+	seenSeq := map[desktopOpKey]bool{}
+	for _, e := range append(page1.Entries, page2.Entries...) {
+		k := desktopOpKey{device: e.Device.ID, seq: e.Seq}
+		if seenSeq[k] {
+			t.Fatalf("duplicate op across paginated merge: %+v", k)
+		}
+		seenSeq[k] = true
+	}
+
+	// (b) ?path=shared.md updates current_blob from local unpushed state.
+	var pathHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path=shared.md", &pathHist)
+	if pathHist.CurrentBlob == nil || *pathHist.CurrentBlob != shaRefilled {
+		t.Fatalf("path history current_blob = %v, want %s", pathHist.CurrentBlob, shaRefilled)
+	}
+
+	// (c) /history/summary adds seq 3,4,5 (1 agent + 2 human = +3 total), deduping pushed seq=2.
+	var sum desktopHistorySummary
+	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
+	if sum.Total != 6 || sum.Agent != 1 || sum.Human != 5 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=6 Agent=1 Human=5 Devices=2", sum)
+	}
+	if sum.Days[1].Agent != 1 || sum.Days[1].Human != 4 {
+		t.Fatalf("today bar = %+v, want Agent=1 Human=4", sum.Days[1])
+	}
+
+	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.
+	var emptied desktopHistoryEmptied
+	getJSON("/api/p/"+hubID+"/history/emptied", &emptied)
+	if !slices.Equal(emptied.Paths, []string{"local-emptied.md"}) {
+		t.Fatalf("merged emptied = %v, want [local-emptied.md]", emptied.Paths)
+	}
+}
+
+func TestDesktopWorktreeBlobImmutableSnapshot(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	const mountID = "m-immutable-wt"
+	const hubID = "44445555-6666-4777-8888-999900001111"
+
+	orig := "original materialized version bytes\n"
+	origSum := sha256.Sum256([]byte(orig))
+	origSHA := hex.EncodeToString(origSum[:])
+
+	folder := t.TempDir()
+	workPath := filepath.Join(folder, "doc.md")
+	if err := os.WriteFile(workPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: "https://hub.example/p/" + hubID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: "https://hub.example/p/" + hubID}}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Do NOT PutBlobBytes — record mount_files + op so FindMaterializedBlob serves from worktree.
+	if err := st.ApplyCacheDelta(mountID, map[string]store.CachedFile{
+		"doc.md": {Blob: origSHA, Size: int64(len(orig)), Mode: 0o644, MTimeNS: time.Now().UnixNano()},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("dev-a", []journal.Op{{
+		Seq: 1, Lamport: 1, Time: time.Now().UTC(),
+		Kind: journal.KindPut, Path: "doc.md", Blob: origSHA, Size: int64(len(orig)), Mode: 0o644,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	vb := &volumesBackend{stores: map[string]*store.Store{}}
+	defer vb.Close()
+
+	rc, err := vb.Get(context.Background(), hubID+"/blobs/"+origSHA)
+	if err != nil {
+		t.Fatalf("vb.Get materialized worktree blob: %v", err)
+	}
+	defer rc.Close()
+
+	// Overwrite the mutable worktree file before draining rc; reader must still yield orig.
+	if err := os.WriteFile(workPath, []byte("overwritten concurrently in worktree!!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != orig {
+		t.Fatalf("immutable snapshot yielded %q, want %q", got, orig)
 	}
 }
