@@ -811,11 +811,23 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 				delete(emptiedSet, p)
 				continue
 			}
-			// New 0-byte file: only emptied if it had content after its last delete.
-			hadContent := false
-			sawDeleteAfterReset := false
-			localOps := localByPath[p]
-			slices.SortStableFunc(localOps, func(a, b journal.Op) int {
+			// Merge local and hub ops causally (deduped by device+seq), then check
+			// whether p had non-empty content after its last delete on p.
+			seenOps := make(map[desktopOpKey]bool, len(hubOps)+len(localByPath[p]))
+			combined := make([]journal.Op, 0, len(hubOps)+len(localByPath[p]))
+			for _, lop := range localByPath[p] {
+				if lop.Seq > 0 {
+					seenOps[desktopOpKey{device: lop.Device, seq: lop.Seq}] = true
+				}
+				combined = append(combined, lop)
+			}
+			for _, hop := range hubOps {
+				if hop.Seq > 0 && seenOps[desktopOpKey{device: hop.Device, seq: hop.Seq}] {
+					continue
+				}
+				combined = append(combined, hop)
+			}
+			slices.SortStableFunc(combined, func(a, b journal.Op) int {
 				switch {
 				case journal.Less(a, b):
 					return -1
@@ -824,36 +836,15 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 				}
 				return 0
 			})
-			for i := len(localOps) - 1; i >= 0; i-- {
-				lop := localOps[i]
-				if lop.Kind == journal.KindDelete {
-					sawDeleteAfterReset = true
+			hadContent := false
+			for i := len(combined) - 1; i >= 0; i-- {
+				cop := combined[i]
+				if cop.Path == p && cop.Kind == journal.KindDelete {
 					break
 				}
-				if lop.Kind == journal.KindPut && lop.Link == "" && lop.Size > 0 {
+				if cop.Kind == journal.KindPut && cop.Link == "" && cop.Size > 0 {
 					hadContent = true
 					break
-				}
-			}
-			if !hadContent && !sawDeleteAfterReset {
-				slices.SortStableFunc(hubOps, func(a, b journal.Op) int {
-					switch {
-					case journal.Less(a, b):
-						return -1
-					case journal.Less(b, a):
-						return 1
-					}
-					return 0
-				})
-				for i := len(hubOps) - 1; i >= 0; i-- {
-					hop := hubOps[i]
-					if hop.Kind == journal.KindDelete {
-						break
-					}
-					if hop.Path == p && hop.Size > 0 {
-						hadContent = true
-						break
-					}
 				}
 			}
 			if hadContent {

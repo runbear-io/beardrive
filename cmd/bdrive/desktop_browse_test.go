@@ -647,6 +647,18 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 					Seq:    1,
 					Live:   true,
 				}}
+			} else if pathFilter == "recreated-after-delete.md" {
+				// Hub has a delete at Lamport 2 after local's earlier put at Lamport 1.
+				out["entries"] = []desktopHistoryEntry{{
+					Time:    tHubOld.Add(time.Minute).Format(time.RFC3339),
+					OpTime:  tHubOld.Add(time.Minute).Format(time.RFC3339Nano),
+					Kind:    "delete",
+					Path:    "recreated-after-delete.md",
+					Device:  desktopHistoryDevice{ID: "peer-2"},
+					Seq:     1,
+					Lamport: 2,
+					Live:    false,
+				}}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -706,8 +718,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.AppendOps("dev-a", []journal.Op{
-		// Seq 1..2: seq=1 is confirmed pushed, seq=2 was pushed mid-race before PushedSeq updated.
-		{Seq: 1, Lamport: 1, Time: now.Add(-time.Hour), Kind: journal.KindPut, Path: "init.md", Blob: shaRemote, Size: 11, Mode: 0o644},
+		// Seq 1: already pushed put (including recreated-after-delete.md prior content at Lamport 1).
+		{Seq: 1, Lamport: 1, Time: now.Add(-time.Hour), Kind: journal.KindPut, Path: "recreated-after-delete.md", Blob: shaRemote, Size: 11, Mode: 0o644},
 		{Seq: 2, Lamport: 2, Time: now.Add(-30 * time.Minute), Kind: journal.KindPut, Path: "already-pushed.md", Blob: shaRemote, Size: 5, Mode: 0o644},
 		// Seq 3: unpushed local refill of hub-refilled.md (should remove from /history/emptied).
 		{Seq: 3, Lamport: 5, Time: tLocal.Add(-2 * time.Minute), Kind: journal.KindPut, Path: "hub-refilled.md", Blob: shaRefilled, Size: 16, Mode: 0o644, Session: "sess-1"},
@@ -725,6 +737,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 9, Lamport: 12, Time: now.Add(-10 * time.Minute), Kind: journal.KindPut, Path: rawPath, Blob: shaRefilled, Size: 16, Mode: 0o644},
 		// Seq 10: unpushed edit on legacy-hub.md where hub lacks causal order metadata; must preserve hub current_blob.
 		{Seq: 10, Lamport: 99, Time: now.Add(-9 * time.Minute), Kind: journal.KindPut, Path: "legacy-hub.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
+		// Seq 11: unpushed empty recreation after hub delete@Lamport 2 (must NOT mark emptied despite local Seq 1 put@Lamport 1).
+		{Seq: 11, Lamport: 8, Time: now.Add(-8 * time.Minute), Kind: journal.KindPut, Path: "recreated-after-delete.md", Blob: shaEmpty, Size: 0, Mode: 0o644},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -813,14 +827,14 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		t.Fatalf("legacy-hub current_blob = %v, want preserved hub %s", legacyHist.CurrentBlob, shaRemote)
 	}
 
-	// (c) /history/summary adds seq 3..10 (2 agent + 6 human = +8 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3..11 (2 agent + 7 human = +9 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 11 || sum.Agent != 2 || sum.Human != 9 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=11 Agent=2 Human=9 Devices=2", sum)
+	if sum.Total != 12 || sum.Agent != 2 || sum.Human != 10 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=12 Agent=2 Human=10 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 8 {
-		t.Fatalf("today bar = %+v, want Agent=2 Human=8", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 9 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=9", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.
