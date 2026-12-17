@@ -59,7 +59,9 @@ func desktopCmd() *cobra.Command {
 			}
 			fmt.Printf("BearDrive Desktop on http://%s\n", ln.Addr())
 			startReadReporter(cmd.Context())
-			return http.Serve(ln, desktopHandler())
+			h, closeHandler := newDesktopHandler()
+			defer closeHandler()
+			return http.Serve(ln, h)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8990", "loopback listen address")
@@ -129,6 +131,7 @@ var desktopRoutes = []struct {
 	{"POST /api/p/{project}/store/append", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
 	{"POST /api/p/{project}/sync/push", routeLocal, "refused, deliberately: the daemon is the volume store's only writer"},
 	{"GET /api/p/{project}/sync/pull", routeLocal, "local volume returns 404 so OpSyncer falls back cleanly; never proxied"},
+	{"GET /api/p/{project}/sync/snapshot", routeLocal, "local volume returns 404 so SnapshotSyncer falls back cleanly; never proxied"},
 	{"POST /api/p/{project}/store/sign", routeLocal, "refused: the local backend presigns nothing, and a device syncing this Mac talks to its hub directly"},
 	{"POST /api/p/{project}/restore", routeProxy, ""},
 	{"POST /api/p/{project}/remove", routeProxy, ""},
@@ -184,11 +187,17 @@ var desktopRoutes = []struct {
 }
 
 func desktopHandler() http.Handler {
+	h, _ := newDesktopHandler()
+	return h
+}
+
+func newDesktopHandler() (http.Handler, func() error) {
 	// Sign-ins from here are the app's, not the CLI's: the hub records
 	// "<host> (BearDrive Desktop)" for the device.
 	appLabel = "BearDrive Desktop"
+	vb := &volumesBackend{stores: map[string]*store.Store{}}
 	srv := &webapp.Server{
-		Root:     &volumesBackend{stores: map[string]*store.Store{}},
+		Root:     vb,
 		Projects: mustProjects(),
 		Volume:   "BearDrive",
 		Refresh:  2 * time.Second,
@@ -256,7 +265,7 @@ func desktopHandler() http.Handler {
 	mux.HandleFunc("POST /api/desktop/p/{project}/resume", guarded(desktopResume))
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
 	mux.Handle("/", localHandler)
-	return mux
+	return mux, vb.Close
 }
 
 type bufferedResponseWriter struct {
@@ -722,11 +731,22 @@ func (desktopProjects) Load() ([]webapp.Project, error) {
 func (desktopProjects) Put(webapp.Project) error { return errors.New("desktop projects are read-only") }
 func (desktopProjects) Delete(string) error      { return errors.New("desktop projects are read-only") }
 
+func desktopMountRoots(volDir string) map[string]string {
+	roots := make(map[string]string)
+	for _, m := range desktopMountList() {
+		if m.volDir == volDir && m.path != "" && config.IsMount(m.path) {
+			roots[m.id] = m.path
+		}
+	}
+	return roots
+}
+
 // volumesBackend maps the hub storage layout the webapp reads
 // (<project-id>/journal/<device>.jsonl, <project-id>/blobs/<sha>) onto the
-// machine's local volume stores, which shard blobs as blobs/<aa>/<sha>.
-// Strictly read-only: Put refuses, and nothing here ever touches a journal —
-// the daemon stays the volume store's only writer.
+// machine's local volume stores (SQLite ops in db/volume.db, blobs/<aa>/<sha>,
+// and verified active worktree files). Strictly read-only: Put refuses, and
+// nothing here ever mutates sync state — the daemon stays the volume store's
+// only writer.
 type volumesBackend struct {
 	mu     sync.Mutex
 	stores map[string]*store.Store // hub project id → opened store
@@ -771,9 +791,22 @@ func (b *volumesBackend) Get(_ context.Context, key string) (io.ReadCloser, erro
 	switch {
 	case strings.HasPrefix(rest, "journal/") && strings.HasSuffix(rest, ".jsonl"):
 		dev := strings.TrimSuffix(strings.TrimPrefix(rest, "journal/"), ".jsonl")
-		return os.Open(st.JournalPath(dev))
+		data, _, err := st.DeviceJournalBytes(dev)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) == 0 {
+			return nil, fs.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
 	case strings.HasPrefix(rest, "blobs/"):
-		return st.OpenBlob(strings.TrimPrefix(rest, "blobs/"))
+		sha := strings.TrimPrefix(rest, "blobs/")
+		if f, err := st.OpenBlob(sha); err == nil {
+			return f, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha)
 	}
 	return nil, fs.ErrNotExist // no chunks/ or manifests/ locally
 }
@@ -790,18 +823,16 @@ func (b *volumesBackend) List(_ context.Context, prefix string) ([]remote.Object
 		}
 		return nil, err
 	}
-	devs, err := st.Devices()
+	stats, err := st.JournalStats()
 	if err != nil {
 		return nil, err
 	}
-	var out []remote.Object
-	for _, dev := range devs {
-		fi, err := os.Stat(st.JournalPath(dev))
-		if err != nil {
-			continue // vanished mid-list; next refresh catches up
-		}
+	out := make([]remote.Object, 0, len(stats))
+	for _, s := range stats {
 		out = append(out, remote.Object{
-			Key: hubID + "/journal/" + dev + ".jsonl", Size: fi.Size(), Modified: fi.ModTime(),
+			Key:      hubID + "/journal/" + s.Device + ".jsonl",
+			Size:     s.Size,
+			Modified: s.LatestTime,
 		})
 	}
 	return out, nil
@@ -816,7 +847,18 @@ func (b *volumesBackend) Exists(_ context.Context, key string) (bool, error) {
 		return false, err
 	}
 	if sha, ok := strings.CutPrefix(rest, "blobs/"); ok {
-		return st.HasBlob(sha), nil
+		if st.HasBlob(sha) {
+			return true, nil
+		}
+		f, ferr := st.FindMaterializedBlob(desktopMountRoots(st.Dir()), sha)
+		if ferr != nil {
+			if errors.Is(ferr, fs.ErrNotExist) {
+				return false, nil
+			}
+			return false, ferr
+		}
+		_ = f.Close()
+		return true, nil
 	}
 	rc, err := b.Get(context.Background(), key)
 	if err != nil {
@@ -830,7 +872,20 @@ func (b *volumesBackend) Put(context.Context, string, io.Reader, int64) error {
 	return errors.New("the desktop viewer is read-only")
 }
 
-func (b *volumesBackend) Close() error { return nil }
+func (b *volumesBackend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var firstErr error
+	for hubID, st := range b.stores {
+		if st != nil {
+			if err := st.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		delete(b.stores, hubID)
+	}
+	return firstErr
+}
 
 // originGuard refuses browser writes that did not come from our own page.
 // Loopback is reachable by any website the user has open, and a cross-site

@@ -80,7 +80,10 @@ delete the file here and let the next sync carry it.`,
 				return err
 			}
 			defer closeSession(sess)
-			all, err := syncer.LogEntries(sess.Store, "", 0) // newest first
+			if sess.Store != nil {
+				defer sess.Store.Close()
+			}
+			all, err := syncer.SessionLogEntries(cmd.Context(), sess, rel, false, 0) // newest first
 			if err != nil {
 				return err
 			}
@@ -88,15 +91,23 @@ delete the file here and let the next sync carry it.`,
 			if len(versions) == 0 {
 				return fmt.Errorf("no history for %s", rel)
 			}
+			curBlob := ""
+			if win, ok, lerr := sess.Store.LookupWinner(rel); lerr == nil && ok {
+				if win.Kind == journal.KindPut {
+					curBlob = win.Blob
+				}
+			} else if lerr != nil || !ok {
+				curBlob = currentBlob(all, rel)
+			}
 			if list {
-				printVersions(cmd.OutOrStdout(), versions, currentBlob(all, rel))
+				printVersions(cmd.OutOrStdout(), versions, curBlob)
 				return nil
 			}
 			want := ""
 			if len(args) == 2 {
 				want = args[1]
 			}
-			op, err := pickVersion(versions, currentBlob(all, rel), want)
+			op, err := pickVersion(versions, curBlob, want)
 			if err != nil {
 				return err
 			}

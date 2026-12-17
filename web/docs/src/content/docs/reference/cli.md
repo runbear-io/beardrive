@@ -201,9 +201,10 @@ bdrive cat exports/deck.html  # read one: disk, then cache, then hub
 bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
 ```
 
-- The journals are always local, so names, sizes and history work offline.
-  Content is addressed by sha256: a cached copy is valid exactly when the
-  journals name its sha, so a cache hit makes no request.
+- Live file names, sizes, and recent history live in the local SQLite store so
+  they work offline (older history is queried from the hub on demand). Content is
+  addressed by sha256: a cached copy is valid exactly when the recorded state
+  names its sha, so a cache hit makes no request.
 - Content read on demand is kept up to `--cache-max` (2 GiB by default). The
   least recently read goes first, when the daemon or `bdrive gc --apply`
   prunes.

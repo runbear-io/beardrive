@@ -80,6 +80,7 @@ func logReads(folder string, data []byte, session string) {
 	if err != nil {
 		return
 	}
+	defer st.Close()
 	for _, p := range paths {
 		abs := p
 		if !filepath.IsAbs(abs) {

@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -109,22 +111,29 @@ list in .bdrive/config.json is never pruned against either.`,
 					// Above the mount there is no cycle to skip, so nothing to
 					// wait on the volume lock for.
 					if below {
-						if err := st.SaveNoteForMount(proj.ID, note, noteTTL); err != nil {
+						err := st.SaveNoteForMount(proj.ID, note, noteTTL)
+						_ = st.Close()
+						if err != nil {
 							return err
 						}
 						wake = append(wake, vdir)
 						return nil
 					}
 					if release, ok := daemonCurrent(st, proj.ID); ok {
+						defer st.Close()
 						defer release()
 						return st.SaveNoteForMount(proj.ID, note, noteTTL)
 					}
+					_ = st.Close()
 				}
 				sess, proj, err := openSession(cmd.Context(), target, true)
 				if err != nil {
 					return err
 				}
 				defer closeSession(sess)
+				if sess.Store != nil {
+					defer sess.Store.Close()
+				}
 				// Persist the note so the daemon's own scans stamp it too —
 				// history then links every change from this working session
 				// to its context, not just the ones this invocation catches.
@@ -323,79 +332,76 @@ func statusCmd() *cobra.Command {
 				if err != nil {
 					continue
 				}
-				cache, cacheErr := sess.Store.LoadCache(id)
-				if cacheErr == nil {
-					var total int64
-					for _, c := range cache {
-						total += c.Size
+				func() {
+					defer closeSession(sess)
+					if sess.Store != nil {
+						defer sess.Store.Close()
 					}
-					fmt.Printf("  files:    %d (%s)\n", len(cache), humanBytes(total))
-				}
-				// Read, never scanned: `status` runs no cycle, so what it
-				// reports is what the last cycle that read those bytes found.
-				if found, err := sess.Store.LoadSecrets(id); err == nil {
-					printSecrets(found)
-				}
-				st, err := sess.Store.LoadSync()
-				myOps, err2 := sess.Store.DeviceOps(dev.ID)
-				if err == nil && err2 == nil {
-					pending := int64(len(myOps)) - st.PushedOps
-					if pending < 0 {
-						pending = 0
-					}
-					fmt.Printf("  pending:  %d local change(s) not yet pushed\n", pending)
-					// `pending` counts what the journal holds; it says nothing
-					// about the folder, so with the daemon stopped an edit
-					// nobody has scanned yet is in neither. Drift is that
-					// second, separate state — a read-only walk, no ops, no
-					// journal, no hub. It degrades to no line rather than
-					// failing the command.
+					cache, cacheErr := sess.Store.LoadCacheReadOnly(id)
 					if cacheErr == nil {
-						if added, modified, gone, dErr := syncer.Drift(folder, include, st.IgnoreAccepted, cache); dErr == nil {
-							fmt.Printf("  local:    %d change(s) not yet scanned (%d new, %d edited, %d removed)\n",
-								added+modified+gone, added, modified, gone)
+						var total int64
+						for _, c := range cache {
+							total += c.Size
 						}
+						fmt.Printf("  files:    %d (%s)\n", len(cache), humanBytes(total))
 					}
-					// The one state that reported "healthy" all the way
-					// through BEA-196. `pending` is len(myOps)-PushedOps, so a
-					// successful push makes it 0 by construction, and Drift
-					// compares disk against the cache, which materialize just
-					// made agree — both numbers were correct and neither could
-					// say "the ops I write are losing replay". A clock below
-					// the journals in this device's own volume dir is what
-					// that state IS, and it is readable without a cycle.
-					//
-					// Sync re-derives the clock now, so this is the window
-					// between falling behind and the next cycle rather than a
-					// permanent condition — which is exactly why it names the
-					// command that closes it.
-					if all, aErr := sess.Store.AllOps(); aErr == nil {
-						var hi int64
-						for _, op := range all {
-							if op.Lamport > hi {
-								hi = op.Lamport
+					// Read, never scanned: `status` runs no cycle, so what it
+					// reports is what the last cycle that read those bytes found.
+					if found, err := sess.Store.LoadSecrets(id); err == nil {
+						printSecrets(found)
+					}
+					st, err := sess.Store.LoadSync()
+					pending, err2 := sess.Store.OwnUnpushedCount(dev.ID, st.PushedSeq)
+					if err == nil && err2 == nil {
+						if pending < 0 {
+							pending = 0
+						}
+						fmt.Printf("  pending:  %d local change(s) not yet pushed\n", pending)
+						// `pending` counts what the journal holds; it says nothing
+						// about the folder, so with the daemon stopped an edit
+						// nobody has scanned yet is in neither. Drift is that
+						// second, separate state — a read-only walk, no ops, no
+						// journal, no hub. It degrades to no line rather than
+						// failing the command.
+						if cacheErr == nil {
+							if added, modified, gone, dErr := syncer.Drift(folder, include, st.IgnoreAccepted, cache); dErr == nil {
+								fmt.Printf("  local:    %d change(s) not yet scanned (%d new, %d edited, %d removed)\n",
+									added+modified+gone, added, modified, gone)
 							}
 						}
-						if st.Lamport < hi {
+						// The one state that reported "healthy" all the way
+						// through BEA-196. `pending` is unpushed own ops, so a
+						// successful push makes it 0 by construction, and Drift
+						// compares disk against the cache, which materialize just
+						// made agree — both numbers were correct and neither could
+						// say "the ops I write are losing replay". A clock below
+						// the journals in this device's own volume dir is what
+						// that state IS, and it is readable without a cycle.
+						//
+						// Sync re-derives the clock now, so this is the window
+						// between falling behind and the next cycle rather than a
+						// permanent condition — which is exactly why it names the
+						// command that closes it.
+						if hi, aErr := sess.Store.MaxLamport(); aErr == nil && st.Lamport < hi {
 							fmt.Printf("  warning:  sync clock is behind this project — run 'bdrive sync' " +
 								"(edits made before that may not stick)\n")
 						}
+						switch st.Access {
+						case store.AccessReadOnly:
+							fmt.Printf("  access:   read-only (pull only) — %d local change(s) stay on this device\n", pending)
+						case store.AccessConflict:
+							fmt.Printf("  access:   push conflict (pull only, push paused — run 'bdrive sync' to retry) — %d local change(s) stay on this device\n", pending)
+						case store.AccessNone:
+							fmt.Printf("  access:   no access to this project — sync paused\n")
+						}
+						// `status` is the command someone runs when sync is stuck, and
+						// it never talks to the hub — so the refusal it reports is only
+						// as useful as the reason the last cycle recorded with it.
+						if st.AccessReason != "" {
+							fmt.Printf("  reason:   %s\n", safeField(st.AccessReason, 300))
+						}
 					}
-					switch st.Access {
-					case store.AccessReadOnly:
-						fmt.Printf("  access:   read-only (pull only) — %d local change(s) stay on this device\n", pending)
-					case store.AccessConflict:
-						fmt.Printf("  access:   push conflict (pull only, push paused — run 'bdrive sync' to retry) — %d local change(s) stay on this device\n", pending)
-					case store.AccessNone:
-						fmt.Printf("  access:   no access to this project — sync paused\n")
-					}
-					// `status` is the command someone runs when sync is stuck, and
-					// it never talks to the hub — so the refusal it reports is only
-					// as useful as the reason the last cycle recorded with it.
-					if st.AccessReason != "" {
-						fmt.Printf("  reason:   %s\n", safeField(st.AccessReason, 300))
-					}
-				}
+				}()
 			}
 			return nil
 		},
@@ -418,13 +424,25 @@ func logCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			sess, _, err := openSession(cmd.Context(), folder, false)
+			sess, _, err := openSession(cmd.Context(), folder, true)
 			if err != nil {
 				return err
 			}
+			defer closeSession(sess)
+			if sess.Store != nil {
+				defer sess.Store.Close()
+			}
+			isPrefix := false
+			if pathFilter != "" {
+				if strings.HasSuffix(pathFilter, "/") {
+					isPrefix = true
+				} else if fi, serr := os.Stat(filepath.Join(folder, filepath.FromSlash(pathFilter))); serr == nil && fi.IsDir() {
+					isPrefix = true
+				}
+			}
 			// Limit after the display sort, not before: -n 25 means the 25
 			// newest by the time shown, not the 25 highest lamport.
-			entries, err := syncer.LogEntries(sess.Store, pathFilter, 0)
+			entries, err := syncer.SessionLogEntries(cmd.Context(), sess, pathFilter, isPrefix, limit)
 			if err != nil {
 				return err
 			}

@@ -85,7 +85,7 @@ classDiagram
     note for Server "writeJSONCached is writeJSON for a response worth revalidating rather than re-sending: dir and heat carry an ETag over the encoded state/bytes plus Cache-Control: no-cache, and answer If-None-Match with a bodiless 304."
     class desktopRoutes {
         <<cmd/bdrive/desktop.go>>
-        routeLocal: /dir, /search, /summary, /resolve
+        routeLocal: /dir, /search, /summary, /resolve, /sync/snapshot
         routeProxy: /insights
     }
     recordingMux ..> desktopRoutes : TestDesktopRoutesClassified classifies every {project} route
@@ -319,7 +319,7 @@ classDiagram
     }
     note for journalDoor "store.go — the invariant &quot;each device writes only its own journal&quot; is now ENFORCED here, not assumed. The key must be journal/&lt;canonical device id&gt;.jsonl for the device in the request header, that device must already be owned by the caller (DeviceRegistry.OwnerOf) or the caller must be a project admin (the recovery arm) — the old first-writer-claims arm is gone. Every op must pass journal.SafePath + config.ReservedPath on its Path and journal.SafeText on Note/Author/UserName, must name its own owner's account, and the upload must keep every Seq the stored journal already had: append-only, 409 on truncation. Bodies are spooled first, and a blob PUT must hash to the key it claims. A Content-Encoding: gzip body is inflated ABOVE the spool — the sha, the op count and the billed size are all properties of the plaintext, so nothing below that line knows compression happened — and the inflate is bounded (maxInflatedPut, 256 MiB, only when an encoding was declared), because compression severs the one-wire-byte-one-disk-byte relationship that made spool safe unbounded"
     note for journalDoor "Delta sync grew the key space: validStoreKey also accepts chunks/&lt;sha256&gt; (content-addressed, PUT must hash to its key, presigned like blobs incl. refuse-existing) and manifests/&lt;sha256&gt; (keyed by the whole FILE's sha — not its own content hash — so it is never presigned and gets two ingest gates instead: every chunk it names must already EXIST in the store, and the key is WRITE-ONCE — an identical re-put is a 200 no-op so an interrupted push can retry, a different body 409s. Together these make &quot;a manifest exists ⟹ its chunks exist&quot; an invariant every consumer can lean on: the client's push skip-proof, reassemble, and bdrive import)"
-    note for OpStore "sync_v2.go — POST /sync/push and GET /sync/pull. On errRedefinesOp 409, handleSyncPush emits a structured log (project, journal_dev, bounded/SafeText X-Bdrive-Version, conflict_seq, op_count) without secrets or file content. When /sync/pull identifies an owned device via X-Bdrive-Device, it includes own_max_seq from journal_dev_heads (0 when none on hub) so clients avoid minting conflicting seqs."
+    note for OpStore "sync_v2.go — POST /sync/push, GET /sync/pull, and GET /sync/snapshot. On errRedefinesOp 409, handleSyncPush emits a structured log (project, journal_dev, bounded/SafeText X-Bdrive-Version, conflict_seq, op_count) without secrets or file content. When /sync/pull identifies an owned device via X-Bdrive-Device, it includes own_max_seq from journal_dev_heads (0 when none on hub) so clients avoid minting conflicting seqs. handleSyncSnapshot sets X-Bdrive-Snapshot: 1 unconditionally so cold-joining v0.21 clients cleanly fall back (ErrSnapshotUnsupported) on v0.20 hubs."
 
     class Backend {
         <<interface>>
@@ -372,6 +372,20 @@ classDiagram
         <<interface>>
         +GetVersionedWithMod(ctx, key) body, Version, mod
     }
+    class OpSyncer {
+        <<interface>>
+        +PushOps(ctx, device, ops) PushOpsResult
+        +PullOps(ctx, afterSeq, limit) PullOpsPage
+    }
+    class SnapshotSyncer {
+        <<interface>>
+        +PullSnapshot(ctx, afterPath, limit) SyncSnapshotPage
+    }
+    class HistoryClient {
+        <<interface>>
+        +GetHistory(ctx, HistoryRequest) HistoryPage
+    }
+    note for SnapshotSyncer "internal/remote — httpBackend implements OpSyncer (/sync/push, /sync/pull), SnapshotSyncer (GET /api/p/{project}/sync/snapshot; 404/501 without X-Bdrive-Snapshot yields ErrSnapshotUnsupported), and HistoryClient (GET /api/p/{project}/history with path XOR prefix, cursor pagination, and add/edit mapped to put)."
     note for ConditionalPutter "internal/remote — optional capabilities exposed via exact capability-preserving combinators in remote.Prefixed: gcsBackend (object generations), s3Backend (ETag If-Match / If-None-Match:*), and localBackend (directory flock + SHA-256 content version in local_cas.go) implement ConditionalPutter, RangeGetter, and VersionedRangeGetter; gcsBackend and localBackend also implement ObjectStatter (single-key Stat without Class A List), and gcsBackend implements VersionedModGetter (reusing GET LastModified in verify/maybeSeal with zero extra Attrs RPC); gcsBackend and s3Backend also implement VersionedMetaBackend for atomic bdrive-append-chain metadata alongside conditional writes and generation/ETag-pinned range GETs. Version is OPAQUE and VersionAbsent means &quot;create, and fail if somebody beat me&quot;. appendOps retries a bounded five times, re-reading after each precondition failure and re-stamping seq/lamport."
     note for ConditionalPutter "file:// CAS opens one descriptor, tries LOCK_EX|LOCK_NB immediately and creates a reusable timer only under contention. Cancellation closes an unacquired descriptor without unlocking the external holder. A successful acquisition is checked for cancellation and released once by its owner."
     note for Watcher "internal/remote — optional, in the PutSigner mold: only httpBackend implements it (GET /api/p/id/events). The channel carries NO payload — the daemon's only question is &quot;talk to the remote now?&quot;, and the answer to a burst is one cycle, so the impl coalesces on a buffer of one and can never make the hub's writer block. A closed channel means the path is gone (hub down, proxy timeout, an older hub with no route) and the caller falls back to its interval. Accelerator only: nothing may depend on a signal arriving, because for every object-store backend none ever will. Its stream gets a client WITHOUT httpBackend's 5-minute whole-request timeout (doWith), which would otherwise sever a healthy idle stream on the dot"
@@ -849,9 +863,10 @@ classDiagram
         +ResolveWikilinks(ctx, project, targets, vis) map
         +ResolveWikilinksWithState(ctx, project, targets, vis) (map, seq, rev, err)
         +Insights(ctx, project, scope, days, drill, hasDrill, mode, heat, vis, now) InsightsResponse
+        +SnapshotFiles(ctx, project, deviceID, afterPath, limit, vis) SnapshotFilesResult
         +Close() leaves shared DB open when !ownsDB
     }
-    note for OpStore "project_dirs and nullable project_files dir columns stay in sync incrementally on CommitOps and via ensureDirsReady (backfillMissingDirFields + dirs_seq incremental/full catch-up outside project_seq FOR UPDATE) to survive mixed Deploy-A rollouts and deletes without scanning project_files per read."
+    note for OpStore "project_dirs and nullable project_files dir columns stay in sync incrementally on CommitOps and via ensureDirsReady (backfillMissingDirFields + dirs_seq incremental/full catch-up outside project_seq FOR UPDATE) to survive mixed Deploy-A rollouts and deletes without scanning project_files per read. SnapshotFiles executes inside one beginReadSnapshotTx, reading project_seq (seq, max_lamport) and JournalHead (own_max_seq), paginating readable non-UTF-8 listRawLiveFiles rows across pages when len(raws) > limit, keyset-paginating live UTF-8 project_files (limit+1, skipping empty hidden-only pages), and sealing next_path via AES-256-GCM using a persistent op_keys key with AAD (project, scopeTag, email)."
     class DataIndex {
         <<dataindex.go>>
         -w, -r *sql.DB SQLite separate applier 2-conn and query_only 4-conn pools, Postgres shared caller-owned pool when !ownsDB, 2s statement timeout
@@ -1057,6 +1072,9 @@ classDiagram
     Backend <|-- JournalTailGetter : optional capability (https:// v2 tail pull)
     Backend <|-- ObjectStatter : optional single-key Stat
     Backend <|-- VersionedModGetter : optional single-GET LastModified
+    Backend <|-- OpSyncer : optional hub v2 op sync
+    Backend <|-- SnapshotSyncer : optional hub cold-join snapshot
+    Backend <|-- HistoryClient : optional hub paginated history
     Server *-- eventHub : live change fan-out
     Server *-- presenceHub : who is looking at what
     eventHub *-- subscriber

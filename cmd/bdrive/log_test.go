@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,4 +285,79 @@ func equal(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestLogCmd_OnlineSingleFileUsesPathAndDirUsesPrefix(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+
+	if err := os.MkdirAll(filepath.Join(folder, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "docs", "spec.md"), []byte("# spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var queries []string
+	const hubID = "11112222-3333-4444-8555-666677771234"
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/p/"+hubID+"/history" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+		var ops []map[string]any
+		switch {
+		case r.URL.Query().Get("path") == "docs/spec.md":
+			ops = append(ops, map[string]any{
+				"seq": 1, "kind": "add", "path": "docs/spec.md", "time": nowStr, "author": "alice",
+			})
+		case r.URL.Query().Get("prefix") == "docs":
+			ops = append(ops, map[string]any{
+				"seq": 2, "kind": "add", "path": "docs/spec.md", "time": nowStr, "author": "alice",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": ops})
+	}))
+	defer hub.Close()
+
+	if _, err := config.SaveProject(folder, config.Project{
+		ID:     "m-logonline",
+		Remote: hub.URL + "/p/" + hubID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-log"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rowsFile := runLog(t, folder, "-p", "docs/spec.md")
+	if len(rowsFile) != 1 || rowsFile[0].path != "docs/spec.md" {
+		t.Fatalf("single-file log rows = %+v, want 1 docs/spec.md row", rowsFile)
+	}
+	rowsDir := runLog(t, folder, "-p", "docs")
+	if len(rowsDir) != 1 || rowsDir[0].path != "docs/spec.md" {
+		t.Fatalf("dir log rows = %+v, want 1 docs/spec.md row", rowsDir)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 {
+		t.Fatalf("recorded queries = %v, want 2", queries)
+	}
+	if !strings.Contains(queries[0], "path=docs%2Fspec.md") || strings.Contains(queries[0], "prefix=") {
+		t.Fatalf("single-file query = %q, want path=docs%%2Fspec.md without prefix=", queries[0])
+	}
+	if !strings.Contains(queries[1], "prefix=docs") || strings.Contains(queries[1], "path=") {
+		t.Fatalf("dir query = %q, want prefix=docs without path=", queries[1])
+	}
 }
