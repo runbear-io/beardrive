@@ -337,6 +337,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			out["next_cursor"] = qres.NextCursor
 		}
 		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
 		writeJSON(w, out)
 		return
 	}
@@ -459,6 +460,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		out["next_cursor"] = next
 	}
 	w.Header().Set("X-Bdrive-History-Order", "causal")
+	w.Header().Set("X-Bdrive-History-Display", "mtime")
 	writeJSON(w, out)
 }
 

@@ -582,8 +582,9 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	}
 	ops := make([]journal.Op, 0, len(wire.Entries))
 	headerCausal := resp.Header.Get("X-Bdrive-History-Order") == "causal"
-	// Require either an explicit X-Bdrive-History-Order: causal header or complete
-	// per-entry metadata (op_time+lamport for causal order; op_time+mtime for display order).
+	headerDisplay := resp.Header.Get("X-Bdrive-History-Display") == "mtime"
+	// Require either explicit capability headers (X-Bdrive-History-Order: causal /
+	// X-Bdrive-History-Display: mtime) or complete per-entry metadata.
 	allEntriesCausal := len(wire.Entries) > 0
 	allEntriesDisplay := len(wire.Entries) > 0
 	for _, e := range wire.Entries {
@@ -638,7 +639,7 @@ func (b *httpBackend) GetHistory(ctx context.Context, req HistoryRequest) (Histo
 	page.NextCursor = wire.NextCursor
 	page.CurrentBlob = wire.CurrentBlob
 	page.HasCausalOrder = headerCausal || allEntriesCausal
-	page.HasDisplayOrder = headerCausal || allEntriesDisplay
+	page.HasDisplayOrder = headerDisplay || allEntriesDisplay
 	return page, nil
 }
 

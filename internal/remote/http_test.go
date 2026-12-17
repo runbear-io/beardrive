@@ -833,6 +833,7 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
 		_, _ = w.Write([]byte(`{
 			"entries": [
 				{
@@ -947,6 +948,28 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 		t.Fatalf("expected HasCausalOrder=false for legacy v0.20 hub response, got true")
 	}
 
+	// Causal-header-only hub (without X-Bdrive-History-Display: mtime and without entry mtime)
+	// sets HasCausalOrder=true while HasDisplayOrder=false so log -n falls back to local store.
+	causalOnlyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00.25Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer causalOnlyHub.Close()
+	cobe, err := Open(ctx, causalOnlyHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cobe.Close()
+	copage, err := cobe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("causal-only GetHistory: %v", err)
+	}
+	if !copage.HasCausalOrder || copage.HasDisplayOrder {
+		t.Fatalf("causal-only hub: HasCausalOrder=%v (want true), HasDisplayOrder=%v (want false)",
+			copage.HasCausalOrder, copage.HasDisplayOrder)
+	}
+
 	// Partial response without X-Bdrive-History-Order where lamport is present but op_time is missing -> HasCausalOrder == false.
 	partialHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -992,6 +1015,7 @@ func TestHTTPBackend_GetHistory(t *testing.T) {
 	rawHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
 		_, _ = fmt.Fprintf(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00Z","kind":"add","path":"caf\ufffd\ufffd.md","path_raw":%q,"blob":"sha-raw","device":{"id":"d1"},"seq":1,"lamport":1},{"time":"2026-12-17T10:01:00Z","op_time":"2026-12-17T10:01:00Z","kind":"add","path":"safe.md","path_raw":"ZXZpbC5tZA==","blob":"sha-forged","device":{"id":"d1"},"seq":2,"lamport":2}]}`, rawB64)
 	}))
 	defer rawHub.Close()

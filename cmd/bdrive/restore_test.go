@@ -406,3 +406,94 @@ func TestRestore_OnlineHubAheadOfLocalWorktree(t *testing.T) {
 		t.Fatalf("disk after restore = %q, want %q", got, "version A\n")
 	}
 }
+
+func TestRestore_AbortsWhenPreSyncOfflineAndHistoryOnline(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+	if err := os.WriteFile(filepath.Join(folder, "f.md"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const hubID = "11112222-3333-4444-8555-66667777aaaa"
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/p/"+hubID+"/history" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Bdrive-History-Order", "causal")
+			w.Header().Set("X-Bdrive-History-Display", "mtime")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": []map[string]any{
+					{
+						"time": "2026-12-10T12:01:00Z", "op_time": t0.Add(time.Minute).Format(time.RFC3339Nano),
+						"mtime": t0.Add(time.Minute).Format(time.RFC3339Nano),
+						"kind": "edit", "path": "f.md", "size": 2, "blob": v2, "prev": v1,
+						"device": map[string]any{"id": "dev-peer"}, "seq": 1, "lamport": 2,
+					},
+					{
+						"time": "2026-12-10T12:00:00Z", "op_time": t0.Format(time.RFC3339Nano),
+						"mtime": t0.Format(time.RFC3339Nano),
+						"kind": "add", "path": "f.md", "size": 2, "blob": v1,
+						"device": map[string]any{"id": "dev-local"}, "seq": 1, "lamport": 1,
+					},
+				},
+			})
+			return
+		}
+		http.Error(w, "pull temporarily unavailable", http.StatusBadGateway)
+	}))
+	defer hub.Close()
+
+	proj, err := config.SaveProject(folder, config.Project{
+		ID:     "m-rest-split",
+		Volume: "wiki-split",
+		Remote: hub.URL + "/p/" + hubID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-split"}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := config.LoadDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vdir, err := config.VolumeDir(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps(dev.ID, []journal.Op{{
+		Seq: 1, Lamport: 1, Time: t0, Device: dev.ID, Kind: journal.KindPut,
+		Path: "f.md", Blob: v1, Size: 2, Mode: 0o644,
+	}}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{PushedSeq: 1}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	rcmd := restoreCmd()
+	var out bytes.Buffer
+	rcmd.SetOut(&out)
+	rcmd.SetErr(&out)
+	rcmd.SetArgs([]string{filepath.Join(folder, "f.md")})
+	err = rcmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "refusing to mix online history") {
+		t.Fatalf("expected split-brain restore refusal error, got err=%v\n%s", err, out.String())
+	}
+	body, rerr := os.ReadFile(filepath.Join(folder, "f.md"))
+	if rerr != nil || string(body) != "v1" {
+		t.Fatalf("disk after refused restore = (%q, %v), want untouched v1", body, rerr)
+	}
+}

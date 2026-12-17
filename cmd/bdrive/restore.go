@@ -86,14 +86,22 @@ delete the file here and let the next sync carry it.`,
 			// Sync before picking/restoring when mutating so the local worktree and
 			// fold_winners match the hub; otherwise restoring A when hub moved A->B
 			// writes identical bytes locally, scan sees no change, and pull overwrites with B.
+			var preOffline bool
+			var preOfflineErr error
 			if !list {
-				if _, err := sess.Cycle(cmd.Context()); err != nil {
-					return err
+				if res, cerr := sess.Cycle(cmd.Context()); cerr != nil {
+					return cerr
+				} else if res != nil {
+					preOffline = res.Offline
+					preOfflineErr = res.OfflineErr
 				}
 			}
-			all, err := syncer.SessionLogEntries(cmd.Context(), sess, rel, false, 0) // newest first
+			all, fromRemote, err := syncer.SessionLogEntriesWithSource(cmd.Context(), sess, rel, false, 0) // newest first
 			if err != nil {
 				return err
+			}
+			if !list && preOffline && fromRemote {
+				return fmt.Errorf("sync with hub failed before restore (%v); refusing to mix online history with an unpulled local worktree", preOfflineErr)
 			}
 			versions := versionsOf(all, rel)
 			if len(versions) == 0 {

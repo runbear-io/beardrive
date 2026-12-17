@@ -219,13 +219,21 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 // order (`journal.Less`) when limit == 0 (restore / MCP callers), or display
 // order (`SortForDisplay`) truncated to limit when limit > 0 (`bdrive log -n`).
 func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
+	ops, _, err := SessionLogEntriesWithSource(ctx, s, pathFilter, isPrefix, limit)
+	return ops, err
+}
+
+// SessionLogEntriesWithSource behaves like SessionLogEntries and also reports
+// whether the returned history came from the online hub (true) or the local
+// journal fallback (false).
+func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
 	if s == nil || s.Store == nil {
-		return nil, fmt.Errorf("session store is required")
+		return nil, false, fmt.Errorf("session store is required")
 	}
-	fallback := func() ([]journal.Op, error) {
+	fallback := func() ([]journal.Op, bool, error) {
 		all, err := LogEntries(s.Store, pathFilter, 0)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if limit > 0 {
 			SortForDisplay(all)
@@ -233,7 +241,7 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 				all = all[:limit]
 			}
 		}
-		return all, nil
+		return all, false, nil
 	}
 
 	hc, ok := s.Backend.(remote.HistoryClient)
@@ -245,7 +253,7 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 	remoteOps, causal, display, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
 	if err != nil {
 		if errors.Is(err, errHistoryPaginationIncomplete) {
-			return nil, err
+			return nil, false, err
 		}
 		return fallback()
 	}
@@ -253,7 +261,7 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
 		if perr != nil {
 			if errors.Is(perr, errHistoryPaginationIncomplete) {
-				return nil, perr
+				return nil, false, perr
 			}
 		} else if len(prefixOps) > 0 {
 			remoteOps = prefixOps
@@ -313,12 +321,12 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 		if len(merged) > limit {
 			merged = merged[:limit]
 		}
-		return merged, nil
+		return merged, true, nil
 	}
 	sort.SliceStable(merged, func(i, j int) bool {
 		return journal.Less(merged[j], merged[i])
 	})
-	return merged, nil
+	return merged, true, nil
 }
 
 // countFiles counts the files under an already-excluded directory. Readdir

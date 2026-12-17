@@ -306,6 +306,7 @@ func TestLogCmd_OnlineSingleFileUsesPathAndDirUsesPrefix(t *testing.T) {
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
 		if r.URL.Path != "/api/p/"+hubID+"/history" {
 			http.NotFound(w, r)
 			return
