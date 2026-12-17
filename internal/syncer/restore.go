@@ -42,11 +42,22 @@ func (s *Session) Restore(ctx context.Context, path, sha string) error {
 	return s.writeFile(abs, journal.FileState{Blob: sha, Mode: fileMode(abs)})
 }
 
-// fetchBlob makes sure the content is in the local store, pulling it from the
-// remote when this device never held that version.
+// fetchBlob makes sure the content is in the local store, pulling it from a
+// verified active worktree first and falling back to the remote when this
+// device never held that version.
 func (s *Session) fetchBlob(ctx context.Context, sha string) error {
 	if s.Store.HasBlob(sha) {
 		return nil
+	}
+	if f, err := s.Store.FindMaterializedBlob(s.activeMountRoots(), sha); err == nil {
+		got, _, perr := s.Store.PutBlobReader(f)
+		_ = f.Close()
+		if perr != nil {
+			return perr
+		}
+		if got == sha {
+			return nil
+		}
 	}
 	if s.Backend == nil {
 		return fmt.Errorf("that version isn't on this device and the hub is unreachable")
@@ -70,6 +81,43 @@ func (s *Session) fetchBlob(ctx context.Context, sha string) error {
 		return fmt.Errorf("version %s arrived corrupt (hashed to %s)", sha, got)
 	}
 	return nil
+}
+
+// OpenVersionBytes reads sha from the local blob store, verified active
+// worktrees, or the hub (bounded by maxBytes).
+func (s *Session) OpenVersionBytes(ctx context.Context, rel, sha string, maxBytes int64) ([]byte, error) {
+	if !hexSha(sha) {
+		return nil, fmt.Errorf("invalid version hash %q", sha)
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxPullBytes
+	}
+	readBounded := func(f *os.File) ([]byte, error) {
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > maxBytes {
+			name := rel
+			if name == "" {
+				name = shortSha(sha)
+			}
+			return nil, fmt.Errorf("%s exceeds %d byte limit", name, maxBytes)
+		}
+		return b, nil
+	}
+	if f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sha); err == nil {
+		return readBounded(f)
+	}
+	if err := s.fetchBlob(ctx, sha); err != nil {
+		return nil, err
+	}
+	f, err := s.Store.OpenBlob(sha)
+	if err != nil {
+		return nil, err
+	}
+	return readBounded(f)
 }
 
 // fileMode keeps the file's current permissions when it still exists —

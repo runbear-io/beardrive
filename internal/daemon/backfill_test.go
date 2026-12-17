@@ -46,7 +46,7 @@ func TestBackfillKeepsRemotePassesComingWhileItLandsContent(t *testing.T) {
 	// Once the first cycle has spent its failures, a local edit brings the
 	// next remote pass forward, and its backfill lands the first batch. The
 	// watched cadence is 9s, so every later batch has to follow on its own.
-	for wait := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for wait := time.Now().Add(backfillSetupWait); ; time.Sleep(20 * time.Millisecond) {
 		hub.mu.Lock()
 		spent := hub.failBlobs == 0
 		hub.mu.Unlock()
@@ -62,7 +62,7 @@ func TestBackfillKeepsRemotePassesComingWhileItLandsContent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(backfillTestDeadline)
 	for {
 		ents, _ := os.ReadDir(filepath.Join(m.folder, "f"))
 		if len(ents) == n {
@@ -72,8 +72,8 @@ func TestBackfillKeepsRemotePassesComingWhileItLandsContent(t *testing.T) {
 			hub.mu.Lock()
 			events := hub.events
 			hub.mu.Unlock()
-			t.Fatalf("%d of %d files landed in 4s (change streams opened: %d); "+
-				"the backfill is waiting out the watched poll cadence between batches", len(ents), n, events)
+			t.Fatalf("%d of %d files landed in %s (change streams opened: %d); "+
+				"the backfill is waiting out the watched poll cadence between batches", len(ents), n, backfillTestDeadline, events)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

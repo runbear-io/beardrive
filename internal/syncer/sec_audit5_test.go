@@ -157,7 +157,9 @@ func TestSec_Pull_AHubChosenJournalKeyCannotEscapeTheVolumeDir(t *testing.T) {
 
 	const content = "planted by the hub"
 	blob := sha256hex(content)
-	body := secaud5Journal(t, []journal.Op{secjrnOp(1, "notes/ok.md", blob, len(content))})
+	op := secjrnOp(1, "notes/ok.md", blob, len(content))
+	op.Device = "peer"
+	body := secaud5Journal(t, []journal.Op{op})
 
 	hostile := []string{
 		"journal/../escaped.jsonl",           // one level up: the volume dir itself
@@ -183,8 +185,8 @@ func TestSec_Pull_AHubChosenJournalKeyCannotEscapeTheVolumeDir(t *testing.T) {
 	if len(newOps) == 0 {
 		t.Fatalf("control: the ordinary journal in the same listing was not pulled (%v), so nothing is proven", perr)
 	}
-	if _, err := os.Stat(victim.Store.JournalPath("peer")); err != nil {
-		t.Fatalf("control: the ordinary journal was not written locally: %v", err)
+	if peerOps, err := victim.Store.DeviceOps("peer"); err != nil || len(peerOps) == 0 {
+		t.Fatalf("control: the ordinary journal was not persisted locally: ops=%d err=%v", len(peerOps), err)
 	}
 
 	for _, p := range []string{

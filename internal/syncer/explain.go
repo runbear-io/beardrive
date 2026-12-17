@@ -1,11 +1,16 @@
 package syncer
 
 import (
+	"context"
+	"fmt"
 	"io/fs"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 // Entry is one line of the not-synced list. Path ends in "/" when a whole
@@ -140,6 +145,125 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
+	var remoteOps []journal.Op
+	cursor := ""
+	const maxHistoryPages = 500
+	for pageNum := 0; pageNum < maxHistoryPages; pageNum++ {
+		pageLimit := 500
+		if limit > 0 {
+			remaining := limit - len(remoteOps)
+			if remaining <= 0 {
+				break
+			}
+			if remaining < pageLimit {
+				pageLimit = remaining
+			}
+		}
+		req := remote.HistoryRequest{
+			Limit:  pageLimit,
+			Cursor: cursor,
+		}
+		if pathFilter != "" {
+			if isPrefix {
+				req.Prefix = strings.TrimSuffix(pathFilter, "/")
+			} else {
+				req.Path = pathFilter
+			}
+		}
+		page, err := hc.GetHistory(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		remoteOps = append(remoteOps, page.Ops...)
+		if page.NextCursor == "" || (limit > 0 && len(remoteOps) >= limit) {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	return remoteOps, nil
+}
+
+// SessionLogEntries returns volume history newest first. When online against
+// a hub implementing remote.HistoryClient, it paginates hub history and merges
+// any local unpushed ops; otherwise it falls back cleanly to local Store ops.
+func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPrefix bool, limit int) ([]journal.Op, error) {
+	if s == nil || s.Store == nil {
+		return nil, fmt.Errorf("session store is required")
+	}
+	hc, ok := s.Backend.(remote.HistoryClient)
+	if !ok || s.Backend == nil {
+		return LogEntries(s.Store, pathFilter, limit)
+	}
+
+	effectivePrefix := isPrefix
+	remoteOps, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
+	if err != nil {
+		return LogEntries(s.Store, pathFilter, limit)
+	}
+	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
+		if prefixOps, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit); perr == nil && len(prefixOps) > 0 {
+			remoteOps = prefixOps
+			effectivePrefix = true
+		}
+	}
+
+	var unpushed []journal.Op
+	if s.Device.ID != "" {
+		st, _ := s.Store.LoadSync()
+		pushedSeq := s.effectivePushedSeq(st)
+		if localOps, err := s.Store.OwnUnpushedOps(s.Device.ID, pushedSeq); err == nil {
+			cleanPrefix := strings.TrimSuffix(pathFilter, "/")
+			for _, op := range localOps {
+				if pathFilter != "" {
+					if effectivePrefix {
+						if op.Path != cleanPrefix && !strings.HasPrefix(op.Path, cleanPrefix+"/") {
+							continue
+						}
+					} else if op.Path != pathFilter {
+						continue
+					}
+				}
+				unpushed = append(unpushed, op)
+			}
+		}
+	}
+
+	merged := make([]journal.Op, 0, len(unpushed)+len(remoteOps))
+	seen := make(map[string]bool, len(unpushed)+len(remoteOps))
+	addOp := func(op journal.Op) {
+		if op.Device != "" || op.Seq != 0 {
+			slot := opSlot(op)
+			if seen[slot] {
+				return
+			}
+			seen[slot] = true
+		}
+		merged = append(merged, op)
+	}
+	// Put newest unpushed local ops first (descending seq), then hub ops.
+	for i := len(unpushed) - 1; i >= 0; i-- {
+		addOp(unpushed[i])
+	}
+	for _, op := range remoteOps {
+		addOp(op)
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		ti, tj := merged[i].Time, merged[j].Time
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if merged[i].Device == merged[j].Device && merged[i].Seq != merged[j].Seq {
+			return merged[i].Seq > merged[j].Seq
+		}
+		return false
+	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged, nil
 }
 
 // countFiles counts the files under an already-excluded directory. Readdir

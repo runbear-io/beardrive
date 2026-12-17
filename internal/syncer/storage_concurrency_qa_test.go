@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -265,8 +266,8 @@ func TestQA_C06_LazyBlobPullSkipsHistoricalOverwrittenBlobs(t *testing.T) {
 	collisionCount := &qaCountingBackend{Backend: base, gets: map[string]int{}}
 	c := qaSession(t, "qa-c", collisionCount)
 	cycle(t, c)
-	if err := os.Remove(c.Store.BlobPath(live)); err != nil {
-		t.Fatal(err)
+	if c.Store.HasBlob(live) {
+		t.Fatalf("Worktree-as-Store should have reclaimed live blob %s after materialization", live)
 	}
 	write(t, c.Folder, "doc.md", "local edit")
 	c.Backend = nil
@@ -289,12 +290,19 @@ func TestQA_C06_LazyBlobPullSkipsHistoricalOverwrittenBlobs(t *testing.T) {
 	if counts["blobs/"+peerBlob] == 0 || counts["blobs/"+live] == 0 {
 		t.Fatalf("collision fetches = %v, peer=%s base=%s", counts, peerBlob, live)
 	}
-	if !c.Store.HasBlob(live) {
-		t.Fatal("base blob was not backfilled for collision")
+	if f, err := c.Store.OpenVersionContent(c.activeMountRoots(), peerBlob); err != nil {
+		t.Fatalf("peer winner content unavailable: %v", err)
+	} else {
+		f.Close()
 	}
 	localOps, err := c.Store.DeviceOps(c.Device.ID)
-	if err != nil || len(localOps) == 0 || !c.Store.HasBlob(localOps[len(localOps)-1].Blob) {
-		t.Fatalf("local loser blob missing: %+v, err=%v", localOps, err)
+	if err != nil || len(localOps) == 0 {
+		t.Fatalf("local ops missing: %+v, err=%v", localOps, err)
+	}
+	if f, err := c.Store.OpenVersionContent(c.activeMountRoots(), localOps[len(localOps)-1].Blob); err != nil {
+		t.Fatalf("local loser content unavailable: %v", err)
+	} else {
+		f.Close()
 	}
 }
 
@@ -610,12 +618,12 @@ func TestQA_RedefinesAppliedDetectsBaseMutation(t *testing.T) {
 	if got := read(t, victim.Folder, "a.txt"); got != contentA {
 		t.Fatalf("same-size Base-mutating rewrite was accepted: %q", got)
 	}
-	storedBefore, err := os.ReadFile(victim.Store.JournalPath("peer-large"))
+	storedBefore, err := victim.Store.DeviceOps("peer-large")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(storedBefore) != lineA {
-		t.Fatalf("local peer journal was overwritten by same-size rewrite: %q", string(storedBefore))
+	if len(storedBefore) != 1 || storedBefore[0].Base != initial.Base || storedBefore[0].Blob != initial.Blob {
+		t.Fatalf("stored ops before rewrite = %+v, want [%+v]", storedBefore, initial)
 	}
 
 	remoteStore.resetPullCounts()
@@ -635,12 +643,12 @@ func TestQA_RedefinesAppliedDetectsBaseMutation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(victim.Folder, "c.txt")); !os.IsNotExist(err) {
 		t.Fatalf("larger rewrite appended op was accepted: err=%v", err)
 	}
-	storedBefore, err = os.ReadFile(victim.Store.JournalPath("peer-large"))
+	storedAfter, err := victim.Store.DeviceOps("peer-large")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(storedBefore) != lineA {
-		t.Fatalf("local peer journal was overwritten by larger rewrite: %q", string(storedBefore))
+	if !reflect.DeepEqual(storedAfter, storedBefore) {
+		t.Fatalf("local peer ops were overwritten by larger rewrite: %+v", storedAfter)
 	}
 
 	// A peer withdrawing an applied op under a read-only path must not cause a
@@ -711,6 +719,16 @@ func TestQA_PruneLocalBlobsReclaimsPushedHistoryAndPullSkipsUnchanged(t *testing
 		t.Fatalf("live cache blob = %s, want %s", got, v3)
 	}
 
+	// Worktree-as-Store: pushed history and already-materialized blobs were reclaimed.
+	if devA.Store.HasBlob(v1) || devA.Store.HasBlob(v2) || devA.Store.HasBlob(v3) {
+		t.Fatalf("pushed blobs unexpectedly retained in .bdrive/blobs: v1=%v v2=%v v3=%v",
+			devA.Store.HasBlob(v1), devA.Store.HasBlob(v2), devA.Store.HasBlob(v3))
+	}
+
+	// Stage v1, v2, v3 to test PruneLocalBlobs and PruneBlobsWithPolicy directly.
+	for _, content := range []string{"v1", "v2", "v3"} {
+		qaBlob(t, devA.Store, content)
+	}
 	minAge := time.Minute
 	old := time.Now().Add(-2 * time.Hour)
 	for _, blob := range []string{v1, v2} {
@@ -732,6 +750,12 @@ func TestQA_PruneLocalBlobsReclaimsPushedHistoryAndPullSkipsUnchanged(t *testing
 	if !devA.Store.HasBlob(v3) {
 		t.Fatal("device prune removed the live v3 blob")
 	}
+	if err := os.Chtimes(devA.Store.BlobPath(v3), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if removed, _, err := devA.Store.PruneBlobsWithPolicy(devA.Device.ID, []store.MountPolicy{{MountID: devA.mountID()}}, nil, minAge, false); err != nil || removed != 1 || devA.Store.HasBlob(v3) {
+		t.Fatalf("policy prune of materialized v3 = (%d, %v), has=%v", removed, err, devA.Store.HasBlob(v3))
+	}
 
 	write(t, devA.Folder, "doc.txt", "v4")
 	devA.Backend = nil
@@ -752,12 +776,13 @@ func TestQA_PruneLocalBlobsReclaimsPushedHistoryAndPullSkipsUnchanged(t *testing
 	if st.PushedOps != 3 {
 		t.Fatalf("unpushed v4 changed PushedOps to %d", st.PushedOps)
 	}
+	qaBlob(t, devA.Store, "v3")
 	for _, blob := range []string{v3, v4op.Blob} {
 		if err := os.Chtimes(devA.Store.BlobPath(blob), old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
-	removed, _, err = devA.Store.PruneLocalBlobsForDevice(devA.Device.ID, nil, minAge)
+	removed, _, err = devA.Store.PruneBlobsWithPolicy(devA.Device.ID, []store.MountPolicy{{MountID: devA.mountID()}}, nil, minAge, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,11 +824,12 @@ func TestQA_PruneLocalBlobsReclaimsPushedHistoryAndPullSkipsUnchanged(t *testing
 			t.Fatalf("historical devA blob %s was re-fetched %d times", blob, be.getCount("blobs/"+blob))
 		}
 	}
-	info, err := os.Stat(devA.Store.BlobPath(peerBlob))
-	if err != nil {
-		t.Fatal(err)
+	if got := read(t, devA.Folder, "peer.txt"); got != "peer" {
+		t.Fatalf("peer.txt = %q, want peer", got)
 	}
-	if info.Mode().Perm() != 0o400 {
-		t.Fatalf("pulled blob mode = %o, want 0400", info.Mode().Perm())
+	if f, err := devA.Store.OpenVersionContent(devA.activeMountRoots(), peerBlob); err != nil {
+		t.Fatalf("peer.txt version content unavailable: %v", err)
+	} else {
+		f.Close()
 	}
 }

@@ -1835,10 +1835,14 @@ func cycleSafely(ctx context.Context, sess *syncer.Session, volDir string, logge
 	return
 }
 
-func pruneVolumeBlobsSafely(volDir string) {
-	st, err := store.Open(volDir)
-	if err != nil {
-		return
+func pruneVolumeBlobsSafely(volDir string, st *store.Store) {
+	if st == nil {
+		opened, err := store.Open(volDir)
+		if err != nil {
+			return
+		}
+		defer opened.Close()
+		st = opened
 	}
 	unlock, err := st.TryLock()
 	if err != nil || unlock == nil {
@@ -1846,62 +1850,141 @@ func pruneVolumeBlobsSafely(volDir string) {
 	}
 	defer unlock()
 	_, _, _ = PruneVolumeBlobs(st, localBlobGCMinAge, false)
+	_ = st.Checkpoint("TRUNCATE")
 }
 
 // PruneVolumeBlobs removes (or, with dryRun, only counts) the local copies of
-// old versions in one volume store that the hub already holds. It keeps every
-// blob a mount of the volume has on disk, the current merged tree, and
-// everything behind this device's push cursor; blobs younger than minAge stay
-// too, covering content spooled by a cycle that has not journaled it yet.
+// old versions in one volume store that active mounts already hold in their
+// worktrees and the hub already holds. It preserves unpushed own ops (and
+// their path histories), unmaterialized active mount needs, .bdriveignore
+// winners, and blobs younger than minAge.
 // The caller must hold the volume flock.
 func PruneVolumeBlobs(st *store.Store, minAge time.Duration, dryRun bool) (removed int, freed int64, err error) {
-	extraKeep := make(map[string]bool)
-	// The lazy policy of every mount of the volume. A blob is evictable from
-	// the on-demand cache only when EVERY mount treats its path as lazy, so a
-	// worktree that syncs everything never has its content evicted.
-	var policies []config.Lazy
+	// The lazy policy of every active mount of the volume. A blob is evictable
+	// from the on-demand cache only when EVERY active mount treats its path as
+	// lazy, so a worktree that syncs everything never has its content evicted.
+	var mountPolicies []store.MountPolicy
+	var lazyPolicies []config.Lazy
 	allLazy := true
 	mounts, err := config.LoadMounts()
-	if err == nil {
-		volID := filepath.Base(st.Dir())
-		for mountID, m := range mounts {
-			if m.VolumeID != volID && mountID != volID {
-				continue
-			}
-			proj, ok, perr := config.LoadProject(m.Path)
-			if perr != nil || !ok || !proj.Lazy.Enabled {
-				allLazy = false
-			} else {
-				policies = append(policies, proj.Lazy)
-			}
-			cache, err := st.LoadCache(mountID)
-			if err != nil {
-				allLazy = false
-				continue
-			}
-			for _, c := range cache {
-				if c.Blob != "" {
-					extraKeep[c.Blob] = true
+	if err != nil {
+		return 0, 0, err
+	}
+	var readOnly, denied []string
+	if syncSt, sErr := st.LoadSync(); sErr == nil {
+		readOnly = syncSt.ReadOnly
+		denied = syncSt.Denied
+	}
+	var extraKeep map[string]bool
+	if len(readOnly) > 0 {
+		if fold, fErr := st.ReplayFoldReadOnly(); fErr == nil {
+			for rel, fs := range fold.Target {
+				if fs.Blob != "" && matchesAnyPrefix(rel, readOnly) && !matchesAnyPrefix(rel, denied) {
+					if extraKeep == nil {
+						extraKeep = make(map[string]bool)
+					}
+					extraKeep[fs.Blob] = true
 				}
 			}
 		}
-	} else {
-		allLazy = false
+	}
+	volID := filepath.Base(st.Dir())
+	for mountID, m := range mounts {
+		resolvedVol := m.VolumeID
+		if resolvedVol == "" {
+			resolvedVol = mountID
+		}
+		if resolvedVol != volID {
+			continue
+		}
+		if store.PausedMount(st.Dir(), mountID) {
+			mountPolicies = append(mountPolicies, store.MountPolicy{
+				MountID: mountID,
+				Paused:  true,
+			})
+			continue
+		}
+		proj, ok, perr := config.LoadProject(m.Path)
+		if perr != nil || !ok {
+			allLazy = false
+			mountPolicies = append(mountPolicies, store.MountPolicy{MountID: mountID})
+			continue
+		}
+		if !proj.Lazy.Enabled {
+			allLazy = false
+		} else {
+			lazyPolicies = append(lazyPolicies, proj.Lazy)
+		}
+		mp := store.MountPolicy{
+			MountID:       mountID,
+			LazyEnabled:   proj.Lazy.Enabled,
+			LazyThreshold: proj.Lazy.Threshold,
+			LazyPinned:    proj.Lazy.Pinned,
+		}
+		if filter, ferr := syncer.LoadFilter(m.Path, proj.Include); ferr == nil {
+			lazy := proj.Lazy
+			flt := filter
+			mp.WantsPath = func(rel string, size int64) bool {
+				if config.ReservedPath(rel) || flt.Skip(rel) {
+					return false
+				}
+				for _, pre := range denied {
+					if strings.HasPrefix(rel, pre) {
+						return false
+					}
+				}
+				return !lazy.Applies(rel, size)
+			}
+		}
+		mountPolicies = append(mountPolicies, mp)
 	}
 	var ownDevice string
 	if dev, err := config.LoadDevice(); err == nil {
 		ownDevice = dev.ID
 	}
-	if dryRun {
-		removed, freed, err = st.PlanPruneLocalBlobsForDevice(ownDevice, extraKeep, minAge)
-	} else {
-		removed, freed, err = st.PruneLocalBlobsForDevice(ownDevice, extraKeep, minAge)
+	pruneExtra := extraKeep
+	if allLazy && len(lazyPolicies) > 0 {
+		if fold, ferr := st.ReplayFoldReadOnly(); ferr == nil {
+			lazyEverywhere := func(rel string, size int64) bool {
+				for _, p := range lazyPolicies {
+					if !p.Applies(rel, size) {
+						return false
+					}
+				}
+				return rel != ".bdriveignore"
+			}
+			lazyKeep := make(map[string]bool, len(extraKeep))
+			for k := range extraKeep {
+				lazyKeep[k] = true
+			}
+			for rel, fs := range fold.Target {
+				if fs.Blob != "" && lazyEverywhere(rel, fs.Size) {
+					lazyKeep[fs.Blob] = true
+				}
+			}
+			for rel, fs := range fold.Target {
+				if lazyKeep[fs.Blob] && !extraKeep[fs.Blob] && !lazyEverywhere(rel, fs.Size) {
+					delete(lazyKeep, fs.Blob)
+				}
+			}
+			pruneExtra = lazyKeep
+		}
 	}
-	if err != nil || !allLazy || len(policies) == 0 {
+	removed, freed, err = st.PruneBlobsWithPolicy(ownDevice, mountPolicies, pruneExtra, minAge, dryRun)
+	if err != nil || !allLazy || len(lazyPolicies) == 0 {
 		return removed, freed, err
 	}
-	n, f, err := evictLazyCache(st, ownDevice, policies, extraKeep, minAge, dryRun)
+	n, f, err := evictLazyCache(st, ownDevice, lazyPolicies, extraKeep, minAge, dryRun)
 	return removed + n, freed + f, err
+}
+
+func matchesAnyPrefix(rel string, prefixes []string) bool {
+	for _, pre := range prefixes {
+		if pre != "" && strings.HasPrefix(rel, pre) {
+			return true
+		}
+	}
+	return false
 }
 
 // evictLazyCache applies the on-demand cache cap (config.Lazy.CacheMax, the
@@ -1916,7 +1999,7 @@ func evictLazyCache(st *store.Store, ownDevice string, policies []config.Lazy, k
 	for _, p := range policies[1:] {
 		capBytes = min(capBytes, p.CacheBytes())
 	}
-	fold, err := st.ReplayFold()
+	fold, err := st.ReplayFoldReadOnly()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1965,6 +2048,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 	if err != nil {
 		return err
 	}
+	defer st.Close()
 	dev, err := config.LoadDevice()
 	if err != nil {
 		return err
@@ -1985,6 +2069,9 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		return err
 	}
 	defer os.Remove(PidPath(volDir))
+	if err := st.EnsureMigrated(); err != nil {
+		return err
+	}
 	logf, err := os.OpenFile(LogPath(volDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -2359,18 +2446,18 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		skipPush := false
 		if syncSt, sErr := st.LoadSync(); sErr == nil {
 			if syncSt.Access == store.AccessConflict && syncSt.ConflictOpCount > 0 {
-				curOps, oErr := st.OwnOpCount(dev.ID)
+				curUnpushed, oErr := st.OwnUnpushedCount(dev.ID, syncSt.PushedSeq)
 				curMaxSeq, mErr := st.OwnMaxSeq(dev.ID)
-				if oErr == nil && mErr == nil && int64(curOps) > syncSt.PushedOps &&
-					int64(curOps) == syncSt.ConflictOpCount &&
-					(!pushConflictParked || (int64(curOps) == parkedConflictOps && curMaxSeq == parkedConflictMaxSeq && syncSt.PushedOps == parkedConflictPushed)) {
+				if oErr == nil && mErr == nil && curUnpushed > 0 &&
+					curUnpushed == syncSt.ConflictOpCount &&
+					(!pushConflictParked || (curUnpushed == parkedConflictOps && curMaxSeq == parkedConflictMaxSeq && syncSt.PushedSeq == parkedConflictPushed)) {
 					pushConflictParked = true
-					parkedConflictOps = int64(curOps)
+					parkedConflictOps = curUnpushed
 					parkedConflictMaxSeq = curMaxSeq
-					parkedConflictPushed = syncSt.PushedOps
+					parkedConflictPushed = syncSt.PushedSeq
 					skipPush = true
 					lastAccess = store.AccessConflict
-				} else if pushConflictParked && ((oErr == nil && int64(curOps) != parkedConflictOps) || (mErr == nil && curMaxSeq != parkedConflictMaxSeq) || syncSt.PushedOps != parkedConflictPushed || int64(curOps) <= syncSt.PushedOps) {
+				} else if pushConflictParked && ((oErr == nil && curUnpushed != parkedConflictOps) || (mErr == nil && curMaxSeq != parkedConflictMaxSeq) || syncSt.PushedSeq != parkedConflictPushed || curUnpushed == 0) {
 					pushConflictParked = false
 				}
 			} else {
@@ -2515,7 +2602,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		if cycleErr == nil && !res.Offline &&
 			(lastBlobGC.IsZero() || time.Since(lastBlobGC) >= localBlobGCInterval) {
 			lastBlobGC = time.Now()
-			pruneVolumeBlobsSafely(volDir)
+			pruneVolumeBlobsSafely(volDir, st)
 		}
 		if ctx.Err() == nil {
 			if passPulled(doRemote, be != nil, cycleErr, res) {
@@ -2566,14 +2653,14 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				logger.Printf("journal conflict on push, pulling only; push parked until local journal changes or 'bdrive sync' runs (%v)", res.PushConflictErr)
 				lastAccess = store.AccessConflict
 			}
-			if curOps, oErr := st.OwnOpCount(dev.ID); oErr == nil {
-				parkedConflictOps = int64(curOps)
+			if syncSt, sErr := st.LoadSync(); sErr == nil {
+				parkedConflictPushed = syncSt.PushedSeq
+				if curUnpushed, oErr := st.OwnUnpushedCount(dev.ID, syncSt.PushedSeq); oErr == nil {
+					parkedConflictOps = curUnpushed
+				}
 			}
 			if curMaxSeq, mErr := st.OwnMaxSeq(dev.ID); mErr == nil {
 				parkedConflictMaxSeq = curMaxSeq
-			}
-			if syncSt, sErr := st.LoadSync(); sErr == nil {
-				parkedConflictPushed = syncSt.PushedOps
 			}
 			pushConflictParked = true
 			// Keep the backend and SSE watch stream open so remote pulls keep flowing.

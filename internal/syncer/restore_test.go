@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -15,15 +16,6 @@ import (
 func sha(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return hex.EncodeToString(sum[:])
-}
-
-func journalBytes(t *testing.T, s *Session, device string) []byte {
-	t.Helper()
-	b, err := os.ReadFile(s.Store.JournalPath(device))
-	if err != nil {
-		t.Fatalf("read journal %s: %v", device, err)
-	}
-	return b
 }
 
 // The one that matters: a restore is an ordinary edit, so both devices
@@ -46,7 +38,10 @@ func TestRestoreConvergesAcrossDevices(t *testing.T) {
 		t.Fatal("b did not receive v2")
 	}
 
-	beforeA := journalBytes(t, b, "deva")
+	beforeA, err := b.Store.DeviceOps("deva")
+	if err != nil {
+		t.Fatal(err)
+	}
 	mineBefore, err := b.Store.DeviceOps("devb")
 	if err != nil {
 		t.Fatal(err)
@@ -65,8 +60,12 @@ func TestRestoreConvergesAcrossDevices(t *testing.T) {
 	if got := read(t, a.Folder, "f.txt"); got != "v1" {
 		t.Fatalf("a did not converge: %q", got)
 	}
-	if string(journalBytes(t, b, "deva")) != string(beforeA) {
-		t.Fatal("restore rewrote another device's journal")
+	afterA, err := b.Store.DeviceOps("deva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(afterA, beforeA) {
+		t.Fatal("restore rewrote another device's ops")
 	}
 	mineAfter, err := b.Store.DeviceOps("devb")
 	if err != nil {
@@ -86,20 +85,35 @@ func TestRestoreConvergesAcrossDevices(t *testing.T) {
 
 // Restoring while offline still converges once the device is back: the
 // restore is a local edit, so it is journaled now and pushed later.
+// Under Worktree-as-Store, offline restore succeeds when the content is held
+// locally (e.g., via another worktree path), whereas a reclaimed overwritten
+// version requires the hub and succeeds once back online.
 func TestRestoreOfflineConverges(t *testing.T) {
 	be := sharedRemote(t)
 	a := newDevice(t, "deva", be)
 	b := newDevice(t, "devb", be)
 
 	write(t, a.Folder, "f.txt", "v1")
+	write(t, a.Folder, "copy.txt", "v1")
 	cycle(t, a)
 	cycle(t, b)
 	time.Sleep(10 * time.Millisecond)
 	write(t, a.Folder, "f.txt", "v2")
+	write(t, a.Folder, "reclaimed.txt", "ov1")
+	cycle(t, a)
+	time.Sleep(10 * time.Millisecond)
+	write(t, a.Folder, "reclaimed.txt", "ov2")
 	cycle(t, a)
 	cycle(t, b)
 
 	b.Backend = nil // hub unreachable
+	if b.Store.HasBlob(sha("ov1")) {
+		t.Fatal("reclaimed overwritten version ov1 unexpectedly still in .bdrive/blobs")
+	}
+	if err := b.Restore(context.Background(), "reclaimed.txt", sha("ov1")); err == nil {
+		t.Fatal("offline restore of reclaimed overwritten version without local copy should fail")
+	}
+
 	if err := b.Restore(context.Background(), "f.txt", sha("v1")); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +127,15 @@ func TestRestoreOfflineConverges(t *testing.T) {
 	cycle(t, a)
 	if got := read(t, a.Folder, "f.txt"); got != "v1" {
 		t.Fatalf("a after b came back = %q, want v1", got)
+	}
+
+	if err := b.Restore(context.Background(), "reclaimed.txt", sha("ov1")); err != nil {
+		t.Fatalf("online restore of reclaimed version: %v", err)
+	}
+	cycle(t, b)
+	cycle(t, a)
+	if got := read(t, a.Folder, "reclaimed.txt"); got != "ov1" {
+		t.Fatalf("a after online restore of reclaimed version = %q, want ov1", got)
 	}
 }
 

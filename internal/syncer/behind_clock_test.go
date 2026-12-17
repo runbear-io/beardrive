@@ -191,12 +191,14 @@ func TestLosingEditIsPreservedWithoutAPull(t *testing.T) {
 	cycle(t, a)
 	cycle(t, b)
 
-	// Append an unabsorbable op straight into B's LOCAL copy of A's journal,
+	// Append an unabsorbable op straight into B's LOCAL store copy of A's ops,
 	// so replay already knows it and the pull fetches nothing.
-	peer := b.Store.JournalPath("deva")
-	ops, err := journal.ReadFile(peer)
+	ops, err := b.Store.DeviceOps("deva")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(ops) == 0 {
+		t.Fatal("setup: B holds no ops for deva")
 	}
 	last := ops[len(ops)-1]
 	blob, size, err := b.Store.PutBlobBytes([]byte("unabsorbable"))
@@ -206,7 +208,7 @@ func TestLosingEditIsPreservedWithoutAPull(t *testing.T) {
 	win := last
 	win.Seq, win.Lamport = last.Seq+1, maxLamport+1
 	win.Blob, win.Size = blob, size
-	if err := journal.Append(peer, []journal.Op{win}); err != nil {
+	if err := b.Store.AppendRemoteOps("deva", []journal.Op{win}); err != nil {
 		t.Fatal(err)
 	}
 
