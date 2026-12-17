@@ -441,6 +441,7 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	shaRefilled := hex.EncodeToString(sumRefilled[:])
 	sumEmpty := sha256.Sum256(nil)
 	shaEmpty := hex.EncodeToString(sumEmpty[:])
+	rawPath := "raw-\xff-hubwins.md"
 
 	hubEntries := []desktopHistoryEntry{
 		{
@@ -614,6 +615,21 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 					Lamport: 4,
 					Live:    true,
 				}}
+			} else if pathFilter == rawPath {
+				out["current_blob"] = shaRemote
+				out["entries"] = []desktopHistoryEntry{{
+					Time:    tHubOld.Format(time.RFC3339),
+					OpTime:  tHubOld.Format(time.RFC3339Nano),
+					Kind:    "put",
+					Path:    journal.LossyUTF8(rawPath),
+					PathRaw: journal.EncodePathRaw(rawPath),
+					Size:    11,
+					Blob:    shaRemote,
+					Device:  desktopHistoryDevice{ID: "peer-2"},
+					Seq:     1,
+					Lamport: 40,
+					Live:    true,
+				}}
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case "/api/p/" + hubID + "/history/summary":
@@ -688,6 +704,8 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 		{Seq: 7, Lamport: 10, Time: now.Add(-12 * time.Minute), Kind: journal.KindPut, Path: "skewed.md", Blob: shaRefilled, Size: 16, Mode: 0o644},
 		// Seq 8: unpushed delete on local-deleted.md (Lamport 30 > hub Lamport 4; placed older than page1).
 		{Seq: 8, Lamport: 30, Time: now.Add(-11 * time.Minute), Kind: journal.KindDelete, Path: "local-deleted.md"},
+		// Seq 9: lower-Lamport unpushed edit on non-UTF-8 rawPath (Lamport 12 < hub Lamport 40).
+		{Seq: 9, Lamport: 12, Time: now.Add(-10 * time.Minute), Kind: journal.KindPut, Path: rawPath, Blob: shaRefilled, Size: 16, Mode: 0o644},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -765,15 +783,20 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	if deletedHist.CurrentBlob == nil || *deletedHist.CurrentBlob != "" {
 		t.Fatalf("local-deleted current_blob = %v, want empty string", deletedHist.CurrentBlob)
 	}
+	var rawHist desktopHistoryResponse
+	getJSON("/api/p/"+hubID+"/history?path="+url.QueryEscape(rawPath), &rawHist)
+	if rawHist.CurrentBlob == nil || *rawHist.CurrentBlob != shaRemote {
+		t.Fatalf("non-UTF-8 path current_blob = %v, want hub winner %s", rawHist.CurrentBlob, shaRemote)
+	}
 
-	// (c) /history/summary adds seq 3..8 (2 agent + 4 human = +6 total), deduping pushed seq=2.
+	// (c) /history/summary adds seq 3..9 (2 agent + 5 human = +7 total), deduping pushed seq=2.
 	var sum desktopHistorySummary
 	getJSON("/api/p/"+hubID+"/history/summary?tz=UTC", &sum)
-	if sum.Total != 9 || sum.Agent != 2 || sum.Human != 7 || sum.Devices != 2 {
-		t.Fatalf("merged summary = %+v, want Total=9 Agent=2 Human=7 Devices=2", sum)
+	if sum.Total != 10 || sum.Agent != 2 || sum.Human != 8 || sum.Devices != 2 {
+		t.Fatalf("merged summary = %+v, want Total=10 Agent=2 Human=8 Devices=2", sum)
 	}
-	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 6 {
-		t.Fatalf("today bar = %+v, want Agent=2 Human=6", sum.Days[1])
+	if sum.Days[1].Agent != 2 || sum.Days[1].Human != 7 {
+		t.Fatalf("today bar = %+v, want Agent=2 Human=7", sum.Days[1])
 	}
 
 	// (d) /history/emptied removes locally refilled hub-refilled.md and adds locally emptied local-emptied.md.

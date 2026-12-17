@@ -278,20 +278,54 @@ func historyEntryToOp(e desktopHistoryEntry) journal.Op {
 		Time:    histEntryTime(e),
 		Device:  e.Device.ID,
 		Kind:    kind,
-		Path:    e.Path,
+		Path:    journal.ResolvePathRaw(e.Path, e.PathRaw),
 		Blob:    e.Blob,
 		Size:    e.Size,
 	}
 }
 
-func causalWinnerEntryForPath(entries []desktopHistoryEntry, reqPath string) (journal.Op, bool) {
+func hubHistoryOpsForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) ([]journal.Op, bool) {
+	if hubResp != nil && hubResp.NextCursor == "" && !hasHistoryQueryFilter(q) {
+		ops := make([]journal.Op, 0, len(hubResp.Entries))
+		for _, e := range hubResp.Entries {
+			ops = append(ops, historyEntryToOp(e))
+		}
+		return ops, true
+	}
+	var all []journal.Op
+	cursor := ""
+	seenCursors := make(map[string]bool)
+	for page := 0; page < maxDesktopCausalPages; page++ {
+		pathQ := "/history?path=" + url.QueryEscape(reqPath) + "&n=500"
+		if cursor != "" {
+			pathQ += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var probe desktopHistoryResponse
+		if !fetchHubProjectJSON(ctx, hubID, pathQ, &probe) {
+			return nil, false
+		}
+		for _, e := range probe.Entries {
+			all = append(all, historyEntryToOp(e))
+		}
+		if probe.NextCursor == "" {
+			return all, true
+		}
+		if seenCursors[probe.NextCursor] {
+			return nil, false
+		}
+		seenCursors[probe.NextCursor] = true
+		cursor = probe.NextCursor
+	}
+	return nil, false
+}
+
+func causalWinnerOpForPath(ops []journal.Op, reqPath string) (journal.Op, bool) {
 	var best journal.Op
 	found := false
-	for _, e := range entries {
-		if e.Path != reqPath {
+	for _, op := range ops {
+		if op.Path != reqPath {
 			continue
 		}
-		op := historyEntryToOp(e)
 		if !found || journal.Less(best, op) {
 			best = op
 			found = true
@@ -315,39 +349,12 @@ func hasHistoryQueryFilter(q url.Values) bool {
 const maxDesktopCausalPages = 200
 
 func hubCausalWinnerForPath(ctx context.Context, hubID, reqPath string, q url.Values, hubResp *desktopHistoryResponse) (journal.Op, bool, bool) {
-	if hubResp != nil && hubResp.NextCursor == "" && !hasHistoryQueryFilter(q) {
-		best, found := causalWinnerEntryForPath(hubResp.Entries, reqPath)
-		return best, found, true
+	ops, complete := hubHistoryOpsForPath(ctx, hubID, reqPath, q, hubResp)
+	if !complete {
+		return journal.Op{}, false, false
 	}
-	var best journal.Op
-	found := false
-	cursor := ""
-	seenCursors := make(map[string]bool)
-	for page := 0; page < maxDesktopCausalPages; page++ {
-		pathQ := "/history?path=" + url.QueryEscape(reqPath) + "&n=500"
-		if cursor != "" {
-			pathQ += "&cursor=" + url.QueryEscape(cursor)
-		}
-		var probe desktopHistoryResponse
-		if !fetchHubProjectJSON(ctx, hubID, pathQ, &probe) {
-			return journal.Op{}, false, false
-		}
-		if pageBest, ok := causalWinnerEntryForPath(probe.Entries, reqPath); ok {
-			if !found || journal.Less(best, pageBest) {
-				best = pageBest
-				found = true
-			}
-		}
-		if probe.NextCursor == "" {
-			return best, found, true
-		}
-		if seenCursors[probe.NextCursor] {
-			return journal.Op{}, false, false
-		}
-		seenCursors[probe.NextCursor] = true
-		cursor = probe.NextCursor
-	}
-	return journal.Op{}, false, false
+	best, found := causalWinnerOpForPath(ops, reqPath)
+	return best, found, true
 }
 
 func proxyHistoryOrLocal(vb *volumesBackend, localHandler http.Handler) http.HandlerFunc {
@@ -763,7 +770,11 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 		}
 
 		for p, op := range latestByPath {
-			if bestHub, hasHub, complete := hubCausalWinnerForPath(r.Context(), hubID, p, nil, nil); !complete || (hasHub && journal.Less(op, bestHub)) {
+			hubOps, complete := hubHistoryOpsForPath(r.Context(), hubID, p, nil, nil)
+			if !complete {
+				continue
+			}
+			if bestHub, hasHub := causalWinnerOpForPath(hubOps, p); hasHub && journal.Less(op, bestHub) {
 				continue
 			}
 			if op.Kind != journal.KindPut || op.Link != "" || op.Size > 0 {
@@ -795,16 +806,23 @@ func proxyHistoryEmptiedOrLocal(vb *volumesBackend, localHandler http.Handler) h
 				}
 			}
 			if !hadContent && !sawDeleteAfterReset {
-				var hist desktopHistoryResponse
-				if fetchHubProjectJSON(r.Context(), hubID, "/history?path="+url.QueryEscape(p)+"&n=100", &hist) {
-					for _, e := range hist.Entries {
-						if e.Kind == "delete" {
-							break
-						}
-						if e.Path == p && e.Size > 0 {
-							hadContent = true
-							break
-						}
+				slices.SortStableFunc(hubOps, func(a, b journal.Op) int {
+					switch {
+					case journal.Less(a, b):
+						return -1
+					case journal.Less(b, a):
+						return 1
+					}
+					return 0
+				})
+				for i := len(hubOps) - 1; i >= 0; i-- {
+					hop := hubOps[i]
+					if hop.Kind == journal.KindDelete {
+						break
+					}
+					if hop.Path == p && hop.Size > 0 {
+						hadContent = true
+						break
 					}
 				}
 			}
