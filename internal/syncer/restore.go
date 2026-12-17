@@ -2,6 +2,9 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +13,8 @@ import (
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
 )
+
+var errVersionTooLarge = errors.New("version exceeds size limit")
 
 // Restore writes the historical version sha of path back into the working
 // folder as an ordinary local edit. The next Cycle journals it like any other
@@ -103,12 +108,19 @@ func (s *Session) OpenVersionBytes(ctx context.Context, rel, sha string, maxByte
 			if name == "" {
 				name = shortSha(sha)
 			}
-			return nil, fmt.Errorf("%s exceeds %d byte limit", name, maxBytes)
+			return nil, fmt.Errorf("%w: %s exceeds %d byte limit", errVersionTooLarge, name, maxBytes)
+		}
+		sum := sha256.Sum256(b)
+		if got := hex.EncodeToString(sum[:]); got != sha {
+			return nil, fmt.Errorf("version %s hash mismatch (got %s)", sha, got)
 		}
 		return b, nil
 	}
 	if f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sha); err == nil {
-		return readBounded(f)
+		b, rerr := readBounded(f)
+		if rerr == nil || errors.Is(rerr, errVersionTooLarge) {
+			return b, rerr
+		}
 	}
 	if err := s.fetchBlob(ctx, sha); err != nil {
 		return nil, err

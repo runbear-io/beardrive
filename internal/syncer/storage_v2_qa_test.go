@@ -1397,3 +1397,38 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 		}
 	})
 }
+
+func TestStorageV2_OpenVersionBytesVerifiesDigest(t *testing.T) {
+	be := sharedRemote(t)
+	s := newDevice(t, "dev-ovb", be)
+	wantBytes := []byte("authentic version content")
+	wantSHA := sha(string(wantBytes))
+
+	// Upload authentic blob remotely ONLY (not in local .bdrive/blobs yet).
+	if err := be.Put(context.Background(), "blobs/"+wantSHA, bytes.NewReader(wantBytes), int64(len(wantBytes))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a corrupted file at the local blob path; OpenVersionBytes must reject the corrupt
+	// local file (and still fail closed because OpenBlob hits the corrupt file unless replaced).
+	blobPath := s.Store.BlobPath(wantSHA)
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobPath, []byte("tampered mid-read"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.OpenVersionBytes(context.Background(), "doc.md", wantSHA, 1<<20); err == nil {
+		t.Fatalf("expected hash mismatch error on tampered blob, got %q", got)
+	}
+
+	// Removing the tampered blob lets OpenVersionBytes fetch and verify authentic bytes from the hub.
+	_ = os.Remove(blobPath)
+	got, err := s.OpenVersionBytes(context.Background(), "doc.md", wantSHA, 1<<20)
+	if err != nil {
+		t.Fatalf("OpenVersionBytes authentic: %v", err)
+	}
+	if !bytes.Equal(got, wantBytes) {
+		t.Fatalf("OpenVersionBytes = %q, want %q", got, wantBytes)
+	}
+}
