@@ -928,6 +928,7 @@ func TestStorageV2_SessionLogEntriesSingleFileUsesExactPathAndPrefixFallback(t *
 	}
 
 	s := newDevice(t, "dev-log", hb)
+	write(t, s.Folder, "docs/spec.md", "spec")
 
 	// Exact file lookup uses Path= and does not fall back to Prefix=.
 	gotFile, err := SessionLogEntries(context.Background(), s, "docs/spec.md", false, 10)
@@ -984,6 +985,41 @@ func TestStorageV2_UnpushedDeletedDirectoryHistoryMatchedWithPathFlag(t *testing
 	}
 	if len(got) != 2 || got[0].Kind != journal.KindDelete || got[0].Path != "docs/a.md" {
 		t.Fatalf("unpushed deleted directory ops with isPrefix=false = %+v, want [delete docs/a.md, put docs/a.md]", got)
+	}
+}
+
+func TestStorageV2_FileReplacedByDirMergesRemoteExactAndPrefixPlusLocalUnpushed(t *testing.T) {
+	base := sharedRemote(t)
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	opHistFile := journal.Op{Seq: 1, Lamport: 1, Time: t0, Mtime: t0, Device: "peer", Kind: journal.KindPut, Path: "docs", Blob: sha("file"), Size: 4}
+	opPeerChild := journal.Op{Seq: 2, Lamport: 2, Time: t0.Add(time.Second), Mtime: t0.Add(time.Second), Device: "peer", Kind: journal.KindPut, Path: "docs/remote.md", Blob: sha("rem"), Size: 3}
+	hb := &mockHistoryBackend{
+		Backend: base,
+		fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+			if req.Path == "docs" {
+				return remote.HistoryPage{Ops: []journal.Op{opHistFile}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			}
+			if req.Prefix == "docs" {
+				return remote.HistoryPage{Ops: []journal.Op{opPeerChild}, HasCausalOrder: true, HasDisplayOrder: true}, nil
+			}
+			return remote.HistoryPage{HasCausalOrder: true, HasDisplayOrder: true}, nil
+		},
+	}
+	s := newDevice(t, "dev-file-to-dir", hb)
+	// Local device replaced "docs" with a directory, wrote docs/local.md, and deleted it unpushed.
+	if err := s.Store.AppendOps("dev-file-to-dir", []journal.Op{
+		{Seq: 1, Lamport: 3, Time: t0.Add(2 * time.Second), Mtime: t0.Add(2 * time.Second), Device: "dev-file-to-dir", Kind: journal.KindPut, Path: "docs/local.md", Blob: sha("loc"), Size: 3},
+		{Seq: 2, Lamport: 4, Time: t0.Add(3 * time.Second), Mtime: t0.Add(3 * time.Second), Device: "dev-file-to-dir", Kind: journal.KindDelete, Path: "docs/local.md"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := SessionLogEntries(context.Background(), s, "docs", false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("got %d ops (%+v), want all 4 (docs file + docs/remote.md + 2 unpushed docs/local.md)", len(got), got)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -257,22 +258,40 @@ func SessionLogEntriesWithSource(ctx context.Context, s *Session, pathFilter str
 		}
 		return fallback()
 	}
-	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
-		if perr != nil {
-			if errors.Is(perr, errHistoryPaginationIncomplete) {
-				return nil, false, perr
+	if !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
+		regularOnDisk := false
+		if s.Folder != "" {
+			if fi, serr := os.Lstat(filepath.Join(s.Folder, filepath.FromSlash(pathFilter))); serr == nil && fi.Mode().IsRegular() {
+				regularOnDisk = true
 			}
-		} else {
-			if len(prefixOps) > 0 {
-				remoteOps = prefixOps
-				causal = prefixCausal
-				display = prefixDisplay
-			}
-			// Fall back to directory prefix semantics for unpushed local ops too when the
-			// exact path did not exist on the hub (e.g., an unpushed deleted directory).
-			effectivePrefix = true
 		}
+		if len(remoteOps) == 0 || (limit > 0 && !regularOnDisk) {
+			prefixOps, prefixCausal, prefixDisplay, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+			if perr != nil {
+				if errors.Is(perr, errHistoryPaginationIncomplete) {
+					return nil, false, perr
+				}
+			} else {
+				if len(prefixOps) > 0 {
+					if len(remoteOps) == 0 {
+						remoteOps = prefixOps
+						causal = prefixCausal
+						display = prefixDisplay
+					} else {
+						remoteOps = append(remoteOps, prefixOps...)
+						causal = causal && prefixCausal
+						display = display && prefixDisplay
+					}
+				}
+				// Always match directory children in unpushed local ops when falling back to prefix.
+				effectivePrefix = true
+			}
+		}
+	}
+	// Match LogEntries directory-prefix semantics for local unpushed ops on log queries
+	// even if only a historical file op matched remotely.
+	if limit > 0 && pathFilter != "" {
+		effectivePrefix = true
 	}
 	// If the hub lacks causal metadata (limit == 0) or display/mtime metadata (limit > 0),
 	// fall back to the local journal for exact ordering.
