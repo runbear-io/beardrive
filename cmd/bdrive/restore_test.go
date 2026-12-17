@@ -2,11 +2,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 // ops builds a newest-first log like syncer.LogEntries returns.
@@ -131,5 +138,101 @@ func TestPrintVersionsMarksCurrent(t *testing.T) {
 	}
 	if !strings.HasPrefix(lines[1], "  "+v1[:8]) {
 		t.Fatalf("older version line = %q", lines[1])
+	}
+}
+
+func TestRestoreListUsesOnlineHeadOverStaleLocalWinner(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	folder := t.TempDir()
+	folder, _ = filepath.EvalSymlinks(folder)
+	if err := os.WriteFile(filepath.Join(folder, "f.md"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const hubID = "11112222-3333-4444-8555-666677779999"
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/p/"+hubID+"/history" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": []map[string]any{
+				{
+					"time": "2026-12-10T12:01:00Z", "op_time": t0.Add(time.Minute).Format(time.RFC3339Nano),
+					"kind": "edit", "path": "f.md", "size": 2, "blob": v2, "prev": v1,
+					"device": map[string]any{"id": "dev-peer"}, "seq": 1, "lamport": 2,
+				},
+				{
+					"time": "2026-12-10T12:00:00Z", "op_time": t0.Format(time.RFC3339Nano),
+					"kind": "add", "path": "f.md", "size": 2, "blob": v1,
+					"device": map[string]any{"id": "dev-local"}, "seq": 1, "lamport": 1,
+				},
+			},
+			"current_blob": v2,
+		})
+	}))
+	defer hub.Close()
+
+	proj, err := config.SaveProject(folder, config.Project{
+		ID:     "m-rest-online",
+		Volume: "wiki",
+		Remote: hub.URL + "/p/" + hubID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := config.EnrollMount(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "tok-rest"}); err != nil {
+		t.Fatal(err)
+	}
+
+	dev, err := config.LoadDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vdir, err := config.VolumeDir(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Local fold_winners still sits at stale v1 (pushed up to seq 1, never pulled peer's v2).
+	st, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps(dev.ID, []journal.Op{{
+		Seq: 1, Lamport: 1, Time: t0, Device: dev.ID, Kind: journal.KindPut,
+		Path: "f.md", Blob: v1, Size: 2, Mode: 0o644,
+	}}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{PushedSeq: 1}); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	cmd := restoreCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{filepath.Join(folder, "f.md"), "--list"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("restore --list: %v\n%s", err, out.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("restore --list lines = %d, want 2:\n%s", len(lines), out.String())
+	}
+	if !strings.HasPrefix(lines[0], "* "+v2[:8]) {
+		t.Fatalf("expected online head %s marked current (*), got %q\nfull output:\n%s", v2[:8], lines[0], out.String())
+	}
+	if !strings.HasPrefix(lines[1], "  "+v1[:8]) {
+		t.Fatalf("expected stale local %s NOT marked current, got %q", v1[:8], lines[1])
 	}
 }

@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -148,6 +149,8 @@ func underCollapsed(rel string, collapsed map[string]bool) bool {
 	return false
 }
 
+var errHistoryPaginationIncomplete = errors.New("remote history exceeded pagination limit")
+
 func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter string, isPrefix bool, limit int) ([]journal.Op, bool, error) {
 	var remoteOps []journal.Op
 	hasNonEmpty := false
@@ -156,6 +159,7 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 	validCount := 0
 	var boundaryTime time.Time
 	const maxHistoryPages = 500
+	seenCursors := make(map[string]struct{})
 	for pageNum := 0; pageNum < maxHistoryPages; pageNum++ {
 		// Always fetch full pages even when limit > 0 so same-commit-second ties
 		// ordered by Mtime in SortForDisplay are not cut off by hub-side commit-time slicing.
@@ -190,17 +194,21 @@ func fetchHistoryPages(ctx context.Context, hc remote.HistoryClient, pathFilter 
 		}
 		remoteOps = append(remoteOps, page.Ops...)
 		if page.NextCursor == "" {
-			break
+			return remoteOps, hasNonEmpty && causal, nil
 		}
 		if limit > 0 && validCount >= limit && len(page.Ops) > 0 {
 			last := page.Ops[len(page.Ops)-1]
 			if !last.Time.IsZero() && !boundaryTime.IsZero() && last.Time.Truncate(time.Second).Before(boundaryTime.Truncate(time.Second)) {
-				break
+				return remoteOps, hasNonEmpty && causal, nil
 			}
 		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return nil, false, fmt.Errorf("%w: repeated cursor %q", errHistoryPaginationIncomplete, page.NextCursor)
+		}
+		seenCursors[page.NextCursor] = struct{}{}
 		cursor = page.NextCursor
 	}
-	return remoteOps, hasNonEmpty && causal, nil
+	return nil, false, fmt.Errorf("%w (%d pages)", errHistoryPaginationIncomplete, maxHistoryPages)
 }
 
 // SessionLogEntries returns volume history newest first: reverse causal
@@ -232,16 +240,27 @@ func SessionLogEntries(ctx context.Context, s *Session, pathFilter string, isPre
 	effectivePrefix := isPrefix
 	remoteOps, causal, err := fetchHistoryPages(ctx, hc, pathFilter, effectivePrefix, limit)
 	if err != nil {
+		if errors.Is(err, errHistoryPaginationIncomplete) {
+			return nil, err
+		}
 		return fallback()
 	}
 	if len(remoteOps) == 0 && !isPrefix && pathFilter != "" && !strings.HasSuffix(pathFilter, "/") {
-		if prefixOps, prefixCausal, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit); perr == nil && len(prefixOps) > 0 {
+		prefixOps, prefixCausal, perr := fetchHistoryPages(ctx, hc, pathFilter, true, limit)
+		if perr != nil {
+			if errors.Is(perr, errHistoryPaginationIncomplete) {
+				return nil, perr
+			}
+		} else if len(prefixOps) > 0 {
 			remoteOps = prefixOps
 			causal = prefixCausal
 			effectivePrefix = true
 		}
 	}
-	if limit == 0 && len(remoteOps) > 0 && !causal {
+	// If the hub lacks causal/display ordering metadata (e.g., legacy v0.20 hub without
+	// op_time/mtime/X-Bdrive-History-Order), fall back to the local journal for both
+	// causal restore ordering (limit == 0) and sub-second/Mtime display sorting (limit > 0).
+	if len(remoteOps) > 0 && !causal {
 		return fallback()
 	}
 

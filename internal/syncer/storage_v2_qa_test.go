@@ -1305,4 +1305,60 @@ func TestStorageV2_SessionLogEntriesOrdering_CausalVsDisplay(t *testing.T) {
 			t.Fatalf("online log -n 1 = %+v, want new-edit.md ordered first by Mtime", got)
 		}
 	})
+
+	t.Run("LegacyHubLimitFallsBackToLocalDisplayOrder", func(t *testing.T) {
+		base := sharedRemote(t)
+		// Legacy hub omits op_time/mtime/header so HasCausalOrder == false, and sorts wrong at same commit second.
+		legacyHB := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				return remote.HistoryPage{
+					Ops: []journal.Op{
+						{Seq: 1, Lamport: 0, Time: t0, Device: "dev-zzz", Kind: journal.KindPut, Path: "old-edit.md", Blob: sha("old")},
+						{Seq: 1, Lamport: 0, Time: t0, Device: "dev-aaa", Kind: journal.KindPut, Path: "new-edit.md", Blob: sha("new")},
+					},
+					HasCausalOrder: false,
+				}, nil
+			},
+		}
+		s := newDevice(t, "dev-legacy-limit", legacyHB)
+		if err := s.Store.AppendOps("dev-legacy-limit", []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Mtime: t0.Add(-5 * time.Minute), Device: "dev-zzz", Kind: journal.KindPut, Path: "old-edit.md", Blob: sha("old")},
+			{Seq: 2, Lamport: 2, Time: t0, Mtime: t0.Add(-10 * time.Second), Device: "dev-aaa", Kind: journal.KindPut, Path: "new-edit.md", Blob: sha("new")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := SessionLogEntries(context.Background(), s, "", false, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Path != "new-edit.md" {
+			t.Fatalf("legacy limit=1 fallback = %+v, want new-edit.md by local Mtime", got)
+		}
+	})
+
+	t.Run("PaginationCapReturnsErrorInsteadOfPartialHistory", func(t *testing.T) {
+		base := sharedRemote(t)
+		var pages int
+		capHB := &mockHistoryBackend{
+			Backend: base,
+			fn: func(req remote.HistoryRequest) (remote.HistoryPage, error) {
+				pages++
+				return remote.HistoryPage{
+					Ops:            []journal.Op{{Seq: int64(pages), Lamport: int64(pages), Time: t0.Add(-time.Duration(pages) * time.Second), Device: "peer", Kind: journal.KindPut, Path: "huge.md"}},
+					NextCursor:     fmt.Sprintf("cur-%d", pages),
+					HasCausalOrder: true,
+				}, nil
+			},
+		}
+		s := newDevice(t, "dev-cap", capHB)
+		if err := s.Store.AppendOps("dev-cap", []journal.Op{
+			{Seq: 1, Lamport: 1, Time: t0, Device: "dev-cap", Kind: journal.KindPut, Path: "huge.md", Blob: sha("local")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SessionLogEntries(context.Background(), s, "huge.md", false, 0); err == nil {
+			t.Fatalf("expected explicit pagination error when NextCursor exceeds maxHistoryPages, got nil")
+		}
+	})
 }

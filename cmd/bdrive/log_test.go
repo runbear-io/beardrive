@@ -305,6 +305,7 @@ func TestLogCmd_OnlineSingleFileUsesPathAndDirUsesPrefix(t *testing.T) {
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
 		if r.URL.Path != "/api/p/"+hubID+"/history" {
 			http.NotFound(w, r)
 			return
@@ -316,11 +317,11 @@ func TestLogCmd_OnlineSingleFileUsesPathAndDirUsesPrefix(t *testing.T) {
 		switch {
 		case r.URL.Query().Get("path") == "docs/spec.md":
 			ops = append(ops, map[string]any{
-				"seq": 1, "kind": "add", "path": "docs/spec.md", "time": nowStr, "author": "alice",
+				"seq": 1, "lamport": 1, "kind": "add", "path": "docs/spec.md", "time": nowStr, "op_time": nowStr, "mtime": nowStr, "author": "alice",
 			})
 		case r.URL.Query().Get("prefix") == "docs":
 			ops = append(ops, map[string]any{
-				"seq": 2, "kind": "add", "path": "docs/spec.md", "time": nowStr, "author": "alice",
+				"seq": 2, "lamport": 2, "kind": "add", "path": "docs/spec.md", "time": nowStr, "op_time": nowStr, "mtime": nowStr, "author": "alice",
 			})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"entries": ops})

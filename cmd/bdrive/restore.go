@@ -91,14 +91,9 @@ delete the file here and let the next sync carry it.`,
 			if len(versions) == 0 {
 				return fmt.Errorf("no history for %s", rel)
 			}
-			curBlob := ""
-			if win, ok, lerr := sess.Store.LookupWinner(rel); lerr == nil && ok {
-				if win.Kind == journal.KindPut {
-					curBlob = win.Blob
-				}
-			} else if lerr != nil || !ok {
-				curBlob = currentBlob(all, rel)
-			}
+			// Compute current winner from the same merged causal history used for versions
+			// so a stale local fold_winners entry never lags behind online hub state.
+			curBlob := currentBlob(all, rel)
 			if list {
 				printVersions(cmd.OutOrStdout(), versions, curBlob)
 				return nil
