@@ -39,3 +39,35 @@ func TestPaused(t *testing.T) {
 		t.Fatal("marker not set in fresh dir")
 	}
 }
+
+func TestPausedMountUsesSQLiteMountIDs(t *testing.T) {
+	home := t.TempDir()
+	volDir := filepath.Join(home, "volumes", "m-primary")
+	st, err := Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCache("m-primary", map[string]CachedFile{"a.md": {Blob: "ab"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCache("m-sibling", map[string]CachedFile{"a.md": {Blob: "ab"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	if err := SetPaused(volDir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetPausedMount(volDir, "m-primary", false); err != nil {
+		t.Fatal(err)
+	}
+	if Paused(volDir) {
+		t.Fatal("volume pause marker should be cleared after unpausing one mount")
+	}
+	if PausedMount(volDir, "m-primary") {
+		t.Fatal("m-primary should be unpaused")
+	}
+	if !PausedMount(volDir, "m-sibling") {
+		t.Fatal("m-sibling from SQLite mount_meta must remain paused")
+	}
+}

@@ -118,12 +118,22 @@ func TestSec_Store_SessionNoteIsNotWorldReadable(t *testing.T) {
 	if got := s.LoadNote(); got != "claude-code session 7f3a-secret" {
 		t.Fatalf("control: LoadNote = %q", got)
 	}
-	fi, err := os.Stat(s.notePath())
+	dbDir := filepath.Join(s.Dir(), "db")
+	entries, err := os.ReadDir(dbDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		t.Errorf("note.json is mode %04o — readable by every account on the machine", fi.Mode().Perm())
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "volume.db") {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(dbDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s is mode %04o — readable by every account on the machine", e.Name(), fi.Mode().Perm())
+		}
 	}
 	if err := s.ClearNote(); err != nil {
 		t.Fatal(err)

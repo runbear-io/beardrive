@@ -19,7 +19,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 // Home returns the beardrive home directory ($BDRIVE_HOME or ~/.bdrive).
@@ -354,60 +354,7 @@ func stampMountRemotes(m map[string]MountInfo) {
 }
 
 func rememberVolumeRemoteAt(vdir, remote string) error {
-	if remote == "" {
-		return nil
-	}
-	info, err := os.Stat(vdir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a volume directory", vdir)
-	}
-	syncPath := filepath.Join(vdir, "sync.json")
-	if data, readErr := os.ReadFile(syncPath); readErr == nil {
-		var state map[string]any
-		if json.Unmarshal(data, &state) == nil {
-			if existing, ok := state["remote"].(string); ok && strings.TrimSpace(existing) != "" {
-				return nil
-			}
-		}
-	} else if !os.IsNotExist(readErr) {
-		return readErr
-	}
-
-	lockPath := filepath.Join(vdir, "lock")
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return err
-	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-
-	state := map[string]any{}
-	if data, readErr := os.ReadFile(syncPath); readErr == nil {
-		if len(strings.TrimSpace(string(data))) > 0 {
-			if err := json.Unmarshal(data, &state); err != nil {
-				return err
-			}
-			if state == nil {
-				state = map[string]any{}
-			}
-		}
-	} else if !os.IsNotExist(readErr) {
-		return readErr
-	}
-	if existing, ok := state["remote"].(string); ok && strings.TrimSpace(existing) != "" {
-		return nil
-	}
-	state["remote"] = remote
-	return writeJSON(syncPath, state)
+	return store.StampVolumeRemote(vdir, remote)
 }
 
 // VolumeDir returns the local store dir of a mount, keyed by its stable
@@ -533,14 +480,8 @@ func sharedVolumeIDForRemoteIn(home string, mounts map[string]MountInfo, remote,
 			if !e.IsDir() || !ValidMountID(e.Name()) {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(home, "volumes", e.Name(), "sync.json"))
-			if err != nil {
-				continue
-			}
-			var state struct {
-				Remote string `json:"remote"`
-			}
-			if json.Unmarshal(data, &state) == nil && SameRemote(state.Remote, remote) {
+			volRemote, err := store.ReadVolumeRemote(filepath.Join(home, "volumes", e.Name()))
+			if err == nil && SameRemote(volRemote, remote) {
 				candidates[e.Name()] = true
 			}
 		}
@@ -583,72 +524,22 @@ type volumeRank struct {
 }
 
 func rankVolume(home, id string) volumeRank {
-	rank := volumeRank{id: id}
-	dir := filepath.Join(home, "volumes", id)
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		return rank
+	devID := ""
+	if dev, err := LoadDevice(); err == nil {
+		devID = dev.ID
 	}
-	rank.dirExists = true
-	journalDir := filepath.Join(dir, "journal")
-	if info, err := os.Stat(journalDir); err == nil && info.IsDir() {
-		rank.hasJournal = true
-		if dev, err := LoadDevice(); err == nil && dev.ID != "" {
-			ownOps, err := journal.ReadFile(filepath.Join(journalDir, dev.ID+".jsonl"))
-			if err == nil {
-				rank.ownOps = int64(len(ownOps))
-				var contig int64
-				for _, op := range ownOps {
-					if op.Seq == contig+1 {
-						contig = op.Seq
-					} else if op.Seq > contig+1 {
-						break
-					}
-					if op.Lamport > rank.lamport && op.Lamport <= maxRankLamport {
-						rank.lamport = op.Lamport
-					}
-				}
-				rank.ownContiguousSeq = contig
-			}
-		}
-		if entries, err := os.ReadDir(journalDir); err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-					continue
-				}
-				ops, err := journal.ReadFile(filepath.Join(journalDir, entry.Name()))
-				if err != nil {
-					continue
-				}
-				for _, op := range ops {
-					rank.totalOps++
-					if op.Lamport > rank.lamport && op.Lamport <= maxRankLamport {
-						rank.lamport = op.Lamport
-					}
-				}
-			}
-		}
+	s := store.InspectVolumeSummary(filepath.Join(home, "volumes", id), devID)
+	return volumeRank{
+		id:               id,
+		totalOps:         s.TotalOps,
+		ownOps:           s.OwnOps,
+		ownContiguousSeq: s.OwnContiguousSeq,
+		pushedOps:        s.PushedOps,
+		lamport:          s.Lamport,
+		hasSyncJSON:      s.HasSyncState,
+		hasJournal:       s.HasJournal,
+		dirExists:        s.DirExists,
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "sync.json")); err == nil {
-		rank.hasSyncJSON = true
-		var state struct {
-			Lamport   int64 `json:"lamport"`
-			PushedOps int64 `json:"pushed_ops"`
-		}
-		if json.Unmarshal(data, &state) == nil {
-			if state.Lamport > rank.lamport && state.Lamport <= maxRankLamport {
-				rank.lamport = state.Lamport
-			}
-			if state.PushedOps > 0 && state.PushedOps <= maxRankLamport {
-				if rank.ownOps > 0 && state.PushedOps > rank.ownOps {
-					rank.pushedOps = rank.ownOps
-				} else {
-					rank.pushedOps = state.PushedOps
-				}
-			}
-		}
-	}
-	return rank
 }
 
 
@@ -689,7 +580,7 @@ func betterVolumeRank(a, b volumeRank, preferredID string) bool {
 }
 
 // SharedVolumeHasIgnoreState reports whether a shared project volume currently
-// resolves .bdriveignore to a real file whose blob is present locally.
+// resolves .bdriveignore to a real file whose content is present locally.
 func SharedVolumeHasIgnoreState(remote, excludeMountID string) bool {
 	vid := SharedVolumeIDForRemote(remote, excludeMountID)
 	if vid == "" || !ValidMountID(vid) {
@@ -701,48 +592,20 @@ func SharedVolumeHasIgnoreState(remote, excludeMountID string) bool {
 	}
 	vdir := filepath.Join(home, "volumes", vid)
 
-	var ops []journal.Op
-	entries, err := os.ReadDir(filepath.Join(vdir, "journal"))
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			continue
+	var mountPaths []string
+	if mounts, err := LoadMounts(); err == nil {
+		for id, mi := range mounts {
+			resolvedVol := mi.VolumeID
+			if resolvedVol == "" {
+				resolvedVol = id
+			}
+			if resolvedVol == vid && mi.Path != "" {
+				mountPaths = append(mountPaths, mi.Path)
+			}
 		}
-		fileOps, err := journal.ReadFile(filepath.Join(vdir, "journal", entry.Name()))
-		if err != nil {
-			continue
-		}
-		ops = append(ops, fileOps...)
+		sort.Strings(mountPaths)
 	}
-	if len(ops) == 0 {
-		return false
-	}
-	journal.Sort(ops)
-	var want journal.Op
-	found := false
-	for _, op := range ops {
-		if op.Path == ".bdriveignore" {
-			want = op
-			found = true
-		}
-	}
-	state, replayed := journal.Replay(ops)[".bdriveignore"]
-	if !found || !replayed || want.Kind != journal.KindPut || len(want.Blob) != 64 ||
-		want.Link != "" || state.Blob != want.Blob || state.Link != "" {
-		return false
-	}
-	for i := range want.Blob {
-		c := want.Blob[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	blobPath := filepath.Join(vdir, "blobs", want.Blob[:2], want.Blob)
-	info, err := os.Lstat(blobPath)
-	return err == nil && info.Mode().IsRegular()
-
+	return store.VolumeHasIgnoreState(vdir, mountPaths)
 }
 func writeJSON(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")

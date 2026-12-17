@@ -145,7 +145,14 @@ func TestSec_Store_TheVolumeStoreDirectoriesAreNotGroupOrWorldWritable(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seen < 4 { // the volume dir plus blobs/, journal/, tmp/
+	if seen < 4 { // the volume dir plus blobs/, db/, tmp/
 		t.Fatalf("fixture wrong: only %d directories under %s", seen, s.Dir())
+	}
+	dbInfo, err := os.Stat(filepath.Join(s.Dir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbInfo.Mode().Perm() != 0o700 {
+		t.Errorf("db dir is mode %04o, want 0700", dbInfo.Mode().Perm())
 	}
 }
