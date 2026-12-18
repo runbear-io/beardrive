@@ -5,11 +5,15 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
-- Local edits that haven't uploaded yet now keep the history needed to merge with later edits from teammates. This also reduces disk reads when restoring files from another worktree and cleaning up large projects. [#422](https://github.com/runbear-io/beardrive/issues/422)
+## v0.22.0 — 2026-12-18
 
-- If you use v0.17.x, stop each project's daemon before upgrading, then run `bdrive resume`. The supervisor now accepts only `bdrive daemon run` and refuses to signal a process identified solely by `daemon.pid`.
+**If you still use v0.17.x, run `bdrive stop` in each project with the old binary before upgrading. Run `bdrive resume` afterward.** The supervisor no longer takes over those per-project daemons automatically. `bdrive daemon run` now rejects a folder argument. A PID file alone cannot authorize stopping a process.
 
-- The sync daemon uses less CPU and memory on large projects by checking changed paths and local blobs during routine sync and cleanup. [#420](https://github.com/runbear-io/beardrive/issues/420)
+The first command that opens a project's local store upgrades SQLite to schema 3 and holds the write lock during the upgrade. This can take longer on large projects. The v0.21.0 client can still open the database, but rolling back brings back the merge issue described below. No hub upgrade is required.
+
+- After a failed upload, BearDrive keeps the history needed to merge later edits from teammates. Cleanup can reclaim that history once the local edit reaches the hub. [#423](https://github.com/runbear-io/beardrive/pull/423)
+- Routine sync checks changed paths and pending edits. A restart, interrupted cycle or policy change triggers a full comparison. [#421](https://github.com/runbear-io/beardrive/pull/421)
+- When a local blob is missing, BearDrive checks active worktrees for a verified copy. Large cleanup passes read matching files in path order. [#423](https://github.com/runbear-io/beardrive/pull/423)
 
 ## v0.21.0 — 2026-12-18
 
