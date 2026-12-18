@@ -674,7 +674,7 @@ func (s *Store) RemoveUnreferencedBlobs(shas []string, policies []MountPolicy, e
 		return 0, 0, err
 	}
 
-	keep, lazyGrace, err := s.batchUnreferencedKeepSet(candidates, candidateSet, policies, ownDevice, pushedSeq)
+	keep, lazyGrace, err := s.batchUnreferencedKeepSet(candidates, policies, ownDevice, pushedSeq)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -708,7 +708,13 @@ func (s *Store) RemoveUnreferencedBlobs(shas []string, policies []MountPolicy, e
 	return removed, freedBytes, nil
 }
 
-func (s *Store) batchUnreferencedKeepSet(candidates []string, candidateSet map[string]bool, policies []MountPolicy, ownDevice string, pushedSeq int64) (map[string]bool, map[string]bool, error) {
+// batchUnreferencedKeepSet is the keep rule of RemoveUnreferencedBlobs over
+// its candidates, read in one transaction: .bdriveignore winners, the blobs
+// and bases of ownDevice's ops past pushedSeq and of every op at their paths
+// (all ops when no device is known), and every candidate an active mount
+// wants but has not materialized. lazyGrace marks candidates some active
+// mount does not want, which the caller keeps for a short grace period.
+func (s *Store) batchUnreferencedKeepSet(candidates []string, policies []MountPolicy, ownDevice string, pushedSeq int64) (map[string]bool, map[string]bool, error) {
 	tx, err := s.db.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, err
@@ -717,371 +723,22 @@ func (s *Store) batchUnreferencedKeepSet(candidates []string, candidateSet map[s
 
 	keep := make(map[string]bool)
 	lazyGrace := make(map[string]bool)
-
 	meta, err := s.readFoldMeta(tx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if meta.HasIgnorePut && meta.LatestIgnorePut.Blob != "" {
-		keep[meta.LatestIgnorePut.Blob] = true
-	}
-	if meta.HasIgnoreWinner && meta.IgnoreWinner.Blob != "" {
-		keep[meta.IgnoreWinner.Blob] = true
-	}
-
+	keepIgnoreBlobs(keep, meta)
 	if ownDevice == "" {
 		_ = tx.QueryRow(`SELECT device FROM sync_state WHERE id = 1`).Scan(&ownDevice)
 	}
-	if ownDevice == "" {
-		rows, err := tx.Query(`SELECT DISTINCT blob, base FROM ops WHERE blob != '' OR base != ''`)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var blob, base string
-			if err := rows.Scan(&blob, &base); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			if blob != "" {
-				keep[blob] = true
-			}
-			if base != "" {
-				keep[base] = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		_ = rows.Close()
-	} else {
-		rows, err := tx.Query(`SELECT path, blob, base FROM ops
-			WHERE is_remote = 0 AND device = ? AND seq > ?`, ownDevice, pushedSeq)
-		if err != nil {
-			return nil, nil, err
-		}
-		var unpushedPaths []string
-		seenPath := make(map[string]bool)
-		for rows.Next() {
-			var p, blob, base string
-			if err := rows.Scan(&p, &blob, &base); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			if blob != "" {
-				keep[blob] = true
-			}
-			if base != "" {
-				keep[base] = true
-			}
-			if !seenPath[p] {
-				seenPath[p] = true
-				unpushedPaths = append(unpushedPaths, p)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		_ = rows.Close()
-
-		const chunkSize = 500
-		for start := 0; start < len(unpushedPaths); start += chunkSize {
-			end := min(start+chunkSize, len(unpushedPaths))
-			chunk := unpushedPaths[start:end]
-			placeholders := strings.Repeat("?,", len(chunk))
-			placeholders = placeholders[:len(placeholders)-1]
-			args := make([]any, len(chunk))
-			for i, p := range chunk {
-				args[i] = p
-			}
-			hrows, err := tx.Query(`SELECT DISTINCT blob, base FROM ops WHERE path IN (`+placeholders+`) AND (blob != '' OR base != '')`, args...)
-			if err != nil {
-				return nil, nil, err
-			}
-			for hrows.Next() {
-				var blob, base string
-				if err := hrows.Scan(&blob, &base); err != nil {
-					_ = hrows.Close()
-					return nil, nil, err
-				}
-				if blob != "" {
-					keep[blob] = true
-				}
-				if base != "" {
-					keep[base] = true
-				}
-			}
-			if err := hrows.Err(); err != nil {
-				_ = hrows.Close()
-				return nil, nil, err
-			}
-			_ = hrows.Close()
-		}
+	if err := keepOpBlobsTx(tx, keep, ownDevice, pushedSeq, ownDevice == ""); err != nil {
+		return nil, nil, err
 	}
-
-	remaining := make([]string, 0, len(candidates))
-	remainingSet := make(map[string]bool, len(candidates))
-	for _, sha := range candidates {
-		if !keep[sha] {
-			remaining = append(remaining, sha)
-			remainingSet[sha] = true
-		}
-	}
-	if len(remaining) == 0 {
-		return keep, lazyGrace, nil
-	}
-
-	var activePolicies []MountPolicy
-	for _, p := range policies {
-		if !p.Paused && p.MountID != "" {
-			activePolicies = append(activePolicies, p)
-		}
-	}
-	if len(activePolicies) == 0 {
-		return keep, lazyGrace, nil
-	}
-
-	type winnerRow struct {
-		path string
-		blob string
-		size int64
-	}
-	var winners []winnerRow
-	if len(remaining) <= 500 {
-		placeholders := strings.Repeat("?,", len(remaining))
-		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, len(remaining))
-		for i, sha := range remaining {
-			args[i] = sha
-		}
-		rows, err := tx.Query(`SELECT path, blob, size FROM fold_winners WHERE kind = 'put' AND blob IN (`+placeholders+`)`, args...)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var w winnerRow
-			if err := rows.Scan(&w.path, &w.blob, &w.size); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			winners = append(winners, w)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		_ = rows.Close()
-	} else {
-		rows, err := tx.Query(`SELECT path, blob, size FROM fold_winners WHERE kind = 'put' AND blob != ''`)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var w winnerRow
-			if err := rows.Scan(&w.path, &w.blob, &w.size); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			if remainingSet[w.blob] {
-				winners = append(winners, w)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		_ = rows.Close()
-	}
-
-	if len(winners) == 0 {
-		return keep, lazyGrace, nil
-	}
-
-	if len(winners) <= 500 {
-		stmt, err := tx.Prepare(`SELECT 1 FROM mount_files WHERE mount_id = ? AND path = ? AND blob = ?`)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer stmt.Close()
-		for _, w := range winners {
-			if keep[w.blob] {
-				continue
-			}
-			for _, p := range activePolicies {
-				if !p.wants(w.path, w.size) {
-					lazyGrace[w.blob] = true
-					continue
-				}
-				var one int
-				err := stmt.QueryRow(p.MountID, w.path, w.blob).Scan(&one)
-				if err == sql.ErrNoRows {
-					keep[w.blob] = true
-					break
-				}
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-		}
-		return keep, lazyGrace, nil
-	}
-
-	type matKey struct {
-		path string
-		blob string
-	}
-	mountHas := make([]map[matKey]bool, len(activePolicies))
-	for i, p := range activePolicies {
-		m := make(map[matKey]bool)
-		rows, err := tx.Query(`SELECT path, blob FROM mount_files WHERE mount_id = ? AND blob != ''`, p.MountID)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var rel, blob string
-			if err := rows.Scan(&rel, &blob); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			m[matKey{path: rel, blob: blob}] = true
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		_ = rows.Close()
-		mountHas[i] = m
-	}
-	for _, w := range winners {
-		if keep[w.blob] {
-			continue
-		}
-		for i, p := range activePolicies {
-			if !p.wants(w.path, w.size) {
-				lazyGrace[w.blob] = true
-				continue
-			}
-			if !mountHas[i][matKey{path: w.path, blob: w.blob}] {
-				keep[w.blob] = true
-				break
-			}
-		}
+	scan := scanWinners(len(candidates), meta.TotalOps)
+	if err := keepPolicyNeedsTx(tx, candidates, policies, scan, keep, lazyGrace); err != nil {
+		return nil, nil, err
 	}
 	return keep, lazyGrace, nil
-}
-
-// PruneBlobsWithPolicy prunes blobs under Worktree-as-Store rules: blobs already
-// materialized in every active policy-matching mount are not retained in
-// .bdrive/blobs/, while unpushed own ops (and their path histories), unmaterialized
-// active mount needs, extraKeep, .bdriveignore winners, and blobs younger than
-// minAge are preserved. When !dryRun && minAge > 0, cleans old legacy-v020.bak/.
-func (s *Store) PruneBlobsWithPolicy(ownDevice string, policies []MountPolicy, extraKeep map[string]bool, minAge time.Duration, dryRun bool) (removed int, freedBytes int64, err error) {
-	if err := s.EnsureMigrated(); err != nil {
-		return 0, 0, err
-	}
-	keep, err := s.policyBlobKeepSet(ownDevice, policies, extraKeep)
-	if err != nil {
-		return 0, 0, err
-	}
-	removed, freedBytes, err = s.walkAndPruneBlobs(keep, minAge, dryRun)
-	if err == nil && !dryRun && minAge > 0 {
-		_ = s.CleanOldBackup(7 * 24 * time.Hour)
-	}
-	return removed, freedBytes, err
-}
-
-func (s *Store) policyBlobKeepSet(ownDevice string, policies []MountPolicy, extraKeep map[string]bool) (map[string]bool, error) {
-	keep := make(map[string]bool, len(extraKeep))
-	for blob := range extraKeep {
-		if blob != "" {
-			keep[blob] = true
-		}
-	}
-
-	meta, err := s.readFoldMeta(s.db.r)
-	if err != nil {
-		return nil, err
-	}
-	if meta.HasIgnorePut && meta.LatestIgnorePut.Blob != "" {
-		keep[meta.LatestIgnorePut.Blob] = true
-	}
-	if meta.HasIgnoreWinner && meta.IgnoreWinner.Blob != "" {
-		keep[meta.IgnoreWinner.Blob] = true
-	}
-
-	st, err := s.LoadSync()
-	if err != nil {
-		return nil, err
-	}
-	if ownDevice == "" && st.Device != "" {
-		ownDevice = st.Device
-	}
-	if err := s.addUnpushedKeepBlobs(keep, ownDevice, st); err != nil {
-		return nil, err
-	}
-
-	var activePolicies []MountPolicy
-	for _, p := range policies {
-		if !p.Paused && p.MountID != "" {
-			activePolicies = append(activePolicies, p)
-		}
-	}
-	if len(activePolicies) > 0 {
-		type matKey struct {
-			path string
-			blob string
-		}
-		mountHas := make([]map[matKey]bool, len(activePolicies))
-		for i, p := range activePolicies {
-			m := make(map[matKey]bool)
-			rows, err := s.db.r.Query(`SELECT path, blob FROM mount_files WHERE mount_id = ? AND blob != ''`, p.MountID)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var rel, blob string
-				if err := rows.Scan(&rel, &blob); err != nil {
-					_ = rows.Close()
-					return nil, err
-				}
-				m[matKey{path: rel, blob: blob}] = true
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			_ = rows.Close()
-			mountHas[i] = m
-		}
-
-		rows, err := s.db.r.Query(`SELECT path, blob, size FROM fold_winners WHERE kind = 'put' AND blob != ''`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var rel, blob string
-			var size int64
-			if err := rows.Scan(&rel, &blob, &size); err != nil {
-				return nil, err
-			}
-			if keep[blob] {
-				continue
-			}
-			for i, p := range activePolicies {
-				if p.wants(rel, size) && !mountHas[i][matKey{path: rel, blob: blob}] {
-					keep[blob] = true
-					break
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return keep, nil
 }
 
 func (s *Store) addUnpushedKeepBlobs(keep map[string]bool, ownDevice string, st SyncState) error {
@@ -1195,21 +852,14 @@ func (s *Store) PlanPruneLocalBlobsForDevice(ownDevice string, extraKeep map[str
 }
 
 func (s *Store) pruneLocalBlobs(ownDevice string, extraKeep map[string]bool, minAge time.Duration, dryRun bool) (removed int, freedBytes int64, err error) {
-	keep, err := s.blobKeepSet(ownDevice, extraKeep, true)
+	keep, err := s.blobKeepSet(ownDevice, extraKeep)
 	if err != nil {
 		return 0, 0, err
 	}
 	return s.walkAndPruneBlobs(keep, minAge, dryRun)
 }
 
-// UnevictableBlobs is the prune's keep set minus the current fold: every blob
-// recorded in mount_files, the .bdriveignore winners, and every blob and base
-// of this device's unpushed ops and of all ops at their paths.
-func (s *Store) UnevictableBlobs(ownDevice string, extraKeep map[string]bool) (map[string]bool, error) {
-	return s.blobKeepSet(ownDevice, extraKeep, false)
-}
-
-func (s *Store) blobKeepSet(ownDevice string, extraKeep map[string]bool, withFold bool) (map[string]bool, error) {
+func (s *Store) blobKeepSet(ownDevice string, extraKeep map[string]bool) (map[string]bool, error) {
 	if err := s.EnsureMigrated(); err != nil {
 		return nil, err
 	}
@@ -1240,25 +890,23 @@ func (s *Store) blobKeepSet(ownDevice string, extraKeep map[string]bool, withFol
 	if err != nil {
 		return nil, err
 	}
-	if withFold {
-		wrows, err := s.db.r.Query(`SELECT DISTINCT blob FROM fold_winners WHERE kind = 'put' AND blob != ''`)
-		if err != nil {
-			return nil, err
-		}
-		for wrows.Next() {
-			var blob string
-			if err := wrows.Scan(&blob); err != nil {
-				_ = wrows.Close()
-				return nil, err
-			}
-			keep[blob] = true
-		}
-		if err := wrows.Err(); err != nil {
+	wrows, err := s.db.r.Query(`SELECT DISTINCT blob FROM fold_winners WHERE kind = 'put' AND blob != ''`)
+	if err != nil {
+		return nil, err
+	}
+	for wrows.Next() {
+		var blob string
+		if err := wrows.Scan(&blob); err != nil {
 			_ = wrows.Close()
 			return nil, err
 		}
-		_ = wrows.Close()
+		keep[blob] = true
 	}
+	if err := wrows.Err(); err != nil {
+		_ = wrows.Close()
+		return nil, err
+	}
+	_ = wrows.Close()
 	if meta.HasIgnorePut && meta.LatestIgnorePut.Blob != "" {
 		keep[meta.LatestIgnorePut.Blob] = true
 	}

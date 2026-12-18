@@ -237,6 +237,9 @@ any surviving sibling worktree, or stops without propagating deletes.
 
 ### Background sync
 
+If you still run v0.17.x, stop each project's daemon with that version of
+`bdrive stop` before upgrading. After upgrading, run `bdrive resume`.
+
 One background supervisor process runs per machine/user session:
 `bdrive daemon run`. It holds `~/.bdrive/daemon.lock` and writes
 `daemon.pid` and `daemon.log` alongside it. Each active project volume has

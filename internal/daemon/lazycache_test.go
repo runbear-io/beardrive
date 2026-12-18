@@ -116,6 +116,58 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 	rc.Close()
 }
 
+func TestPruneVolumeBlobsSharedAndReadOnlyWinners(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	m := supervisorMount(t)
+	proj, _, err := config.LoadProject(m.folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.Lazy = config.Lazy{Enabled: true, Threshold: 1, CacheMax: 1, Pinned: []string{"pin"}}
+	if _, err := config.SaveProject(m.folder, proj); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(m.volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	put := func(body string) string {
+		t.Helper()
+		sha, _, err := st.PutBlobBytes([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+	shared, locked, lazy := put("shared"), put("locked"), put("evict!")
+	var ops []journal.Op
+	for i, file := range []struct{ path, blob string }{
+		{"big", shared}, {"pin/copy", shared}, {"locked/file", locked}, {"lazy", lazy},
+	} {
+		seq := int64(i + 1)
+		ops = append(ops, journal.Op{Device: "peer", Seq: seq, Lamport: seq, Kind: journal.KindPut,
+			Path: file.path, Blob: file.blob, Size: 6, Mode: 0644})
+	}
+	if err := st.AppendRemoteOps("peer", ops); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{Device: "local", Lamport: 4, ReadOnly: []string{"locked/"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The pinned alias needs the shared bytes until it materializes. The
+	// read-only path must remain recoverable regardless of the LRU budget.
+	if n, _, err := PruneVolumeBlobs(st, 0, false); err != nil || n != 1 || st.HasBlob(lazy) || !st.HasBlob(shared) || !st.HasBlob(locked) {
+		t.Fatalf("pruned %d blobs, want only the lazy one: %v", n, err)
+	}
+	if err := st.SaveCache(m.mountID, map[string]store.CachedFile{"pin/copy": {Blob: shared, Size: 6}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := PruneVolumeBlobs(st, 0, false); err != nil || n != 1 || st.HasBlob(shared) || !st.HasBlob(locked) {
+		t.Fatalf("pruned %d blobs, want only the materialized copy: %v", n, err)
+	}
+}
+
 // An unpushed op's blob is never evicted, even when the only CURRENT path
 // with those bytes is a lazy one: push must upload it before the journal,
 // and nothing would fetch it back (review finding, BEA-349).

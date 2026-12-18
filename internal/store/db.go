@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 type dbHolder struct {
 	mu     sync.Mutex
@@ -85,7 +85,11 @@ func openDBPools(dbDir, dbPath string) (*dbHolder, error) {
 		return nil, fmt.Errorf("open writer sqlite: %w", err)
 	}
 	w.SetMaxOpenConns(1)
-	w.SetMaxIdleConns(1)
+	// Keep the connection that rewrites an older schema out of the sync
+	// pool. Reusing its pager after the first large reader scan can turn
+	// each winner probe into several page reads. All writer settings live
+	// in the DSN, so the first cycle opens a fully configured connection.
+	w.SetMaxIdleConns(0)
 	w.SetConnMaxIdleTime(0)
 	w.SetConnMaxLifetime(0)
 
@@ -104,6 +108,7 @@ func openDBPools(dbDir, dbPath string) (*dbHolder, error) {
 		_ = holder.close()
 		return nil, err
 	}
+	w.SetMaxIdleConns(1)
 	chmodDBSidecars(dbDir)
 	return holder, nil
 }
@@ -134,6 +139,14 @@ func initSchema(h *dbHolder) error {
 				return fmt.Errorf("upgrade ops schema: %w", err)
 			}
 		}
+		if err := addPruneCursorColumnsTx(tx); err != nil {
+			return fmt.Errorf("add prune cursor: %w", err)
+		}
+		if ver > 0 {
+			if err := recountOpCountersTx(tx); err != nil {
+				return fmt.Errorf("recount ops: %w", err)
+			}
+		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion)); err != nil {
 			return fmt.Errorf("set user_version: %w", err)
 		}
@@ -141,12 +154,80 @@ func initSchema(h *dbHolder) error {
 		if err := upgradeOpsTableDedupTx(tx); err != nil {
 			return fmt.Errorf("upgrade ops schema: %w", err)
 		}
+		// The rebuilt ops table carries no proof the cursor can vouch for.
+		if _, err := tx.Exec(`UPDATE fold_meta SET drained_gen = -1 WHERE id = 1`); err != nil {
+			return fmt.Errorf("reset prune cursor: %w", err)
+		}
+		if err := recountOpCountersTx(tx); err != nil {
+			return fmt.Errorf("recount ops: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema init: %w", err)
 	}
 	chmodDBSidecars(h.dbDir)
 	return nil
+}
+
+// pruneCursorColumns are fold_meta's PruneOldOps cursor (see pruneCursor).
+// Their defaults mean "no proof", so a schema-2 database gains them invalid,
+// and a schema-2 binary's REPLACE of the row resets them to invalid too.
+var pruneCursorColumns = []struct{ name, ddl string }{
+	{"drained_id", "drained_id INTEGER NOT NULL DEFAULT 0"},
+	{"drained_device", "drained_device TEXT NOT NULL DEFAULT ''"},
+	{"drained_seq", "drained_seq INTEGER NOT NULL DEFAULT 0"},
+	{"drained_gen", "drained_gen INTEGER NOT NULL DEFAULT -1"},
+}
+
+func addPruneCursorColumnsTx(tx *sql.Tx) error {
+	rows, err := tx.Query("PRAGMA table_info(fold_meta)")
+	if err != nil {
+		return err
+	}
+	have := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, c := range pruneCursorColumns {
+		if have[c.name] {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE fold_meta ADD COLUMN " + c.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recountOpCountersTx makes total_ops and device_heads.op_count equal the ops
+// table. PruneOldOps and appends maintain both by exact deltas and never
+// recount, so this runs once where an older store's counts enter that regime:
+// the upgrade of an existing database to schema 3 and the dedup rebuild,
+// whose INSERT OR IGNORE copy may drop rows. Only rows that are wrong change.
+func recountOpCountersTx(tx *sql.Tx) error {
+	if _, err := tx.Exec(`UPDATE device_heads SET op_count = n
+		FROM (SELECT h.device AS dev, (SELECT COUNT(*) FROM ops o WHERE o.device = h.device) AS n FROM device_heads h)
+		WHERE device_heads.device = dev AND device_heads.op_count != n`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE fold_meta SET total_ops = n
+		FROM (SELECT COUNT(*) AS n FROM ops)
+		WHERE id = 1 AND total_ops != n`)
+	return err
 }
 
 func hasOpsDedupSchema(q queryRunner) bool {
@@ -391,7 +472,11 @@ var schemaDDL = []string{
 		ignore_put_json TEXT NOT NULL DEFAULT '',
 		has_ignore_winner INTEGER NOT NULL DEFAULT 0,
 		ignore_winner_json TEXT NOT NULL DEFAULT '',
-		fold_gen INTEGER NOT NULL DEFAULT 0
+		fold_gen INTEGER NOT NULL DEFAULT 0,
+		drained_id INTEGER NOT NULL DEFAULT 0,
+		drained_device TEXT NOT NULL DEFAULT '',
+		drained_seq INTEGER NOT NULL DEFAULT 0,
+		drained_gen INTEGER NOT NULL DEFAULT -1
 	)`,
 	`INSERT OR IGNORE INTO fold_meta (id) VALUES (1)`,
 	`CREATE TABLE IF NOT EXISTS quarantine (

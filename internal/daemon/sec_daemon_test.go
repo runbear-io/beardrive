@@ -25,29 +25,12 @@ func init() {
 	}
 }
 
-// TestSec_Daemon_StopSignalsOnlyItsOwnDaemon
-//
-// Stop() takes its target from daemon.pid, a plain file whose contents nothing
-// binds to the process holding the lock. The package doc is explicit that the
-// pidfile outlives its process, and that a recycled pid used to read as a live
-// daemon — that hazard was closed for LIVENESS (the flock) and left open for
-// SIGNALLING: Stop still sends SIGTERM, and 5s later SIGKILL, to whatever
-// number the file names.
-//
-// Reaching that state needs no attacker at all. A daemon killed with -9 leaves
-// its pidfile behind (the deferred Remove never runs); the next daemon writes
-// its own pid only AFTER hold() returns, so between those two instants
-// Running() reports the old, possibly recycled, pid as the live daemon — and
-// Stop kills it. A same-user process that simply writes the file gets the same
-// primitive on demand.
-//
-// The secure behaviour: Stop must never signal a process that is not the
-// daemon holding this mount's lock.
+// Even a process whose command line looks like a daemon may be unrelated
+// to the held lock. The display pidfile must never authorize a signal.
 func TestSec_Daemon_StopSignalsOnlyItsOwnDaemon(t *testing.T) {
 	vdir := t.TempDir()
-
-	// A live, same-user process that is emphatically not a bdrive daemon.
 	victim := exec.Command("sleep", "600")
+	victim.Args[0] = "bdrive daemon run"
 	if err := victim.Start(); err != nil {
 		t.Skipf("cannot start a victim process: %v", err)
 	}
@@ -73,7 +56,9 @@ func TestSec_Daemon_StopSignalsOnlyItsOwnDaemon(t *testing.T) {
 	}
 
 	secdmnWritePid(t, vdir, victim.Process.Pid)
-	Stop(vdir)
+	if stopped, err := Stop(vdir); stopped || err == nil {
+		t.Fatalf("unverified pidfile: Stop = (%v, %v), want (false, error)", stopped, err)
+	}
 
 	select {
 	case <-exited:
@@ -346,7 +331,7 @@ func secdmnMount(t *testing.T) secdmnFixture {
 func secdmnRun(t *testing.T, m secdmnFixture) chan error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- Run(m.folder, 25*time.Millisecond, 25*time.Millisecond) }()
+	go func() { done <- Run(25*time.Millisecond, 25*time.Millisecond) }()
 	t.Cleanup(func() {
 		os.RemoveAll(filepath.Join(m.folder, ".bdrive"))
 		select {

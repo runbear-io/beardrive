@@ -450,7 +450,7 @@ func (s *Store) clearPartialMigrationState() error {
 		`DELETE FROM secrets`,
 		`DELETE FROM inbound_spool`,
 		`DELETE FROM read_spool`,
-		`UPDATE fold_meta SET total_ops=0, max_lamport=0, has_ignore_put=0, ignore_put_json='', has_ignore_winner=0, ignore_winner_json='', fold_gen=0 WHERE id=1`,
+		`UPDATE fold_meta SET total_ops=0, max_lamport=0, has_ignore_put=0, ignore_put_json='', has_ignore_winner=0, ignore_winner_json='', fold_gen=0, drained_gen=-1 WHERE id=1`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return err
@@ -606,7 +606,8 @@ func (s *Store) commitMigratedFold(winners map[string]journal.Op, heads map[stri
 		ignore_put_json = ?,
 		has_ignore_winner = ?,
 		ignore_winner_json = ?,
-		fold_gen = fold_gen + 1
+		fold_gen = fold_gen + 1,
+		drained_gen = -1
 		WHERE id = 1`,
 		totalOps, maxLamport, hasIgnPutInt, ignorePutJSON, hasIgnWinInt, ignoreWinJSON,
 	); err != nil {

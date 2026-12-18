@@ -564,23 +564,23 @@ func sec10Dead(t *testing.T) string {
 // CLI-specific input surface" by reading. Verified here.
 // ---------------------------------------------------------------------------
 
-// TestSec_DaemonCmd_RunRefusesAFolderThatIsNotAProject
-//
-// `bdrive daemon run <folder>` is hidden but registered, so it is reachable by
-// anything that can run the binary. Its one argument goes straight to
-// daemon.Run. A folder with no .bdrive/config.json must be refused rather than
-// having a daemon (and a volume store) created for it.
-func TestSec_DaemonCmd_RunRefusesAFolderThatIsNotAProject(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("BDRIVE_HOME", home)
-	plain := t.TempDir()
-
-	if _, err := seccliRun(t, daemonCmd(), []string{"run", plain}); err == nil {
-		t.Errorf("`bdrive daemon run %s` started a daemon for a folder that is not a project", plain)
+func TestSec_DaemonCmd_RunRejectsFolder(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	if _, err := seccliRun(t, daemonCmd(), []string{"run", t.TempDir()}); err == nil {
+		t.Fatal("daemon run accepted a folder")
 	}
-	// And it left no volume state behind for it.
-	if entries, err := os.ReadDir(filepath.Join(home, "volumes")); err == nil && len(entries) > 0 {
-		t.Errorf("a refused `daemon run` created %d volume store(s) under $BDRIVE_HOME", len(entries))
+	if _, err := os.Stat(filepath.Join(os.Getenv("BDRIVE_HOME"), "daemon.lock")); !os.IsNotExist(err) {
+		t.Fatalf("rejected folder reached supervisor startup: %v", err)
+	}
+
+	// Validate the enrolled case without starting a foreground supervisor
+	// that would block the test if the old argument were accepted.
+	run, args, err := daemonCmd().Find([]string{"run", sec10Project(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.ValidateArgs(args); err == nil {
+		t.Fatal("daemon run accepted an enrolled folder")
 	}
 }
 
