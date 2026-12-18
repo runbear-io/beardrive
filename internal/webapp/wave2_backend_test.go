@@ -136,7 +136,8 @@ func TestWave2RestoreOlderAuthoredBlobIntoSiblingLiveRoom(t *testing.T) {
 	sha2 := shaOf(v2)
 	typeInto(doc, "version three\n")
 	b.snapshotRoom(context.Background(), room)
-	if !b.contains(context.Background(), doc, p.ID, sha2) {
+	v2State, err := b.boundRoomState(context.Background(), p.ID, "notes.md", sha2, "")
+	if err != nil || v2State == nil || !knows(doc.EncodeStateAsUpdate(), v2State) {
 		t.Fatal("test did not retain v2 Yjs history")
 	}
 	head := b.roomHeadRecord(context.Background(), p.ID, "notes.md")

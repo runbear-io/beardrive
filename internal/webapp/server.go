@@ -288,6 +288,7 @@ type Server struct {
 	arch       map[string]*archiveEntry
 	archClosed bool
 	bgWG       sync.WaitGroup
+	roomGCOnce sync.Once
 
 	wikiLinkCache      sync.Map // blob SHA -> bool (whether rendered HTML has href="wiki:")
 	wikiLinkCacheCount atomic.Int64

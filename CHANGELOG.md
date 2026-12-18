@@ -5,6 +5,8 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+- Opening a document on a second hub no longer duplicates edits during a save. Hubs now associate editing history with a specific file version. For rolling upgrades, see [hub configuration](web/docs/src/content/docs/reference/hub-config.md#upgrading-hubs-with-live-editing). [#403](https://github.com/runbear-io/beardrive/issues/403)
+
 ## v0.22.0 — 2026-12-18
 
 **If you still use v0.17.x, run `bdrive stop` in each project with the old binary before upgrading. Run `bdrive resume` afterward.** The supervisor no longer takes over those per-project daemons automatically. `bdrive daemon run` now rejects a folder argument. A PID file alone cannot authorize stopping a process.

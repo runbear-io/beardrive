@@ -185,11 +185,22 @@ func (r *RemoteSource) uploadSpooledIfReportExisted(ctx context.Context, p strin
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return false, err
 	}
-	// Blob before journal, always.
+	// The publication is private to this upload. Wait for both immutable
+	// objects before entering the operation transaction, including on error.
+	var staged chan error
+	if snap, _ := ctx.Value(snapshotPutStateKey{}).(*snapshotPutState); snap != nil && snap.stage != nil {
+		staged = make(chan error, 1)
+		go func() { staged <- snap.stage() }()
+	}
 	if detectExisted {
 		existed, err = r.putBlobCreateFirst(ctx, blob, tmp, size)
 	} else {
 		err = r.putBlob(ctx, blob, tmp, size)
+	}
+	if staged != nil {
+		if stageErr := <-staged; stageErr != nil {
+			return false, fmt.Errorf("stage room state: %w", stageErr)
+		}
 	}
 	if err != nil {
 		return false, fmt.Errorf("push blob: %w", err)
@@ -1134,6 +1145,37 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	// journals the op lands on — the only place a write from another hub
 	// process is guaranteed to be seen.
 	snapState, _ := r.Context().Value(snapshotPutStateKey{}).(*snapshotPutState)
+	original := r
+	if rs, ok := up.(*RemoteSource); ok && rs.ops != nil {
+		project := projectID(r)
+		publication := snapState
+		if publication == nil {
+			// A browser upload may be a save of the already-live document.
+			// Bind its identity before another process can observe the file.
+			if doc, _, live := s.rooms().get(project + "/" + p); live {
+				state := doc.EncodeStateAsUpdate()
+				if text, valid := replayed(state); valid && roomStateHash([]byte(text)) == blob {
+					publication = &snapshotPutState{raw: state}
+					r = r.WithContext(context.WithValue(r.Context(), snapshotPutStateKey{}, publication))
+				}
+			}
+		}
+		if publication != nil && publication.raw != nil {
+			publication.publication = &roomPublication{project: project, path: p, sha: blob}
+			publication.stage = func() error {
+				ref, err := s.stageRoomState(r.Context(), project, publication.raw)
+				publication.publication.digest = ref
+				return err
+			}
+			if createOnly {
+				if err := publication.stage(); err != nil {
+					http.Error(w, "cannot stage room state", http.StatusBadGateway)
+					return
+				}
+				publication.stage = nil
+			}
+		}
+	}
 	switch rs, ok := up.(*RemoteSource); {
 	case createOnly:
 		err = s.createAbsent(r.Context(), v, up, p, tmp, size, blob, s.requestUser(r))
@@ -1148,6 +1190,7 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	}
 	var stale *staleWriteError
 	if errors.As(err, &stale) {
+		r = original
 		// The write that beat this one landed between the check above and the
 		// append (another hub process): merged the same way, when it can be.
 		head := stale.head
@@ -1178,6 +1221,10 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	if billed > 0 {
 		s.quota().RecordUsage(org, billed)
 	}
+	if pub, _ := r.Context().Value(snapshotPutStateKey{}).(*snapshotPutState); pub != nil && pub.publication != nil && len(pub.raw) > 0 {
+		s.shadowRoomHistory(r.Context(), projectID(r), p, blob, pub.raw)
+	}
+	r = original
 	v.invalidate()
 	s.dataWrotePathWithBody(r.Context(), projectID(r), p, blob, tmp)
 	if rs, ok := v.source.(*RemoteSource); ok {

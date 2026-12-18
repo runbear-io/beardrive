@@ -386,6 +386,22 @@ func (s *OpStore) migrate() error {
 			updated_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, path)
 		)`},
+		{"table", "ydoc_states", `CREATE TABLE IF NOT EXISTS ydoc_states (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			win ` + pathCol + `,
+			sha TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			PRIMARY KEY (project, path, win)
+		)`},
+		{"index", "ydoc_states_digest", `CREATE INDEX IF NOT EXISTS ydoc_states_digest ON ydoc_states (project, digest)`},
+		{"table", "ydoc_pending", `CREATE TABLE IF NOT EXISTS ydoc_pending (
+			project TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			expires BIGINT NOT NULL,
+			PRIMARY KEY (project, digest)
+		)`},
+		{"index", "ydoc_pending_expiry", `CREATE INDEX IF NOT EXISTS ydoc_pending_expiry ON ydoc_pending (expires)`},
 		{"table", "hub_revisions", `CREATE TABLE IF NOT EXISTS hub_revisions (
 			revision TEXT PRIMARY KEY,
 			last_active_ms BIGINT NOT NULL
@@ -1326,6 +1342,9 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		if err := req.ScopeCheck(committed); err != nil {
 			return CommitOpsResult{}, err
 		}
+	}
+	if err := s.bindRoomPublicationTx(ctx, tx, req.Project, committed); err != nil {
+		return CommitOpsResult{}, err
 	}
 
 	if req.RequireKeepExisting && jdev != "" && req.StampDevice.ID == "" {
