@@ -1161,6 +1161,12 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 			}
 		}
 		if publication != nil && publication.raw != nil {
+			// A legacy reader truncates a larger mirror. Refuse before
+			// either the normal or the create-only path publishes a file.
+			if s.Collab.LegacyHistory && len(publication.raw) > maxHistoryBytes {
+				http.Error(w, errLegacyRoomSize.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
 			publication.publication = &roomPublication{project: project, path: p, sha: blob}
 			publication.stage = func() error {
 				ref, err := s.stageRoomState(r.Context(), project, publication.raw)

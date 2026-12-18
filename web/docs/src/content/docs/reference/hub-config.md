@@ -95,6 +95,11 @@ instances, including their live WebSockets, then turn the setting off once
 the rollback window closes. Old instances can still duplicate an edit while
 they serve a room. To avoid that risk, drain them before admitting new sessions.
 
+Older hubs can read only 8 MiB of edit history per version. With the mirror
+enabled, saves over that limit return HTTP 413 and the previous file stays
+visible. Keep the editor open, finish draining the old hubs, disable the
+mirror, and retry. If large histories are expected, drain first instead.
+
 If an editor keeps retrying, check the process holding the document's write
 lease and its storage errors. Let that process finish saving and drain it
 gracefully before restarting it. A replacement can take over when the lease
@@ -104,7 +109,8 @@ The hub saves history in chunks of up to 8 MiB. If a saved history exceeds
 `collab.history_read_limit`, the hub refuses to reopen the document for editing.
 Raise the limit on all instances after checking the available memory per
 concurrent editor. The value is in bytes, with an 8 MiB minimum and a
-64 MiB default when omitted or zero. Saving the file still works above the limit.
+64 MiB default when omitted or zero. This read limit is independent of the
+8 MiB compatibility limit on saves.
 
 ## MCP (agent access)
 

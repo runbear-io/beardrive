@@ -167,6 +167,27 @@ func TestAtomicFailedPublicationLeavesFileAndRetries(t *testing.T) {
 	}
 }
 
+func TestAtomicOversizeLegacyMirrorRefusesPublication(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	a.Collab.LegacyHistory = true
+	ctx := context.Background()
+	room := p.ID + "/a.md"
+	putFile(t, a, p, "a.md", "base\n")
+	d := openRoom(t, a, room)
+	typeInto(d, "edit\n")
+	aux := d.GetText("aux")
+	d.Transact(func(txn *crdt.Transaction) { aux.Insert(txn, 0, strings.Repeat("z", maxHistoryBytes+64), nil) })
+	_, _, ok, failed := a.snapshotWithProof(ctx, room, false)
+	body, _, found, err := b.roomBytes(ctx, room)
+	if ok || failed == nil || failed.code != 413 || err != nil || !found || string(body) != "base\n" {
+		t.Fatalf("incompatible history published: ok=%v failure=%+v file=%q err=%v", ok, failed, body, err)
+	}
+	a.Collab.LegacyHistory = false
+	a.snapshotRoom(ctx, room)
+	assertBound(t, a, b, p, "a.md", d, "base\nedit\n")
+}
+
 func TestAtomicHistoryLimitPreservesSave(t *testing.T) {
 	fastRoom(t, time.Hour, time.Hour)
 	a, b, p := newHubPair(t)

@@ -30,6 +30,8 @@ const defaultRoomReadLimit = 8 * maxHistoryBytes
 
 var errRoomHistoryTooLarge = errors.New("editing history exceeds the hub's read limit")
 
+var errLegacyRoomSize = errors.New("editing history exceeds the 8 MiB compatibility limit; drain older hubs and disable collab.legacy_history before saving")
+
 func roomStateHash(state []byte) string {
 	sum := sha256.Sum256(state)
 	return hex.EncodeToString(sum[:])
@@ -84,6 +86,9 @@ func (o roomObject) key(i int) string {
 // stageRoomState completes before CommitOps acquires the project writer.
 // Interrupted uploads leave a pending row, never a visible file version.
 func (s *Server) stageRoomState(ctx context.Context, project string, state []byte) (string, error) {
+	if s.Collab.LegacyHistory && len(state) > maxHistoryBytes {
+		return "", errLegacyRoomSize
+	}
 	ref, err := roomStateRef(state)
 	if err != nil {
 		return "", err

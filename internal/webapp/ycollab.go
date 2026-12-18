@@ -3613,7 +3613,7 @@ const maxSeedBytes = 2 << 20
 const maxHistoryBytes = 8 << 20
 
 func roomLoadStatus(err error) int {
-	if errors.Is(err, errRoomHistoryTooLarge) {
+	if errors.Is(err, errRoomHistoryTooLarge) || errors.Is(err, errLegacyRoomSize) {
 		return http.StatusRequestEntityTooLarge
 	}
 	return http.StatusBadGateway
