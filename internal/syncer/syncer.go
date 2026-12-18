@@ -75,6 +75,12 @@ type Progress struct {
 
 // Session ties a working folder to its volume store and (optionally) remote.
 type Session struct {
+	// partial is a targeted cycle's path set (reconcile.go); nil on a full
+	// cycle and between cycles.
+	partial map[string]bool
+	// scopeUnknown records that this cycle's scope request failed and the
+	// last answer was kept.
+	scopeUnknown   bool
 	Folder         string
 	MountID        string // the stable project mount id from .bdrive/config.json
 	ExpectedRemote string
@@ -546,6 +552,7 @@ func (s *Session) loadScope(ctx context.Context, st *store.SyncState) (scopeMove
 		st.ReadOnly, st.Denied, st.ScopeTag = nil, nil, ""
 		return moved
 	case err != nil:
+		s.scopeUnknown = true
 		return false // unreachable: keep the last answer
 	}
 	ro, dn := sanePrefixes(got.ReadOnly), sanePrefixes(got.Deny)
@@ -825,12 +832,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	s.cacheDirty = false
 	s.opSyncActive = false
 	s.reclaimCandidates = nil
+	s.partial, s.scopeUnknown = nil, false
+	defer func() { s.partial = nil }()
 	res := &Result{}
-	roCache, err := s.Store.LoadCacheReadOnly(s.mountID())
-	if err != nil {
-		return nil, fmt.Errorf("load state: %w", err)
-	}
-	overlay := newCacheOverlay(roCache)
 	st, err := s.Store.LoadSync()
 	if err != nil {
 		return nil, fmt.Errorf("load sync state: %w", err)
@@ -933,6 +937,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	// Determine joining before raising the clock. Existing ops also identify
 	// a populated store whose sync state was not saved before a crash; a mount
 	// without a cache must adopt that state rather than start a fresh import.
+	eligible := s.reconcileEligible(proj, st, joining, hadCache, unpushedCount)
+	overlay, err := s.openOverlay(s.reconcilePolicy(proj, st), eligible && reconcileHint(hint), hint)
+	if err != nil {
+		return nil, fmt.Errorf("load state: %w", err)
+	}
 	_, hadCachedIgnore := overlay.get(IgnoreFile)
 	if foldErr == nil {
 		if foldMeta.TotalOps > 0 {
@@ -985,6 +994,12 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		// what this mount is demonstrably syncing already (vouchedFloor) instead
 		// of taking the file's word for it.
 		if st.IgnoreAccepted == "" && st.IgnorePulled == "" && !deviceJoining {
+			if text != "" || foldMeta.HasIgnorePut {
+				// vouchedFloor needs every path this mount syncs.
+				if err := s.expandOverlay(overlay); err != nil {
+					return nil, fmt.Errorf("load state: %w", err)
+				}
+			}
 			synced := make([]string, 0, overlay.len()+len(existingState))
 			overlay.forEach(func(rel string, _ store.CachedFile) {
 				synced = append(synced, rel)
@@ -1038,6 +1053,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	fullScan := hint == nil || hint.Full || joining || scopeMoved ||
 		st.IgnoreAccepted != oldAccepted || st.IgnorePulled != oldPulled ||
 		s.Prune || scanHintTouchesIgnore(hint)
+	if fullScan || !s.reconcileScopeClean(st) {
+		if err := s.expandOverlay(overlay); err != nil {
+			return nil, fmt.Errorf("load state: %w", err)
+		}
+	}
 	if fullScan {
 		hint = &ScanHint{Full: true, SkipPush: hint != nil && hint.SkipPush}
 	}
@@ -1052,6 +1072,11 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.ScanDuration = time.Since(scanStart)
 	if err != nil {
 		return nil, fmt.Errorf("scan: %w", err)
+	}
+	if s.partial != nil {
+		for _, op := range localOps {
+			s.partial[op.Path] = true
+		}
 	}
 	res.RetryPaths = retryPaths
 	renumberLocalOps := func() {
@@ -1254,18 +1279,27 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	}
 	seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, pushedSeq, int64(myOpCount))
 
-	fold, err := s.Store.ReplayFoldReadOnly()
+	if err := s.admitPulled(overlay, st, loadedSync, pulled, gone, blocked, res.Offline); err != nil {
+		return nil, fmt.Errorf("load state: %w", err)
+	}
+	var unpushedOps []journal.Op
+	if len(pulled) > 0 || unpushedCount > 0 {
+		unpushedOps, err = s.Store.OwnUnpushedOps(s.Device.ID, pushedSeq)
+		if err != nil {
+			return nil, fmt.Errorf("read own journal: %w", err)
+		}
+		if err := s.includePending(overlay, unpushedOps); err != nil {
+			return nil, fmt.Errorf("load pending paths: %w", err)
+		}
+	}
+	fold, err := s.cycleFold(overlay)
 	if err != nil {
 		return nil, fmt.Errorf("read journals: %w", err)
 	}
 	target := fold.Target
 
 	// 3. Preserve losing local edits as conflict copies.
-	if len(pulled) > 0 || unpushedCount > 0 {
-		unpushedOps, err := s.Store.OwnUnpushedOps(s.Device.ID, pushedSeq)
-		if err != nil {
-			return nil, fmt.Errorf("read own journal: %w", err)
-		}
+	if len(unpushedOps) > 0 {
 		conflictOps, err := s.conflictCopiesWithState(unpushedOps, seqBase, pulled, &st, nil, target)
 		if err != nil {
 			return nil, err
@@ -1282,6 +1316,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			}
 			if lastSeq := conflictOps[len(conflictOps)-1].Seq; lastSeq > seqBase {
 				seqBase = lastSeq
+			}
+			if err := s.expandOverlay(overlay); err != nil {
+				return nil, fmt.Errorf("load state: %w", err)
 			}
 			fold, err = s.Store.ReplayFoldReadOnly()
 			if err != nil {
@@ -1355,6 +1392,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			seqBase += int64(len(readopt))
 			if lastSeq := readopt[len(readopt)-1].Seq; lastSeq > ownMaxLocalSeq {
 				ownMaxLocalSeq = lastSeq
+			}
+			if err := s.expandOverlay(overlay); err != nil {
+				return nil, fmt.Errorf("load state: %w", err)
 			}
 			fold, err = s.Store.ReplayFoldReadOnly()
 			if err != nil {
@@ -1460,6 +1500,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 			seqBase += int64(len(pruneOps))
 			if lastSeq := pruneOps[len(pruneOps)-1].Seq; lastSeq > ownMaxLocalSeq {
 				ownMaxLocalSeq = lastSeq
+			}
+			if err := s.expandOverlay(overlay); err != nil {
+				return nil, fmt.Errorf("load state: %w", err)
 			}
 			fold, err = s.Store.ReplayFoldReadOnly()
 			if err != nil {
@@ -1594,6 +1637,13 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		s.Store.SetIgnoreFingerprint(s.mountID(), postIgnoreFP)
 	} else if postIgnoreFP != preScanIgnoreFP {
 		s.Store.ClearIgnoreFingerprint(s.mountID())
+	}
+	// Stamp the store only when every path this cycle could judge ended
+	// reconciled, under the policy the next cycle will start from.
+	if eligible && !blocked && !res.Offline && len(res.RetryPaths) == 0 &&
+		postIgnoreFP == preScanIgnoreFP && st.IgnoreAccepted == oldAccepted && st.IgnorePulled == oldPulled &&
+		st.ScopeTag == loadedSync.ScopeTag && s.reconcileScopeClean(st) && reconciled(target, overlay, filter) {
+		s.markReconciled(s.reconcilePolicy(proj, st))
 	}
 	return res, nil
 }
@@ -2435,7 +2485,9 @@ func (s *Session) pullOpSyncerOverlay(ctx context.Context, osync remote.OpSyncer
 	}
 	remainingBudget := maxPeerJournals - len(existingDevs)
 	var newOps, priorPeerOps []journal.Op
-	bySlotCache := map[string]map[string]string{}
+	// Slots this pull has already taken, per device: the store holds only
+	// what earlier pulls wrote, and this pull appends after its last page.
+	added := map[string]map[int64]bool{}
 	pendingByDev := map[string][]journal.Op{}
 	var pendingOrder []string
 	seenDev := map[string]bool{}
@@ -2539,12 +2591,10 @@ func (s *Session) pullOpSyncerOverlay(ctx context.Context, osync remote.OpSyncer
 							existingDevs[op.Device] = true
 							remainingBudget--
 						}
-						bySlot := bySlotCache[op.Device]
-						if bySlot == nil {
-							bySlot = map[string]string{}
-							bySlotCache[op.Device] = bySlot
+						if added[op.Device] == nil {
+							added[op.Device] = map[int64]bool{}
 						}
-						bySlot[opSlot(op)] = opID(op)
+						added[op.Device][op.Seq] = true
 					}
 					newOps = append(newOps, op)
 				}
@@ -2568,7 +2618,7 @@ func (s *Session) pullOpSyncerOverlay(ctx context.Context, osync remote.OpSyncer
 		if existingDevs[s.Device.ID] {
 			remainingBudget--
 		}
-		clear(bySlotCache)
+		clear(added)
 		pendingByDev = map[string][]journal.Op{}
 		pendingOrder = nil
 		seenDev = map[string]bool{}
@@ -2625,31 +2675,28 @@ func (s *Session) pullOpSyncerOverlay(ctx context.Context, osync remote.OpSyncer
 					}
 					seenDev[dev] = true
 				}
-				bySlot, cached := bySlotCache[dev]
-				if !cached {
-					if needForget {
-						bySlot = map[string]string{}
-					} else {
-						existing, _ := s.Store.DeviceOps(dev)
-						bySlot = make(map[string]string, len(existing))
-						for _, eop := range existing {
-							bySlot[opSlot(eop)] = opID(eop)
-						}
+				// A slot (device, seq) already held keeps its first op. Once
+				// peer journals are to be forgotten, what the store holds no
+				// longer counts.
+				var stored map[int64]bool
+				if !needForget {
+					var serr error
+					if stored, serr = s.Store.ExistingSlots(dev, byDev[dev]); serr != nil {
+						return nil, nil, serr
 					}
-					bySlotCache[dev] = bySlot
+				}
+				taken := added[dev]
+				if taken == nil {
+					taken = map[int64]bool{}
+					added[dev] = taken
 				}
 				var toAppend []journal.Op
 				for _, op := range byDev[dev] {
-					slot := opSlot(op)
-					id := opID(op)
-					pulledSet[slot] = true
-					if prevID, exists := bySlot[slot]; exists {
-						if prevID != id {
-							continue
-						}
+					pulledSet[opSlot(op)] = true
+					if stored[op.Seq] || taken[op.Seq] {
 						continue
 					}
-					bySlot[slot] = id
+					taken[op.Seq] = true
 					toAppend = append(toAppend, op)
 					newOps = append(newOps, op)
 				}
@@ -2716,14 +2763,32 @@ func (s *Session) pullOpSyncerOverlay(ctx context.Context, osync remote.OpSyncer
 }
 
 func (s *Session) finishPullOverlay(ctx context.Context, st *store.SyncState, newOps, gone []journal.Op, ov *cacheOverlay) ([]journal.Op, []journal.Op, error) {
-	fold, foldErr := s.Store.ReplayFoldReadOnly()
+	touched := map[string]bool{}
+	for _, op := range newOps {
+		touched[op.Path] = true
+	}
+	// Only the winners of touched paths are read below, so a targeted cycle
+	// reads just those (and loads their cache entries as chunk bases).
+	var fold store.FoldResult
+	var foldErr error
+	if s.partial != nil && len(touched) <= reconcileMaxPulled {
+		for p := range touched {
+			if unsafeRel(p) || neverSync(p) {
+				continue
+			}
+			if err := s.loadPartial(ov, p, false); err != nil {
+				return newOps, gone, err
+			}
+		}
+		fold, foldErr = s.Store.ReplayPaths(touched)
+	} else {
+		fold, foldErr = s.Store.ReplayFoldReadOnly()
+	}
 	if foldErr != nil {
 		return newOps, gone, foldErr
 	}
 	fetchList := make([]journal.Op, 0, len(newOps))
-	touched := map[string]bool{}
 	for _, op := range newOps {
-		touched[op.Path] = true
 		if op.Note == adoptNote && op.Kind == journal.KindPut && op.Blob != "" && !s.Store.HasBlob(op.Blob) {
 			fetchList = append(fetchList, op)
 		}
@@ -3053,8 +3118,17 @@ func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int6
 		// cycle — and the copy's name is derived from the loser, so without
 		// this the same bytes are re-journaled under the same path forever.
 		// Only reachable now that a collision is no longer required.
-		if kept, ok := state[conflictName(p, loser.DeviceName, loser.Time)]; ok &&
-			sameValue(kept.Blob, kept.Link, loser.Blob, loser.Link) {
+		copyPath := conflictName(p, loser.DeviceName, loser.Time)
+		kept, ok := state[copyPath]
+		if s.partial != nil && !s.partial[copyPath] {
+			winner, found, err := s.Store.LookupWinner(copyPath)
+			if err != nil {
+				return nil, err
+			}
+			ok = found && winner.Kind == journal.KindPut
+			kept = journal.FileState{Blob: winner.Blob, Link: winner.Link}
+		}
+		if ok && sameValue(kept.Blob, kept.Link, loser.Blob, loser.Link) {
 			continue
 		}
 		// Two people editing DIFFERENT parts of one text file is the common
@@ -3157,7 +3231,7 @@ func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int6
 			Seq: seqBase, Lamport: st.Lamport, Time: time.Now().UTC(),
 			Device: s.Device.ID, DeviceName: s.Device.Name, Author: s.Device.Author,
 			User: s.Account.Email, UserName: s.Account.Name,
-			Kind: journal.KindPut, Path: conflictName(p, loser.DeviceName, loser.Time),
+			Kind: journal.KindPut, Path: copyPath,
 			Blob: loser.Blob, Link: loser.Link, Size: loser.Size, Mode: loser.Mode,
 			Note: "conflict copy of " + p,
 		})

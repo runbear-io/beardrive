@@ -1709,29 +1709,7 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 	if lw == nil || lw.suppress == nil || upto == 0 {
 		return
 	}
-	var cache map[string]store.CachedFile
-	var loadErr error
-	var loadOnce sync.Once
-	getCache := func() map[string]store.CachedFile {
-		loadOnce.Do(func() {
-			cache, loadErr = st.LoadCacheReadOnly(mountID)
-		})
-		return cache
-	}
-	hasCachedDescendant := func(rel string) bool {
-		prefix := rel + "/"
-		for cachedRel := range cache {
-			if strings.HasPrefix(cachedRel, prefix) {
-				return true
-			}
-		}
-		return false
-	}
-	sameCachedFile := func(rel, abs string) bool {
-		cached, ok := cache[rel]
-		if !ok {
-			return false
-		}
+	sameCachedFile := func(abs string, cached store.CachedFile) bool {
 		info, err := os.Lstat(abs)
 		if err != nil {
 			return false
@@ -1745,14 +1723,17 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 			info.Size() == cached.Size && info.ModTime().UnixNano() == cached.MTimeNS
 	}
 	knownDirectory := func(rel, abs string) bool {
-		prefix := rel + "/"
-		known := false
-		found := make(map[string]bool)
-		err := filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
+		// A directory notification may hide edits to any descendant. Consume
+		// the matching subtree so a missing tracked child keeps the event too.
+		children, err := st.Subtree(mountID, rel)
+		if err != nil || len(children) == 0 {
+			return false
+		}
+		err = filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if path == abs {
+			if path == abs || d.IsDir() {
 				return nil
 			}
 			childRel, err := filepath.Rel(folder, path)
@@ -1760,31 +1741,16 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 				return err
 			}
 			childRel = filepath.ToSlash(childRel)
-			if d.IsDir() {
-				return nil
-			}
-			if !strings.HasPrefix(childRel, prefix) || !sameCachedFile(childRel, path) {
+			cached, ok := children[childRel]
+			if !ok || !sameCachedFile(path, cached) {
 				return os.ErrInvalid
 			}
-			known = true
-			found[childRel] = true
+			delete(children, childRel)
 			return nil
 		})
-		if err != nil || !known {
-			return false
-		}
-		for cachedRel := range cache {
-			if strings.HasPrefix(cachedRel, prefix) && !found[cachedRel] {
-				return false
-			}
-		}
-		return true
+		return err == nil && len(children) == 0
 	}
 	lw.suppress(root, upto, func(ev localWatchEvent) bool {
-		cache = getCache()
-		if loadErr != nil {
-			return true
-		}
 		rel, err := filepath.Rel(folder, ev.path)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true // keep: the path cannot be proven to be an echo
@@ -1797,13 +1763,15 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 		}
 		abs := filepath.Join(folder, filepath.FromSlash(rel))
 		if ev.op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-			_, cached := cache[rel]
 			_, statErr := os.Lstat(abs)
 			// A missing, untracked path is the only remove/rename that can be
 			// known to be a materialization echo. A tracked path must remain
 			// queued so scan can journal the deletion.
-			safe := !cached && !hasCachedDescendant(rel) && os.IsNotExist(statErr)
-			return !safe
+			if !os.IsNotExist(statErr) {
+				return true
+			}
+			tracked, err := st.TracksPathOrDescendant(mountID, rel)
+			return err != nil || tracked
 		}
 		if ev.directory {
 			// Directory creates from materialization are safe only when every
@@ -1812,7 +1780,8 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 		}
 		// Unknown paths, missing cache entries, and any stat/read mismatch stay
 		// queued for the next scan.
-		return !sameCachedFile(rel, abs)
+		cached, ok, err := st.CacheAt(mountID, rel)
+		return err != nil || !ok || !sameCachedFile(abs, cached)
 	})
 }
 
@@ -1833,200 +1802,6 @@ func cycleSafely(ctx context.Context, sess *syncer.Session, volDir string, logge
 		res, err = sess.CycleWithScanHint(ctx, hint)
 	}
 	return
-}
-
-func pruneVolumeBlobsSafely(volDir string, st *store.Store) {
-	if st == nil {
-		opened, err := store.Open(volDir)
-		if err != nil {
-			return
-		}
-		defer opened.Close()
-		st = opened
-	}
-	unlock, err := st.TryLock()
-	if err != nil || unlock == nil {
-		return
-	}
-	defer unlock()
-	_, _, _ = PruneVolumeBlobs(st, localBlobGCMinAge, false)
-	_ = st.Checkpoint("TRUNCATE")
-}
-
-// PruneVolumeBlobs removes (or, with dryRun, only counts) the local copies of
-// old versions in one volume store that active mounts already hold in their
-// worktrees and the hub already holds. It preserves unpushed own ops (and
-// their path histories), unmaterialized active mount needs, .bdriveignore
-// winners, and blobs younger than minAge.
-// The caller must hold the volume flock.
-func PruneVolumeBlobs(st *store.Store, minAge time.Duration, dryRun bool) (removed int, freed int64, err error) {
-	// The lazy policy of every active mount of the volume. A blob is evictable
-	// from the on-demand cache only when EVERY active mount treats its path as
-	// lazy, so a worktree that syncs everything never has its content evicted.
-	var mountPolicies []store.MountPolicy
-	var lazyPolicies []config.Lazy
-	allLazy := true
-	mounts, err := config.LoadMounts()
-	if err != nil {
-		return 0, 0, err
-	}
-	var readOnly, denied []string
-	if syncSt, sErr := st.LoadSync(); sErr == nil {
-		readOnly = syncSt.ReadOnly
-		denied = syncSt.Denied
-	}
-	var extraKeep map[string]bool
-	if len(readOnly) > 0 {
-		if fold, fErr := st.ReplayFoldReadOnly(); fErr == nil {
-			for rel, fs := range fold.Target {
-				if fs.Blob != "" && matchesAnyPrefix(rel, readOnly) && !matchesAnyPrefix(rel, denied) {
-					if extraKeep == nil {
-						extraKeep = make(map[string]bool)
-					}
-					extraKeep[fs.Blob] = true
-				}
-			}
-		}
-	}
-	volID := filepath.Base(st.Dir())
-	for mountID, m := range mounts {
-		resolvedVol := m.VolumeID
-		if resolvedVol == "" {
-			resolvedVol = mountID
-		}
-		if resolvedVol != volID {
-			continue
-		}
-		if store.PausedMount(st.Dir(), mountID) {
-			mountPolicies = append(mountPolicies, store.MountPolicy{
-				MountID: mountID,
-				Paused:  true,
-			})
-			continue
-		}
-		proj, ok, perr := config.LoadProject(m.Path)
-		if perr != nil || !ok {
-			allLazy = false
-			mountPolicies = append(mountPolicies, store.MountPolicy{MountID: mountID})
-			continue
-		}
-		if !proj.Lazy.Enabled {
-			allLazy = false
-		} else {
-			lazyPolicies = append(lazyPolicies, proj.Lazy)
-		}
-		mp := store.MountPolicy{
-			MountID:       mountID,
-			LazyEnabled:   proj.Lazy.Enabled,
-			LazyThreshold: proj.Lazy.Threshold,
-			LazyPinned:    proj.Lazy.Pinned,
-		}
-		if filter, ferr := syncer.LoadFilter(m.Path, proj.Include); ferr == nil {
-			lazy := proj.Lazy
-			flt := filter
-			mp.WantsPath = func(rel string, size int64) bool {
-				if config.ReservedPath(rel) || flt.Skip(rel) {
-					return false
-				}
-				for _, pre := range denied {
-					if strings.HasPrefix(rel, pre) {
-						return false
-					}
-				}
-				return !lazy.Applies(rel, size)
-			}
-		}
-		mountPolicies = append(mountPolicies, mp)
-	}
-	var ownDevice string
-	if dev, err := config.LoadDevice(); err == nil {
-		ownDevice = dev.ID
-	}
-	pruneExtra := extraKeep
-	if allLazy && len(lazyPolicies) > 0 {
-		if fold, ferr := st.ReplayFoldReadOnly(); ferr == nil {
-			lazyEverywhere := func(rel string, size int64) bool {
-				for _, p := range lazyPolicies {
-					if !p.Applies(rel, size) {
-						return false
-					}
-				}
-				return rel != ".bdriveignore"
-			}
-			lazyKeep := make(map[string]bool, len(extraKeep))
-			for k := range extraKeep {
-				lazyKeep[k] = true
-			}
-			for rel, fs := range fold.Target {
-				if fs.Blob != "" && lazyEverywhere(rel, fs.Size) {
-					lazyKeep[fs.Blob] = true
-				}
-			}
-			for rel, fs := range fold.Target {
-				if lazyKeep[fs.Blob] && !extraKeep[fs.Blob] && !lazyEverywhere(rel, fs.Size) {
-					delete(lazyKeep, fs.Blob)
-				}
-			}
-			pruneExtra = lazyKeep
-		}
-	}
-	removed, freed, err = st.PruneBlobsWithPolicy(ownDevice, mountPolicies, pruneExtra, minAge, dryRun)
-	if err != nil || !allLazy || len(lazyPolicies) == 0 {
-		return removed, freed, err
-	}
-	n, f, err := evictLazyCache(st, ownDevice, lazyPolicies, extraKeep, minAge, dryRun)
-	return removed + n, freed + f, err
-}
-
-func matchesAnyPrefix(rel string, prefixes []string) bool {
-	for _, pre := range prefixes {
-		if pre != "" && strings.HasPrefix(rel, pre) {
-			return true
-		}
-	}
-	return false
-}
-
-// evictLazyCache applies the on-demand cache cap (config.Lazy.CacheMax, the
-// smallest across the volume's mounts). Candidates are the current blobs of
-// paths every mount treats as lazy, minus everything the ordinary prune would
-// keep for another reason (store.UnevictableBlobs: every mount cache in the
-// volume, every blob and base of an unpushed op and the history at its
-// path) and minus any blob a non-lazy path also uses. What is left is
-// content the hub already holds and syncer.EnsureContent fetches back.
-func evictLazyCache(st *store.Store, ownDevice string, policies []config.Lazy, keep map[string]bool, minAge time.Duration, dryRun bool) (int, int64, error) {
-	capBytes := policies[0].CacheBytes()
-	for _, p := range policies[1:] {
-		capBytes = min(capBytes, p.CacheBytes())
-	}
-	fold, err := st.ReplayFoldReadOnly()
-	if err != nil {
-		return 0, 0, err
-	}
-	never, err := st.UnevictableBlobs(ownDevice, keep)
-	if err != nil {
-		return 0, 0, err
-	}
-	lazyEverywhere := func(rel string, size int64) bool {
-		for _, p := range policies {
-			if !p.Applies(rel, size) {
-				return false
-			}
-		}
-		return rel != ".bdriveignore"
-	}
-	candidates := map[string]bool{}
-	for rel, fs := range fold.Target {
-		if fs.Blob != "" && !never[fs.Blob] && lazyEverywhere(rel, fs.Size) {
-			candidates[fs.Blob] = true
-		}
-	}
-	for rel, fs := range fold.Target {
-		if candidates[fs.Blob] && !lazyEverywhere(rel, fs.Size) {
-			delete(candidates, fs.Blob) // same bytes at a small or pinned path
-		}
-	}
-	return st.EvictLazyBlobs(candidates, capBytes, minAge, dryRun)
 }
 
 // passPulled reports whether a tick just pulled every mount of the volume from

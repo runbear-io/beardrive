@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/store"
@@ -862,6 +863,59 @@ func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 		}
 		break
 	}
+}
+
+func TestMaterializationEchoDirectoryChanges(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	dir := filepath.Join(root, "a%_")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "child")
+	if err := os.WriteFile(file, []byte("one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCache("m", map[string]store.CachedFile{
+		"a%_/child":  {Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano()},
+		"a%_0/other": {}, "abc/other": {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string, op fsnotify.Op, directory, wantKeep bool) {
+		t.Helper()
+		w := &localFolderWatcher{suppress: func(_ string, _ uint64, keep func(localWatchEvent) bool) {
+			got := keep(localWatchEvent{path: path, op: op, directory: directory})
+			if got != wantKeep {
+				t.Errorf("%v %s: keep=%v, want %v", op, path, got, wantKeep)
+			}
+		}}
+		suppressMaterializationEchoes(w, root, root, "m", st, 1)
+	}
+	check(dir, fsnotify.Create, true, false)
+	check(filepath.Join(root, "a"), fsnotify.Rename, false, false)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	check(dir, fsnotify.Create, true, true)
+	check(file, fsnotify.Remove, false, true)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	// A directory's type may no longer be available by the time it vanishes.
+	check(dir, fsnotify.Rename, false, true)
+	if err := st.ApplyCacheDelta("m", nil, []string{"a%_/child"}); err != nil {
+		t.Fatal(err)
+	}
+	check(dir, fsnotify.Remove, false, false)
 }
 
 func TestSuppressMaterializationEchoesSkipsCacheLoadWhenNoPendingEvents(t *testing.T) {

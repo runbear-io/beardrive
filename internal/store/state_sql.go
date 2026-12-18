@@ -166,30 +166,8 @@ func (s *Store) loadCacheImmutable(mountID string) (map[string]CachedFile, error
 	}
 	s.mu.Unlock()
 
-	rows, qerr := s.db.r.Query(`SELECT path, blob, size, mode, mtime_ns, dev, ino, link
-		FROM mount_files WHERE mount_id = ?`, mountID)
-	if qerr != nil {
-		return nil, qerr
-	}
-	defer rows.Close()
-
-	out := make(map[string]CachedFile)
-	for rows.Next() {
-		var rel string
-		var cf CachedFile
-		var mode, dev, ino int64
-		if err := rows.Scan(&rel, &cf.Blob, &cf.Size, &mode, &cf.MTimeNS, &dev, &ino, &cf.Link); err != nil {
-			return nil, err
-		}
-		if !cleanRel(rel) {
-			continue
-		}
-		cf.Mode = uint32(mode)
-		cf.Dev = uint64(dev)
-		cf.Ino = uint64(ino)
-		out[rel] = cf
-	}
-	if err := rows.Err(); err != nil {
+	out, err := s.cacheRows(`WHERE mount_id = ?`, mountID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -205,6 +183,95 @@ func (s *Store) loadCacheImmutable(mountID string) (map[string]CachedFile, error
 	s.stateCaches[mountID] = cachedMountEntry{gen: dbGen, data: out}
 	s.mu.Unlock()
 	return out, nil
+}
+
+const selectCachedFiles = `SELECT path, blob, size, mode, mtime_ns, dev, ino, link FROM mount_files `
+
+// Reuse the Scan destinations while loading a full mount or a subtree.
+// database/sql retains the destination pointers for the duration of Scan.
+type cachedFileRow struct {
+	rel            string
+	cf             CachedFile
+	mode, dev, ino int64
+}
+
+func (r *cachedFileRow) scan(row rowScanner) error {
+	err := row.Scan(&r.rel, &r.cf.Blob, &r.cf.Size, &r.mode, &r.cf.MTimeNS, &r.dev, &r.ino, &r.cf.Link)
+	r.cf.Mode, r.cf.Dev, r.cf.Ino = uint32(r.mode), uint64(r.dev), uint64(r.ino)
+	return err
+}
+
+func (s *Store) cacheRows(where string, args ...any) (map[string]CachedFile, error) {
+	rows, err := s.db.r.Query(selectCachedFiles+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]CachedFile)
+	var row cachedFileRow
+	for rows.Next() {
+		if err := row.scan(rows); err != nil {
+			return nil, err
+		}
+		if cleanRel(row.rel) {
+			out[row.rel] = row.cf
+		}
+	}
+	return out, rows.Err()
+}
+
+// CacheAt reads one materialization fingerprint without loading the mount.
+func (s *Store) CacheAt(mountID, rel string) (CachedFile, bool, error) {
+	if err := validMountID(mountID); err != nil {
+		return CachedFile{}, false, err
+	}
+	if !cleanRel(rel) {
+		return CachedFile{}, false, nil
+	}
+	if err := s.EnsureMigrated(); err != nil {
+		return CachedFile{}, false, err
+	}
+	var row cachedFileRow
+	err := row.scan(s.db.r.QueryRow(selectCachedFiles+`WHERE mount_id = ? AND path = ?`, mountID, rel))
+	if err == sql.ErrNoRows {
+		return CachedFile{}, false, nil
+	}
+	return row.cf, err == nil, err
+}
+
+// Subtree returns only strict descendants. In SQLite's BINARY collation,
+// '0' immediately follows '/', so this range uses the mount's primary key
+// and treats wildcard characters in directory names literally.
+func (s *Store) Subtree(mountID, rel string) (map[string]CachedFile, error) {
+	if err := validMountID(mountID); err != nil {
+		return nil, err
+	}
+	if !cleanRel(rel) {
+		return nil, fmt.Errorf("invalid subtree path %q", rel)
+	}
+	if err := s.EnsureMigrated(); err != nil {
+		return nil, err
+	}
+	return s.cacheRows(`WHERE mount_id = ? AND path >= ? AND path < ?`, mountID, rel+"/", rel+"0")
+}
+
+// TracksPathOrDescendant lets the watcher check a removed directory without
+// materializing its potentially large subtree or relying on the event type.
+func (s *Store) TracksPathOrDescendant(mountID, rel string) (bool, error) {
+	if err := validMountID(mountID); err != nil {
+		return false, err
+	}
+	if !cleanRel(rel) {
+		return false, fmt.Errorf("invalid cache path %q", rel)
+	}
+	if err := s.EnsureMigrated(); err != nil {
+		return false, err
+	}
+	var tracked bool
+	err := s.db.r.QueryRow(`SELECT EXISTS(SELECT 1 FROM mount_files WHERE mount_id = ? AND path = ?)
+		OR EXISTS(SELECT 1 FROM mount_files WHERE mount_id = ? AND path >= ? AND path < ?)`,
+		mountID, rel, mountID, rel+"/", rel+"0").Scan(&tracked)
+	return tracked, err
 }
 
 func (s *Store) LoadCache(mountID string) (map[string]CachedFile, error) {

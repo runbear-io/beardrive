@@ -35,6 +35,7 @@ type Store struct {
 	flockHeld          atomic.Int32
 	mu                 sync.Mutex
 	stateCaches        map[string]cachedMountEntry
+	reconciled         map[string]reconcileStamp
 	ignoreFingerprints map[string][32]byte
 	cachedFold         FoldResult
 	cachedFoldGen      int64
