@@ -5,7 +5,12 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
-- Opening a document on a second hub no longer duplicates edits during a save. Hubs now associate editing history with a specific file version. For rolling upgrades, see [hub configuration](web/docs/src/content/docs/reference/hub-config.md#upgrading-hubs-with-live-editing). [#403](https://github.com/runbear-io/beardrive/issues/403)
+## v0.23.0 — 2026-12-18
+
+- Opening a document on a second hub during a save no longer repeats an edit. Each version retains its own editing history, even when two documents have identical contents. Previously saved duplicates remain in the file. [#425](https://github.com/runbear-io/beardrive/pull/425)
+- The hub adds two SQL tables on startup. Back up SQL and object storage together. For automatic cleanup of abandoned history uploads, allow deletion under each project's `ydoc/state/` prefix.
+- For a rolling upgrade, enable `collab.legacy_history` on new hubs until old writers drain and the rollback window closes. Mirrored saves require histories of at most 8 MiB. Drain old hubs before upgrading if you expect larger histories. [Upgrade and recovery instructions](web/docs/src/content/docs/reference/hub-config.md#upgrading-hubs-with-live-editing)
+- `collab.history_read_limit` controls how much encoded history the hub can load when reopening a document. The default is 64 MiB.
 
 ## v0.22.0 — 2026-12-18
 
