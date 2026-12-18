@@ -293,6 +293,23 @@ func TestAtomicOutsideWritesBindTheRoomState(t *testing.T) {
 	}
 }
 
+func TestAtomicFirstExternalVersionWithLiveHolder(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	_, a, b, p := connectTestRedisPair(t)
+	room := p.ID + "/empty.md"
+	ctx := context.Background()
+	putFile(t, a, p, "empty.md", "")
+	d := liveRoom(t, a, room, true)
+	if !a.holdLease(ctx, room) {
+		t.Fatal("missing lease")
+	}
+	typeInto(d, "first edit\n")
+	putFile(t, b, p, "empty.md", "first edit\n")
+	if got := replayOnto(t, b, room, d.EncodeStateAsUpdate()); got != "first edit\n" {
+		t.Fatalf("first external version replayed as %q", got)
+	}
+}
+
 // While another process holds the room, a newer unbound version is the
 // holder's to bind: a second process is sent there instead of splicing its
 // own copy, and builds on the holder's items once the room has ended.

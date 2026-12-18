@@ -1099,8 +1099,9 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 			s.rooms().rebase(room, sha)
 			return nil
 		}
-		if head.Win != "" && head.Win < win {
-			// Written from outside since a room last bound this path.
+		if head.Win <= win {
+			// Even the first external version can have a live editor: an
+			// empty file has no previous history to put in the head.
 			if seeded, err := s.seedUnbound(ctx, room, doc, text, sha, win); err != nil || seeded {
 				return err
 			}

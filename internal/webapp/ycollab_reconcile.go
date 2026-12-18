@@ -223,7 +223,7 @@ version, or its lease has passed to a process that binds it itself. Reports
 whether doc was seeded.
 */
 func (s *Server) seedUnbound(ctx context.Context, room string, doc *crdt.Doc, text, sha, win string) (bool, error) {
-	if s.collabRelay == nil || s.holdLease(ctx, room) {
+	if s.canSeedRoom(ctx, room) {
 		return false, nil
 	}
 	resp, handled, _ := s.tryRemoteYCollabRPC(ctx, room, collabRPCReq{Op: "peek"}, time.Second)
