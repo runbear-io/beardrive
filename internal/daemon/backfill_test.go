@@ -40,7 +40,7 @@ func TestBackfillKeepsRemotePassesComingWhileItLandsContent(t *testing.T) {
 	hub.failBlobs = n // the whole first download fails
 
 	m := watchMount(t, hub)
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Once the first cycle has spent its failures, a local edit brings the

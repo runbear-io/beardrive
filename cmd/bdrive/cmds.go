@@ -574,21 +574,11 @@ func daemonCmd() *cobra.Command {
 	}
 	var scanInterval, remoteInterval time.Duration
 	run := &cobra.Command{
-		Use:   "run [folder]",
+		Use:   "run",
 		Short: "Run the sync daemon in the foreground (internal)",
-		Args:  cobra.MaximumNArgs(1),
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 {
-				folder, err := absFolder(args)
-				if err != nil {
-					return err
-				}
-				if err := daemon.ValidateLegacyRunFolder(folder); err != nil {
-					return err
-				}
-				return daemon.Run(folder, scanInterval, remoteInterval)
-			}
-			return daemon.Run("", scanInterval, remoteInterval)
+			return daemon.Run(scanInterval, remoteInterval)
 		},
 	}
 	run.Flags().DurationVar(&scanInterval, "scan-interval", 3*time.Second, "local scan interval")

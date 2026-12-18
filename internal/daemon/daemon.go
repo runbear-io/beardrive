@@ -81,7 +81,7 @@ func Running(volDir string) (int, bool) {
 // RunningCurrent reports workers owned by the current-version global daemon.
 // Resume must not mistake a standalone legacy daemon for a current supervisor.
 func RunningCurrent(volDir string) (int, bool) {
-	pid, running := Running(volDir)
+	pid, running := lockPid(volDir)
 	if !running || pid <= 0 {
 		return 0, false
 	}
@@ -422,9 +422,6 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		return 0, err
 	}
 	defer logf.Close()
-	if err := reapLegacyDaemonIfNeeded(volDir); err != nil {
-		return 0, err
-	}
 	if pid, upgrade := globalNeedsUpgrade(); upgrade {
 		path, err := GlobalLockPath()
 		if err != nil {
@@ -435,7 +432,7 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		}
 	}
 	if volDir != "" {
-		if pid, running := Running(volDir); running && pid > 0 {
+		if pid, running := RunningCurrent(volDir); running {
 			return pid, nil
 		}
 	}
@@ -460,12 +457,15 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		}
 		time.Sleep(20 * time.Millisecond)
 		if volDir != "" {
-			if pid, running := Running(volDir); running && pid > 0 {
+			if pid, running := RunningCurrent(volDir); running {
 				return pid, nil
 			}
 		} else if pid, running := GlobalRunning(); running && pid > 0 {
 			return pid, nil
 		}
+	}
+	if volDir != "" && locked(LockPath(volDir)) {
+		return 0, fmt.Errorf("the supervisor could not take %s; stop the previous daemon before upgrading", LockPath(volDir))
 	}
 	return 0, fmt.Errorf("daemon did not come up within %s; see %s", startTimeout, globalLog)
 }
@@ -511,7 +511,7 @@ func Stop(volDir string) (bool, error) {
 		return false, nil
 	}
 	if pid <= 0 {
-		return stopLegacyUnannouncedDaemon(volDir)
+		return false, fmt.Errorf("daemon holds %s without a verified PID; retry after startup or stop it manually", LockPath(volDir))
 	}
 	otherActive, err := otherSupervisorVolumeRunning(volDir, pid)
 	if err != nil {
@@ -775,12 +775,7 @@ func activeVolumes() (map[string][]mountTarget, error) {
 }
 
 // Run owns the user-session lock and reconciles independently locked workers.
-func Run(folder string, scanInterval, remoteInterval time.Duration) error {
-	if folder != "" {
-		if err := ValidateLegacyRunFolder(folder); err != nil {
-			return err
-		}
-	}
+func Run(scanInterval, remoteInterval time.Duration) error {
 	if scanInterval <= 0 || remoteInterval <= 0 {
 		return fmt.Errorf("daemon intervals must be positive")
 	}
@@ -806,9 +801,6 @@ func Run(folder string, scanInterval, remoteInterval time.Duration) error {
 	}
 	pidPath, _ := GlobalPidPath()
 	defer os.Remove(pidPath)
-	if err := reapAllLegacyDaemons(); err != nil {
-		return err
-	}
 	// First-use identity creation must finish before workers start concurrently.
 	if _, err := config.LoadDevice(); err != nil {
 		return err
@@ -884,9 +876,6 @@ func Run(folder string, scanInterval, remoteInterval time.Duration) error {
 			}
 			if until, ok := backoffUntil[volDir]; ok && time.Now().Before(until) {
 				continue
-			}
-			if err := reapLegacyDaemonIfNeeded(volDir); err != nil {
-				return err
 			}
 			wctx, cancel := context.WithCancel(ctx)
 			w := &volumeWorker{

@@ -1261,7 +1261,7 @@ func TestWatchSuppressesThePoll(t *testing.T) {
 	hub := newFakeHub(t)
 	m := watchMount(t, hub)
 
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Long enough to be unambiguous: at remoteInterval=300ms an ungated poll
@@ -1292,7 +1292,7 @@ func TestPollResumesWhenTheStreamDies(t *testing.T) {
 	hub := newFakeHub(t)
 	m := watchMount(t, hub)
 
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Let it settle into the watched cadence first, or this measures the
@@ -1536,12 +1536,12 @@ func watchMount(t *testing.T, hub *fakeHub) watchFixture {
 	return watchFixture{folder: folder, volDir: vdir, mountID: p.ID}
 }
 
-func watchRun(t *testing.T, m watchFixture) chan error {
+func watchRun(t *testing.T) chan error {
 	t.Helper()
 	done := make(chan error, 1)
 	// remoteInterval 300ms keeps an ungated poll loud (~10 listings in 3s)
 	// while the watched cadence derived from it stays well outside the window.
-	go func() { done <- Run(m.folder, 100*time.Millisecond, 300*time.Millisecond) }()
+	go func() { done <- Run(100*time.Millisecond, 300*time.Millisecond) }()
 	return done
 }
 
@@ -1563,7 +1563,7 @@ func TestDaemon_PushConflictBacksOffWithoutKillingSSE(t *testing.T) {
 	hub.conflictPushes = true
 	hub.mu.Unlock()
 	m := watchMount(t, hub)
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Wait for the initial journal push 409 and open SSE stream.
@@ -1604,7 +1604,7 @@ func TestDaemon_PushConflictFailClosedUnparksOnLocalEditAndPullsPeers(t *testing
 	hub.conflictPushes = true
 	hub.mu.Unlock()
 	m := watchMount(t, hub)
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -1689,7 +1689,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.status426 = true
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)
@@ -1711,7 +1711,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.retryAfter = "5"
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)
@@ -1732,7 +1732,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.failList = true
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)

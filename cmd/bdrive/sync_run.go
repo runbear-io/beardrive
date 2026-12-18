@@ -66,7 +66,7 @@ func startSync(ctx context.Context, folder string, proj config.Project, foregrou
 	printCycle(res)
 
 	if foreground {
-		return daemon.Run(folder, scanInterval, remoteInterval)
+		return daemon.Run(scanInterval, remoteInterval)
 	}
 	pid, err := daemon.Start(folder, vdir, scanInterval, remoteInterval)
 	if err != nil {

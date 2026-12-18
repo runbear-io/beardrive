@@ -103,6 +103,9 @@ the local polling interval. Remote exchange defaults to every 10s, with local
 edits and remote events able to wake it sooner. Tune these intervals on
 `bdrive daemon run`, not on init.
 
+Upgrading from v0.17.x? Use the old `bdrive stop` in each project before
+upgrading, then run `bdrive resume` with the new version.
+
 ### `bdrive sync --note`
 
 Stamps session context — an agent session id, say — onto changes. It shows up in
