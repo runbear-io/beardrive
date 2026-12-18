@@ -10,6 +10,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 // A publication belongs to a single file operation. Neither the reference
@@ -196,6 +198,9 @@ func (s *Server) claimVersion(ctx context.Context, project, path, sha, win strin
 	if err != nil {
 		return nil, err
 	}
+	if err := s.stageLegacyMirror(ctx, project, sha, state); err != nil {
+		return nil, err
+	}
 	winner, err := ops.claimRoomState(ctx, project, path, sha, win, ref)
 	if err != nil {
 		return nil, err
@@ -203,12 +208,49 @@ func (s *Server) claimVersion(ctx context.Context, project, path, sha, win strin
 	if winner != ref {
 		return s.loadRoomState(ctx, project, winner)
 	}
-	s.shadowRoomHistory(ctx, project, path, sha, state)
 	return state, nil
 }
 
-func (s *Server) shadowRoomHistory(ctx context.Context, project, path, sha string, state []byte) {
-	if s.Collab.LegacyHistory {
-		s.storeRoomHistory(ctx, project, path, sha, state)
+// The old reader can address only one history per content hash. Never
+// overwrite another document's items, even if a later SQL commit fails.
+// The head itself advances only inside the version transaction.
+func (s *Server) stageLegacyMirror(ctx context.Context, project, sha string, state []byte) error {
+	if !s.Collab.LegacyHistory {
+		return nil
 	}
+	be, ok := s.projectBackend(project)
+	if !ok {
+		return errors.New("legacy room storage unavailable")
+	}
+	cp, ok := be.(remote.ConditionalPutter)
+	if !ok {
+		return errors.New("legacy history requires conditional object writes")
+	}
+	key := historyKey(sha)
+	_, err := cp.PutIf(ctx, key, bytes.NewReader(state), int64(len(state)), remote.VersionAbsent)
+	if !errors.Is(err, remote.ErrVersionMismatch) {
+		return err
+	}
+	// Undo can return to an earlier byte sequence. Advance that mirror
+	// only when the new state includes all earlier items and deletions.
+	rc, version, err := cp.GetVersioned(ctx, key)
+	if err != nil {
+		return err
+	}
+	prior, err := io.ReadAll(io.LimitReader(rc, maxHistoryBytes+1))
+	rc.Close()
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(prior, state) {
+		return nil
+	}
+	if len(prior) > maxHistoryBytes || !knows(state, prior) {
+		return errors.New("another editing history already uses this legacy key; drain older hubs and disable collab.legacy_history before saving")
+	}
+	if knows(prior, state) {
+		return nil
+	}
+	_, err = cp.PutIf(ctx, key, bytes.NewReader(state), int64(len(state)), version)
+	return err
 }

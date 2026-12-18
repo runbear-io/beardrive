@@ -97,8 +97,11 @@ they serve a room. To avoid that risk, drain them before admitting new sessions.
 
 Older hubs can read only 8 MiB of edit history per version. With the mirror
 enabled, saves over that limit return HTTP 413 and the previous file stays
-visible. Keep the editor open, finish draining the old hubs, disable the
-mirror, and retry. If large histories are expected, drain first instead.
+visible. A failed mirror write also prevents publication. Old hubs can
+represent only one history for identical file contents, so a conflicting
+history also blocks a mirrored save. Keep the editor open, finish draining
+the old hubs, disable the mirror, and retry. If large histories are expected,
+drain first instead.
 
 If an editor keeps retrying, check the process holding the document's write
 lease and its storage errors. Let that process finish saving and drain it

@@ -167,6 +167,86 @@ func TestAtomicFailedPublicationLeavesFileAndRetries(t *testing.T) {
 	}
 }
 
+type unavailableMirror struct {
+	remote.Backend
+	key string
+}
+
+func (u *unavailableMirror) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	if key == u.key {
+		return errors.New("legacy mirror unavailable")
+	}
+	return u.Backend.Put(ctx, key, r, n)
+}
+
+func TestAtomicMirrorFailurePreventsPublication(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	ctx := context.Background()
+	room := p.ID + "/a.md"
+	a.Collab.LegacyHistory = true
+	c := a.Root.(*casBackend)
+	deny := &unavailableMirror{Backend: c.Backend, key: p.ID + "/" + historyKey(shaOf("base\nedit\n"))}
+	c.Backend = deny
+	putFile(t, a, p, "a.md", "base\n")
+	d := openRoom(t, a, room)
+	typeInto(d, "edit\n")
+	_, _, ok, failure := a.snapshotWithProof(ctx, room, false)
+	body, _, _, err := b.roomBytes(ctx, room)
+	if ok || failure == nil || err != nil || string(body) != "base\n" {
+		t.Fatalf("mirror failure published %q, ok=%v err=%v", body, ok, err)
+	}
+	deny.key = ""
+	a.snapshotRoom(ctx, room)
+	assertBound(t, a, b, p, "a.md", d, "base\nedit\n")
+	legacy := b.roomHistory(ctx, p.ID, shaOf("base\nedit\n"))
+	if legacy == nil || !knows(legacy, d.EncodeStateAsUpdate()) {
+		t.Fatal("retry did not publish the matching mirror")
+	}
+}
+
+func TestAtomicLegacyMirrorUndoKeepsHistory(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, _, p := newHubPair(t)
+	a.Collab.LegacyHistory = true
+	room := p.ID + "/notes.md"
+	ctx := context.Background()
+	putFile(t, a, p, "notes.md", "initial paragraph\n")
+	d := openRoom(t, a, room)
+	x := d.GetText("body")
+	end := x.Len()
+	typeInto(d, "z")
+	a.snapshotRoom(ctx, room)
+	beforeUndo := d.EncodeStateAsUpdate()
+	d.Transact(func(tx *crdt.Transaction) { x.Delete(tx, end, 1) })
+	a.snapshotRoom(ctx, room)
+	mirror := a.roomHistory(ctx, p.ID, shaOf("initial paragraph\n"))
+	if !knows(mirror, beforeUndo) || !knows(mirror, d.EncodeStateAsUpdate()) {
+		t.Fatal("undo did not advance the mirror for the original content")
+	}
+}
+
+func TestAtomicMirrorCollisionLeavesFirstHistoryIntact(t *testing.T) {
+	a, _, p := newHubPair(t)
+	a.Collab.LegacyHistory = true
+	ctx := context.Background()
+	one, two := crdt.New(), crdt.New()
+	typeInto(one, "same")
+	typeInto(two, "same")
+	sha := shaOf("same")
+	for range 2 {
+		if err := a.stageLegacyMirror(ctx, p.ID, sha, one.EncodeStateAsUpdate()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.stageLegacyMirror(ctx, p.ID, sha, two.EncodeStateAsUpdate()); err == nil {
+		t.Fatal("overwrote independent legacy history")
+	}
+	if !bytes.Equal(a.roomHistory(ctx, p.ID, sha), one.EncodeStateAsUpdate()) {
+		t.Fatal("legacy history changed on conflict")
+	}
+}
+
 func TestAtomicOversizeLegacyMirrorRefusesPublication(t *testing.T) {
 	fastRoom(t, time.Hour, time.Hour)
 	a, b, p := newHubPair(t)

@@ -1170,8 +1170,14 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 			publication.publication = &roomPublication{project: project, path: p, sha: blob}
 			publication.stage = func() error {
 				ref, err := s.stageRoomState(r.Context(), project, publication.raw)
+				if err != nil {
+					return err
+				}
+				if err := s.stageLegacyMirror(r.Context(), project, blob, publication.raw); err != nil {
+					return err
+				}
 				publication.publication.digest = ref
-				return err
+				return nil
 			}
 			if createOnly {
 				if err := publication.stage(); err != nil {
@@ -1226,9 +1232,6 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 	}
 	if billed > 0 {
 		s.quota().RecordUsage(org, billed)
-	}
-	if pub, _ := r.Context().Value(snapshotPutStateKey{}).(*snapshotPutState); pub != nil && pub.publication != nil && len(pub.raw) > 0 {
-		s.shadowRoomHistory(r.Context(), projectID(r), p, blob, pub.raw)
 	}
 	r = original
 	v.invalidate()
