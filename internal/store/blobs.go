@@ -464,82 +464,45 @@ func (s *Store) MaterializeFileVerified(mountRoot, srcAbs, dstDir, expectedSHA s
 	return name, fi, err
 }
 
-// MaterializedBlobSet returns the distinct non-empty blob SHAs currently
-// recorded in mount_files across mountIDs (using idx_mount_files_blob / PK).
-func (s *Store) MaterializedBlobSet(mountIDs []string) (map[string]bool, error) {
-	if len(mountIDs) == 0 {
+// MatchingMaterializedBlobs filters a batch of missing hashes through the
+// covering index. A match is only a hint: it may belong to a paused mount or
+// a file that changed on disk. FindMaterializedBlob verifies the actual bytes.
+func (s *Store) MatchingMaterializedBlobs(shas []string) (map[string]bool, error) {
+	if len(shas) == 0 {
 		return nil, nil
 	}
 	if err := s.EnsureMigrated(); err != nil {
 		return nil, err
 	}
-	var rows *sql.Rows
-	var err error
-	if len(mountIDs) <= 500 {
-		placeholders := strings.Repeat("?,", len(mountIDs))
-		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, len(mountIDs))
-		for i, id := range mountIDs {
-			args[i] = id
+	found := make(map[string]bool)
+	err := forEachChunk(shas, func(chunk []string, args []any) error {
+		rows, err := s.db.r.Query(`SELECT DISTINCT blob FROM mount_files
+			WHERE blob != '' AND blob IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
 		}
-		rows, err = s.db.r.Query(`SELECT DISTINCT blob FROM mount_files WHERE blob != '' AND mount_id IN (`+placeholders+`)`, args...)
-	} else {
-		rows, err = s.db.r.Query(`SELECT DISTINCT blob FROM mount_files WHERE blob != ''`)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]bool)
-	for rows.Next() {
+		defer rows.Close()
 		var sha string
-		if err := rows.Scan(&sha); err != nil {
-			return nil, err
+		for rows.Next() {
+			if err := rows.Scan(&sha); err != nil {
+				return err
+			}
+			found[sha] = true
 		}
-		if sha != "" {
-			out[sha] = true
-		}
-	}
-	return out, rows.Err()
+		return rows.Err()
+	})
+	return found, err
 }
 
-// FindMaterializedBlob locates a regular worktree file matching expectedSHA via
-// idx_ops_blob -> mount_files PK, opens it via OpenRegularUnderRoot, verifies
-// its SHA-256, and returns the rewound open file.
+// FindMaterializedBlob returns a verified, rewound file from an active
+// mount. Only mount_files records a materialized copy. The partial index
+// on blob includes the primary key (mount_id, path) in traversal order.
 func (s *Store) FindMaterializedBlob(mountRoots map[string]string, expectedSHA string) (*os.File, error) {
 	if !blobSumRe.MatchString(expectedSHA) || len(mountRoots) == 0 {
 		return nil, os.ErrNotExist
 	}
 	if err := s.EnsureMigrated(); err != nil {
 		return nil, err
-	}
-
-	rows, err := s.db.r.Query(`SELECT DISTINCT path FROM ops WHERE blob = ?
-		UNION
-		SELECT path FROM fold_winners WHERE blob = ?
-		UNION
-		SELECT DISTINCT path FROM mount_files WHERE blob = ?`, expectedSHA, expectedSHA, expectedSHA)
-	if err != nil {
-		return nil, err
-	}
-	var candidatePaths []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if cleanRel(p) {
-			candidatePaths = append(candidatePaths, p)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	_ = rows.Close()
-	if len(candidatePaths) == 0 {
-		return nil, os.ErrNotExist
 	}
 
 	mountIDs := make([]string, 0, len(mountRoots))
@@ -550,17 +513,40 @@ func (s *Store) FindMaterializedBlob(mountRoots map[string]string, expectedSHA s
 	}
 	sort.Strings(mountIDs)
 
-	stmt, err := s.db.r.Prepare(`SELECT 1 FROM mount_files WHERE mount_id = ? AND path = ? AND blob = ?`)
-	if err != nil {
-		return nil, err
+	for _, id := range mountIDs {
+		f, err := s.findMountCopy(id, mountRoots[id], expectedSHA)
+		if !errors.Is(err, os.ErrNotExist) {
+			return f, err
+		}
 	}
-	defer stmt.Close()
+	return nil, os.ErrNotExist
+}
 
-	for _, mountID := range mountIDs {
-		root := mountRoots[mountID]
-		for _, rel := range candidatePaths {
-			var one int
-			if err := stmt.QueryRow(mountID, rel, expectedSHA).Scan(&one); err != nil {
+func (s *Store) findMountCopy(id, root, expectedSHA string) (*os.File, error) {
+	// Release the reader before hashing any files. A common hash (e.g. an
+	// empty file) can have thousands of paths, so page by the last path.
+	var paths [64]string
+	after := ""
+	for {
+		rows, err := s.db.r.Query(`SELECT path FROM mount_files
+			WHERE blob != '' AND blob = ? AND mount_id = ? AND path > ?
+			ORDER BY path LIMIT ?`, expectedSHA, id, after, len(paths))
+		if err != nil {
+			return nil, err
+		}
+		count := 0
+		for rows.Next() {
+			if err := rows.Scan(&paths[count]); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for _, rel := range paths[:count] {
+			if !cleanRel(rel) {
 				continue
 			}
 			abs := filepath.Join(root, filepath.FromSlash(rel))
@@ -578,8 +564,11 @@ func (s *Store) FindMaterializedBlob(mountRoots map[string]string, expectedSHA s
 			}
 			_ = f.Close()
 		}
+		if count < len(paths) {
+			return nil, os.ErrNotExist
+		}
+		after = paths[count-1]
 	}
-	return nil, os.ErrNotExist
 }
 
 // OpenVersionContent opens expectedSHA from .bdrive/blobs/ if present, falling
@@ -743,7 +732,7 @@ func (s *Store) batchUnreferencedKeepSet(candidates []string, policies []MountPo
 
 func (s *Store) addUnpushedKeepBlobs(keep map[string]bool, ownDevice string, st SyncState) error {
 	if ownDevice == "" || (st.Lamport == 0 && st.PushedOps == 0 && st.PushedSeq == 0 && !st.SnapshotSeeded) {
-		rows, err := s.db.r.Query(`SELECT DISTINCT blob, base FROM ops WHERE blob != '' OR base != ''`)
+		rows, err := s.db.r.Query(`SELECT blob, base FROM ops WHERE blob != '' OR base != ''`)
 		if err != nil {
 			return err
 		}
@@ -890,7 +879,9 @@ func (s *Store) blobKeepSet(ownDevice string, extraKeep map[string]bool) (map[st
 	if err != nil {
 		return nil, err
 	}
-	wrows, err := s.db.r.Query(`SELECT DISTINCT blob FROM fold_winners WHERE kind = 'put' AND blob != ''`)
+	// We already deduplicate in winners. Scan the table in storage order
+	// instead of visiting each row through the hash-ordered partial index.
+	wrows, err := s.db.r.Query(`SELECT blob FROM fold_winners WHERE kind = 'put' AND +blob != ''`)
 	if err != nil {
 		return nil, err
 	}

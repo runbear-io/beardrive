@@ -5,10 +5,16 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+- Local edits that haven't uploaded yet now keep the history needed to merge with later edits from teammates. This also reduces disk reads when restoring files from another worktree and cleaning up large projects. [#422](https://github.com/runbear-io/beardrive/issues/422)
+
 - If you use v0.17.x, stop each project's daemon before upgrading, then run `bdrive resume`. The supervisor now accepts only `bdrive daemon run` and refuses to signal a process identified solely by `daemon.pid`.
 
 - The sync daemon uses less CPU and memory on large projects by checking changed paths and local blobs during routine sync and cleanup. [#420](https://github.com/runbear-io/beardrive/issues/420)
 
+## v0.21.0 — 2026-12-18
+
+- The CLI migrated local journals and mount state to SQLite and can reuse verified files from active worktrees. [#419](https://github.com/runbear-io/beardrive/pull/419)
+- The MCP service added read-only connections and a `bdrive.projects.read` scope. [#418](https://github.com/runbear-io/beardrive/pull/418)
 - **Cloud SQL connector with IAM database authentication (opt-in):** a `postgres` database block can add `cloudsql: { instance, iam_authn, ip_type }` to reach Cloud SQL through the official Go connector, with no Cloud SQL Auth Proxy and, with `iam_authn`, no database password. Every Postgres pool the hub opens honors it. Configs without the block connect exactly as before. See [docs/self-hosting.md](docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
 - Building from source now needs Go 1.26 or later (the connector's minimum).
 

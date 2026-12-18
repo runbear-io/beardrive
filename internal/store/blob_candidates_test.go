@@ -2,9 +2,11 @@ package store
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,16 +30,22 @@ func putOp(dev string, seq int64, path, blob, base string) journal.Op {
 	}
 }
 
-// The index-lookup and full-table strategies answer the same keep rule on
-// random volumes: lazy and paused mounts, unpushed ops with their bases and
-// path histories, shared blobs, and history blobs no winner names.
-func TestPruneKeepSetLookupMatchesScan(t *testing.T) {
-	for seed := int64(1); seed <= 40; seed++ {
+// The path-ordered and full-table strategies both answer the policy rule a
+// plain Go reading of the fold and the mount caches gives, on random volumes
+// with several mounts (paused, lazy by size, pinned, filtered), shared blobs,
+// history blobs no winner names, duplicate candidates, and enough paths to
+// cross the query chunk size. WinnersForBlobs agrees with the fold too.
+func TestKeepPolicyNeedsMatchesOracle(t *testing.T) {
+	for seed := uint64(1); seed <= 30; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			r := rand.New(rand.NewPCG(uint64(seed), 420))
+			r := rand.New(rand.NewPCG(seed, 422))
+			nPaths := 12
+			if seed%5 == 0 {
+				nPaths = 2*blobQueryChunk + 37
+			}
 			s := openTestStore(t)
 			var blobs []string
-			for i := range 12 {
+			for i := range 2 + nPaths/8 {
 				sha, _, err := s.PutBlobBytes([]byte(fmt.Sprintf("c%d-%d", seed, i)))
 				if err != nil {
 					t.Fatal(err)
@@ -46,18 +54,15 @@ func TestPruneKeepSetLookupMatchesScan(t *testing.T) {
 			}
 			pick := func() string { return blobs[r.IntN(len(blobs))] }
 			var ops []journal.Op
-			for seq := int64(1); seq <= 30; seq++ {
-				base := ""
-				if r.IntN(3) == 0 {
-					base = pick()
+			for seq := int64(1); seq <= int64(2*nPaths); seq++ {
+				op := putOp("dev-a", seq, fmt.Sprintf("d%d/f%d", r.IntN(3), r.IntN(nPaths)), pick(), "")
+				op.Size = int64(r.IntN(200))
+				if r.IntN(10) == 0 {
+					op.Kind, op.Blob, op.Size = journal.KindDelete, "", 0
 				}
-				ops = append(ops, putOp("dev-a", seq, fmt.Sprintf("f%d.txt", r.IntN(10)), pick(), base))
+				ops = append(ops, op)
 			}
 			if err := s.AppendOps("dev-a", ops); err != nil {
-				t.Fatal(err)
-			}
-			pushed := int64(r.IntN(31))
-			if err := s.SaveSync(SyncState{Device: "dev-a", Lamport: 30, PushedSeq: pushed, PushedOps: pushed}); err != nil {
 				t.Fatal(err)
 			}
 			fold, err := s.ReplayFoldReadOnly()
@@ -65,42 +70,86 @@ func TestPruneKeepSetLookupMatchesScan(t *testing.T) {
 				t.Fatal(err)
 			}
 			var policies []MountPolicy
-			for m := range 3 {
+			caches := map[string]map[string]CachedFile{}
+			for m := range 4 {
 				id := fmt.Sprintf("m%d", m)
 				cache := map[string]CachedFile{}
 				for rel, fs := range fold.Target {
-					if r.IntN(2) == 0 {
+					switch r.IntN(3) {
+					case 0:
 						cache[rel] = CachedFile{Blob: fs.Blob, Size: fs.Size}
+					case 1:
+						cache[rel] = CachedFile{Blob: pick(), Size: fs.Size} // stale
 					}
 				}
 				if err := s.SaveCache(id, cache); err != nil {
 					t.Fatal(err)
 				}
-				skip := fmt.Sprintf("f%d.txt", r.IntN(10))
-				policies = append(policies, MountPolicy{
-					MountID:   id,
-					Paused:    r.IntN(4) == 0,
-					WantsPath: func(rel string, _ int64) bool { return rel != skip },
-				})
-			}
-			lookup, err := s.pruneKeepSet(blobs, "dev-a", policies)
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Add unreferenced candidates to exercise the dense plan on
-			// exactly the same volume, with the same expected live set.
-			dense := append([]string(nil), blobs...)
-			for i := range len(ops) {
-				dense = append(dense, fmt.Sprintf("%064x", i))
-			}
-			scan, err := s.pruneKeepSet(dense, "dev-a", policies)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, sha := range blobs {
-				if lookup[sha] != scan[sha] {
-					t.Fatalf("blob %s: lookup keep=%v, scan keep=%v", sha[:8], lookup[sha], scan[sha])
+				caches[id] = cache
+				p := MountPolicy{MountID: id, Paused: r.IntN(5) == 0}
+				switch m {
+				case 1:
+					p.LazyEnabled, p.LazyThreshold, p.LazyPinned = true, 100, []string{"d1"}
+				case 2:
+					skip := fmt.Sprintf("d%d/", r.IntN(3))
+					p.WantsPath = func(rel string, _ int64) bool { return !strings.HasPrefix(rel, skip) }
 				}
+				policies = append(policies, p)
+			}
+
+			wantKeep, wantGrace := map[string]bool{}, map[string]bool{}
+			for rel, fs := range fold.Target {
+				if fs.Blob == "" {
+					continue
+				}
+				for _, p := range policies {
+					if p.Paused {
+						continue
+					}
+					if !p.wants(rel, fs.Size) {
+						wantGrace[fs.Blob] = true
+						continue
+					}
+					if c, ok := caches[p.MountID][rel]; !ok || c.Blob != fs.Blob {
+						wantKeep[fs.Blob] = true
+					}
+				}
+			}
+
+			candidates := append(append([]string(nil), blobs...), blobs[0], fmt.Sprintf("%064x", seed))
+			for _, scan := range []bool{false, true} {
+				tx, err := s.db.r.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				keep, grace := map[string]bool{}, map[string]bool{}
+				err = keepPolicyNeedsTx(tx, candidates, policies, scan, keep, grace)
+				_ = tx.Rollback()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, sha := range candidates {
+					if keep[sha] != wantKeep[sha] {
+						t.Fatalf("scan=%v blob %s: keep=%v, want %v", scan, sha[:8], keep[sha], wantKeep[sha])
+					}
+					if !keep[sha] && grace[sha] != wantGrace[sha] {
+						t.Fatalf("scan=%v blob %s: lazyGrace=%v, want %v", scan, sha[:8], grace[sha], wantGrace[sha])
+					}
+				}
+			}
+
+			winners, err := s.WinnersForBlobs(candidates)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]journal.FileState{}
+			for rel, fs := range fold.Target {
+				if fs.Blob != "" {
+					want[rel] = fs
+				}
+			}
+			if !maps.Equal(winners, want) {
+				t.Fatalf("WinnersForBlobs = %d paths, want %d", len(winners), len(want))
 			}
 		})
 	}

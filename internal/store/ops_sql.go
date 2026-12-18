@@ -488,8 +488,9 @@ const pruneIncrementalMaxTail = 5000
 // with id <= drainedID was deleted or found ineligible, under device and
 // pushedSeq, by a search that returned fewer rows than its LIMIT while
 // fold_gen was gen. Such an op can become eligible again only through a newer
-// op on its path (id > drainedID), pushedSeq advancing past it, or a
-// .bdriveignore put moving the ignore guard. An incremental pass rechecks the
+// op on its path (id > drainedID), a push of the own op that held its path
+// pending (seq in (pushedSeq, new cutoff]), or a .bdriveignore put moving the
+// ignore guard. An incremental pass rechecks every op on the paths of the
 // first two. The third, and every other writer of ops or fold_winners
 // (snapshot, rebase, eviction, migration, an older binary), moves fold_gen,
 // and writeFoldMetaTx's REPLACE resets these columns to their defaults, so gen
@@ -1099,37 +1100,111 @@ func (s *Store) OpsForPaths(paths []string) ([]journal.Op, error) {
 }
 
 // PruneOldOps deletes up to batchLimit oldest pushed ops exceeding keepRecent,
-// while preserving unpushed own ops, fold_winners ops, LatestIgnorePut, and
-// monotonic device_heads.max_seq. While the persisted pruneCursor holds it
-// searches only paths touched since the last pass plus newly pushed own ops,
-// and a pass with nothing new reads a few rows and writes nothing. It never
-// changes a winner, so it leaves fold_gen and the fold cache alone.
+// while preserving fold_winners ops, LatestIgnorePut, monotonic
+// device_heads.max_seq, and every op on a path that still has an unpushed own
+// op: a pending edit merges against that path's history, so its common base
+// and every peer revision since must outlive the push. While the persisted
+// pruneCursor holds it searches only paths touched since the last pass plus
+// the paths a push released, and a pass with nothing new reads a few rows and
+// writes nothing. It never changes a winner, so it leaves fold_gen and the
+// fold cache alone.
 func (s *Store) PruneOldOps(ownDevice string, pushedSeq int64, keepRecent, batchLimit int) (int64, error) {
 	if err := s.EnsureMigrated(); err != nil {
 		return 0, err
 	}
-	if keepRecent < 0 {
-		keepRecent = 0
+	plan, err := s.planPrune(ownDevice, pushedSeq, keepRecent, batchLimit)
+	if err != nil || plan == nil {
+		return 0, err
 	}
+	return s.applyPrune(plan)
+}
+
+// pruneVictim is one op a prunePlan deletes.
+type pruneVictim struct {
+	id     int64
+	device string
+}
+
+// prunePlan is a prune pass chosen on a read snapshot. applyPrune executes it
+// only if fold_meta and the op id high-water mark still read exactly as they
+// did then; every writer of ops or fold_winners moves one of them.
+type prunePlan struct {
+	state     pruneState
+	ownDevice string
+	pushedSeq int64
+	limit     int64
+	victims   []pruneVictim
+}
+
+// planPrune selects what PruneOldOps would delete without taking the write
+// lock, so the search never holds up writers. It returns nil when the cursor
+// proves there is nothing to do.
+func (s *Store) planPrune(ownDevice string, pushedSeq int64, keepRecent, batchLimit int) (*prunePlan, error) {
+	keepRecent = max(keepRecent, 0)
 	if batchLimit <= 0 {
 		batchLimit = 5000
 	}
-
-	// Decide on a read snapshot first, so a steady-state cycle with nothing
-	// new since the last pass takes neither the write lock nor a write.
 	rtx, err := s.db.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	pre, err := readPruneState(rtx)
-	_ = rtx.Rollback()
-	if err != nil {
-		return 0, err
-	}
-	if pre.nothingToPrune(ownDevice, pushedSeq, keepRecent, batchLimit) {
-		return 0, nil
-	}
+	defer func() { _ = rtx.Rollback() }()
 
+	st, err := readPruneState(rtx)
+	if err != nil {
+		return nil, err
+	}
+	if st.nothingToPrune(ownDevice, pushedSeq, keepRecent, batchLimit) {
+		return nil, nil
+	}
+	plan := &prunePlan{state: st, ownDevice: ownDevice, pushedSeq: pushedSeq, limit: st.limit(keepRecent, batchLimit)}
+	ignDev, ignSeq := st.ignoreGuard()
+
+	// An op is the only one on its path only as that path's winner, so the
+	// full search streams just the paths with history rather than every op.
+	// An incremental pass narrows further to what the cursor has not proven:
+	// paths written since it, and whole paths whose pending own op was pushed.
+	from := `(SELECT path AS repeated_path FROM ops GROUP BY path HAVING COUNT(*) > 1) AS repeated
+		CROSS JOIN ops ON ops.path = repeated.repeated_path`
+	scope := ""
+	args := make([]any, 0, 10)
+	if st.incremental(ownDevice, pushedSeq) {
+		from = `ops`
+		scope = `(ops.path IN (SELECT path FROM ops WHERE id > ?)
+		     OR ops.path IN (SELECT path FROM ops WHERE is_remote = 0 AND device = ? AND seq > ? AND seq <= ?)) AND `
+		args = append(args, st.cursor.drainedID, ownDevice, st.cursor.pushedSeq, pushedSeq)
+	}
+	args = append(args, ownDevice, pushedSeq, ignDev, ignSeq, plan.limit)
+
+	rows, err := rtx.Query(`SELECT ops.id, ops.device FROM `+from+`
+		WHERE `+scope+`ops.path NOT IN (SELECT path FROM ops WHERE is_remote = 0 AND device = ? AND seq > ?)
+		  AND NOT (ops.device = ? AND ops.seq = ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM fold_winners fw
+			WHERE fw.path = ops.path AND fw.device = ops.device AND fw.seq = ops.seq
+		  )
+		ORDER BY ops.lamport ASC, ops.seq ASC, ops.id ASC
+		LIMIT ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v pruneVictim
+		if err := rows.Scan(&v.id, &v.device); err != nil {
+			return nil, err
+		}
+		plan.victims = append(plan.victims, v)
+	}
+	return plan, rows.Err()
+}
+
+// applyPrune deletes plan's victims and records the cursor under the write
+// lock. If anything wrote since the plan's snapshot it does nothing: the next
+// cycle plans again from the new state.
+func (s *Store) applyPrune(plan *prunePlan) (int64, error) {
 	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return 0, err
@@ -1140,63 +1215,12 @@ func (s *Store) PruneOldOps(ownDevice string, pushedSeq int64, keepRecent, batch
 	if err != nil {
 		return 0, err
 	}
-	if st.nothingToPrune(ownDevice, pushedSeq, keepRecent, batchLimit) {
+	if st != plan.state {
 		return 0, nil
 	}
-	limit := st.limit(keepRecent, batchLimit)
-	ignDev, ignSeq := st.ignoreGuard()
+	ownDevice, pushedSeq := plan.ownDevice, plan.pushedSeq
 
-	// The same eligibility and order as the full search; an incremental pass
-	// only narrows the candidates to what the cursor has not yet proven.
-	scope := ""
-	args := make([]any, 0, 9)
-	if st.incremental(ownDevice, pushedSeq) {
-		scope = `(path IN (SELECT path FROM ops WHERE id > ?)`
-		args = append(args, st.cursor.drainedID)
-		if pushedSeq > st.cursor.pushedSeq {
-			scope += ` OR (device = ? AND seq > ? AND seq <= ?)`
-			args = append(args, ownDevice, st.cursor.pushedSeq, pushedSeq)
-		}
-		scope += `) AND `
-	}
-	args = append(args, ownDevice, pushedSeq, ignDev, ignSeq, limit)
-
-	type opKey struct {
-		id  int64
-		dev string
-	}
-	rows, err := tx.Query(`SELECT id, device FROM ops
-		WHERE `+scope+`NOT (is_remote = 0 AND device = ? AND seq > ?)
-		  AND NOT (device = ? AND seq = ?)
-		  AND NOT EXISTS (
-			SELECT 1 FROM fold_winners fw
-			WHERE fw.path = ops.path AND fw.device = ops.device AND fw.seq = ops.seq
-		  )
-		ORDER BY lamport ASC, seq ASC, id ASC
-		LIMIT ?`,
-		args...,
-	)
-	if err != nil {
-		return 0, err
-	}
-	var toDelete []opKey
-	touchedDevs := make(map[string]int64)
-	for rows.Next() {
-		var k opKey
-		if err := rows.Scan(&k.id, &k.dev); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		toDelete = append(toDelete, k)
-		touchedDevs[k.dev]++
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, err
-	}
-	_ = rows.Close()
-
-	if len(toDelete) == 0 {
+	if len(plan.victims) == 0 {
 		next := pruneCursor{drainedID: st.maxID, device: ownDevice, pushedSeq: pushedSeq, gen: st.gen}
 		if next == st.cursor {
 			return 0, nil
@@ -1219,13 +1243,15 @@ func (s *Store) PruneOldOps(ownDevice string, pushedSeq int64, keepRecent, batch
 	defer delStmt.Close()
 
 	var deleted int64
-	for _, k := range toDelete {
-		res, err := delStmt.Exec(k.id)
+	touchedDevs := make(map[string]int64)
+	for _, v := range plan.victims {
+		res, err := delStmt.Exec(v.id)
 		if err != nil {
 			return 0, err
 		}
 		n, _ := res.RowsAffected()
 		deleted += n
+		touchedDevs[v.device] += n
 	}
 
 	for dev, n := range touchedDevs {
@@ -1238,7 +1264,7 @@ func (s *Store) PruneOldOps(ownDevice string, pushedSeq int64, keepRecent, batch
 	// leaves the cursor invalid and the next pass searches in full. A short
 	// batch drained everything up to the highest surviving id.
 	gen := st.gen
-	if int64(len(toDelete)) == limit {
+	if int64(len(plan.victims)) == plan.limit {
 		gen = -1
 	}
 	if _, err := tx.Exec(`UPDATE fold_meta SET total_ops = total_ops - ?,
