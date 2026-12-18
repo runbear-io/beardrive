@@ -432,14 +432,33 @@ classDiagram
         &lt;&lt;reearth/ygo, embedded&gt;&gt;
         +ServeHTTP websocket, behind proj(PermRead)
         +Authorize per connection, ReadOnly for a reader
-        +OnLoadDocument lease (no relay), seed from the newest stored state behind the ydoc/head fence
+        +OnLoadDocument load the committed version or claim an outside edit
         +OnLastPeer / OnUnloadDocument snapshot to the file
         +reconcile 409 or blind base: merge, keep, append, or park
         +AttachRelay cluster.Relay, one per process
         -collabRoomIdleTimeout 2m warm room after the last peer
         -snapshotMax 6s
     }
-    note for ydocs "ydoc/head/&lt;path&gt; holds {sha, win}: the blob of the newest stored state and the hex winKey of the journal op that produced it (a bare sha from an older hub still parses). A head write whose win sorts below the stored one is refused, so no older fold in any process can move the head backwards, and a seed whose current file is not the head's blob seeds from the file instead (freshRoomFile). knows() merges the other state into a scratch copy and asks whether anything changed, so a history holding deletions is compared by items AND delete set. A reconcile on a live room goes through moveDocLive: the move is computed on a private copy of one atomic snapshot and only the resulting item delta (anchored by ID) is applied, so it integrates around concurrent typing instead of landing at stale character offsets. A failed snapshot republishes the room's whole state to the relay and retries with backoff (snapshotRetryMax 30s)."
+    note for ydocs "Read the state bound to the file version and verify its digest before replay. A missing committed state refuses the open. Apply an outside edit on a private copy and use the claimed item IDs to preserve concurrent typing. Older hubs use the optional legacy history mirror."
+    class roomPublication {
+        -project string
+        -path string
+        -sha string
+        -digest string
+    }
+    class snapshotPutState {
+        -publication *roomPublication
+        -raw []byte
+    }
+    class roomObject {
+        -hash string
+        -size int
+    }
+    ydocs --> snapshotPutState : captures one immutable update
+    snapshotPutState --> roomPublication : binds uploaded file to history
+    Server --> roomObject : stage and verify bounded parts
+    OpStore --> roomPublication : commit with the winning file operation
+    note for roomPublication "ydoc_states maps project, path and winning op to a state digest. The same transaction advances ydoc_heads. A first opener of an external version claims the binding under the current file fence. ydoc_pending protects staged parts until commit or orphan collection."
     class textmerge {
         &lt;&lt;internal/textmerge&gt;&gt;
         +Merge(base, a, b) out, ok
@@ -451,10 +470,12 @@ classDiagram
     class CollabConfig {
         &lt;&lt;internal/webapp, collab_relay.go&gt;&gt;
         +Redis string
+        +LegacyHistory bool
+        +HistoryReadLimit int
         -collabStreamRetention 30m
         -collabStreamMaxLen 32768
     }
-    note for CollabConfig "How co-editing crosses hub PROCESSES. Set, ConnectCollab attaches ygo's cluster/redis relay on the STREAMS tier (never pub/sub: at-most-once, and one lost update parks every later edit from that client until the room reloads) so every process may host a room and the relay carries each update between them; the relay carries only live edits, so a process opening a room mid-session builds it from the state the writer last stored (ydoc/head/&lt;path&gt;) and the stream replays its retained window on top. Unset, one process holds each document: a second one refuses the room (errRoomElsewhere → 500) and y-websocket's retry carries the browser to the one that does. Required once a hub runs as more than one process; a single process needs none. Server.Close writes every live room back and is what bdrive serve and the cloud binary call on SIGTERM — Cloud Run gives ten seconds"
+    note for CollabConfig "Redis Streams replays retained updates over the committed state. Without a relay only the lease holder admits peers. During a rolling upgrade LegacyHistory mirrors updates for older hubs. Server.Close saves live rooms at shutdown."
     note for CollabConfig "The relay's StreamRetention is 30 minutes (ygo's default is 60s) and StreamMaxLen 32768 entries. The retained window is what a process opening a room mid-session replays on top of the last stored state, so it must outlast the gap between two snapshots that landed: a write retried with backoff, a dead lease holder waiting out leaseTTL, an idle room. republishRoom re-sends a room's whole state after a failed snapshot so the window always holds the edits storage does not."
     class roomLease {
         &lt;&lt;internal/webapp, lease.go&gt;&gt;

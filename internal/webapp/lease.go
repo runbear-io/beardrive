@@ -235,6 +235,37 @@ func (s *Server) keepLease(room string) {
 	}()
 }
 
+// canSeedRoom reserves the writer role only for an editor. A read-only
+// opener checks for an active holder without displacing a future writer.
+// Absent a holder, competing seeds still converge on the SQL version claim.
+func (s *Server) canSeedRoom(ctx context.Context, room string) bool {
+	if s.collabRelay == nil {
+		return true
+	}
+	if _, who, _ := s.rooms().get(room); who.Email != "" {
+		return s.holdLease(ctx, room)
+	}
+	project, path, _ := strings.Cut(room, "/")
+	be, ok := s.projectBackend(project)
+	if !ok {
+		return false
+	}
+	cond, ok := be.(remote.ConditionalPutter)
+	if !ok {
+		return true
+	}
+	rc, _, err := cond.GetVersioned(ctx, leaseKey(path))
+	if err != nil {
+		return remote.IsNotExist(err)
+	}
+	defer rc.Close()
+	var rec leaseRecord
+	if json.NewDecoder(rc).Decode(&rec) != nil {
+		return false
+	}
+	return rec.Holder == s.nodeID() || !time.Now().Before(rec.Until)
+}
+
 func (s *Server) holdsLease(room string) bool {
 	r := s.rooms()
 	r.leaseMu.Lock()

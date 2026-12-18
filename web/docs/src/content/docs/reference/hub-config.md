@@ -48,7 +48,9 @@ cloud credentials on the serving machine.
   "trust_proxy": false,              // only for a proxy on a PUBLIC address; a proxy on
                                      // loopback/private is trusted with no config
   "collab": {                        // co-editing across hub PROCESSES (one process needs none)
-    "redis": "127.0.0.1:6379"        // Redis that relays document updates between them (Streams);
+    "redis": "127.0.0.1:6379",       // Redis that relays document updates between them (Streams);
+    "legacy_history": false,         // mirror edits for older hubs during a rolling upgrade
+    "history_read_limit": 67108864   // maximum encoded edit history to load, in bytes
   },                                 // without it a second process refuses a room another holds
   "auth": {                          // optional knobs; hub auth is always on
     // Signup is invite-only by default. To allow self-service signup,
@@ -77,6 +79,41 @@ cloud credentials on the serving machine.
 
 See [Authentication](/self-hosting/authentication/) for the `auth` block and
 [Database](/self-hosting/database/) for `database`.
+
+## Upgrading hubs with live editing
+
+A hub stores each editing session's history separately from the file. Back up
+the SQL database and the project's object store together. A restore needs
+both the version records and the objects under `ydoc/`. The hub only deletes
+staged histories that went unclaimed for at least 24 hours. Grant the hub
+delete permission on `ydoc/state/` within each project for that cleanup.
+
+For a single hub, keep `collab.legacy_history` off. For a rolling upgrade from
+v0.22.0 or earlier, enable it on new instances before they take traffic.
+It writes a second copy that older instances can read. Drain all old
+instances, including their live WebSockets, then turn the setting off once
+the rollback window closes. Old instances can still duplicate an edit while
+they serve a room. To avoid that risk, drain them before admitting new sessions.
+
+Older hubs can read only 8 MiB of edit history per version. With the mirror
+enabled, saves over that limit return HTTP 413 and the previous file stays
+visible. A failed mirror write also prevents publication. Old hubs can
+represent only one history for identical file contents, so a conflicting
+history also blocks a mirrored save. Keep the editor open, finish draining
+the old hubs, disable the mirror, and retry. If large histories are expected,
+drain first instead.
+
+If an editor keeps retrying, check the process holding the document's write
+lease and its storage errors. Let that process finish saving and drain it
+gracefully before restarting it. A replacement can take over when the lease
+expires. If a committed history object is missing or corrupt, restore it from
+the matching backup. Deleting the lease or resetting the file can lose edits.
+The hub saves history in chunks of up to 8 MiB. If a saved history exceeds
+`collab.history_read_limit`, the hub refuses to reopen the document for editing.
+Raise the limit on all instances after checking the available memory per
+concurrent editor. The value is in bytes, with an 8 MiB minimum and a
+64 MiB default when omitted or zero. This read limit is independent of the
+8 MiB compatibility limit on saves.
 
 ## MCP (agent access)
 

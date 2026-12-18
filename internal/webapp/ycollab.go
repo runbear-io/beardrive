@@ -535,7 +535,7 @@ func (s *Server) handleYCollabSync(v *volume, w http.ResponseWriter, r *http.Req
 				return
 			}
 			done()
-			http.Error(w, fmt.Sprintf("co-editing: %v", err), http.StatusBadGateway)
+			http.Error(w, fmt.Sprintf("co-editing: %v", err), roomLoadStatus(err))
 			return
 		}
 		sha := s.rooms().base(room)
@@ -782,7 +782,7 @@ func (s *Server) applyYCollabSyncToDoc(ctx context.Context, room, project, path 
 			return ycollabApplyOutcome{elsewhere: true}
 		}
 		return ycollabApplyOutcome{
-			status:      http.StatusBadGateway,
+			status:      roomLoadStatus(err),
 			errBody:     []byte(fmt.Sprintf("co-editing: %v\n", err)),
 			contentType: "text/plain; charset=utf-8",
 		}
@@ -932,7 +932,7 @@ func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, sy
 
 	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
-	project, _, _ := strings.Cut(room, "/")
+	project, path, _ := strings.Cut(room, "/")
 	for {
 		if sha, dText, ok := s.syncIsDurableOnStorageWithText(ctx, room, text, synced); ok {
 			return sha, dText, true, nil
@@ -961,7 +961,7 @@ func (s *Server) awaitDurableWithMeta(ctx context.Context, room, text string, sy
 				if resp.Text == text || len(synced) == 0 {
 					return resp.SHA, resp.Text, true, nil
 				}
-				if h := s.roomHistory(ctx, project, resp.SHA); h != nil && knows(h, synced) {
+				if h := s.roomStateForProof(ctx, project, path, resp.SHA, ""); h != nil && knows(h, synced) {
 					return resp.SHA, resp.Text, true, nil
 				}
 			}
@@ -978,7 +978,7 @@ func unwrittenSync(msg string) *snapFailure {
 }
 
 func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, synced []byte, confirmShrink bool, writer User) (string, string, bool, *snapFailure) {
-	project, _, _ := strings.Cut(room, "/")
+	project, path, _ := strings.Cut(room, "/")
 	for range 3 {
 		wroteSha, dText, confirmed, fail := s.snapshotWithProof(ctx, room, false)
 		if fail != nil {
@@ -991,7 +991,7 @@ func (s *Server) syncDurableWithMeta(ctx context.Context, room, text string, syn
 			if dText == text || len(synced) == 0 {
 				return wroteSha, dText, true, nil
 			}
-			if h := s.roomHistory(ctx, project, wroteSha); h != nil && knows(h, synced) {
+			if h := s.roomStateForProof(ctx, project, path, wroteSha, ""); h != nil && knows(h, synced) {
 				return wroteSha, dText, true, nil
 			}
 		}
@@ -1008,7 +1008,7 @@ func (s *Server) syncDurableLockedHolder(ctx context.Context, room, text string,
 
 func (s *Server) syncIsDurableOnStorageWithText(ctx context.Context, room, text string, synced []byte) (string, string, bool) {
 	project, path, _ := strings.Cut(room, "/")
-	body, sha, _, found, err := s.freshRoomFile(ctx, room, s.roomHead(ctx, project, path))
+	body, sha, win, found, err := s.freshRoomFile(ctx, room, s.roomHead(ctx, project, path))
 	if err != nil {
 		return "", "", false
 	}
@@ -1017,7 +1017,7 @@ func (s *Server) syncIsDurableOnStorageWithText(ctx context.Context, room, text 
 			return sha, text, true
 		}
 		if synced != nil {
-			if h := s.roomHistory(ctx, project, sha); h != nil && knows(h, synced) {
+			if h := s.roomStateForProof(ctx, project, path, sha, win); h != nil && knows(h, synced) {
 				return sha, string(body), true
 			}
 		}
@@ -1043,8 +1043,30 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 		return err
 	}
 	project, path, _ := strings.Cut(room, "/")
-	head := s.roomHeadRecord(ctx, project, path)
+	ops := s.projectOpStore(project)
+	head, headDigest, err := s.currentRoomHead(ctx, project, path)
+	if err != nil {
+		return fmt.Errorf("%s: reading the document head: %w", room, err)
+	}
+	// The head's document is fetched while the file is read: usually the
+	// file IS the head, and that document is what the room replays.
+	type loadedState struct {
+		state []byte
+		err   error
+	}
+	var headLoad chan loadedState
+	if headDigest != "" {
+		headLoad = make(chan loadedState, 1)
+		go func() {
+			st, err := s.loadRoomState(ctx, project, headDigest)
+			headLoad <- loadedState{st, err}
+		}()
+	}
 	body, sha, win, found, err := s.freshRoomFile(ctx, room, head.SHA)
+	var headState loadedState
+	if headLoad != nil {
+		headState = <-headLoad
+	}
 	if err != nil {
 		// Refused, so the editor retries. Opened empty, its first snapshot
 		// would write that emptiness over a file nobody could read.
@@ -1056,13 +1078,44 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 	if len(body) >= maxSeedBytes {
 		return fmt.Errorf("%s is too large to co-edit", room) // a truncated seed would be written back over the rest
 	}
+	text := string(body)
+	bound := ops != nil && win != ""
+	if bound {
+		// The version's own document, bound when it was committed or
+		// claimed, is the room: nothing else may stand in for it.
+		var state []byte
+		if headDigest != "" && head.SHA == sha && head.Win == win {
+			state, err = headState.state, headState.err
+		} else {
+			state, err = s.boundRoomState(ctx, project, path, sha, win)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: reading the bound document: %w", room, err)
+		}
+		if state != nil {
+			if !replayInto(doc, state, text) {
+				return fmt.Errorf("%s: the bound document does not spell the file", room)
+			}
+			s.rooms().rebase(room, sha)
+			return nil
+		}
+		if head.Win <= win {
+			// Even the first external version can have a live editor: an
+			// empty file has no previous history to put in the head.
+			if seeded, err := s.seedUnbound(ctx, room, doc, text, sha, win); err != nil || seeded {
+				return err
+			}
+		}
+	}
 	// The base is set for an empty file too: it is what keeps every write
 	// this room makes conditional.
 	s.rooms().rebase(room, sha)
-	if len(body) == 0 {
+	if len(body) == 0 && (!bound || head.SHA == "") {
+		// An empty file the path's history still spells something for is
+		// spliced like any other version below, so a returning browser's
+		// document deletes into it instead of landing beside it.
 		return nil
 	}
-	text := string(body)
 
 	/* The document is rebuilt from the same HISTORY, not from the bytes.
 
@@ -1074,14 +1127,17 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 	   happen to spell the same text, and the CRDT keeps both: the whole file,
 	   twice. Every reconnect appended one more copy. Shipped that way.
 
-	   So a snapshot stores the document's state beside the blob it wrote
-	   (ydoc/<sha>), and a room for a file that IS that blob replays it: the
-	   same items, the same ids, and a returning browser's state is a no-op to
-	   merge.
+	   So every write a room makes commits its document state bound to the
+	   version it wrote — (path, win) in the op store — and a room for a file
+	   at that version replays it: the same items, the same ids, and a
+	   returning browser's state is a no-op to merge. Not by blob: two paths
+	   with the same bytes, or a path taken back to bytes it held before, are
+	   different documents. Only a project without an op store files states
+	   by blob, as ydoc/<sha>.
 
-	   The NEWEST state any room stored for this path (ydoc/head/<path>) wins
-	   over the one filed under the file's own blob, spliced to the file
-	   where the file moved on. A file somebody wrote from outside has no
+	   For a version with no state of its own, the NEWEST state bound for
+	   this path (the room head) wins, spliced to the file where the file
+	   moved on. A file somebody wrote from outside has no
 	   state of its own, so this is how the outside change lands as one edit
 	   — which is also how a returning browser's unsynced typing lands beside
 	   that write instead of on top of a second copy of the file. And a file
@@ -1092,10 +1148,26 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 	   right back into a file somebody deliberately reverted. Built on the
 	   newest state they are known and deleted, and replaying them changes
 	   nothing. Only a hub that never saw this file being edited starts from
-	   the bytes. */
+	   the bytes.
+
+	   The state a seed builds is bound before the room uses it, by
+	   compare-and-swap on the version, so a second process seeding the same
+	   version adopts the first one's document. A version written from
+	   outside while another process holds the room is that holder's to bind
+	   (seedUnbound). */
 	var newest []byte
-	if head.SHA != "" && head.SHA != sha {
-		newest = s.roomHistory(ctx, project, head.SHA)
+	if head.SHA != "" && (head.SHA != sha || (headDigest != "" && head.Win != win)) {
+		if headDigest != "" {
+			// A bound head that cannot be read is refused, not skipped:
+			// built from the bytes instead, the room would be a second
+			// history beside the one browsers hold.
+			if headState.err != nil || headState.state == nil {
+				return fmt.Errorf("%s: reading the newest bound document: %w", room, headState.err)
+			}
+			newest = headState.state
+		} else {
+			newest = s.roomHistory(ctx, project, head.SHA)
+		}
 		if newest != nil && head.Win != "" && win != "" && win < head.Win {
 			/* The journal fence. The head names a version that comes AFTER
 			   the one this process's fold resolves to, in replay order — the
@@ -1112,18 +1184,30 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 			return fmt.Errorf("%s: this process's view of the file is older than the stored document", room)
 		}
 	}
-	if newest == nil {
-		if state := s.roomHistory(ctx, project, sha); state != nil && replayInto(doc, state, text) {
-			return nil
+	// ydoc/<sha> is filed by content, so with an op store it stands for this
+	// path only when the path's own head names it.
+	if newest == nil && (!bound || head.SHA == sha) {
+		if state := s.roomHistory(ctx, project, sha); state != nil {
+			if bound {
+				if spelled, ok := replayed(state); !ok || spelled != text {
+					state = nil
+				} else if state, err = s.claimVersion(ctx, project, path, sha, win, state); err != nil {
+					return fmt.Errorf("%s: binding the document: %w", room, err)
+				}
+			}
+			if state != nil && replayInto(doc, state, text) {
+				return nil
+			}
 		}
 	}
-	/* Built on a scratch document and claimed before it is applied: two
-	   processes opening a file no room has held both reach this point, and a
-	   seed is a set of items under a fresh random client id, so two of them
-	   spell the same text twice when they meet. Whichever process stores
-	   ydoc/<sha> first has seeded the file; the other applies that state
-	   instead of its own (claimRoomHistory). */
-	tmp := crdt.New()
+	// Bind the scratch document before applying it to the room. A retry
+	// after an uncertain legacy commit must recreate the same item IDs.
+	var tmp *crdt.Doc
+	if bound && s.Collab.LegacyHistory {
+		tmp = legacySeedDoc(project, path, sha, newest)
+	} else {
+		tmp = crdt.New()
+	}
 	ttxt := tmp.GetText("body")
 	seeded := false
 	if newest != nil {
@@ -1132,21 +1216,30 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 			seeded = true
 		}
 	}
-	if !seeded {
+	if !seeded && text != "" {
 		tmp.Transact(func(txn *crdt.Transaction) {
 			ttxt.Insert(txn, 0, text, nil)
 		})
 	}
-	state := s.claimRoomHistory(ctx, project, path, sha, tmp.EncodeStateAsUpdate(), text, newest)
+	var state []byte
+	if bound {
+		if state, err = s.claimVersion(ctx, project, path, sha, win, tmp.EncodeStateAsUpdate()); err != nil {
+			return fmt.Errorf("%s: binding the document: %w", room, err)
+		}
+	} else {
+		state = s.claimRoomHistory(ctx, project, path, sha, tmp.EncodeStateAsUpdate(), text, newest)
+	}
 	if !replayInto(doc, state, text) {
 		return fmt.Errorf("%s: the stored document does not spell the file", room)
 	}
 	return nil
 }
 
-// claimRoomHistory stores a seed as ydoc/<sha> and returns the state every
-// process must build the room from: the stored one when it spells the file
-// and knows everything the newest state does, ours otherwise — written with
+// claimRoomHistory is the legacy seed claim, for a project without an op
+// store or a version no op produced: it stores a seed as ydoc/<sha> and
+// returns the state every process must build the room from: the stored one
+// when it spells the file and knows everything the newest state does, ours
+// otherwise — written with
 // compare-and-swap, so two processes seeding at once end up with one of
 // their seeds rather than one each.
 func (s *Server) claimRoomHistory(ctx context.Context, project, path, sha string, state []byte, body string, newest []byte) []byte {
@@ -1380,8 +1473,8 @@ func (s *Server) foldIntoRoomLocal(ctx context.Context, project, path, sha strin
 	return s.foldRoomWrite(ctx, project, path, sha, nil)
 }
 
-// foldRoomWrite optionally checks the captured room inside Apply, where a
-// concurrent editor cannot slip a keystroke between the check and the splice.
+// foldRoomWrite checks the room against the same captured state used to
+// build the splice. Later keystrokes must never enter its delete set.
 func (s *Server) foldRoomWrite(ctx context.Context, project, path, sha string, unchanged func(*crdt.Doc) bool) bool {
 	room := project + "/" + path
 	if _, _, ok := s.rooms().get(room); !ok {
@@ -1398,6 +1491,21 @@ func (s *Server) foldRoomWrite(ctx context.Context, project, path, sha string, u
 		s.dropRoom(room)
 		_ = s.ydocs().CloseRoom(room, true)
 		return false
+	}
+	if s.projectOpStore(project) != nil {
+		doc, _, held := s.rooms().get(room)
+		if !held {
+			return false
+		}
+		snap := doc.EncodeStateAsUpdate()
+		if unchanged != nil && (!unchanged(doc) || !bytes.Equal(snap, doc.EncodeStateAsUpdate())) {
+			return false
+		}
+		scratch, valid := docFrom(snap)
+		if !valid {
+			return false
+		}
+		return s.adoptClaimedState(ctx, room, doc, snap, scratch, string(body), sha, false)
 	}
 	folded := false
 	err = s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
@@ -1441,15 +1549,33 @@ func (s *Server) adoptRoomWrite(ctx context.Context, project, path, sha string, 
 	if text, ok := replayed(state); !ok || text != string(written) {
 		return
 	}
+	if s.projectOpStore(project) != nil {
+		// A sibling may have committed the same text without access to this
+		// room. Claim its version before rebasing, and respect a racing seed.
+		if !s.holdLease(ctx, room) {
+			return
+		}
+		_, fi, found, err := s.roomFileInfo(ctx, room)
+		if err != nil || !found || fi.Blob != sha {
+			return
+		}
+		bound, err := s.claimVersion(ctx, project, path, sha, fileWin(fi, path), state)
+		if err != nil || !knows(state, bound) {
+			return
+		}
+	} else {
+		s.storeRoomHistory(ctx, project, path, sha, state)
+	}
 	s.rooms().rebase(room, sha)
-	s.storeRoomHistory(ctx, project, path, sha, state)
 }
 
-// A room's history lives in the project's own storage as ydoc/<sha>: the
-// document state that spells the blob. Never exported, never quota'd, never a
-// read — hub-internal, like a journal. Absent is ordinary (a file no room has
-// held, an older hub, an import); failing to store one is logged and the
-// room still works, it just cannot be rebuilt losslessly.
+// The legacy room history lives in the project's own storage as ydoc/<sha>:
+// the document state that spells the blob. Never exported, never quota'd,
+// never a read — hub-internal, like a journal. Absent is ordinary (a file no
+// room has held, an older hub, an import); failing to store one is logged
+// and the room still works, it just cannot be rebuilt losslessly. With an op
+// store it is only read for versions bound before states were bound, and
+// written as a compatibility shadow for older hubs.
 func historyKey(sha string) string { return "ydoc/" + sha }
 
 func (s *Server) roomHistory(ctx context.Context, project, sha string) []byte {
@@ -1472,6 +1598,10 @@ func (s *Server) roomHistory(ctx context.Context, project, sha string) []byte {
 	return state
 }
 
+// storeRoomHistory is the legacy ydoc/<sha> writer: the only history a
+// project without an op store has, and the compatibility shadow older hubs
+// read during a rolling deploy (shadowRoomHistory). Bound rooms never rely
+// on it.
 func (s *Server) storeRoomHistory(ctx context.Context, project, path, sha string, state []byte) {
 	if ctx.Err() != nil {
 		return
@@ -1956,7 +2086,7 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 	if have && len(cur) > maxSeedBytes {
 		// Larger than any room holds, so somebody outside wrote it, and cur
 		// is only its start: it is never compared to the text or merged.
-		s.reconcile(ctx, room, who, text, "", false, string(cur), curSha, final)
+		s.reconcile(ctx, room, who, text, "", false, string(cur), curSha, final, state)
 		return
 	}
 	if !have && base != "" {
@@ -1972,6 +2102,18 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 	}
 	if have && string(cur) == text {
 		if s.rooms().base(room) != curSha {
+			if s.projectOpStore(project) != nil && s.holdsLease(room) {
+				// Somebody else committed exactly this text. Only the
+				// lease holder binds it, and to its own document, which
+				// every peer of the room already holds.
+				bound, err := s.claimVersion(ctx, project, path, curSha, curWin, state)
+				if err != nil {
+					return "", "", false, storageFailure(err)
+				}
+				if !knows(state, bound) {
+					return "", "", false, storageFailure(errRoomStateChanged)
+				}
+			}
 			s.rooms().rebase(room, curSha)
 			// Written by another process. Its change frame reached only
 			// its own browsers; publish the delta with Sha so peers on this
@@ -2021,7 +2163,10 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		return
 	}
 	if have && curSha != base {
-		head := s.roomHeadRecord(ctx, project, path)
+		head, _, err := s.currentRoomHead(ctx, project, path)
+		if err != nil {
+			return "", "", false, storageFailure(err)
+		}
 		// A restore can point at a blob this room authored before. Its stored
 		// Yjs state is then a subset of doc too, but that is not proof that this
 		// journal winner is our snapshot: a newer op for a different blob than
@@ -2029,7 +2174,7 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		// the old base, so the conditional put refuses and reconcile splices the
 		// outside version into the live room instead of overwriting the restore.
 		outside := head.Win != "" && curWin != "" && curWin > head.Win && curSha != head.SHA
-		if !outside && s.contains(ctx, doc, project, curSha) {
+		if !outside && s.containsVersion(ctx, doc, project, path, curSha, curWin) {
 			// The head was written by this room on another process — the
 			// previous lease holder — and the relay has already delivered every
 			// item it wrote, so build on it instead of parking beside it.
@@ -2040,15 +2185,13 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 	if have && base == "" {
 		// The file appeared after the room opened. It is somebody else's
 		// write, and an unconditional one from here would erase it.
-		s.reconcile(ctx, room, who, text, "", true, string(cur), curSha, final)
+		s.reconcile(ctx, room, who, text, "", true, string(cur), curSha, final, state)
 		return
 	}
-	snapState := &snapshotPutState{}
-	w := s.putAsWithState(ctx, who, project, path, text, base, snapState)
+	w, sha := s.putRoomState(ctx, who, project, path, text, base, state)
 	switch w.code {
 	case http.StatusOK:
-		if sha := reportedSha(w); sha != "" {
-			s.storeRoomHistory(ctx, project, path, sha, state)
+		if sha != "" {
 			s.rooms().rebase(room, sha)
 			wroteSha = sha
 			durableText = text
@@ -2074,7 +2217,7 @@ func (s *Server) snapshotLockedWithProof(ctx context.Context, room string, final
 		}
 		// A base this source cannot read back still parks rather than merges.
 		baseText, haveBase := s.blobText(ctx, project, base)
-		s.reconcile(ctx, room, who, text, baseText, haveBase, string(theirs), theirSha, final)
+		s.reconcile(ctx, room, who, text, baseText, haveBase, string(theirs), theirSha, final, state)
 	case http.StatusUnprocessableEntity:
 		/* sharpShrink: the room would empty or gut the file, and no editor in
 		   a live room writes for itself, so nobody can confirm it. The file
@@ -2161,9 +2304,10 @@ wrote: an agent appending to the notes, a device syncing, the CLI.
 	beside the file as a conflict copy.
 
 	A final snapshot has no editors left to receive an edit, so it writes
-	the merge straight to the file instead.
+	the merge straight to the file instead. captured is the document state
+	that spells text, so that write commits the merged document bound to it.
 */
-func (s *Server) reconcile(ctx context.Context, room string, who User, text, baseText string, haveBase bool, theirs, theirSha string, final bool) {
+func (s *Server) reconcile(ctx context.Context, room string, who User, text, baseText string, haveBase bool, theirs, theirSha string, final bool, captured []byte) {
 	project, path, _ := strings.Cut(room, "/")
 	target, ok, whole := reconcileTarget(path, text, baseText, haveBase, theirs, func(t string) bool {
 		return fileHolds(theirs, t) || s.copyHolds(ctx, project, path, t)
@@ -2194,6 +2338,12 @@ func (s *Server) reconcile(ctx context.Context, room string, who User, text, bas
 	}
 	if final {
 		if target != theirs {
+			if s.projectOpStore(project) != nil {
+				if !s.reconcileBound(ctx, room, who, text, target, theirSha, captured, park) {
+					park()
+				}
+				return
+			}
 			// The last chance to keep this text: refused again, it is parked.
 			w := s.putAs(ctx, who, project, path, target, theirSha)
 			if w.code != http.StatusOK {
@@ -2302,9 +2452,19 @@ func (s *Server) moveDoc(ctx context.Context, room, text, to, sha string, filed,
 		_, _, moved := s.moveDocLive(ctx, room, text, to, sha, filed, nil)
 		return moved
 	}
+	project, _, _ := strings.Cut(room, "/")
+	bound := s.projectOpStore(project) != nil
 	var state []byte
 	moved := false
 	if doc, _, held := s.rooms().get(room); held {
+		if filed && bound {
+			snap := doc.EncodeStateAsUpdate()
+			scratch, ok := docFrom(snap)
+			if !ok || scratch.GetText("body").ToString() != text {
+				return false
+			}
+			return s.adoptClaimedState(ctx, room, doc, snap, scratch, to, sha, true)
+		}
 		txt := doc.GetText("body")
 		if txt.ToString() == text {
 			spliceVia(func(fn func(*crdt.Transaction)) { doc.Transact(fn) }, txt, text, to)
@@ -2366,6 +2526,11 @@ func (s *Server) moveDocLive(ctx context.Context, room, text, to, sha string, fi
 		}
 		to, filed = liveTo, liveFiled
 	}
+	project, _, _ := strings.Cut(room, "/")
+	bound := s.projectOpStore(project) != nil
+	if filed && bound {
+		return cur, to, s.adoptClaimedState(ctx, room, doc, snap, scratch, to, sha, false)
+	}
 	state := snap
 	if cur != to {
 		delta, err := spliceScratchDelta(scratch, txt, cur, to)
@@ -2398,10 +2563,14 @@ func (s *Server) moveDocLive(ctx context.Context, room, text, to, sha string, fi
 
 // settleMove rebases a room whose document moved to to, storing the moved
 // state under sha when to is exactly what sha holds.
+//
+// With an op store a filed move binds through adoptClaimedState instead; one
+// that reaches here could not, so the version keeps whatever document is
+// bound to it and the move stays unfiled.
 func (s *Server) settleMove(ctx context.Context, room, to, sha string, filed bool, state []byte) {
-	if filed {
+	project, path, _ := strings.Cut(room, "/")
+	if filed && s.projectOpStore(project) == nil {
 		if spelled, ok := replayed(state); ok && spelled == to {
-			project, path, _ := strings.Cut(room, "/")
 			s.storeRoomHistory(ctx, project, path, sha, state)
 		}
 	}
@@ -2620,9 +2789,12 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 	// its history: a browser reconnecting with that state then replays onto
 	// it instead of beside it. That stays true if a room opened meanwhile,
 	// since the state spells the file; the base does not, and is left to it.
-	settled := func(ctx context.Context, sha string) {
+	// bound says the write that produced sha already bound state to it.
+	settled := func(ctx context.Context, sha string, bound bool) {
 		if sha != "" {
-			s.storeRoomHistory(ctx, project, path, sha, state)
+			if !bound {
+				s.recordRoomState(ctx, project, path, sha, state)
+			}
 			s.rooms().rebaseUnheld(room, sha)
 		}
 	}
@@ -2653,7 +2825,7 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 		}
 		switch {
 		case have && len(cur) <= maxSeedBytes && string(cur) == text:
-			settled(ctx, curSha)
+			settled(ctx, curSha, false)
 			return true
 		case !have && base != "":
 			// The room wrote this file and somebody deleted it since. The
@@ -2664,20 +2836,20 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, "")
+			w, sha := s.putRoomState(ctx, who, project, path, text, "", state)
 			if w.code != http.StatusOK {
 				return false
 			}
-			settled(ctx, reportedSha(w))
+			settled(ctx, sha, true)
 			return true
 		case curSha == base:
 			if yieldToRoom() {
 				return true
 			}
-			w := s.putAs(ctx, who, project, path, text, base)
+			w, sha := s.putRoomState(ctx, who, project, path, text, base, state)
 			switch w.code {
 			case http.StatusOK:
-				settled(ctx, reportedSha(w))
+				settled(ctx, sha, true)
 				return true
 			case http.StatusUnprocessableEntity:
 				if !fileHolds(string(cur), text) {
@@ -2691,7 +2863,7 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 			return true
 		}
 		baseText, haveBase := s.blobText(ctx, project, base)
-		s.reconcile(ctx, room, who, text, baseText, haveBase, string(cur), curSha, true)
+		s.reconcile(ctx, room, who, text, baseText, haveBase, string(cur), curSha, true, state)
 		return true
 	}
 	try := func(ctx context.Context) bool {
@@ -2732,8 +2904,6 @@ func (s *Server) finishLater(ctx context.Context, room string, who User, text, b
 		}
 	}()
 }
-
-type snapshotPutState struct{}
 
 type snapshotPutStateKey struct{}
 
@@ -3436,10 +3606,19 @@ func (r *roomRegistry) dropLocked(room string) {
 // opinion about file size.
 const maxSeedBytes = 2 << 20
 
-// maxHistoryBytes bounds a stored room history, which carries every edit ever
-// made in a room and not just the text. Past it the room still works from the
-// bytes; what it loses is a lossless rebuild for a returning browser.
+// maxHistoryBytes bounds a legacy room history object and each stored part of
+// a bound one, which carries every edit ever made in a room and not just the
+// text. Past it a legacy history is not stored — the room still works from
+// the bytes, losing a lossless rebuild for a returning browser — while a
+// bound state is stored in parts.
 const maxHistoryBytes = 8 << 20
+
+func roomLoadStatus(err error) int {
+	if errors.Is(err, errRoomHistoryTooLarge) || errors.Is(err, errLegacyRoomSize) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadGateway
+}
 
 // errRoomElsewhere is a room another process holds, on a hub with no relay.
 var errRoomElsewhere = errors.New("another hub process holds this document")
@@ -3448,19 +3627,6 @@ var errRoomElsewhere = errors.New("another hub process holds this document")
 func (s *Server) dropRoom(room string) {
 	s.rooms().drop(room)
 	s.releaseLease(s.collabHookContext(), room)
-}
-
-// contains reports whether the room's document already holds everything the
-// stored state for sha does — the test for "the head is a version of this
-// document, not an outsider's write". Compared by item identity, which is the
-// only comparison a CRDT offers: two texts that read the same are not the
-// same document (seedDoc).
-func (s *Server) contains(ctx context.Context, doc *crdt.Doc, project, sha string) bool {
-	state := s.roomHistory(ctx, project, sha)
-	if state == nil {
-		return false
-	}
-	return knows(doc.EncodeStateAsUpdate(), state)
 }
 
 // emptyUpdate is what DiffUpdateV1 answers when nothing is missing.

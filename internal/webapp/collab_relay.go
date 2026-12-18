@@ -41,6 +41,12 @@ type CollabConfig struct {
 	// it on the one that does (lease.go). Required once a hub runs as more
 	// than one process.
 	Redis string
+	// LegacyHistory mirrors committed updates for older hubs during a
+	// rolling upgrade. Turn it off after the last old writer drains.
+	LegacyHistory bool
+	// HistoryReadLimit bounds encoded state loaded on a cold open, in bytes.
+	// Zero selects 64 MiB. The limit never prevents saving the current file.
+	HistoryReadLimit int
 }
 
 // How long the relay keeps a room's updates. The retained window is what a
@@ -61,6 +67,7 @@ var (
 // instead of silently leaving every process alone with its own copy.
 func (s *Server) ConnectCollab(ctx context.Context) error {
 	if s.Collab.Redis == "" {
+		s.startRoomStateGC()
 		return nil
 	}
 	addr := s.Collab.Redis
@@ -87,7 +94,11 @@ func (s *Server) ConnectCollab(ctx context.Context) error {
 	}
 	s.collabRedis = client
 	s.startFlushListener(client)
-	return s.useCollabRelay(relay)
+	if err := s.useCollabRelay(relay); err != nil {
+		return err
+	}
+	s.startRoomStateGC()
+	return nil
 }
 
 func (s *Server) useCollabRelay(r cluster.Relay) error {

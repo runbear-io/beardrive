@@ -386,6 +386,23 @@ func (s *OpStore) migrate() error {
 			updated_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (project, path)
 		)`},
+		{"table", "ydoc_states", `CREATE TABLE IF NOT EXISTS ydoc_states (
+			project TEXT NOT NULL,
+			path ` + pathCol + `,
+			win ` + pathCol + `,
+			sha TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			PRIMARY KEY (project, path, win)
+		)`},
+		{"index", "ydoc_states_digest", `CREATE INDEX IF NOT EXISTS ydoc_states_digest ON ydoc_states (project, digest)`},
+		{"table", "ydoc_pending", `CREATE TABLE IF NOT EXISTS ydoc_pending (
+			project TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			expires BIGINT NOT NULL,
+			next_part BIGINT NOT NULL DEFAULT 0,
+			PRIMARY KEY (project, digest)
+		)`},
+		{"index", "ydoc_pending_expiry", `CREATE INDEX IF NOT EXISTS ydoc_pending_expiry ON ydoc_pending (expires)`},
 		{"table", "hub_revisions", `CREATE TABLE IF NOT EXISTS hub_revisions (
 			revision TEXT PRIMARY KEY,
 			last_active_ms BIGINT NOT NULL
@@ -1327,7 +1344,6 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 			return CommitOpsResult{}, err
 		}
 	}
-
 	if req.RequireKeepExisting && jdev != "" && req.StampDevice.ID == "" {
 		var totalExisting int64
 		if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM journal_ops WHERE project = ? AND journal_dev = ?`), req.Project, jdev).Scan(&totalExisting); err != nil {
@@ -1476,12 +1492,20 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 	if err != nil {
 		return CommitOpsResult{}, err
 	}
+	// Match claimRoomState's lock order: update the winning file before
+	// consuming its stage and locking its history head.
+	if err := s.bindRoomPublicationTx(ctx, tx, req.Project, committed); err != nil {
+		return CommitOpsResult{}, err
+	}
 	if dirsInSync {
 		if err := s.updateProjectDirsForCommitTx(ctx, tx, req.Project, plan.existing, plan.pathList, touchedInfo); err != nil {
 			return CommitOpsResult{}, fmt.Errorf("update project_dirs: %w", err)
 		}
 	}
 
+	if err := mirrorBeforeCommit(ctx); err != nil {
+		return CommitOpsResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return CommitOpsResult{}, err
 	}

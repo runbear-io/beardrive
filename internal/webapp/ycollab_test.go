@@ -478,7 +478,10 @@ func TestYCollabSnapshotStoresTheHistoryOfWhatItWrote(t *testing.T) {
 	srv.snapshotRoom(context.Background(), room)
 
 	sha := srv.rooms().base(room)
-	state := srv.roomHistory(context.Background(), p.ID, sha)
+	state, err := srv.boundRoomState(context.Background(), p.ID, "notes.md", sha, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if state == nil {
 		t.Fatalf("no history stored for %s", sha)
 	}
