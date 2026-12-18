@@ -67,7 +67,7 @@ classDiagram
     note for Session "Restore writes a historical blob back into the working folder as an ordinary edit (resolving .bdrive/blobs/, verified worktree files via FindMaterializedBlob, or on-demand hub fetch) — the next Cycle journals it like any other change; it takes no lock and appends to no journal itself. OpenVersionBytes uses the same three-tier lookup with a maxBytes bound for local MCP restore."
     note for Session "internal/syncer — re-derive the clock from FoldMeta → scan (HashFileVerified + StageBlobFileVerified) → pull (/sync/snapshot on cold join, else /sync/pull or peer journals) → post-pull rebase & commit local ops (incl. adopt on join) → re-assert withdrawn ops (staging verified worktree bytes) → preserve conflicts → refresh rules → prune → materialize → push blobs then own journal → reclaim materialized/pushed blobs after finish() commits → bounded PruneOldOps when opSyncActive"
     note for Session "The cycle OPENS by reading FoldMeta().MaxLamport from db/volume.db (plus Scan/Pull updates). Nothing falls behind a stale sync.json because fold_winners and fold_meta live transactionally with ops in SQLite; after mountJoining is resolved, st.Lamport absorbs MaxLamport. Derived AFTER `joining` is read, or a device whose first cycle crashed stops being a joiner and adoption changes"
-    note for Session "Cold join over OpSyncer (st.AfterSeq == 0 and totalOps == 0 and !needForget): pullOpSyncer calls /sync/snapshot (SnapshotSyncer.PullSnapshot, falling back to /sync/pull?after_seq=0 on ErrSnapshotUnsupported), commits ApplySnapshotOps atomically (is_remote=1, AfterSeq=anchorSeq, SnapshotSeeded=true, PushedSeq/OwnMaxSeq/device_heads updated), then pulls /sync/pull?after_seq=anchorSeq. Once opSyncActive==true, PruneOldOps bounds pushed ops past maxLocalHistoryOps (10_000) in batches of 5_000 while preserving unpushed own ops, fold_winners, LatestIgnorePut, and monotonic device_heads."
+    note for Session "Cold join over OpSyncer (st.AfterSeq == 0 and totalOps == 0 and !needForget): pullOpSyncer calls /sync/snapshot (SnapshotSyncer.PullSnapshot, falling back to /sync/pull?after_seq=0 on ErrSnapshotUnsupported), commits ApplySnapshotOps atomically (is_remote=1, AfterSeq=anchorSeq, SnapshotSeeded=true, PushedSeq/OwnMaxSeq/device_heads updated), then pulls /sync/pull?after_seq=anchorSeq. Above 10,000 total local ops, each sync can prune up to 5,000 while protecting pending paths, fold winners, the latest ignore put and monotonic device heads."
     note for Session "pull returns TWO lists: newly seen ops, and `gone` — ops a peer deleted from a journal this device had already applied. A peer cannot un-say what we already hold: stillHold re-signs each still-held put into OUR journal (reassertNote). Pull resumes at a byte offset by prefix-matching the local journal copy, so a peer's growing journal is read once"
     note for Session "Bounds and hardening applied throughout: sizeBound/pullBound cap a fetch against the op's declared size, maxPeerJournals caps how many peers one cycle reads, absorbLamport/tickLamport refuse an absurd peer clock and saturate instead of wrapping, safeMode masks a materialized file to 0777 &^ 0022 (no setuid/setgid, no group/other write), and safeDevice + os.SameFile keep a peer's device id from naming this device's own journal file"
     note for Session "Cycle is now a thin wrapper: cycleLocked does today's work under the volume flock, then firePostSync spawns the folder's post_sync command AFTER the lock drops, so a hook that runs a bdrive command starts working instead of blocking on the flock the cycle still holds. Splitting the body out is what makes that a property of the code rather than a rule every call site remembers"
@@ -198,6 +198,7 @@ classDiagram
         +EnsureMigrated() error
         +PutBlob / PutBlobFileVerified / StageBlobFileVerified
         +MaterializeFileVerified / FindMaterializedBlob / OpenVersionContent
+        +MatchingMaterializedBlobs
         +OpenBlob / HasBlob
         +PruneBlobsWithPolicy / RemoveUnreferencedBlob / EvictLazyBlobs
         +ScanBlobs / PruneBlobInventory / WinnersForBlobs / UnevictableBlobsAmong
@@ -221,13 +222,19 @@ classDiagram
     note for Store "internal/store: ~/.bdrive/volumes/volume-id stores volume state in db/volume.db (0700 db/, 0600 sidecars, modernc.org/sqlite WAL with 16MiB writer + 2x2MiB reader page caches). blobs/ retains only unpushed own ops, unmaterialized active sibling needs, LatestIgnorePut, and bounded lazy LRU reads (Worktree-as-Store: materialized blobs are reclaimed after finish() commits and served from active worktrees via FindMaterializedBlob with SHA-256 verification). paused-mount-id, pulled, lock, and daemon.* stay lightweight volume files."
     class reconcileStamp
     class pruneCursor
+    class prunePlan
+    class worktreeSources
+    Session ..> worktreeSources : batches missing files per cycle
+    worktreeSources ..> Store : verifies active copies by hash
+    Store ..> prunePlan : selects obsolete rows on a read snapshot
+    prunePlan --> pruneCursor : rechecks progress before deleting
     class BlobInventory
     Store *-- reconcileStamp : last complete comparison per mount
     Store ..> pruneCursor : persists in fold_meta
     daemon ..> BlobInventory : scans present blobs once per cleanup
     Store ..> BlobInventory : checks candidates against protected versions
     note for reconcileStamp "Session consumes the stamp under the volume lock. Matching policy, fold and cache generations allow targeted reads of local, pending and pulled paths. Incomplete work forces a full comparison."
-    note for pruneCursor "After draining eligible history, recheck paths added above the saved op ID and newly pushed sequences. A generation gap or full batch forces a full eligibility check."
+    note for pruneCursor "Keep every version of a path with a pending local edit. Recheck whole paths after push and paths added above the saved op ID. A generation gap or full batch forces a full eligibility check."
     note for Store "Store.Open upgrades the SQLite schema on a short-lived writer. EnsureMigrated streams legacy journals, mount state and spools into SQLite under the volume lock and archives them to legacy-v020.bak/ for seven days. Acquire the volume flock before SQLite BEGIN IMMEDIATE."
     note for Store "Zero-copy steady state: LoadCacheReadOnly returns an immutable cache_gen-stamped map and syncer commits cycle diffs via ApplyCacheDelta; FoldMeta + LookupWinner avoid loading 146k rows on steady-state cycles. HashFileVerified / StageBlobFileVerified / OpenBlob call FADV_DONTNEED on Linux before Close for >=256 KiB reads. gc --apply runs Checkpoint(TRUNCATE) and Store.Close() checkpoints and closes pools cleanly."
 

@@ -13,8 +13,9 @@ import (
 	"github.com/runbear-io/beardrive/internal/journal"
 )
 
-// pruneEligible is the oracle: the ids PruneOldOps' original full search
-// (no cursor, no LIMIT) considers prunable right now.
+// pruneEligible is the oracle: the ids a plain full search (no cursor, no
+// path streaming, no LIMIT) considers prunable right now. A path with any
+// unpushed own op keeps its whole history.
 func pruneEligible(t *testing.T, s *Store, ownDevice string, pushedSeq int64) []int64 {
 	t.Helper()
 	meta, err := s.readFoldMeta(s.db.r)
@@ -26,7 +27,10 @@ func pruneEligible(t *testing.T, s *Store, ownDevice string, pushedSeq int64) []
 		ignDev, ignSeq = meta.LatestIgnorePut.Device, meta.LatestIgnorePut.Seq
 	}
 	rows, err := s.db.r.Query(`SELECT id FROM ops
-		WHERE NOT (is_remote = 0 AND device = ? AND seq > ?)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM ops p
+			WHERE p.path = ops.path AND p.is_remote = 0 AND p.device = ? AND p.seq > ?
+		  )
 		  AND NOT (device = ? AND seq = ?)
 		  AND NOT EXISTS (
 			SELECT 1 FROM fold_winners fw
@@ -507,5 +511,137 @@ func TestPruneConcurrentReaders(t *testing.T) {
 	}
 	if got := pruneEligible(t, s, "own", 0); len(got) != 0 {
 		t.Fatalf("eligible after run = %v", got)
+	}
+}
+
+func pcPut(dev string, seq, lamport int64, path string) journal.Op {
+	return journal.Op{
+		Device: dev, Seq: seq, Lamport: lamport, Time: time.Unix(1_800_000_000+lamport, 0).UTC(),
+		Kind: journal.KindPut, Path: path, Blob: pcBlob(int(lamport)), Size: lamport,
+	}
+}
+
+func opsOnPath(t *testing.T, s *Store, path string) int {
+	t.Helper()
+	ops, err := s.OpsForPaths([]string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ops)
+}
+
+// TestPruneKeepsPendingPathHistory: an unpushed own edit keeps its path's
+// whole history, so the common base and every peer revision since stay for
+// the merge. Once that edit is pushed, an incremental pass releases the path.
+func TestPruneKeepsPendingPathHistory(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.AppendRemoteOps("peer", []journal.Op{pcPut("peer", 1, 1, "a.md")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendOps("own", []journal.Op{pcPut("own", 1, 2, "a.md")}); err != nil {
+		t.Fatal(err)
+	}
+	var unrelated []journal.Op
+	for i := int64(2); i <= 11; i++ {
+		unrelated = append(unrelated, pcPut("peer", i, i+1, "b.md"))
+	}
+	if err := s.AppendRemoteOps("peer", unrelated); err != nil {
+		t.Fatal(err)
+	}
+	// Prune while the edit is pending, before the peer's next revisions land.
+	pruneAndCheck(t, s, "own", 0, 1000)
+	if err := s.AppendRemoteOps("peer", []journal.Op{pcPut("peer", 12, 20, "a.md"), pcPut("peer", 13, 21, "a.md")}); err != nil {
+		t.Fatal(err)
+	}
+	pruneAndCheck(t, s, "own", 0, 1000)
+	if got := opsOnPath(t, s, "a.md"); got != 4 {
+		t.Fatalf("a.md keeps %d ops while own edit is pending, want base + own + 2 peer revisions", got)
+	}
+	if got := opsOnPath(t, s, "b.md"); got != 1 {
+		t.Fatalf("unrelated b.md keeps %d ops, want its winner only", got)
+	}
+
+	st, err := readPruneState(s.db.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.incremental("own", 1) {
+		t.Fatal("a push alone invalidated the cursor")
+	}
+	pruneAndCheck(t, s, "own", 1, 1000)
+	if got := opsOnPath(t, s, "a.md"); got != 1 {
+		t.Fatalf("a.md keeps %d ops after the push released it, want its winner only", got)
+	}
+}
+
+// TestPruneRevalidatesUnderWriter: a plan chosen on a read snapshot is
+// dropped when anything writes before it takes the write lock, including an
+// own edit that makes a planned victim's path pending again.
+func TestPruneRevalidatesUnderWriter(t *testing.T) {
+	seed := func(t *testing.T) *Store {
+		s := openTestStore(t)
+		var ops []journal.Op
+		for i := int64(1); i <= 6; i++ {
+			ops = append(ops, pcPut("peer", i, i, "a.md"))
+		}
+		if err := s.AppendRemoteOps("peer", ops); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AppendOps("own", []journal.Op{pcPut("own", 1, 7, "c.md")}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	cases := []struct {
+		name  string
+		write func(t *testing.T, s *Store)
+	}{
+		{"peer append", func(t *testing.T, s *Store) {
+			if err := s.AppendRemoteOps("peer", []journal.Op{pcPut("peer", 7, 8, "d.md")}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"own edit on victim path", func(t *testing.T, s *Store) {
+			if err := s.AppendOps("own", []journal.Op{pcPut("own", 2, 9, "a.md")}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"competing prune", func(t *testing.T, s *Store) {
+			if n, err := s.PruneOldOps("own", 0, 0, 2); err != nil || n != 2 {
+				t.Fatalf("competing prune = %d, %v; want 2", n, err)
+			}
+		}},
+		{"rebase", func(t *testing.T, s *Store) {
+			if _, changed, err := s.RebaseUnpushedOpsForSeq("own", 0, 10); err != nil || !changed {
+				t.Fatalf("rebase changed=%v err=%v", changed, err)
+			}
+		}},
+		{"legacy replace", func(t *testing.T, s *Store) {
+			if _, err := s.db.w.Exec(`INSERT OR REPLACE INTO fold_meta(
+				id, total_ops, max_lamport, has_ignore_put, ignore_put_json,
+				has_ignore_winner, ignore_winner_json, fold_gen
+			) SELECT 1, total_ops, max_lamport, has_ignore_put, ignore_put_json,
+				has_ignore_winner, ignore_winner_json, fold_gen + 1 FROM fold_meta WHERE id = 1`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := seed(t)
+			plan, err := s.planPrune("own", 0, 0, 1000)
+			if err != nil || plan == nil || len(plan.victims) != 5 {
+				t.Fatalf("plan = %+v, %v; want a.md's 5 superseded ops", plan, err)
+			}
+			tc.write(t, s)
+			before := allOpIDs(t, s)
+			if n, err := s.applyPrune(plan); err != nil || n != 0 {
+				t.Fatalf("stale plan applied: %d, %v", n, err)
+			}
+			if got := allOpIDs(t, s); !slices.Equal(got, before) {
+				t.Fatalf("stale plan deleted ops: %v -> %v", before, got)
+			}
+			pruneAndCheck(t, s, "own", 0, 1000)
+		})
 	}
 }

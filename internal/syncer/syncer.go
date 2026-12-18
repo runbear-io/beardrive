@@ -3410,23 +3410,7 @@ func (s *Session) materializeOverlay(ctx context.Context, target map[string]jour
 			log.Printf("beardrive: %d path(s) could not be written this cycle (first: %v)", skipped, firstErr)
 		}
 	}()
-	var mountRoots map[string]string
-	var matSet map[string]bool
-	matInit := false
-	matLookup := func() (map[string]string, map[string]bool) {
-		if !matInit {
-			matInit = true
-			mountRoots = s.activeMountRoots()
-			if len(mountRoots) > 0 {
-				ids := make([]string, 0, len(mountRoots))
-				for id := range mountRoots {
-					ids = append(ids, id)
-				}
-				matSet, _ = s.Store.MaterializedBlobSet(ids)
-			}
-		}
-		return mountRoots, matSet
-	}
+	src := &worktreeSources{}
 	for rel, want := range target {
 		// neverSync as well as the ignore filter: the builtin exclusions are
 		// what keep .bdrive/ and .git/ off this device's disk, and an op
@@ -3450,7 +3434,20 @@ func (s *Session) materializeOverlay(ctx context.Context, target map[string]jour
 		if s.lazyUnmaterializedOverlay(rel, want, ov) {
 			continue
 		}
-		wrote, err := s.materializeFileOverlay(ctx, rel, want, ov, matLookup)
+		wrote, err := s.materializeFileOverlay(ctx, rel, want, ov, src)
+		if err != nil {
+			skip(err)
+			continue
+		}
+		if wrote {
+			changed++
+		}
+	}
+	// Paths deferred above: absent locally and missing their content. Their
+	// content is looked up in the worktrees in one batch, then they are
+	// written like any other path.
+	for _, rel := range s.stageDeferred(src, target) {
+		wrote, err := s.materializeFileOverlay(ctx, rel, target[rel], ov, src)
 		if err != nil {
 			skip(err)
 			continue
@@ -3528,7 +3525,91 @@ func (s *Session) materializeFile(rel string, want journal.FileState, cache map[
 	return wrote, err
 }
 
-func (s *Session) materializeFileOverlay(ctx context.Context, rel string, want journal.FileState, ov *cacheOverlay, matLookup func() (map[string]string, map[string]bool)) (bool, error) {
+// worktreeSources is one materialize pass's view of content held in the
+// active mounts' worktrees rather than in the blob store. A nil
+// *worktreeSources looks every path up on the spot.
+type worktreeSources struct {
+	roots    map[string]string
+	loaded   bool
+	staging  bool            // false while the write loop runs: defer instead of looking up
+	deferred []string        // paths waiting for the batch lookup
+	absent   map[string]bool // SHAs no worktree yielded this pass
+}
+
+func (w *worktreeSources) mountRoots(s *Session) map[string]string {
+	if w == nil {
+		return s.activeMountRoots()
+	}
+	if !w.loaded {
+		w.roots, w.loaded = s.activeMountRoots(), true
+	}
+	return w.roots
+}
+
+// stageDeferred copies into the blob store the content of every deferred
+// path that some worktree still holds, and returns the paths that now have
+// their content. Candidates come from one batched query; each SHA is looked
+// up at most once per pass, so a stale or unreadable source is neither
+// rehashed nor requeried for the next path that wants the same content.
+// Paths left out stay unwritten and are retried next cycle, as before.
+func (s *Session) stageDeferred(src *worktreeSources, target map[string]journal.FileState) []string {
+	src.staging = true
+	if len(src.deferred) == 0 {
+		return nil
+	}
+	// One path needs no batch: its own lookup is the cheaper query.
+	var candidates map[string]bool
+	if len(src.deferred) > 1 {
+		shas := make([]string, 0, len(src.deferred))
+		for _, rel := range src.deferred {
+			shas = append(shas, target[rel].Blob)
+		}
+		sort.Strings(shas)
+		// A failed batch only loses the shortcut; every path is still tried.
+		if got, err := s.Store.MatchingMaterializedBlobs(slices.Compact(shas)); err == nil {
+			candidates = got
+		}
+	}
+	ready := src.deferred[:0]
+	for _, rel := range src.deferred {
+		sha := target[rel].Blob
+		if !s.Store.HasBlob(sha) {
+			if candidates != nil && !candidates[sha] {
+				continue // no worktree records this content
+			}
+			if !s.stageFromWorktree(src, sha) {
+				continue
+			}
+		}
+		ready = append(ready, rel)
+	}
+	src.deferred = nil
+	return ready
+}
+
+// stageFromWorktree copies sha from a verified worktree copy into the blob
+// store. With src, a failure is remembered for the rest of the pass.
+func (s *Session) stageFromWorktree(src *worktreeSources, sha string) bool {
+	if src != nil && src.absent[sha] {
+		return false
+	}
+	if f, err := s.Store.FindMaterializedBlob(src.mountRoots(s), sha); err == nil {
+		_, _, _ = s.Store.PutBlobReader(f)
+		_ = f.Close()
+	}
+	if s.Store.HasBlob(sha) {
+		return true
+	}
+	if src != nil {
+		if src.absent == nil {
+			src.absent = map[string]bool{}
+		}
+		src.absent[sha] = true
+	}
+	return false
+}
+
+func (s *Session) materializeFileOverlay(ctx context.Context, rel string, want journal.FileState, ov *cacheOverlay, src *worktreeSources) (bool, error) {
 	if s.deniedPath(rel) {
 		return false, nil // retained own-journal ops do not authorize materialization
 	}
@@ -3577,19 +3658,13 @@ func (s *Session) materializeFileOverlay(ctx context.Context, rel string, want j
 		}
 	}
 	if want.Link == "" && !s.Store.HasBlob(want.Blob) {
-		var roots map[string]string
-		var matSet map[string]bool
-		if matLookup != nil {
-			roots, matSet = matLookup()
-		} else {
-			roots = s.activeMountRoots()
+		// Nothing on disk and nothing to preserve: wait for the pass's batched
+		// lookup. A read-only path is resolved now, since it may fetch.
+		if src != nil && !src.staging && fi == nil && !readOnly {
+			src.deferred = append(src.deferred, rel)
+			return false, nil
 		}
-		if readOnly || matLookup == nil || matSet[want.Blob] {
-			if f, ferr := s.Store.FindMaterializedBlob(roots, want.Blob); ferr == nil {
-				_, _, _ = s.Store.PutBlobReader(f)
-				_ = f.Close()
-			}
-		}
+		s.stageFromWorktree(src, want.Blob)
 		if readOnly && !s.Store.HasBlob(want.Blob) && s.Backend != nil {
 			_, _, _ = s.fetchOneBlobOverlay(ctx, journal.Op{
 				Kind: journal.KindPut, Path: rel, Blob: want.Blob, Size: want.Size, Mode: want.Mode,

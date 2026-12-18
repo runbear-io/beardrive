@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -227,9 +228,28 @@ func (s *Store) WinnersForBlobs(shas []string) (map[string]journal.FileState, er
 	}
 	defer func() { _ = tx.Rollback() }()
 	out := make(map[string]journal.FileState)
-	err = forEachChunk(shas, func(chunk []string, args []any) error {
+	if len(shas) <= blobQueryChunk {
+		// One indexed lookup: too few rows for their order to matter.
+		err = forEachChunk(shas, func(chunk []string, args []any) error {
+			rows, err := tx.Query(`SELECT path, blob, size, mode, link FROM fold_winners
+				WHERE kind = 'put' AND blob != '' AND blob IN (`+placeholders(len(chunk))+`)`, args...)
+			if err != nil {
+				return err
+			}
+			return readFoldRows(rows, out)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	paths, err := winnerPathsTx(tx, shas)
+	if err != nil {
+		return nil, err
+	}
+	err = forEachChunk(paths, func(chunk []string, args []any) error {
 		rows, err := tx.Query(`SELECT path, blob, size, mode, link FROM fold_winners
-			WHERE kind = 'put' AND blob != '' AND blob IN (`+placeholders(len(chunk))+`)`, args...)
+			WHERE kind = 'put' AND path IN (`+placeholders(len(chunk))+`) ORDER BY path`, args...)
 		if err != nil {
 			return err
 		}
@@ -239,6 +259,35 @@ func (s *Store) WinnersForBlobs(shas []string) (map[string]journal.FileState, er
 		return nil, err
 	}
 	return out, nil
+}
+
+// winnerPathsTx returns, sorted and distinct, every path whose current winner
+// has one of shas as its blob. idx_fold_winners_blob covers path (fold_winners
+// is keyed by it), so this touches only the index. Rows are then read back by
+// path in key order, never in the random order of their content hashes.
+func winnerPathsTx(tx *sql.Tx, shas []string) ([]string, error) {
+	var paths []string
+	err := forEachChunk(shas, func(chunk []string, args []any) error {
+		rows, err := tx.Query(`SELECT path FROM fold_winners
+			WHERE blob != '' AND blob IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				return err
+			}
+			paths = append(paths, p)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths), nil
 }
 
 // UnevictableBlobsAmong reports which of shas the lazy-cache cap must never
@@ -339,7 +388,7 @@ func keepOpBlobsTx(tx *sql.Tx, keep map[string]bool, ownDevice string, pushedSeq
 		return rows.Err()
 	}
 	if allOps {
-		rows, err := tx.Query(`SELECT DISTINCT blob, base FROM ops WHERE blob != '' OR base != ''`)
+		rows, err := tx.Query(`SELECT blob, base FROM ops WHERE blob != '' OR base != ''`)
 		if err != nil {
 			return err
 		}
@@ -355,7 +404,7 @@ func keepOpBlobsTx(tx *sql.Tx, keep map[string]bool, ownDevice string, pushedSeq
 		return err
 	}
 	return forEachChunk(paths, func(chunk []string, args []any) error {
-		rows, err := tx.Query(`SELECT DISTINCT blob, base FROM ops
+		rows, err := tx.Query(`SELECT blob, base FROM ops
 			WHERE path IN (`+placeholders(len(chunk))+`) AND (blob != '' OR base != '')`, args...)
 		if err != nil {
 			return err
@@ -367,7 +416,11 @@ func keepOpBlobsTx(tx *sql.Tx, keep map[string]bool, ownDevice string, pushedSeq
 // keepPolicyNeedsTx keeps every candidate that is the current winner at some
 // path an active (unpaused) mount wants but has not materialized with that
 // blob. A winner at a path some active mount does not want (lazy, ignored,
-// denied) is recorded in lazyGrace when lazyGrace is non-nil.
+// denied) is recorded in lazyGrace when lazyGrace is non-nil; that mark only
+// matters for a blob left unkept, so the order mounts and winners are judged
+// in does not change the answer. With scan, fold_winners and each mount's
+// cache are read end to end; otherwise only the candidates' winners are, by
+// blob when they fit one query and else by path in key order.
 func keepPolicyNeedsTx(tx *sql.Tx, candidates []string, policies []MountPolicy, scan bool, keep, lazyGrace map[string]bool) error {
 	var active []MountPolicy
 	for _, p := range policies {
@@ -381,7 +434,7 @@ func keepPolicyNeedsTx(tx *sql.Tx, candidates []string, policies []MountPolicy, 
 	remaining := make(map[string]bool, len(candidates))
 	lookup := make([]string, 0, len(candidates))
 	for _, sha := range candidates {
-		if !keep[sha] {
+		if !keep[sha] && !remaining[sha] {
 			remaining[sha] = true
 			lookup = append(lookup, sha)
 		}
@@ -389,118 +442,127 @@ func keepPolicyNeedsTx(tx *sql.Tx, candidates []string, policies []MountPolicy, 
 	if len(lookup) == 0 {
 		return nil
 	}
-
-	type winner struct {
-		path string
-		blob string
-		size int64
-	}
-	var winners []winner
-	collect := func(rows *sql.Rows) error {
-		defer rows.Close()
-		for rows.Next() {
-			var w winner
-			if err := rows.Scan(&w.path, &w.blob, &w.size); err != nil {
-				return err
+	judge := func(p MountPolicy, path, blob string, size int64, materialized bool) {
+		switch {
+		case keep[blob]:
+		case !p.wants(path, size):
+			if lazyGrace != nil {
+				lazyGrace[blob] = true
 			}
-			if remaining[w.blob] {
-				winners = append(winners, w)
-			}
+		case !materialized:
+			keep[blob] = true
 		}
-		return rows.Err()
 	}
 	if scan {
-		// +blob keeps the planner off the partial blob index, which would
-		// turn a sequential pass into one table lookup per row.
-		rows, err := tx.Query(`SELECT path, blob, size FROM fold_winners WHERE kind = 'put' AND +blob != ''`)
+		return keepNeedsByScanTx(tx, active, remaining, judge)
+	}
+	return keepNeedsByPathTx(tx, active, lookup, judge)
+}
+
+type winnerJudge func(p MountPolicy, path, blob string, size int64, materialized bool)
+
+// keepNeedsByPathTx judges the candidates' winners per mount, each checked
+// against the mount's cache by primary key in the same query. Candidates that
+// fit one query are looked up by blob directly. More are first resolved to
+// their sorted winner paths (held in full, a string per winner), then read in
+// chunks in primary-key order; rows are streamed, never collected.
+func keepNeedsByPathTx(tx *sql.Tx, active []MountPolicy, lookup []string, judge winnerJudge) error {
+	filter, order, keys := `w.blob != '' AND w.blob IN `, ``, lookup
+	if len(lookup) > blobQueryChunk {
+		paths, err := winnerPathsTx(tx, lookup)
 		if err != nil {
 			return err
 		}
-		if err := collect(rows); err != nil {
-			return err
-		}
-	} else {
-		err := forEachChunk(lookup, func(chunk []string, args []any) error {
-			rows, err := tx.Query(`SELECT path, blob, size FROM fold_winners
-				WHERE kind = 'put' AND blob != '' AND blob IN (`+placeholders(len(chunk))+`)`, args...)
-			if err != nil {
-				return err
-			}
-			return collect(rows)
-		})
-		if err != nil {
-			return err
-		}
+		filter, order, keys = `w.path IN `, ` ORDER BY w.path`, paths
 	}
-	if len(winners) == 0 {
-		return nil
-	}
-
-	var materialized func(i int, w winner) (bool, error)
-	if scan {
-		type matKey struct{ path, blob string }
-		has := make([]map[matKey]bool, len(active))
-		for i, p := range active {
-			m := make(map[matKey]bool)
-			rows, err := tx.Query(`SELECT path, blob FROM mount_files WHERE mount_id = ? AND blob != ''`, p.MountID)
+	var path, blob string
+	var size int64
+	var materialized bool
+	return forEachChunk(keys, func(chunk []string, args []any) error {
+		query := `SELECT w.path, w.blob, w.size, EXISTS(
+				SELECT 1 FROM mount_files m WHERE m.mount_id = ? AND m.path = w.path AND m.blob = w.blob)
+			FROM fold_winners w WHERE w.kind = 'put' AND ` + filter + `(` + placeholders(len(chunk)) + `)` + order
+		bound := make([]any, 0, len(args)+1)
+		for _, p := range active {
+			bound = append(append(bound[:0], p.MountID), args...)
+			rows, err := tx.Query(query, bound...)
 			if err != nil {
 				return err
 			}
 			for rows.Next() {
-				var k matKey
-				if err := rows.Scan(&k.path, &k.blob); err != nil {
+				if err := rows.Scan(&path, &blob, &size, &materialized); err != nil {
 					_ = rows.Close()
 					return err
 				}
-				if remaining[k.blob] {
-					m[k] = true
-				}
+				judge(p, path, blob, size, materialized)
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
 				return err
 			}
 			_ = rows.Close()
-			has[i] = m
 		}
-		materialized = func(i int, w winner) (bool, error) {
-			return has[i][matKey{w.path, w.blob}], nil
+		return nil
+	})
+}
+
+// keepNeedsByScanTx reads fold_winners and each mount's cache sequentially,
+// for when the candidates are as many as the volume's ops and per-candidate
+// lookups could only cost more.
+func keepNeedsByScanTx(tx *sql.Tx, active []MountPolicy, remaining map[string]bool, judge winnerJudge) error {
+	type winner struct {
+		path, blob string
+		size       int64
+	}
+	var winners []winner
+	// +blob keeps the planner off the partial blob index, which would turn a
+	// sequential pass into one table lookup per row.
+	rows, err := tx.Query(`SELECT path, blob, size FROM fold_winners WHERE kind = 'put' AND +blob != ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var w winner
+		if err := rows.Scan(&w.path, &w.blob, &w.size); err != nil {
+			_ = rows.Close()
+			return err
 		}
-	} else {
-		stmt, err := tx.Prepare(`SELECT 1 FROM mount_files WHERE mount_id = ? AND path = ? AND blob = ?`)
+		if remaining[w.blob] {
+			winners = append(winners, w)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(winners) == 0 {
+		return nil
+	}
+	type matKey struct{ path, blob string }
+	for _, p := range active {
+		has := make(map[matKey]bool)
+		rows, err := tx.Query(`SELECT path, blob FROM mount_files WHERE mount_id = ? AND +blob != ''`, p.MountID)
 		if err != nil {
 			return err
 		}
-		defer stmt.Close()
-		materialized = func(i int, w winner) (bool, error) {
-			var one int
-			err := stmt.QueryRow(active[i].MountID, w.path, w.blob).Scan(&one)
-			if err == sql.ErrNoRows {
-				return false, nil
-			}
-			return err == nil, err
-		}
-	}
-
-	for _, w := range winners {
-		if keep[w.blob] {
-			continue
-		}
-		for i, p := range active {
-			if !p.wants(w.path, w.size) {
-				if lazyGrace != nil {
-					lazyGrace[w.blob] = true
-				}
-				continue
-			}
-			ok, err := materialized(i, w)
-			if err != nil {
+		for rows.Next() {
+			var k matKey
+			if err := rows.Scan(&k.path, &k.blob); err != nil {
+				_ = rows.Close()
 				return err
 			}
-			if !ok {
-				keep[w.blob] = true
-				break
+			if remaining[k.blob] {
+				has[k] = true
 			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		for _, w := range winners {
+			judge(p, w.path, w.blob, w.size, has[matKey{w.path, w.blob}])
 		}
 	}
 	return nil
