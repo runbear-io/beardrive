@@ -162,20 +162,13 @@ it into the room still spells to. An independent history that merely spells
 the same bytes merges into the text twice, so it is refused, and the caller
 must leave the room on its prior base. Reports whether it adopted the version.
 */
-func (s *Server) adoptClaimedState(ctx context.Context, room string, doc *crdt.Doc, from, to, sha string, final bool) bool {
+func (s *Server) adoptClaimedState(ctx context.Context, room string, doc *crdt.Doc, original []byte, scratch *crdt.Doc, to, sha string, final bool) bool {
 	project, path, _ := strings.Cut(room, "/")
 	if sha == "" || textBlob(to) != sha {
 		return false
 	}
-	original := doc.EncodeStateAsUpdate()
-	scratch, ok := docFrom(original)
-	if !ok {
-		return false
-	}
 	txt := scratch.GetText("body")
-	if txt.ToString() != from {
-		return false
-	}
+	from := txt.ToString()
 	if from != to {
 		splice(scratch, txt, from, to)
 	}

@@ -1472,8 +1472,8 @@ func (s *Server) foldIntoRoomLocal(ctx context.Context, project, path, sha strin
 	return s.foldRoomWrite(ctx, project, path, sha, nil)
 }
 
-// foldRoomWrite optionally checks the captured room inside Apply, where a
-// concurrent editor cannot slip a keystroke between the check and the splice.
+// foldRoomWrite checks the room against the same captured state used to
+// build the splice. Later keystrokes must never enter its delete set.
 func (s *Server) foldRoomWrite(ctx context.Context, project, path, sha string, unchanged func(*crdt.Doc) bool) bool {
 	room := project + "/" + path
 	if _, _, ok := s.rooms().get(room); !ok {
@@ -1493,8 +1493,18 @@ func (s *Server) foldRoomWrite(ctx context.Context, project, path, sha string, u
 	}
 	if s.projectOpStore(project) != nil {
 		doc, _, held := s.rooms().get(room)
-		return held && (unchanged == nil || unchanged(doc)) &&
-			s.adoptClaimedState(ctx, room, doc, doc.GetText("body").ToString(), string(body), sha, false)
+		if !held {
+			return false
+		}
+		snap := doc.EncodeStateAsUpdate()
+		if unchanged != nil && (!unchanged(doc) || !bytes.Equal(snap, doc.EncodeStateAsUpdate())) {
+			return false
+		}
+		scratch, valid := docFrom(snap)
+		if !valid {
+			return false
+		}
+		return s.adoptClaimedState(ctx, room, doc, snap, scratch, string(body), sha, false)
 	}
 	folded := false
 	err = s.ydocs().Apply(ctx, room, func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
@@ -2447,7 +2457,12 @@ func (s *Server) moveDoc(ctx context.Context, room, text, to, sha string, filed,
 	moved := false
 	if doc, _, held := s.rooms().get(room); held {
 		if filed && bound {
-			return s.adoptClaimedState(ctx, room, doc, text, to, sha, true)
+			snap := doc.EncodeStateAsUpdate()
+			scratch, ok := docFrom(snap)
+			if !ok || scratch.GetText("body").ToString() != text {
+				return false
+			}
+			return s.adoptClaimedState(ctx, room, doc, snap, scratch, to, sha, true)
 		}
 		txt := doc.GetText("body")
 		if txt.ToString() == text {
@@ -2513,7 +2528,7 @@ func (s *Server) moveDocLive(ctx context.Context, room, text, to, sha string, fi
 	project, _, _ := strings.Cut(room, "/")
 	bound := s.projectOpStore(project) != nil
 	if filed && bound {
-		return cur, to, s.adoptClaimedState(ctx, room, doc, cur, to, sha, false)
+		return cur, to, s.adoptClaimedState(ctx, room, doc, snap, scratch, to, sha, false)
 	}
 	state := snap
 	if cur != to {

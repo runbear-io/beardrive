@@ -293,6 +293,27 @@ func TestAtomicOutsideWritesBindTheRoomState(t *testing.T) {
 	}
 }
 
+func TestAtomicFoldPreservesTypingAfterCleanCheck(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	room := p.ID + "/notes.md"
+	putFile(t, a, p, "notes.md", "base\n")
+	doc := liveRoom(t, a, room, true)
+	putFile(t, b, p, "notes.md", "outside\n")
+	checked := false
+	a.foldRoomWrite(context.Background(), p.ID, "notes.md", shaOf("outside\n"), func(current *crdt.Doc) bool {
+		clean := current == doc && current.GetText("body").ToString() == "base\n"
+		if clean && !checked {
+			checked = true
+			typeInto(doc, "typed after check\n")
+		}
+		return clean
+	})
+	if got := doc.GetText("body").ToString(); !checked || strings.Count(got, "typed after check\n") != 1 {
+		t.Fatalf("concurrent edit lost or duplicated: %q", got)
+	}
+}
+
 func TestAtomicFirstExternalVersionWithLiveHolder(t *testing.T) {
 	fastRoom(t, time.Hour, time.Hour)
 	_, a, b, p := connectTestRedisPair(t)
