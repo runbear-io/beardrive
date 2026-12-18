@@ -2940,6 +2940,15 @@ var (
 	maxBackfillBytes = int64(2 * maxPullBytes)
 )
 
+// SetMaxBackfillForTest overrides the per-cycle backfill batch size for tests
+// outside this package and returns a restore function. Callers must not use
+// t.Parallel while the override is active.
+func SetMaxBackfillForTest(n int) func() {
+	prev := maxBackfill
+	maxBackfill = n
+	return func() { maxBackfill = prev }
+}
+
 // backfillOpsOverlay lists put ops for the paths of the merged state this device
 // would write but holds no content for, one cycle's worth, and whether any were
 // left for a later cycle. A path the state cache already records at the wanted

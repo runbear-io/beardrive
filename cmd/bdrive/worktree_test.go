@@ -63,7 +63,11 @@ func initWorktree(t *testing.T, folder, rawRemote string) config.Project {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Open(vdir); err != nil {
+	st, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// `bdrive init` clears a prior stop marker as part of re-enrollment.
