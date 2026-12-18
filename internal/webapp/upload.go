@@ -1168,6 +1168,9 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 				return
 			}
 			publication.publication = &roomPublication{project: project, path: p, sha: blob}
+			if s.Collab.LegacyHistory {
+				publication.mirror = s.legacyMirror(project, blob, publication.raw)
+			}
 			publication.stage = func() error {
 				ref, err := s.stageRoomState(r.Context(), project, publication.raw)
 				if err != nil {
