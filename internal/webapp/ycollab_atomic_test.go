@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/reearth/ygo/crdt"
+	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 )
 
@@ -255,9 +256,9 @@ func TestAtomicLegacyRetryAfterMirrorBeforeCommit(t *testing.T) {
 	room := p.ID + "/notes.md"
 	b.Collab.LegacyHistory = true
 	putFile(t, a, p, "notes.md", "seed")
-	fi, win := liveWin(t, a.Ops, p.ID, "notes.md")
+	fi, _ := liveWin(t, a.Ops, p.ID, "notes.md")
 	// Simulate a crash between the conditional object put and SQL commit.
-	first := legacySeedDoc(p.ID, "notes.md", win, fi.Blob, nil)
+	first := legacySeedDoc(p.ID, "notes.md", fi.Blob, nil)
 	typeInto(first, "seed")
 	state := first.EncodeStateAsUpdate()
 	writeObject(t, a, p, historyKey(fi.Blob), state)
@@ -265,6 +266,33 @@ func TestAtomicLegacyRetryAfterMirrorBeforeCommit(t *testing.T) {
 		t.Fatalf("retry=%q", got)
 	}
 	assertBound(t, a, b, p, "notes.md", first, "seed")
+}
+
+func TestAtomicLegacyRetryAfterIdenticalNewVersion(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	ctx := context.Background()
+	b.Collab.LegacyHistory = true
+	path := "notes.md"
+	putFile(t, a, p, path, "seed")
+	fi, win := liveWin(t, a.Ops, p.ID, path)
+	first := legacySeedDoc(p.ID, path, fi.Blob, nil)
+	typeInto(first, "seed")
+	state := first.EncodeStateAsUpdate()
+	writeObject(t, a, p, historyKey(fi.Blob), state)
+	// A different device publishes the same bytes before the opener retries.
+	_, err := a.Ops.CommitOps(ctx, CommitOpsRequest{Project: p.ID, StampDevice: Identity{ID: "other"}, Ops: []journal.Op{{Kind: journal.KindPut, Path: path, Blob: fi.Blob, Size: fi.Size}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, next := liveWin(t, b.Ops, p.ID, path)
+	if next == win {
+		t.Fatal("the second operation did not advance the version")
+	}
+	if got := replayOnto(t, b, p.ID+"/"+path, state); got != "seed" {
+		t.Fatalf("retry = %q", got)
+	}
+	assertBound(t, a, b, p, path, first, "seed")
 }
 
 func TestAtomicMirrorCollisionLeavesFirstHistoryIntact(t *testing.T) {

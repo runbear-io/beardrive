@@ -1204,7 +1204,7 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 	// after an uncertain legacy commit must recreate the same item IDs.
 	var tmp *crdt.Doc
 	if bound && s.Collab.LegacyHistory {
-		tmp = legacySeedDoc(project, path, win, sha, newest)
+		tmp = legacySeedDoc(project, path, sha, newest)
 	} else {
 		tmp = crdt.New()
 	}
