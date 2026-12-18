@@ -107,34 +107,51 @@ func (s *Server) cleanRoomStage(ctx context.Context, project, digest string) err
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	// Serialize collectors on this row. Never let a late second collector
-	// delete a subsequently restaged copy. Bound the SQLite writer hold.
+	for {
+		done, err := s.cleanRoomPart(ctx, project, digest, obj)
+		if done || err != nil {
+			return err
+		}
+	}
+}
+
+// Each part gets its own time budget and commits its own progress. Lock
+// the pending row before touching storage, so two collectors cannot delete
+// the same part on opposite sides of a subsequent restage.
+func (s *Server) cleanRoomPart(ctx context.Context, project, digest string, obj roomObject) (bool, error) {
+	o := s.Ops
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	tx, err := o.w.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	res, err = tx.ExecContext(ctx, o.q(`DELETE FROM ydoc_pending WHERE project=? AND digest=? AND expires=0`), project, digest)
-	if err != nil {
-		return err
+	var part int
+	err = tx.QueryRowContext(ctx, o.q(`UPDATE ydoc_pending SET next_part=next_part+1
+		WHERE project=? AND digest=? AND expires=0 RETURNING next_part-1`), project, digest).Scan(&part)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
+	if err != nil {
+		return false, err
 	}
 	var bound bool
 	if err := tx.QueryRowContext(ctx, o.q(`SELECT EXISTS(SELECT 1 FROM ydoc_states WHERE project=? AND digest=?)`), project, digest).Scan(&bound); err != nil {
-		return err
+		return false, err
 	}
 	if !bound {
-		for i := range obj.parts() {
-			if err := remote.DeleteRoomState(ctx, s.Root, project, obj.key(i)); err != nil {
-				return err
-			}
+		if err := remote.DeleteRoomState(ctx, s.Root, project, obj.key(part)); err != nil {
+			return false, err
 		}
 	}
-	return tx.Commit()
+	done := bound || part+1 == obj.parts()
+	if done {
+		if _, err := tx.ExecContext(ctx, o.q(`DELETE FROM ydoc_pending WHERE project=? AND digest=? AND expires=0`), project, digest); err != nil {
+			return false, err
+		}
+	}
+	return done, tx.Commit()
 }
 
 func (s *Server) startRoomStateGC() {

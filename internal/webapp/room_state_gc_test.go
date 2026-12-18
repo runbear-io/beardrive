@@ -3,7 +3,11 @@ package webapp
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/runbear-io/beardrive/internal/remote"
 )
 
 func TestRoomStateCollection(t *testing.T) {
@@ -81,6 +85,54 @@ func TestRoomStateCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify(fresh, []byte("active"))
+}
+
+func TestRoomStateCollectorResumesAtFailedPart(t *testing.T) {
+	s, _, p := newHubPair(t)
+	root := t.TempDir()
+	be, err := remote.Open(context.Background(), "file://"+root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	s.Root = be
+	ctx := context.Background()
+	ref := roomStateHash([]byte("orphan")) + ":8388609"
+	obj, err := parseRoomObject(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagePending(t, s.Ops, p.ID, ref, deadStage)
+	part := func(i int) string { return filepath.Join(root, p.ID, obj.key(i)) }
+	// The first delete succeeds, but the second encounters a storage error.
+	if err := os.MkdirAll(part(1), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(part(0), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepRoomStates(ctx); err == nil {
+		t.Fatal("expected part 1 failure")
+	}
+	if err := s.Ops.pinRoomState(ctx, p.ID, ref); err == nil {
+		t.Fatal("restaged during collection")
+	}
+	// Refuse any attempt to delete the already completed part.
+	if err := os.Rename(part(1), part(0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(part(1), []byte("last"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepRoomStates(ctx); err != nil {
+		t.Fatalf("collector restarted at part 0: %v", err)
+	}
+	if _, err := os.Stat(part(1)); !os.IsNotExist(err) {
+		t.Fatalf("part 1 still present: %v", err)
+	}
+	if err := s.Ops.pinRoomState(ctx, p.ID, ref); err != nil {
+		t.Fatalf("restaging remained blocked: %v", err)
+	}
 }
 
 func TestRoomStateRefBounds(t *testing.T) {

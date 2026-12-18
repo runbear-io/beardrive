@@ -399,6 +399,7 @@ func (s *OpStore) migrate() error {
 			project TEXT NOT NULL,
 			digest TEXT NOT NULL,
 			expires BIGINT NOT NULL,
+			next_part BIGINT NOT NULL DEFAULT 0,
 			PRIMARY KEY (project, digest)
 		)`},
 		{"index", "ydoc_pending_expiry", `CREATE INDEX IF NOT EXISTS ydoc_pending_expiry ON ydoc_pending (expires)`},
