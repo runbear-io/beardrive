@@ -58,7 +58,7 @@ func stagePending(t *testing.T, ops *OpStore, project, digest string, expires in
 // The state a snapshot publishes is bound, in the commit's transaction, to
 // exactly the version the commit wrote — the same win every reader derives
 // from the live file — and the head moves to it.
-func TestRoomStatePublicationBindsCommittedVersion(t *testing.T) {
+func TestRoomStateSQLPublicationBindsCommittedVersion(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("pub")
@@ -87,7 +87,7 @@ func TestRoomStatePublicationBindsCommittedVersion(t *testing.T) {
 // A publication that does not describe the commit refuses the commit:
 // nothing is written, so no state is ever attached to bytes it did not
 // produce.
-func TestRoomStatePublicationMismatchRefusesCommit(t *testing.T) {
+func TestRoomStateSQLPublicationMismatchRefusesCommit(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("pubbad")
@@ -117,7 +117,7 @@ func TestRoomStatePublicationMismatchRefusesCommit(t *testing.T) {
 
 // Identical bytes at two paths, written with different histories, keep two
 // bindings: a room seeded for one path never replays the other's state.
-func TestRoomStateIdenticalBytesAcrossPathsStaySeparate(t *testing.T) {
+func TestRoomStateSQLIdenticalBytesAcrossPathsStaySeparate(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("same")
@@ -140,7 +140,7 @@ func TestRoomStateIdenticalBytesAcrossPathsStaySeparate(t *testing.T) {
 // A claim binds only the version the fold currently resolves the path to;
 // the first claim wins and every later one reads its digest back; only the
 // winning stage is consumed.
-func TestRoomStateClaim(t *testing.T) {
+func TestRoomStateSQLClaim(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("claim")
@@ -217,7 +217,7 @@ func TestRoomStateClaim(t *testing.T) {
 }
 
 // Concurrent claims of one version all return the single digest that won.
-func TestRoomStateClaimRace(t *testing.T) {
+func TestRoomStateSQLClaimRace(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("race")
@@ -263,7 +263,7 @@ func TestRoomStateClaimRace(t *testing.T) {
 
 // A head an older hub wrote carries no win; the first bound version moves
 // it, and a binding never moves a head backwards.
-func TestRoomStateLegacyHeadAdvances(t *testing.T) {
+func TestRoomStateSQLLegacyHeadAdvances(t *testing.T) {
 	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
 		ctx := context.Background()
 		proj := uniqueProject("legacy")

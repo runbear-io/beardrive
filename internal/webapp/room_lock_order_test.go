@@ -9,7 +9,7 @@ import (
 
 // Pause publication on the row a concurrent room claim holds. The claimant
 // must still be able to advance the room head before releasing the file.
-func TestRoomStatePublicationLockOrder(t *testing.T) {
+func TestRoomStateSQLPublicationLockOrder(t *testing.T) {
 	dsn := os.Getenv("BDRIVE_TEST_POSTGRES")
 	if dsn == "" {
 		t.Skip("PostgreSQL row locks")
