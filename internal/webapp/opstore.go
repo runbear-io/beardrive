@@ -1343,10 +1343,6 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 			return CommitOpsResult{}, err
 		}
 	}
-	if err := s.bindRoomPublicationTx(ctx, tx, req.Project, committed); err != nil {
-		return CommitOpsResult{}, err
-	}
-
 	if req.RequireKeepExisting && jdev != "" && req.StampDevice.ID == "" {
 		var totalExisting int64
 		if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM journal_ops WHERE project = ? AND journal_dev = ?`), req.Project, jdev).Scan(&totalExisting); err != nil {
@@ -1493,6 +1489,11 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 
 	touchedInfo, err := s.finishRefoldPathsTx(ctx, tx, req.Project, plan, nextRev)
 	if err != nil {
+		return CommitOpsResult{}, err
+	}
+	// Match claimRoomState's lock order: update the winning file before
+	// consuming its stage and locking its history head.
+	if err := s.bindRoomPublicationTx(ctx, tx, req.Project, committed); err != nil {
 		return CommitOpsResult{}, err
 	}
 	if dirsInSync {
