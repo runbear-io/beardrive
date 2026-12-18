@@ -124,10 +124,27 @@ func (s *OpStore) claimRoomState(ctx context.Context, project, path, sha, win, d
 	if err != nil {
 		return "", err
 	}
+	if bound == digest {
+		if err := mirrorBeforeCommit(ctx); err != nil {
+			return "", err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return bound, nil
+}
+
+// Mirroring is the last fallible action before commit, after CAS, binding,
+// and head checks. Only rolling upgrades perform object I/O under this lock.
+func mirrorBeforeCommit(ctx context.Context) error {
+	snap, _ := ctx.Value(snapshotPutStateKey{}).(*snapshotPutState)
+	if snap == nil || snap.mirror == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return snap.mirror(ctx)
 }
 
 // bindRoomPublicationTx binds the state a snapshot published with its write

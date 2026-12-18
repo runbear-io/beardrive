@@ -226,6 +226,47 @@ func TestAtomicLegacyMirrorUndoKeepsHistory(t *testing.T) {
 	}
 }
 
+func TestAtomicLegacyMirrorRetryAfterBindingRollback(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	a.Collab.LegacyHistory, b.Collab.LegacyHistory = true, true
+	ctx := context.Background()
+	room := p.ID + "/notes.md"
+	putFile(t, a, p, "notes.md", "first\n")
+	if _, err := a.Ops.w.Exec(`CREATE TRIGGER reject_seed BEFORE INSERT ON ydoc_states BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.seedDoc(ctx, room, crdt.New()); err == nil {
+		t.Fatal("accepted failed seed")
+	}
+	if _, err := a.Ops.w.Exec(`DROP TRIGGER reject_seed`); err != nil {
+		t.Fatal(err)
+	}
+	d := crdt.New()
+	if err := b.seedDoc(ctx, room, d); err != nil {
+		t.Fatalf("failed seed poisoned retry: %v", err)
+	}
+	assertBound(t, a, b, p, "notes.md", d, "first\n")
+}
+
+func TestAtomicLegacyRetryAfterMirrorBeforeCommit(t *testing.T) {
+	fastRoom(t, time.Hour, time.Hour)
+	a, b, p := newHubPair(t)
+	room := p.ID + "/notes.md"
+	b.Collab.LegacyHistory = true
+	putFile(t, a, p, "notes.md", "seed")
+	fi, win := liveWin(t, a.Ops, p.ID, "notes.md")
+	// Simulate a crash between the conditional object put and SQL commit.
+	first := legacySeedDoc(p.ID, "notes.md", win, fi.Blob, nil)
+	typeInto(first, "seed")
+	state := first.EncodeStateAsUpdate()
+	writeObject(t, a, p, historyKey(fi.Blob), state)
+	if got := replayOnto(t, b, room, state); got != "seed" {
+		t.Fatalf("retry=%q", got)
+	}
+	assertBound(t, a, b, p, "notes.md", first, "seed")
+}
+
 func TestAtomicMirrorCollisionLeavesFirstHistoryIntact(t *testing.T) {
 	a, _, p := newHubPair(t)
 	a.Collab.LegacyHistory = true
@@ -235,11 +276,11 @@ func TestAtomicMirrorCollisionLeavesFirstHistoryIntact(t *testing.T) {
 	typeInto(two, "same")
 	sha := shaOf("same")
 	for range 2 {
-		if err := a.stageLegacyMirror(ctx, p.ID, sha, one.EncodeStateAsUpdate()); err != nil {
+		if err := a.legacyMirror(p.ID, sha, one.EncodeStateAsUpdate())(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := a.stageLegacyMirror(ctx, p.ID, sha, two.EncodeStateAsUpdate()); err == nil {
+	if err := a.legacyMirror(p.ID, sha, two.EncodeStateAsUpdate())(ctx); err == nil {
 		t.Fatal("overwrote independent legacy history")
 	}
 	if !bytes.Equal(a.roomHistory(ctx, p.ID, sha), one.EncodeStateAsUpdate()) {

@@ -1502,6 +1502,9 @@ func (s *OpStore) CommitOps(ctx context.Context, req CommitOpsRequest) (CommitOp
 		}
 	}
 
+	if err := mirrorBeforeCommit(ctx); err != nil {
+		return CommitOpsResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return CommitOpsResult{}, err
 	}

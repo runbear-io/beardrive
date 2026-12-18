@@ -1200,13 +1200,14 @@ func (s *Server) seedDoc(ctx context.Context, room string, doc *crdt.Doc) error 
 			}
 		}
 	}
-	/* Built on a scratch document and claimed before it is applied: two
-	   processes opening a file no room has held both reach this point, and a
-	   seed is a set of items under a fresh random client id, so two of them
-	   spell the same text twice when they meet. Whichever process binds the
-	   version first (claimVersion; claimRoomHistory without an op store) has
-	   seeded the file; the other applies that state instead of its own. */
-	tmp := crdt.New()
+	// Bind the scratch document before applying it to the room. A retry
+	// after an uncertain legacy commit must recreate the same item IDs.
+	var tmp *crdt.Doc
+	if bound && s.Collab.LegacyHistory {
+		tmp = legacySeedDoc(project, path, win, sha, newest)
+	} else {
+		tmp = crdt.New()
+	}
 	ttxt := tmp.GetText("body")
 	seeded := false
 	if newest != nil {

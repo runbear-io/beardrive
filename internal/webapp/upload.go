@@ -1173,9 +1173,6 @@ func (s *Server) handleUploadContent(v *volume, w http.ResponseWriter, r *http.R
 				if err != nil {
 					return err
 				}
-				if err := s.stageLegacyMirror(r.Context(), project, blob, publication.raw); err != nil {
-					return err
-				}
 				publication.publication.digest = ref
 				return nil
 			}
