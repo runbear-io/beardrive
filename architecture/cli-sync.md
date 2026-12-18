@@ -200,6 +200,9 @@ classDiagram
         +MaterializeFileVerified / FindMaterializedBlob / OpenVersionContent
         +OpenBlob / HasBlob
         +PruneBlobsWithPolicy / RemoveUnreferencedBlob / EvictLazyBlobs
+        +ScanBlobs / PruneBlobInventory / WinnersForBlobs / UnevictableBlobsAmong
+        +BeginReconcile / MarkReconciled / ReplayPaths / ExistingSlots
+        +CacheAt / Subtree / TracksPathOrDescendant
         +AppendOps / AppendRemoteOps / RebaseUnpushedOpsForSeq / ApplySnapshotOps
         +OwnUnpushedOps / OwnUnpushedCount / OpsForPaths / PruneOldOps
         +FoldMeta / MaxLamport / LookupWinner / ReplayFoldReadOnly / ReplayFold
@@ -216,7 +219,16 @@ classDiagram
         +Lock() / TryLock() / LockWithin() flock
     }
     note for Store "internal/store: ~/.bdrive/volumes/volume-id stores volume state in db/volume.db (0700 db/, 0600 sidecars, modernc.org/sqlite WAL with 16MiB writer + 2x2MiB reader page caches). blobs/ retains only unpushed own ops, unmaterialized active sibling needs, LatestIgnorePut, and bounded lazy LRU reads (Worktree-as-Store: materialized blobs are reclaimed after finish() commits and served from active worktrees via FindMaterializedBlob with SHA-256 verification). paused-mount-id, pulled, lock, and daemon.* stay lightweight volume files."
-    note for Store "Startup and migration: Store.Open initializes schema in under 10ms without blocking; daemon/CLI call EnsureMigrated (under outer volume flock using re-entrant flockHeld tracking so Lock/TryLock/LockWithin never self-deadlock) to stream legacy journal/*.jsonl, state*.json, sync.json, and spools into SQLite and archive them to legacy-v020.bak/ (cleaned after 7d on non-dry-run prune). Lock ordering is strictly flock(lock) OUTER -> SQLite BEGIN IMMEDIATE INNER."
+    class reconcileStamp
+    class pruneCursor
+    class BlobInventory
+    Store *-- reconcileStamp : last complete comparison per mount
+    Store ..> pruneCursor : persists in fold_meta
+    daemon ..> BlobInventory : scans present blobs once per cleanup
+    Store ..> BlobInventory : checks candidates against protected versions
+    note for reconcileStamp "Session consumes the stamp under the volume lock. Matching policy, fold and cache generations allow targeted reads of local, pending and pulled paths. Incomplete work forces a full comparison."
+    note for pruneCursor "After draining eligible history, recheck paths added above the saved op ID and newly pushed sequences. A generation gap or full batch forces a full eligibility check."
+    note for Store "Store.Open upgrades the SQLite schema on a short-lived writer. EnsureMigrated streams legacy journals, mount state and spools into SQLite under the volume lock and archives them to legacy-v020.bak/ for seven days. Acquire the volume flock before SQLite BEGIN IMMEDIATE."
     note for Store "Zero-copy steady state: LoadCacheReadOnly returns an immutable cache_gen-stamped map and syncer commits cycle diffs via ApplyCacheDelta; FoldMeta + LookupWinner avoid loading 146k rows on steady-state cycles. HashFileVerified / StageBlobFileVerified / OpenBlob call FADV_DONTNEED on Linux before Close for >=256 KiB reads. gc --apply runs Checkpoint(TRUNCATE) and Store.Close() checkpoints and closes pools cleanly."
 
     class secretLog {
@@ -283,7 +295,7 @@ classDiagram
         +PruneVolumeBlobs(st, minAge, dryRun)
         -map~string, volumeWorker~ workers
     }
-    note for daemon "Lazy cache cap: after the ordinary prune, evictLazyCache (only when EVERY mount of the volume has lazy mode on) takes the current blobs of lazy paths that no mount cache holds, no unpushed op touches and no non-lazy path shares, and keeps the most recently read up to the smallest Lazy.CacheMax (Store.EvictLazyBlobs; blob mtime is last-read time, minAge still protects young blobs). An evicted blob is just re-fetched on the next read"
+    note for daemon "When every active mount is lazy, PruneVolumeBlobs uses the same inventory for LRU eviction. It protects materialized, pinned, read-only, young and unpushed blobs and applies the smallest active cache budget."
     note for daemon "PruneVolumeBlobs is the one local-blob GC: the worker runs it every 10 min under TryLock, bdrive gc runs it (dry run by default) under LockWithin. It keeps mount caches, the current fold, and everything past the push cursor, so it only ever drops a local copy of a version the hub holds; restore re-fetches it"
     note for daemon "One detached bdrive daemon run supervisor per machine/user session. Holds BDRIVE_HOME/daemon.lock, with daemon.pid and daemon.log beside it. Reconciles valid, unpaused mounts into one worker per volume; exits cleanly when no active volumes remain"
     note for daemon "init, resume, sync, status &lt;folder&gt; and agent sync hooks start or wake the supervisor for unpaused projects. A binary fingerprint change replaces the old supervisor. Hook self-heal is asynchronous"

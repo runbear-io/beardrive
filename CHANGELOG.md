@@ -5,6 +5,8 @@ Notable changes per release. Format loosely follows
 minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#spec-item-4)).
 ## Unreleased
 
+- The sync daemon uses less CPU and memory on large projects by checking changed paths and local blobs during routine sync and cleanup. [#420](https://github.com/runbear-io/beardrive/issues/420)
+
 - **Cloud SQL connector with IAM database authentication (opt-in):** a `postgres` database block can add `cloudsql: { instance, iam_authn, ip_type }` to reach Cloud SQL through the official Go connector, with no Cloud SQL Auth Proxy and, with `iam_authn`, no database password. Every Postgres pool the hub opens honors it. Configs without the block connect exactly as before. See [docs/self-hosting.md](docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
 - Building from source now needs Go 1.26 or later (the connector's minimum).
 
