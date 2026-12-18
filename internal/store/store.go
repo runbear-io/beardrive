@@ -63,13 +63,14 @@ func Open(dir string) (*Store, error) {
 		journalStatCache:   make(map[string]journalStatCacheEntry),
 	}
 	s.cleanup = runtime.AddCleanup(s, func(h *dbHolder) {
-		_ = h.close()
+		_ = h.closeQuiet()
 	}, holder)
 	return s, nil
 }
 
-// Close checkpoints the WAL (TRUNCATE), ensures 0600 sidecar permissions, and
-// closes both SQLite connection pools.
+// Close checkpoints the WAL (TRUNCATE) when the writer pool has an open
+// connection, ensures 0600 sidecar permissions, and closes both SQLite pools.
+// Unclosed Stores reclaimed by GC only close their pools without touching disk.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil

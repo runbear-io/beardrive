@@ -24,6 +24,17 @@ type dbHolder struct {
 }
 
 func (h *dbHolder) close() error {
+	return h.closeMode(true)
+}
+
+// closeQuiet closes both pools without running SQL or touching the directory.
+// Used by GC cleanups so a collected Store never dials a new writer connection
+// into a directory that is already being removed.
+func (h *dbHolder) closeQuiet() error {
+	return h.closeMode(false)
+}
+
+func (h *dbHolder) closeMode(checkpoint bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -32,8 +43,10 @@ func (h *dbHolder) close() error {
 	h.closed = true
 	var firstErr error
 	if h.w != nil {
-		_, _ = h.w.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
-		chmodDBSidecars(h.dbDir)
+		if checkpoint && h.w.Stats().OpenConnections > 0 {
+			_, _ = h.w.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			chmodDBSidecars(h.dbDir)
+		}
 		if err := h.w.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -43,7 +56,9 @@ func (h *dbHolder) close() error {
 			firstErr = err
 		}
 	}
-	chmodDBSidecars(h.dbDir)
+	if checkpoint {
+		chmodDBSidecars(h.dbDir)
+	}
 	return firstErr
 }
 
