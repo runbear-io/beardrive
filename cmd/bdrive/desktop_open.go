@@ -60,7 +60,9 @@ func handleDesktopAbsent(w http.ResponseWriter, r *http.Request) {
 	absent := []string{}
 	for rel := range v.ix.Files {
 		rest, ok := strings.CutPrefix(rel, prefix)
-		if !ok || strings.Contains(rest, "/") {
+		// A file this mount tracks and the disk lacks is a local delete the
+		// next scan journals, not a file kept on the hub (as LazyCount).
+		if !ok || strings.Contains(rest, "/") || v.ix.Materialized(rel) {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(v.root, filepath.FromSlash(rel))); errors.Is(err, os.ErrNotExist) {
@@ -69,6 +71,25 @@ func handleDesktopAbsent(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(absent)
 	writeDesktopJSON(w, map[string]any{"absent": absent})
+}
+
+// resolvesInside reports whether p, or its nearest existing ancestor, resolves
+// (symlinks followed) to a path inside root.
+func resolvesInside(root, p string) bool {
+	rr, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	for q := p; ; q = filepath.Dir(q) {
+		r, err := filepath.EvalSymlinks(q)
+		if err == nil {
+			rel, err := filepath.Rel(rr, r)
+			return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		}
+		if !errors.Is(err, os.ErrNotExist) || q == root || filepath.Dir(q) == q {
+			return false
+		}
+	}
 }
 
 func normalizeDesktopPrefix(p string) string {
@@ -110,11 +131,18 @@ func handleDesktopOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such file in the project", http.StatusNotFound)
 		return
 	}
+	// Nothing is downloaded through, or launched from, a folder that
+	// resolves outside the mount (a symlinked parent).
+	if !resolvesInside(v.root, filepath.Dir(abs)) {
+		http.Error(w, rel+" is not inside the project folder on this Mac", http.StatusConflict)
+		return
+	}
 	downloaded := false
-	if fi, err := os.Lstat(abs); err != nil || !fi.Mode().IsRegular() {
-		res, err := v.sess.Hydrate(r.Context(), []string{rel})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+	fi, err := os.Lstat(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		res, herr := v.sess.Hydrate(r.Context(), []string{rel})
+		if herr != nil {
+			http.Error(w, herr.Error(), http.StatusBadGateway)
 			return
 		}
 		for _, x := range res {
@@ -126,6 +154,13 @@ func handleDesktopOpen(w http.ResponseWriter, r *http.Request) {
 				downloaded = true
 			}
 		}
+		fi, err = os.Lstat(abs)
+	}
+	// Only a regular file is launched: never a symlink (open follows it out
+	// of the mount) or a directory.
+	if err != nil || !fi.Mode().IsRegular() || !resolvesInside(v.root, abs) {
+		http.Error(w, rel+" is not a regular file in the project folder on this Mac", http.StatusConflict)
+		return
 	}
 	launch := openFile
 	if body.Reveal {
