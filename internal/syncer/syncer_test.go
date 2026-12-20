@@ -1841,3 +1841,83 @@ func TestHydratedFileReceivesPeerUpdate(t *testing.T) {
 		t.Fatal("hydrating a path the project does not hold succeeded")
 	}
 }
+
+// lockProbe records, on every download, whether the volume flock was held.
+type lockProbe struct {
+	remote.Backend
+	st              *store.Store
+	gets, underLock int
+	onFirstGet      func()
+}
+
+func (p *lockProbe) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	p.gets++
+	if p.gets == 1 && p.onFirstGet != nil {
+		p.onFirstGet()
+	}
+	if unlock, err := p.st.TryLock(); err == nil && unlock == nil {
+		p.underLock++
+	} else if unlock != nil {
+		_ = unlock()
+	}
+	return p.Backend.Get(ctx, key)
+}
+
+// A large open must never stall the daemon or the prompt hook: Hydrate
+// downloads with the volume flock released and takes it only to write.
+func TestHydrateDownloadsWithoutHoldingTheVolumeLock(t *testing.T) {
+	_, b := lazyPair(t)
+	probe := &lockProbe{Backend: b.Backend, st: b.Store}
+	b.Backend = probe
+	res, err := b.Hydrate(context.Background(), []string{"docs/big.html"})
+	if err != nil || len(res) != 1 || res[0].State != Hydrated {
+		t.Fatalf("hydrate = %+v, %v", res, err)
+	}
+	if probe.gets == 0 {
+		t.Fatal("setup: nothing was downloaded")
+	}
+	if probe.underLock != 0 {
+		t.Fatalf("%d of %d downloads ran under the volume flock", probe.underLock, probe.gets)
+	}
+}
+
+// Opening a tracked file the user deleted locally reports the delete (the
+// next scan journals it) and never writes the file back.
+func TestHydrateReportsLocallyDeletedFile(t *testing.T) {
+	_, b := lazyPair(t)
+	if err := os.Remove(filepath.Join(b.Folder, "small.md")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := b.Hydrate(context.Background(), []string{"small.md"})
+	if err != nil || len(res) != 1 || res[0].State != DeletedLocally {
+		t.Fatalf("hydrate = %+v, %v", res, err)
+	}
+	if onDisk(b, "small.md") {
+		t.Fatal("hydrate undid a local delete")
+	}
+}
+
+// A cycle can run while Hydrate downloads (it holds no lock then). When that
+// cycle pulls a newer version, the locked write re-reads the winner and
+// downloads again rather than writing the stale one.
+func TestHydrateRechecksTheWinnerUnderTheLock(t *testing.T) {
+	const rel = "docs/big.html"
+	a, b := lazyPair(t)
+	probe := &lockProbe{Backend: b.Backend, st: b.Store}
+	probe.onFirstGet = func() {
+		write(t, a.Folder, rel, big("v2"))
+		cycle(t, a)
+		cycle(t, b) // must not block: Hydrate holds no lock while downloading
+	}
+	b.Backend = probe
+	res, err := b.Hydrate(context.Background(), []string{rel})
+	if err != nil || len(res) != 1 || res[0].State != Hydrated {
+		t.Fatalf("hydrate = %+v, %v", res, err)
+	}
+	if got := read(t, b.Folder, rel); got != big("v2") {
+		t.Fatalf("hydrate wrote a stale version (%d bytes)", len(got))
+	}
+	if puts := ownPuts(t, b, rel); len(puts) != 0 {
+		t.Fatalf("hydrate minted ops: %+v", puts)
+	}
+}

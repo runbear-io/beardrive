@@ -224,7 +224,9 @@ bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
 - `bdrive open` writes the file into the folder; from then on it syncs like
   any file on disk and receives teammates' updates. Opening records nothing in
   the project's history. If a different local file already sits at that path,
-  it is kept and synced as your edit. Agents use `bdrive open --no-launch`.
+  it is kept and synced as your edit. It writes the version this device last
+  synced; run `bdrive sync` first to start from a teammate's newest save.
+  Agents use `bdrive open --no-launch`.
 - Files already on disk stay on disk. Lazy mode controls downloads; it never
   removes your files.
 

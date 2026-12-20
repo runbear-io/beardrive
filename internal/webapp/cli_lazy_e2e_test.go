@@ -198,6 +198,16 @@ func TestCLILazyE2E(t *testing.T) {
 	if got := readFile(t, filepath.Join(bDir, "media/open.bin")); !strings.HasPrefix(got, "open-v2\n") {
 		t.Fatalf("opened file missed A's update: %q", got[:min(20, len(got))])
 	}
+	// Deleted locally (no sync yet): open says so and writes nothing back.
+	if err := os.Remove(filepath.Join(bDir, "media/open.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRun(b, bDir, "open", "--no-launch", "media/open.bin"); !strings.Contains(out, "was deleted on this device") {
+		t.Fatalf("open of a locally deleted file:\n%s", out)
+	}
+	if present(bDir, "media/open.bin") {
+		t.Fatal("open undid a local delete")
+	}
 
 	// Several more cycles on B, then A: nothing B keeps on the hub was
 	// deleted, and B's edit through MCP reached A.

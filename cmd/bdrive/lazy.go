@@ -309,9 +309,13 @@ func openCmd() *cobra.Command {
 		Short: "Put a file kept on the hub onto disk and open it",
 		Long: `open downloads files lazy mode keeps on the hub, writes them into the
 working folder, and opens each in its default app. From then on a file is an
-ordinary synced file: teammates' updates land on it and your edits sync. A
-file already on disk is just opened. --no-launch only puts the files on disk
-(what an agent wants). Nothing is journaled.`,
+ordinary synced file: teammates' updates land on it and your edits sync.
+Opening a file does not count as an edit.
+
+It writes the version this device last synced. If a teammate saved a newer
+one since, the next sync brings it in (run bdrive sync first to start from
+it). A file already on disk is just opened. --no-launch only puts the files
+on disk (what an agent wants).`,
 		Example: `  bdrive open designs/hero.psd
   bdrive open --no-launch data/big.csv   # on disk, no app`,
 		Args: cobra.MinimumNArgs(1),
@@ -342,12 +346,16 @@ file already on disk is just opened. --no-launch only puts the files on disk
 			}
 			out := cmd.OutOrStdout()
 			res, err := v.sess.Hydrate(cmd.Context(), rels)
+			gone := map[string]bool{}
 			for _, r := range res {
 				switch r.State {
 				case syncer.Hydrated:
 					fmt.Fprintf(out, "downloaded %s\n", safeField(r.Path, 400))
 				case syncer.LocalDiffers:
 					fmt.Fprintf(out, "kept the local %s (it differs from the project's; the next sync records it as your edit)\n", safeField(r.Path, 400))
+				case syncer.DeletedLocally:
+					gone[r.Path] = true
+					fmt.Fprintf(out, "%s was deleted on this device; the next sync records the delete, so it is not opened (bdrive restore brings a version back)\n", safeField(r.Path, 400))
 				}
 			}
 			if err != nil {
@@ -357,6 +365,9 @@ file already on disk is just opened. --no-launch only puts the files on disk
 				return nil
 			}
 			for _, a := range args {
+				if rel, _ := v.rel(a); gone[rel] {
+					continue
+				}
 				abs, _ := filepath.Abs(a)
 				if err := openFile(abs); err != nil {
 					return fmt.Errorf("open %s: %w", a, err)
