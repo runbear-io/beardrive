@@ -431,7 +431,13 @@ func (f *Filter) Skip(rel string) bool {
 	if rel == IgnoreFile {
 		return false // the ignore file itself always syncs so devices share rules
 	}
-	if f.underNestedMount(rel) || f.ignoredFile(rel) {
+	return f.underNestedMount(rel) || f.excludedByRules(rel)
+}
+
+// excludedByRules depends only on the include and ignore patterns. A nested
+// mount, in contrast, can disappear between two otherwise identical cycles.
+func (f *Filter) excludedByRules(rel string) bool {
+	if f.ignoredFile(rel) {
 		return true
 	}
 	if len(f.include) == 0 {

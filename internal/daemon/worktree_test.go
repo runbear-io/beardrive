@@ -66,7 +66,7 @@ func TestDaemon_CyclesConcurrentWorktreesAndSurvivesDeletedPrimary(t *testing.T)
 	done := make(chan error, 1)
 	exited := make(chan struct{})
 	go func() {
-		done <- Run(wt1, 20*time.Millisecond, 40*time.Millisecond)
+		done <- Run(20*time.Millisecond, 40*time.Millisecond)
 		close(exited)
 	}()
 	t.Cleanup(func() {
@@ -235,7 +235,7 @@ func supervisorRun(t *testing.T, mounts ...supervisorFixture) <-chan error {
 	done := make(chan error, 1)
 	exited := make(chan struct{})
 	go func() {
-		done <- Run("", 20*time.Millisecond, 40*time.Millisecond)
+		done <- Run(20*time.Millisecond, 40*time.Millisecond)
 		close(exited)
 	}()
 	t.Cleanup(func() {

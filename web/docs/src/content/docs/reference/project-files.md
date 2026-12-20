@@ -176,7 +176,7 @@ Everything else lives under `$BDRIVE_HOME` (default `~/.bdrive`):
 | `daemon.lock` | Global supervisor liveness lock, held by the single `bdrive daemon run` process |
 | `daemon.pid` | Global supervisor PID for display; liveness comes from the lock |
 | `daemon.log` | Global supervisor log |
-| `volumes/<volume-id>/` | Shared local volume store: blobs, journals, sync state, and per-mount files |
+| `volumes/<volume-id>/` | Shared local volume store: `db/volume.db` (SQLite WAL), transient `blobs/`, and lock/marker files |
 
 Nothing is keyed by folder path, which is why moves and renames are free.
 `ResolveMount` self-heals the registry path on the next command.
@@ -185,14 +185,11 @@ Nothing is keyed by folder path, which is why moves and renames are free.
 
 ```
 ~/.bdrive/volumes/<volume-id>/
-├─ blobs/      content-addressed file content (sha256)
-├─ journal/    one append-only op log per device
-├─ state-<mount-id>.json  per-mount materialization cache
-├─ inbound-<mount-id>.jsonl per-mount inbound spool
-├─ paused-<mount-id>       per-mount pause marker
-├─ sync.json   lamport clock + push cursor
-└─ secrets-<mount-id>.json  files that looked like they held credentials when
-                            they last changed (what `bdrive status` reports)
+├─ db/volume.db        SQLite WAL DB (ops, fold state, per-mount caches, sync state, notes, secrets, inbound/read spools)
+├─ blobs/              content-addressed cache (unpushed, unmaterialized, and lazy on-demand blobs only)
+├─ tmp/                staging temp files
+├─ lock                volume flock guarding sync cycles
+└─ paused-<mount-id>   per-mount pause marker
 ```
 
 Each active volume worker also holds `daemon.lock` in this directory and

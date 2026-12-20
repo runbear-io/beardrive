@@ -146,3 +146,26 @@ func OpenRegularUnderRoot(root, abs string) (*os.File, os.FileInfo, error) {
 	}
 	return f, fi, nil
 }
+
+// openRegularNoFollow opens path nonblocking without following a trailing
+// symlink and verifies with fstat that the opened descriptor is a regular file.
+func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EMLINK) {
+			return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrNotRegular, path)
+		}
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrNotRegular, path)
+	}
+	return f, fi, nil
+}

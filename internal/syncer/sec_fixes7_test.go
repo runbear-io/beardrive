@@ -99,7 +99,7 @@ func TestSec_Pull_APeerCannotUnpublishAnOpEveryDeviceAlreadyApplied(t *testing.T
 	if after["a.md"] != "" {
 		return // the pull was refused: the secure outcome
 	}
-	ops, err := journal.ReadFile(victim.Store.JournalPath("mal"))
+	ops, err := victim.Store.DeviceOps("mal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSec_Pull_AnAppendOnlyJournalCannotUnpublishAnAppliedOp(t *testing.T) {
 	if after["a.md"] != "" {
 		return
 	}
-	ops, err := journal.ReadFile(victim.Store.JournalPath("mal"))
+	ops, err := victim.Store.DeviceOps("mal")
 	if err != nil {
 		t.Fatal(err)
 	}

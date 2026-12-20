@@ -1,7 +1,6 @@
 package syncer
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -262,18 +261,14 @@ func TestQuietCycleDoesNotRewriteCache(t *testing.T) {
 	a := newDevice(t, "deva", nil)
 	write(t, a.Folder, "quiet.txt", "unchanged")
 	cycle(t, a)
-	cachePath := filepath.Join(a.Store.Dir(), "state-"+a.mountID()+".json")
-	before, err := os.Stat(cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cacheGenBefore := queryCacheGen(t, a.Store, a.mountID())
+	foldGenBefore := queryFoldGen(t, a.Store)
 	cycle(t, a)
-	after, err := os.Stat(cachePath)
-	if err != nil {
-		t.Fatal(err)
+	if got := queryCacheGen(t, a.Store, a.mountID()); got != cacheGenBefore {
+		t.Fatalf("quiet cycle bumped cache_gen %d -> %d", cacheGenBefore, got)
 	}
-	if !os.SameFile(before, after) {
-		t.Fatal("quiet cycle rewrote the cache")
+	if got := queryFoldGen(t, a.Store); got != foldGenBefore {
+		t.Fatalf("quiet cycle bumped fold_gen %d -> %d", foldGenBefore, got)
 	}
 }
 
@@ -451,9 +446,7 @@ func TestUnreadablePeerJournalLeavesStateUntouched(t *testing.T) {
 	if err := s.Store.SaveSync(st); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(s.Store.Dir(), "journal", "peer.jsonl"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	dropSQLiteTable(t, s.Store, "ops")
 	_, err = s.Cycle(context.Background())
 	if err == nil {
 		t.Fatal("cycle with unreadable peer journal unexpectedly succeeded")
@@ -521,12 +514,16 @@ func TestPullPrefixAppendAndRewritePaths(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("rewrite pull = %+v, want 3 ops", got)
 	}
-	fi, err := os.Stat(s.Store.JournalPath("peer"))
+	peerOps, err := s.Store.DeviceOps("peer")
+	if err != nil || len(peerOps) != 4 {
+		t.Fatalf("stored peer ops = %+v (err %v), want 4 (seq 1..4)", peerOps, err)
+	}
+	fi, err := os.Stat(filepath.Join(s.Store.Dir(), "db", "volume.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("peer journal mode = %o, want 600", fi.Mode().Perm())
+		t.Fatalf("volume.db mode = %o, want 600", fi.Mode().Perm())
 	}
 }
 
@@ -1406,7 +1403,7 @@ func TestRenameConvergesAsPutPlusDelete(t *testing.T) {
 	}
 
 	// The two halves the hub pairs on: one device, same blob, same cycle.
-	ops, err := journal.ReadFile(a.Store.JournalPath(a.Device.ID))
+	ops, err := a.Store.DeviceOps(a.Device.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1551,12 +1548,9 @@ func TestSecretWarnsButStillSyncs(t *testing.T) {
 
 	// The record names the rule and the line and never the matched bytes —
 	// the same contract the share-time 409 has always had.
-	raw, err := os.ReadFile(filepath.Join(a.Store.Dir(), "secrets-"+a.mountID()+".json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), testAWSKey) {
-		t.Fatalf("the persisted record echoes the key: %s", raw)
+	raw := querySecretsJSON(t, a.Store, a.mountID(), "deploy.md")
+	if raw == "" || strings.Contains(raw, testAWSKey) {
+		t.Fatalf("the persisted record missing or echoes the key: %q", raw)
 	}
 
 	// The peer that only RECEIVED the file records nothing: v1 warns the
@@ -1724,11 +1718,11 @@ func TestPullPrefixAppendRejectsSlotRedefinition(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("prefix append accepted redefined (device, seq) slot: %+v", got)
 	}
-	onDisk, err := os.ReadFile(s.Store.JournalPath("peer"))
+	stored, err := s.Store.DeviceOps("peer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(onDisk, first) {
-		t.Fatalf("local peer journal was overwritten by rejected append")
+	if len(stored) != 1 || stored[0].Seq != op1.Seq || stored[0].Kind != op1.Kind || stored[0].Blob != op1.Blob {
+		t.Fatalf("local peer ops overwritten by rejected append: %+v", stored)
 	}
 }

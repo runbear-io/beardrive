@@ -125,111 +125,6 @@ func writePid(t *testing.T, vdir string, pid int) {
 	}
 }
 
-// TestHelperLegacyDaemon is not a test: re-invoked by
-// TestStopRecoversLegacyDaemon it plays a daemon from before the pid moved
-// into the lock — holds the flock with nothing written inside it, announces
-// itself only via daemon.pid, and exits (releasing the flock) on SIGTERM. Its
-// argv carries "daemon run" so Stop's command-line check recognizes it.
-func TestHelperLegacyDaemon(t *testing.T) {
-	vdir := os.Getenv("BDRIVE_TEST_LEGACY_VDIR")
-	if vdir == "" {
-		return
-	}
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM)
-	f, err := os.OpenFile(LockPath(vdir), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		os.Exit(1)
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		os.Exit(1)
-	}
-	if os.Getenv("BDRIVE_TEST_LEGACY_ANNOUNCE") != "" {
-		if err := announce(f); err != nil {
-			os.Exit(1)
-		}
-	}
-	pidTmp := PidPath(vdir) + ".tmp"
-	if err := os.WriteFile(pidTmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
-		os.Exit(1)
-	}
-	if err := os.Rename(pidTmp, PidPath(vdir)); err != nil {
-		os.Exit(1)
-	}
-	select {
-	case <-ch:
-		_ = os.WriteFile(filepath.Join(vdir, "legacy-stopped"), []byte("SIGTERM\n"), 0o600)
-		os.Exit(0) // the kernel releases the flock with us
-	case <-time.After(30 * time.Second):
-		os.Exit(1)
-	}
-}
-
-// A pre-upgrade daemon — flock held, lock file empty, pid only in daemon.pid —
-// must still be stoppable: refusing made every pre-upgrade mount unstoppable
-// short of kill-by-hand. The fallback is gated on the pidfile's process
-// verifiably looking like a bdrive daemon (see the sec test for the negative:
-// an arbitrary process named by daemon.pid is never signalled).
-func TestStopRecoversLegacyDaemon(t *testing.T) {
-	vdir := t.TempDir()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLegacyDaemon$", "daemon", "run")
-	cmd.Env = append(os.Environ(), "BDRIVE_TEST_LEGACY_VDIR="+vdir)
-	/* Capture the helper's output and its exit error.
-
-	   Without them the only thing this test could ever say was "never took the
-	   lock", which is true of a helper that is slow, a helper that exited at
-	   once, and a helper that never started — three different bugs behind one
-	   sentence. It failed intermittently on macOS CI for months and every
-	   report was that sentence, so the first guess (too slow) got a longer
-	   deadline and the next failure arrived at exactly the new deadline. That
-	   is what an undiagnosable test costs. */
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	exited := make(chan struct{})
-	var waitErr error
-	go func() { waitErr = cmd.Wait(); close(exited) }()
-	defer func() {
-		cmd.Process.Kill()
-		<-exited
-	}()
-
-	/* Wait until the helper holds the flock AND has atomically published
-	   daemon.pid. Running(vdir) alone can return (0, true) in the window
-	   between Flock and daemon.pid creation, causing Stop to race against an
-	   unwritten pidfile. */
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if pid, ok := Running(vdir); ok && pid == cmd.Process.Pid {
-			break
-		}
-		select {
-		case <-exited:
-			// It is gone. Say WHY, rather than waiting out a deadline to
-			// report the one thing we already knew.
-			t.Fatalf("the helper exited before taking the lock: %v\noutput: %s",
-				waitErr, strings.TrimSpace(out.String()))
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("helper daemon never took the lock in %v (still running); output: %s",
-				20*time.Second, strings.TrimSpace(out.String()))
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	stopped, err := Stop(vdir)
-	if err != nil || !stopped {
-		t.Fatalf("Stop = (%v, %v), want (true, nil) for a legacy daemon", stopped, err)
-	}
-	if _, ok := Running(vdir); ok {
-		t.Fatal("legacy daemon still holds the lock after Stop")
-	}
-}
-
 // A test binary must never be re-exec'd as a daemon: os.Args[0] is then the
 // TEST binary, so "daemon run" re-runs the whole suite — which starts another
 // daemon, and so on. One such test took a developer's Mac to load 47 before
@@ -528,6 +423,10 @@ func TestRunningCurrentRejectsLegacyAndStaleSupervisor(t *testing.T) {
 	pid := os.Getpid() + 1
 	if _, err := global.WriteAt([]byte(strconv.Itoa(pid)+"\n"+currentBinaryFingerprint()+"\n"), 0); err != nil {
 		t.Fatal(err)
+	}
+	writePid(t, volA, pid)
+	if _, current := RunningCurrent(volA); current {
+		t.Fatal("a display pidfile cannot prove that the supervisor owns this worker")
 	}
 	if _, err := worker.WriteAt([]byte(strconv.Itoa(pid)+"\n"), 0); err != nil {
 		t.Fatal(err)

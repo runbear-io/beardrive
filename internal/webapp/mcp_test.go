@@ -61,6 +61,15 @@ func (f *mcpFixture) connect(who string, projects ...string) string {
 // connectWith is connect with extra consent-form fields (e.g. read_only).
 func (f *mcpFixture) connectWith(who string, form url.Values, projects ...string) string {
 	f.t.Helper()
+	tok, _ := f.connectScoped(who, "", form, projects...)
+	return tok
+}
+
+// connectScoped is connectWith for a client that sends an OAuth scope on the
+// authorization request. It also returns the scope the token response
+// reported.
+func (f *mcpFixture) connectScoped(who, scope string, form url.Values, projects ...string) (string, string) {
+	f.t.Helper()
 
 	// 1. Dynamic client registration (RFC 7591).
 	regBody, _ := json.Marshal(map[string]any{
@@ -90,6 +99,9 @@ func (f *mcpFixture) connectWith(who string, form url.Values, projects ...string
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
 	q.Set("state", "xyz")
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 
 	for _, p := range projects {
 		form.Add("project", p)
@@ -131,12 +143,13 @@ func (f *mcpFixture) connectWith(who string, form url.Values, projects ...string
 	var tok struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
 	}
 	json.Unmarshal(rec.Body.Bytes(), &tok)
 	if tok.AccessToken == "" {
 		f.t.Fatal("no access token")
 	}
-	return tok.AccessToken
+	return tok.AccessToken, tok.Scope
 }
 
 // bearer is an http.RoundTripper that adds the token, the way an MCP client

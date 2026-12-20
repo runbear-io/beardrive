@@ -206,7 +206,7 @@ func TestDelta_Pull_MissingChunkDoesNotStall(t *testing.T) {
 		if sp.sha != chunkSha {
 			continue
 		}
-		f, err := a.Store.OpenBlob(shaHex(content))
+		f, err := a.Store.OpenVersionContent(a.activeMountRoots(), shaHex(content))
 		if err != nil {
 			t.Fatal(err)
 		}

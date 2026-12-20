@@ -51,6 +51,17 @@ func (l *secretLog) scanBlob(st *store.Store, rel, sum string) {
 	if err != nil {
 		return
 	}
+	l.scanBytes(rel, buf)
+}
+
+// scanBytes scans an in-memory sample (up to secrets.ScanLimit) for rel.
+func (l *secretLog) scanBytes(rel string, buf []byte) {
+	if l == nil {
+		return
+	}
+	if len(buf) > secrets.ScanLimit {
+		buf = buf[:secrets.ScanLimit]
+	}
 	found := secrets.Scan(buf)
 	if len(found) > secretsPerFile {
 		found = found[:secretsPerFile]

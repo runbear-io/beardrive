@@ -63,7 +63,11 @@ func initWorktree(t *testing.T, folder, rawRemote string) config.Project {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Open(vdir); err != nil {
+	st, err := store.Open(vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// `bdrive init` clears a prior stop marker as part of re-enrollment.
@@ -97,6 +101,7 @@ func localOps(t *testing.T, mountID string) []journal.Op {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	dev, err := config.LoadDevice()
 	if err != nil {
 		t.Fatal(err)
@@ -682,6 +687,7 @@ func TestWorktree_LegacyInboundSpoolNotConsumedBySecondaryMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	if err := st.LogInbound("legacy-event.md", false); err != nil {
 		t.Fatal(err)
 	}
@@ -881,9 +887,11 @@ func TestWorktree_DesktopControlsIsolateMountsAndSkipStaleSiblingOnProjectSync(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Open(vdir); err != nil {
+		st, err := store.Open(vdir)
+		if err != nil {
 			t.Fatal(err)
 		}
+		_ = st.Close()
 		if err := store.SetPausedMount(vdir, proj.ID, false); err != nil {
 			t.Fatal(err)
 		}
@@ -966,8 +974,20 @@ func TestWorktree_DesktopControlsIsolateMountsAndSkipStaleSiblingOnProjectSync(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(vdir2, "state-"+proj2.ID+".json")); err != nil {
-		t.Fatalf("desktop sync did not cycle live wt2 (state cache missing): %v", err)
+	st2, err := store.Open(vdir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if !st2.HasCache(proj2.ID) {
+		t.Fatalf("desktop sync did not cycle live wt2 (cache missing for %s)", proj2.ID)
+	}
+	cache2, err := st2.LoadCache(proj2.ID)
+	if err != nil {
+		t.Fatalf("desktop sync load cache for wt2: %v", err)
+	}
+	if _, ok := cache2["desktop-sync.md"]; !ok {
+		t.Fatalf("desktop sync did not record desktop-sync.md in cache for %s", proj2.ID)
 	}
 }
 
@@ -1030,6 +1050,7 @@ func TestWorktree_RememberVolumeRemoteSerializesWithStoreLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	if err := st.SaveSync(store.SyncState{Lamport: 1, PushedOps: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -1179,6 +1200,7 @@ func TestWorktree_StopForgetPreservesLegacyInboundSpoolForReenrolledMount(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	if err := st.LogInbound("queued-before-forget.md", false); err != nil {
 		t.Fatal(err)
 	}
@@ -1268,6 +1290,7 @@ func TestWorktree_CrashBeforeSaveSyncStillBootstrapsSharedIgnore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	ignoreText := "custom_ignored/\n"
 	blob, size, err := st.PutBlobBytes([]byte(ignoreText))
 	if err != nil {
@@ -1322,6 +1345,7 @@ func TestWorktree_ReinitWithoutForgetDrainsLegacyInboundAndIsolatesMountNotes(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	if err := st.SaveNoteForMount(proj1.ID, "wt1-note", time.Hour); err != nil {
 		t.Fatal(err)
 	}

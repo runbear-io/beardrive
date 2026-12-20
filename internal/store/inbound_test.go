@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +12,7 @@ import (
 
 func TestInboundSpool(t *testing.T) {
 	s := openTestStore(t)
+	defer s.Close()
 
 	// Nothing queued: no batch, no error.
 	if evs, err := s.DrainInbound(); err != nil || len(evs) != 0 {
@@ -48,82 +51,139 @@ func TestInboundSpool(t *testing.T) {
 }
 
 func TestInboundSpoolSurvivesCorruptLines(t *testing.T) {
-	s := openTestStore(t)
-	s.LogInbound("good.md", false)
-	f, err := os.OpenFile(s.inboundSpoolPath(), os.O_WRONLY|os.O_APPEND, 0o644)
+	// Legacy inbound.jsonl with torn lines must migrate valid rows cleanly.
+	volDir := filepath.Join(t.TempDir(), "volume")
+	if err := os.MkdirAll(volDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "{\"path\":\"good.md\",\"time\":\"2026-12-01T00:00:00Z\"}\n" +
+		"{\"path\": \"torn\n" +
+		"{\"path\":\"also-good.md\",\"time\":\"2026-12-01T00:00:01Z\"}\n"
+	if err := os.WriteFile(filepath.Join(volDir, "inbound.jsonl"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(volDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteString(`{"path": "torn`) // a torn write
-	f.Close()
-	s.LogInbound("also-good.md", false)
+	defer s.Close()
+
 	evs, err := s.DrainInbound()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The torn line joins the next event's line; both are dropped, but the
-	// batch itself survives.
-	if len(evs) == 0 || evs[0].Path != "good.md" {
-		t.Fatalf("batch = %+v, want good.md to survive the torn line", evs)
+	if len(evs) != 2 || evs[0].Path != "good.md" || evs[1].Path != "also-good.md" {
+		t.Fatalf("batch = %+v, want good.md and also-good.md", evs)
 	}
 }
 
 func TestInboundSpoolCap(t *testing.T) {
 	s := openTestStore(t)
-	long := strings.Repeat("d", 1024)
-	for i := 0; i < 1100; i++ { // ~1.1 MB of events
-		if err := s.LogInbound(long+"/"+string(rune('a'+i%26))+".md", false); err != nil {
+	defer s.Close()
+	if err := s.EnsureMigrated(); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO inbound_spool(mount_id, path, deleted, ts_ns, draining) VALUES ('', ?, 0, ?, 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < inboundDrainMax-10; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("seed/%05d.md", i), int64(i+1)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	fi, err := os.Stat(s.inboundSpoolPath())
-	if err != nil {
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if fi.Size() > inboundSpoolMax+4096 {
-		t.Fatalf("spool grew past its cap: %d bytes", fi.Size())
+
+	for i := 0; i < 50; i++ {
+		if err := s.LogInbound(fmt.Sprintf("d/%05d.md", i), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := s.db.r.QueryRow("SELECT COUNT(*) FROM inbound_spool WHERE draining = 0").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count > inboundDrainMax {
+		t.Fatalf("spool grew past its cap: %d rows > %d", count, inboundDrainMax)
+	}
+	if count != inboundDrainMax {
+		t.Fatalf("spool row count = %d, want %d", count, inboundDrainMax)
 	}
 }
 
-// The spool is a plain file in the volume dir at 0600 — never in the working
-// folder, never synced.
+// The database directory is 0700 and volume.db* sidecars are 0600 — never
+// readable by other local accounts.
 func TestInboundSpoolPermissions(t *testing.T) {
 	s := openTestStore(t)
+	defer s.Close()
 	if err := s.LogInbound("a.md", false); err != nil {
 		t.Fatal(err)
 	}
-	fi, err := os.Stat(s.inboundSpoolPath())
+	dbDir := filepath.Join(s.Dir(), "db")
+	dirInfo, err := os.Stat(dbDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("spool mode = %v, want 0600", fi.Mode().Perm())
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("db dir mode = %04o, want 0700", dirInfo.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "volume.db") {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(dbDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", e.Name(), fi.Mode().Perm())
+		}
 	}
 }
 
-// An unreadable spool must not wedge every later drain behind it.
+// Interrupted draining=1 rows recover cleanly on the next drain.
 func TestInboundSpoolUnreadableRecovers(t *testing.T) {
 	s := openTestStore(t)
-	if err := os.MkdirAll(s.inboundSpoolPath(), 0o755); err != nil {
+	defer s.Close()
+	if err := s.EnsureMigrated(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DrainInbound(); err == nil {
-		t.Fatal("unreadable spool should report its error")
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO inbound_spool(mount_id, path, deleted, ts_ns, draining) VALUES ('', 'stuck.md', 0, 1000, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.LogInbound("a.md", false); err != nil {
 		t.Fatal(err)
 	}
 	evs, err := s.DrainInbound()
-	if err != nil || len(evs) != 1 || evs[0].Path != "a.md" {
-		t.Fatalf("drain after failure = %+v, %v, want a.md", evs, err)
+	if err != nil || len(evs) != 2 || evs[0].Path != "stuck.md" || evs[1].Path != "a.md" {
+		t.Fatalf("drain after prior draining=1 = %+v, %v, want stuck.md + a.md", evs, err)
 	}
 }
 
 // A daemon appends while a hook drains, outside the volume lock. Every event
-// must reach exactly one drain: an append into a spool the drain had already
-// renamed and read was removed with the drain file.
+// must reach exactly one drain.
 func TestInboundDrainLosesNoConcurrentAppend(t *testing.T) {
 	s := openTestStore(t)
+	defer s.Close()
 	const writers, each = 4, 1000
 	var wg sync.WaitGroup
 	for w := range writers {
@@ -159,7 +219,18 @@ func TestInboundDrainLosesNoConcurrentAppend(t *testing.T) {
 			drain()
 		}
 	}
-	drain()
+	for len(seen) < writers*each {
+		evs, err := s.DrainInboundForMount("m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for _, e := range evs {
+			seen[e.Path] = true
+		}
+	}
 	if len(seen) != writers*each {
 		t.Fatalf("drains saw %d of %d appended events", len(seen), writers*each)
 	}

@@ -237,6 +237,9 @@ any surviving sibling worktree, or stops without propagating deletes.
 
 ### Background sync
 
+If you still run v0.17.x, stop each project's daemon with that version of
+`bdrive stop` before upgrading. After upgrading, run `bdrive resume`.
+
 One background supervisor process runs per machine/user session:
 `bdrive daemon run`. It holds `~/.bdrive/daemon.lock` and writes
 `daemon.pid` and `daemon.log` alongside it. Each active project volume has
@@ -332,12 +335,13 @@ the project:
 
 Multiple worktrees or checkouts on the same device can mount the same project.
 Their `mounts.json` entries share a `volume_id`, pointing at
-`~/.bdrive/volumes/<volume-id>/` for blobs, journals, and sync state. Each mount
-keeps its own `state-<mount-id>.json`, `paused-<mount-id>`,
-`note-<mount-id>.json`, `secrets-<mount-id>.json`, and
-`inbound-<mount-id>.jsonl`. A new worktree or folder joining a project already
-synced on this device reuses the shared local volume's `.bdriveignore` instead
-of replacing it with the starter template.
+`~/.bdrive/volumes/<volume-id>/`, where `db/volume.db` holds the shared SQLite
+WAL store (ops, fold state, and per-mount caches, notes, secret findings, and
+inbound spools), `blobs/` keeps only unpushed, unmaterialized, and lazy
+on-demand blobs (materialized files are served straight from the working tree),
+and `paused-<mount-id>` stays a per-mount marker file. A new worktree or folder
+joining a project already synced on this device reuses the shared local
+volume's `.bdriveignore` instead of replacing it with the starter template.
 
 - **`.bdrive/workspace.json`** — only in a folder that *holds* projects rather
   than being one (the Mac app writes it at the folder you connect; the CLI
@@ -364,13 +368,13 @@ A project can be bigger than the disk you want to give it. With lazy mode on
 (`bdrive lazy on`, or `bdrive init --lazy` to start that way), this device
 downloads only the files at or under a size threshold (64 KiB by default) and
 everything in pinned folders (`bdrive pin docs`). Every other file stays on the
-hub. Its name, size and history are still on this device, because the
-journals always are. Its content is fetched only when something reads it.
+hub. Its name, size and recent history stay available locally (and full history
+is fetched from the hub on demand). Its content is fetched only when something reads it.
 
 - **Reading.** `bdrive cat`, `bdrive ls`, `bdrive grep` and the local
   `bdrive mcp` server read a file from disk, else from the local cache, else
   from the hub. Content is addressed by sha256, so a cached copy is valid
-  exactly when the journals name its sha: a cache hit makes no request.
+  exactly when the project state names its sha: a cache hit makes no request.
 - **Searching.** `bdrive grep` (and the MCP `grep` tool) search files on disk
   and in the cache locally, and ask the hub to search the rest. The search
   pages, and it says when it was cut.
@@ -494,7 +498,9 @@ the positional argument), `--upload` (allow client writes, off by default),
   "trust_proxy": false,              // read X-Forwarded-For from a proxy on a PUBLIC address;
                                      // a proxy on loopback/private is already trusted
   "collab": {                        // co-editing across hub PROCESSES (one process needs none)
-    "redis": "127.0.0.1:6379"        // Redis that relays document updates between them (Streams);
+    "redis": "127.0.0.1:6379",       // Redis that relays document updates between them (Streams);
+    "legacy_history": false,         // mirror for old hubs, limits history to 8 MiB per save
+    "history_read_limit": 67108864   // maximum encoded edit history to load, in bytes
   },                                 // without it a second process refuses a room another holds
   "auth": {                          // optional knobs; hub auth is always on
     // Signup is invite-only by default. To allow self-service signup,
@@ -851,7 +857,8 @@ agent in Claude, ChatGPT, Cursor — anything that speaks
 nothing installed at all. Point the client at `https://your-hub/mcp`; it
 registers itself, sends you to a consent screen on your own hub, and you
 **tick which projects to connect** — and, optionally, **Read only**, which
-makes every write tool refuse. One connection, several projects.
+makes every write tool refuse (a client can also ask for it with
+`scope=bdrive.projects.read`). One connection, several projects.
 
 The agent sees one filesystem, with each connected project as a top-level
 folder (named by its name or its id):
@@ -932,25 +939,26 @@ With `--upload` set, the server decides per upload how the bytes travel:
 ## How it works
 
 ```
-working folder  ←materialize/scan→  local volume store  ←push/pull→  object store
- (real files)                       ~/.bdrive/volumes/<volume-id>       s3:// gs:// file://
-                                    ├─ blobs/   content-addressed (sha256)
-                                    ├─ journal/ one append-only op log per device
-                                    ├─ state-<mount-id>.json  per-mount materialization cache
-                                    ├─ paused-<mount-id>  per-mount pause marker
-                                    ├─ inbound-<mount-id>.jsonl  per-mount inbound spool
-                                    └─ sync.json   lamport clock + push cursor
+working folder  ←materialize/scan→  local volume store  ←push/pull→  hub / object store
+ (real files)                       ~/.bdrive/volumes/<volume-id>       https:// (or s3:// gs:// file://)
+                                    ├─ db/volume.db   SQLite WAL (ops, fold state, mount caches, spools, sync state)
+                                    ├─ blobs/         unpushed, unmaterialized, and lazy-cached blobs (sha256)
+                                    └─ paused-<mount-id>  per-mount pause marker
 ```
 
 Each enrolled worktree has a mount entry in `mounts.json`. Multiple worktrees for the same project share one volume store through `volume_id`.
 
-- Every change becomes an **op** (`put`/`delete`) in this device's
-  append-only journal, stamped with a lamport clock, wall-clock time, device
-  ID, and author. File content goes into a content-addressed blob store.
-- A **sync** uploads new blobs, then the journal; it downloads other
-  devices' journals and any blobs it's missing. Since each device writes
-  only its own journal, there are no concurrent writers per object and any
-  dumb object store suffices.
+- Every change becomes an **op** (`put`/`delete`) recorded in the volume's
+  SQLite WAL store (`db/volume.db`), stamped with a lamport clock, wall-clock
+  time, device ID, and author. Once materialized into every active worktree and
+  pushed, local copies in `blobs/` are reclaimed so client disk usage stays
+  near `1x` the working tree rather than storing a second full copy.
+- A **sync** uploads new blobs, then pushes ops (or uploads this device's
+  journal on raw object-store remotes). Against a hub, cold joins seed live
+  state via `/sync/snapshot` and local op history stays bounded while `bdrive
+  log` / `bdrive restore` query older history from the hub on demand. Since each
+  device writes only its own ops, there are no concurrent writers per object and
+  any dumb object store suffices.
 - Files **larger than 4 MiB move as content-defined chunks** (delta sync):
   the remote holds `chunks/<sha256>` pieces plus a `manifests/<sha256>`
   chunk list keyed by the whole file's hash, and a push uploads only the

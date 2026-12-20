@@ -487,7 +487,10 @@ func TestOpStoreUnicodePrefixTombstoneAndRawPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(hqRaw.Entries) != 1 || hqRaw.Entries[0].Path != rawPath {
+		if len(hqRaw.Entries) != 1 ||
+			hqRaw.Entries[0].Path != journal.LossyUTF8(rawPath) ||
+			hqRaw.Entries[0].PathRaw != journal.EncodePathRaw(rawPath) ||
+			journal.ResolvePathRaw(hqRaw.Entries[0].Path, hqRaw.Entries[0].PathRaw) != rawPath {
 			t.Fatalf("QueryHistory raw path mismatch: %+v", hqRaw.Entries)
 		}
 		visOK, err := ops.VisibleSHA(ctx, proj, rawSHA, pathFilter{})

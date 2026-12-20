@@ -33,7 +33,7 @@ func wsMount(t *testing.T, root, name string) string {
 func wsRunDaemon(t *testing.T, folder string) {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- Run(folder, 25*time.Millisecond, 25*time.Millisecond) }()
+	go func() { done <- Run(25*time.Millisecond, 25*time.Millisecond) }()
 	t.Cleanup(func() {
 		mounts, err := config.LoadMounts()
 		if err != nil {

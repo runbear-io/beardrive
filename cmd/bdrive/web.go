@@ -93,7 +93,9 @@ type webConfig struct {
 	// Collab relays co-editing between hub processes. Required once the hub
 	// runs as more than one process; a single process needs none.
 	Collab *struct {
-		Redis string `json:"redis,omitempty"` // host:port or redis:// URL
+		Redis            string `json:"redis,omitempty"` // host:port or redis:// URL
+		LegacyHistory    bool   `json:"legacy_history,omitempty"`
+		HistoryReadLimit int    `json:"history_read_limit,omitempty"`
 	} `json:"collab,omitempty"`
 }
 
@@ -131,6 +133,9 @@ func loadWebConfig(path string) (webConfig, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if c.Collab != nil && c.Collab.HistoryReadLimit != 0 && c.Collab.HistoryReadLimit < 8<<20 {
+		return c, fmt.Errorf("collab.history_read_limit must be zero or at least 8388608 bytes")
 	}
 	return c, nil
 }
@@ -247,7 +252,7 @@ credentials); otherwise it is relayed through this server.`,
 				TrustProxy: cfg.TrustProxy,
 			}
 			if cfg.Collab != nil {
-				srv.Collab = webapp.CollabConfig{Redis: cfg.Collab.Redis}
+				srv.Collab = webapp.CollabConfig{Redis: cfg.Collab.Redis, LegacyHistory: cfg.Collab.LegacyHistory, HistoryReadLimit: cfg.Collab.HistoryReadLimit}
 			}
 			var display string
 			var meta webapp.MetaStore // hub metadata store; nil means the file backend

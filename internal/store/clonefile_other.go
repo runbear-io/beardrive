@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-func tryCloneFile(srcPath, dstPath string) error {
+func tryCloneFile(_ *os.File, _ string) error {
 	return errors.New("clonefile unsupported")
 }
 

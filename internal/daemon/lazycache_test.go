@@ -68,7 +68,10 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Pinned and small files are on disk: their blobs are old too, and kept.
+	// Pinned and small files are materialized on disk in the worktree, so under
+	// Worktree-as-Store they are reclaimed from .bdrive/blobs/ rather than kept
+	// there. Stage or age them if present to confirm reclamation leaves them
+	// absent from blobs/ while still readable from disk.
 	for _, f := range []string{"pin/big4", "small"} {
 		old := time.Now().Add(-5 * time.Hour)
 		_ = os.Chtimes(bStore.BlobPath(ix.Files[f].Blob), old, old)
@@ -83,10 +86,17 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 	if _, _, err := PruneVolumeBlobs(bStore, 10*time.Minute, false); err != nil {
 		t.Fatal(err)
 	}
-	for f, want := range map[string]bool{"big1": false, "big2": true, "big3": true, "pin/big4": true, "small": true} {
+	for f, want := range map[string]bool{"big1": false, "big2": true, "big3": true, "pin/big4": false, "small": false} {
 		if got := bStore.HasBlob(ix.Files[f].Blob); got != want {
 			t.Errorf("%s cached=%v, want %v", f, got, want)
 		}
+	}
+	for _, f := range []string{"pin/big4", "small"} {
+		rc, src, err := bs.Open(ctx, ix, f)
+		if err != nil || src != syncer.FromDisk {
+			t.Fatalf("open %s after blob reclaim: src=%s err=%v", f, src, err)
+		}
+		rc.Close()
 	}
 	// The evicted file is still a file of the project: no delete, and a
 	// read fetches it back.
@@ -104,6 +114,58 @@ func TestPruneVolumeBlobs_LazyCacheLRU(t *testing.T) {
 		t.Fatalf("re-read after eviction: src=%s err=%v", src, err)
 	}
 	rc.Close()
+}
+
+func TestPruneVolumeBlobsSharedAndReadOnlyWinners(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	m := supervisorMount(t)
+	proj, _, err := config.LoadProject(m.folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.Lazy = config.Lazy{Enabled: true, Threshold: 1, CacheMax: 1, Pinned: []string{"pin"}}
+	if _, err := config.SaveProject(m.folder, proj); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(m.volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	put := func(body string) string {
+		t.Helper()
+		sha, _, err := st.PutBlobBytes([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+	shared, locked, lazy := put("shared"), put("locked"), put("evict!")
+	var ops []journal.Op
+	for i, file := range []struct{ path, blob string }{
+		{"big", shared}, {"pin/copy", shared}, {"locked/file", locked}, {"lazy", lazy},
+	} {
+		seq := int64(i + 1)
+		ops = append(ops, journal.Op{Device: "peer", Seq: seq, Lamport: seq, Kind: journal.KindPut,
+			Path: file.path, Blob: file.blob, Size: 6, Mode: 0644})
+	}
+	if err := st.AppendRemoteOps("peer", ops); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSync(store.SyncState{Device: "local", Lamport: 4, ReadOnly: []string{"locked/"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The pinned alias needs the shared bytes until it materializes. The
+	// read-only path must remain recoverable regardless of the LRU budget.
+	if n, _, err := PruneVolumeBlobs(st, 0, false); err != nil || n != 1 || st.HasBlob(lazy) || !st.HasBlob(shared) || !st.HasBlob(locked) {
+		t.Fatalf("pruned %d blobs, want only the lazy one: %v", n, err)
+	}
+	if err := st.SaveCache(m.mountID, map[string]store.CachedFile{"pin/copy": {Blob: shared, Size: 6}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := PruneVolumeBlobs(st, 0, false); err != nil || n != 1 || st.HasBlob(shared) || !st.HasBlob(locked) {
+		t.Fatalf("pruned %d blobs, want only the materialized copy: %v", n, err)
+	}
 }
 
 // An unpushed op's blob is never evicted, even when the only CURRENT path

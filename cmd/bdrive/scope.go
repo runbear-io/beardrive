@@ -65,6 +65,7 @@ too, use ` + "`bdrive forget <path>`" + `.`,
 					if sync, serr := st.LoadSync(); serr == nil {
 						accepted = sync.IgnoreAccepted
 					}
+					_ = st.Close()
 				}
 			}
 			synced, notSynced, err := syncer.Explain(folder, proj.Include, accepted)

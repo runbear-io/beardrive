@@ -148,11 +148,40 @@ type historyDevice struct {
 	OS   string `json:"os,omitempty"`
 }
 
+type HistorySegment struct {
+	Path    string `json:"path"`
+	PathRaw string `json:"path_raw,omitempty"`
+	From    string `json:"from,omitempty"`
+	To      string `json:"to,omitempty"`
+}
+
+func visibleHistorySegments(chain []segment, path string, vis pathFilter) []HistorySegment {
+	if path == "" || !vis.canRead(path) {
+		return []HistorySegment{}
+	}
+	out := make([]HistorySegment, 0, len(chain))
+	for _, seg := range chain {
+		if !vis.canRead(seg.Path) {
+			continue
+		}
+		out = append(out, HistorySegment{
+			Path:    journal.LossyUTF8(seg.Path),
+			PathRaw: journal.EncodePathRaw(seg.Path),
+			From:    formatOptionalRFC3339Nano(seg.From),
+			To:      formatOptionalRFC3339Nano(seg.To),
+		})
+	}
+	return out
+}
+
 // HistoryEntry is one change as the history API reports it.
 type HistoryEntry struct {
-	Time string `json:"time"`
-	Kind string `json:"kind"` // add | edit | delete
-	Path string `json:"path"`
+	Time    string `json:"time"`
+	OpTime  string `json:"op_time,omitempty"`
+	Mtime   string `json:"mtime,omitempty"`
+	Kind    string `json:"kind"` // add | edit | delete
+	Path    string `json:"path"`
+	PathRaw string `json:"path_raw,omitempty"`
 	Size int64  `json:"size,omitempty"`
 	Blob string `json:"blob,omitempty"` // sha256; fetch via the blob endpoint
 	// Prev is the content this path last had before the op — across a
@@ -174,8 +203,9 @@ type HistoryEntry struct {
 	Session string `json:"session,omitempty"`
 	// Seq is the op's sequence number in its device's journal: with
 	// device.id it names one op uniquely, which Time (whole seconds) cannot.
-	Seq  int64 `json:"seq,omitempty"`
-	Live bool  `json:"live"`
+	Seq     int64 `json:"seq,omitempty"`
+	Lamport int64 `json:"lamport,omitempty"`
+	Live    bool  `json:"live"`
 }
 
 // histLess is the display order of the history feed: newest wall-clock time
@@ -301,6 +331,10 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if f.exact && path == "" {
+		http.Error(w, "exact requires ?path=", http.StatusBadRequest)
+		return
+	}
 	if rs.ops != nil {
 		project := r.PathValue("project")
 		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -328,10 +362,13 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
 				out["current_blob"] = blob
 			}
+			out["segments"] = visibleHistorySegments(qres.Chain, path, vis)
 		}
 		if qres.NextCursor != "" {
 			out["next_cursor"] = qres.NextCursor
 		}
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
 		writeJSON(w, out)
 		return
 	}
@@ -348,7 +385,11 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 	// is already sorted by journal.Less, so this costs no extra I/O.
 	var chain []segment
 	if path != "" {
-		chain = chainSegments(idx.moveIndex(), path)
+		if f.exact {
+			chain = []segment{{Path: path}}
+		} else {
+			chain = chainSegments(idx.moveIndex(), path)
+		}
 	}
 	var cur journal.Op
 	haveCur := false
@@ -438,10 +479,10 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		}
 		_, live := liveFiles[op.Path]
 		entries[k] = HistoryEntry{
-			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), Kind: idx.kindAt(i),
-			Path: op.Path, Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
+			Time: op.Time.UTC().Format("2006-01-02T15:04:05Z"), OpTime: op.Time.UTC().Format(time.RFC3339Nano), Mtime: formatOptionalRFC3339Nano(op.Mtime), Kind: idx.kindAt(i),
+			Path: journal.LossyUTF8(op.Path), PathRaw: journal.EncodePathRaw(op.Path), Size: op.Size, Blob: op.Blob, Prev: idx.prevs[i],
 			User: op.User, UserName: op.UserName, Author: op.Author,
-			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Live: live,
+			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
 		}
 	}
 	out := map[string]any{"entries": entries}
@@ -449,11 +490,21 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 		if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
 			out["current_blob"] = blob
 		}
+		out["segments"] = visibleHistorySegments(chain, path, vis)
 	}
 	if next != "" {
 		out["next_cursor"] = next
 	}
+	w.Header().Set("X-Bdrive-History-Order", "causal")
+	w.Header().Set("X-Bdrive-History-Display", "mtime")
 	writeJSON(w, out)
+}
+
+func formatOptionalRFC3339Nano(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hdr http.Header, vis pathFilter) (string, bool) {
@@ -494,6 +545,7 @@ func (s *Server) currentFileBlob(ctx context.Context, v *volume, path string, hd
 type histFilter struct {
 	needle, user, actor, device string
 	since, until                time.Time
+	exact                       bool
 }
 
 func parseHistFilter(q url.Values) (histFilter, error) {
@@ -502,6 +554,13 @@ func parseHistFilter(q url.Values) (histFilter, error) {
 		user:   q.Get("user"),
 		actor:  q.Get("actor"),
 		device: q.Get("device"),
+	}
+	switch q.Get("exact") {
+	case "", "0", "false":
+	case "1", "true":
+		f.exact = true
+	default:
+		return f, fmt.Errorf("invalid exact")
 	}
 	if f.actor != "" && f.actor != "agent" && f.actor != "human" {
 		return f, fmt.Errorf("invalid actor")
@@ -574,6 +633,10 @@ func (s *Server) handleHistorySummary(v *volume, w http.ResponseWriter, r *http.
 	f, err := parseHistFilter(q)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if f.exact {
+		http.Error(w, "exact requires ?path=", http.StatusBadRequest)
 		return
 	}
 	days := 7

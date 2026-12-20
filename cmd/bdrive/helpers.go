@@ -246,8 +246,14 @@ func attachRemote(ctx context.Context, sess *syncer.Session, proj config.Project
 }
 
 func closeSession(sess *syncer.Session) {
-	if sess != nil && sess.Backend != nil {
-		sess.Backend.Close()
+	if sess == nil {
+		return
+	}
+	if sess.Backend != nil {
+		_ = sess.Backend.Close()
+	}
+	if sess.Store != nil {
+		_ = sess.Store.Close()
 	}
 }
 

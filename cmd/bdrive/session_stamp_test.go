@@ -10,6 +10,7 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 // journalOps reads the ops this device wrote for a project.
@@ -19,11 +20,12 @@ func journalOps(t *testing.T, projectID, deviceID string) []journal.Op {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(vdir, "journal", deviceID+".jsonl"))
+	st, err := store.Open(vdir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops, err := journal.Parse(data)
+	defer st.Close()
+	ops, err := st.DeviceOps(deviceID)
 	if err != nil {
 		t.Fatal(err)
 	}

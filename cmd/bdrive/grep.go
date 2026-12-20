@@ -127,6 +127,7 @@ func runGrep(cmd *cobra.Command, pattern string, folderArg []string, ignoreCase,
 			if sync, serr := st.LoadSync(); serr == nil {
 				accepted = sync.IgnoreAccepted
 			}
+			_ = st.Close()
 		}
 	}
 

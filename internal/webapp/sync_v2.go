@@ -423,3 +423,74 @@ func (s *Server) handleSyncPull(v *volume, w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, resp)
 }
+
+// handleSyncSnapshot serves GET /api/p/{project}/sync/snapshot?after_path=<tok>&limit=<m>.
+// Returns paginated live files anchored to a single snapshot (seq, max_lamport, own_max_seq)
+// filtered by caller visibility, with X-Bdrive-Snapshot: 1 on every response.
+func (s *Server) handleSyncSnapshot(v *volume, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Bdrive-Snapshot", "1")
+	rs := storeSource(v, w)
+	if rs == nil {
+		return
+	}
+	opsStore := rs.ops
+	if opsStore == nil {
+		http.Error(w, "op store unavailable on this server", http.StatusNotImplemented)
+		return
+	}
+	s.refreshDevice(r)
+	project := projectID(r)
+	if err := opsStore.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
+		storageErr(w, http.StatusBadGateway, "storage is temporarily unavailable", err)
+		return
+	}
+
+	afterPath := r.URL.Query().Get("after_path")
+	limit := 5000
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 10000 {
+			http.Error(w, "invalid limit", http.StatusBadRequest)
+			return
+		}
+		limit = n
+	}
+
+	ownedDev := ""
+	dev := deviceID(r)
+	if validDeviceID(dev) && s.ownsDevice(r, dev) && (s.Device.ID == "" || dev != canonDeviceID(s.Device.ID)) {
+		ownedDev = dev
+	}
+
+	vis := s.visibility(r)
+	res, err := opsStore.SnapshotFiles(r.Context(), project, ownedDev, afterPath, limit, vis)
+	if errors.Is(err, errInvalidSnapshotCursor) {
+		http.Error(w, "invalid after_path", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		storageErr(w, http.StatusBadGateway, "could not load snapshot", err)
+		return
+	}
+
+	tag := ""
+	if pObj, ok := projectFromCtx(r); ok {
+		tag = scopeTag(pObj, normEmail(s.requestUser(r).Email), s.projectPermOf(r, pObj))
+	}
+	ops := res.Ops
+	if ops == nil {
+		ops = []journal.Op{}
+	}
+	resp := map[string]any{
+		"ops":         ops,
+		"next_path":   res.NextPath,
+		"has_more":    res.HasMore,
+		"seq":         res.Seq,
+		"max_lamport": res.MaxLamport,
+		"scope_tag":   tag,
+	}
+	if res.HasOwnMaxSeq {
+		resp["own_max_seq"] = res.OwnMaxSeq
+	}
+	writeJSON(w, resp)
+}

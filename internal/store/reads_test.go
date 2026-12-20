@@ -1,9 +1,10 @@
 package store
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -13,6 +14,7 @@ func openTestStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
@@ -45,7 +47,7 @@ func TestReadSpool(t *testing.T) {
 	}
 
 	// The batch survives until cleared — a failed report just retries — and
-	// reads logged meanwhile land in a fresh spool behind it.
+	// reads logged meanwhile land in draining=0 behind it.
 	if err := s.LogRead("c.md", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -73,40 +75,69 @@ func TestReadSpool(t *testing.T) {
 }
 
 func TestReadSpoolSurvivesCorruptLines(t *testing.T) {
-	s := openTestStore(t)
-	s.LogRead("good.md", "")
-	f, err := os.OpenFile(s.readSpoolPath(), os.O_WRONLY|os.O_APPEND, 0o644)
+	volDir := filepath.Join(t.TempDir(), "volume")
+	if err := os.MkdirAll(volDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "{\"path\":\"good.md\",\"time\":\"2026-12-01T00:00:00Z\"}\n" +
+		"{\"path\": \"torn\n" +
+		"{\"path\":\"also-good.md\",\"time\":\"2026-12-01T00:00:01Z\"}\n"
+	if err := os.WriteFile(filepath.Join(volDir, "reads.jsonl"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(volDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteString(`{"path": "torn`) // a torn write
-	f.Close()
-	s.LogRead("also-good.md", "")
+	defer s.Close()
+
 	evs, err := s.PendingReads()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The torn line joins the next event's line; both are dropped, but the
-	// batch itself survives.
-	if len(evs) == 0 || evs[0].Path != "good.md" {
-		t.Fatalf("batch = %+v, want good.md to survive the torn line", evs)
+	if len(evs) != 2 || evs[0].Path != "good.md" || evs[1].Path != "also-good.md" {
+		t.Fatalf("batch = %+v, want good.md and also-good.md", evs)
 	}
 }
 
 func TestReadSpoolCap(t *testing.T) {
 	s := openTestStore(t)
-	long := strings.Repeat("d", 1024)
-	for i := 0; i < 1100; i++ { // ~1.1 MB of events
-		if err := s.LogRead(long+"/"+string(rune('a'+i%26))+".md", ""); err != nil {
-			t.Fatal(err)
-		}
+	if err := s.EnsureMigrated(); err != nil {
+		t.Fatal(err)
 	}
-	fi, err := os.Stat(s.readSpoolPath())
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Size() > readSpoolMax+4096 {
-		t.Fatalf("spool grew past its cap: %d bytes", fi.Size())
+	stmt, err := tx.Prepare(`INSERT INTO read_spool(path, session, ts_ns, draining) VALUES (?, '', ?, 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < readReportMax-10; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("seed/%05d.md", i), int64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 50; i++ {
+		if err := s.LogRead(fmt.Sprintf("d/%05d.md", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := s.db.r.QueryRow("SELECT COUNT(*) FROM read_spool WHERE draining = 0").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count > readReportMax {
+		t.Fatalf("spool grew past its cap: %d rows > %d", count, readReportMax)
+	}
+	if count != readReportMax {
+		t.Fatalf("spool row count = %d, want %d", count, readReportMax)
 	}
 }
 

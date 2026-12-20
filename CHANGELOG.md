@@ -6,6 +6,29 @@ minor versions may ship breaking changes (see [SemVer §4](https://semver.org/#s
 ## Unreleased
 
 - **Large-delete hold:** when more than 20 files go missing within 10 minutes (an agent's `rm -rf`, say, in one scan or spread over several), the daemon journals none of the scan that crosses the limit; `--confirm-deletes` starts a fresh window. The agent hook tells the agent when deletes are held. `bdrive status` shows the held count; `bdrive sync --confirm-deletes` syncs them, and putting all the files back clears the hold. While anything is held, further deletes are held too. A folder rename is not held. Tune per device with `delete_limit` in `.bdrive/config.json` (negative turns it off). The hub's MCP `delete` tool refuses more than 20 deletes within 10 minutes per connection, in one call or several, unless it is called with `confirm: true`.
+- The local store upgrades SQLite to schema 4 (one `sync_state.deletes_json` column, so `bdrive status` can read the held count without a cycle). Older clients still open it; a v0.23.0 client writing sync state clears the held count, which the next scan restores.
+
+## v0.23.0 — 2026-12-18
+
+- Opening a document on a second hub during a save no longer repeats an edit. Each version retains its own editing history, even when two documents have identical contents. Previously saved duplicates remain in the file. [#425](https://github.com/runbear-io/beardrive/pull/425)
+- The hub adds two SQL tables on startup. Back up SQL and object storage together. For automatic cleanup of abandoned history uploads, allow deletion under each project's `ydoc/state/` prefix.
+- For a rolling upgrade, enable `collab.legacy_history` on new hubs until old writers drain and the rollback window closes. Mirrored saves require histories of at most 8 MiB. Drain old hubs before upgrading if you expect larger histories. [Upgrade and recovery instructions](web/docs/src/content/docs/reference/hub-config.md#upgrading-hubs-with-live-editing)
+- `collab.history_read_limit` controls how much encoded history the hub can load when reopening a document. The default is 64 MiB.
+
+## v0.22.0 — 2026-12-18
+
+**If you still use v0.17.x, run `bdrive stop` in each project with the old binary before upgrading. Run `bdrive resume` afterward.** The supervisor no longer takes over those per-project daemons automatically. `bdrive daemon run` now rejects a folder argument. A PID file alone cannot authorize stopping a process.
+
+The first command that opens a project's local store upgrades SQLite to schema 3 and holds the write lock during the upgrade. This can take longer on large projects. The v0.21.0 client can still open the database, but rolling back brings back the merge issue described below. No hub upgrade is required.
+
+- After a failed upload, BearDrive keeps the history needed to merge later edits from teammates. Cleanup can reclaim that history once the local edit reaches the hub. [#423](https://github.com/runbear-io/beardrive/pull/423)
+- Routine sync checks changed paths and pending edits. A restart, interrupted cycle or policy change triggers a full comparison. [#421](https://github.com/runbear-io/beardrive/pull/421)
+- When a local blob is missing, BearDrive checks active worktrees for a verified copy. Large cleanup passes read matching files in path order. [#423](https://github.com/runbear-io/beardrive/pull/423)
+
+## v0.21.0 — 2026-12-18
+
+- The CLI migrated local journals and mount state to SQLite and can reuse verified files from active worktrees. [#419](https://github.com/runbear-io/beardrive/pull/419)
+- The MCP service added read-only connections and a `bdrive.projects.read` scope. [#418](https://github.com/runbear-io/beardrive/pull/418)
 - **Cloud SQL connector with IAM database authentication (opt-in):** a `postgres` database block can add `cloudsql: { instance, iam_authn, ip_type }` to reach Cloud SQL through the official Go connector, with no Cloud SQL Auth Proxy and, with `iam_authn`, no database password. Every Postgres pool the hub opens honors it. Configs without the block connect exactly as before. See [docs/self-hosting.md](docs/self-hosting.md#cloud-sql-without-the-auth-proxy).
 - Building from source now needs Go 1.26 or later (the connector's minimum).
 

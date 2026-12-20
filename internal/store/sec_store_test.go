@@ -160,12 +160,12 @@ func TestSec_Store_AtomicWriteDoesNotFollowASymlinkAtTheDestination(t *testing.T
 }
 
 // TestSec_Store_VolumeJournalsAreNotWorldReadable: the volume store lives in
-// $BDRIVE_HOME, whose directories are 0755. journal.Append opens the journal
-// 0644 and WriteFileAtomic chmods state files 0644, so every local account can
-// read the full path list, authorship and signed-in email addresses of a
-// private project.
+// $BDRIVE_HOME. Every DB file and sidecar under db/ must be 0600 inside a 0700
+// db/ directory so no other local account can read this project's paths,
+// authorship, or signed-in email addresses.
 func TestSec_Store_VolumeJournalsAreNotWorldReadable(t *testing.T) {
 	s, _ := secpkgStore(t)
+	t.Cleanup(func() { _ = s.Close() })
 	if err := s.SaveSync(SyncState{Lamport: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -183,19 +183,35 @@ func TestSec_Store_VolumeJournalsAreNotWorldReadable(t *testing.T) {
 	if _, err := s.ReplayFold(); err != nil {
 		t.Fatal(err)
 	}
-	s.SaveChangedFoldsLocked()
-	for _, p := range []string{
-		s.JournalPath("dev-1"),
-		filepath.Join(s.Dir(), "state-m-1234abcd.json"),
-		filepath.Join(s.Dir(), "sync.json"),
-		filepath.Join(s.Dir(), "fold-cache", "dev-1.fold"),
-	} {
+
+	dbDir := filepath.Join(s.Dir(), "db")
+	dbDirInfo, err := os.Stat(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbDirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("%s is mode %04o, want 0700", dbDir, dbDirInfo.Mode().Perm())
+	}
+
+	entries, err := os.ReadDir(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDB := false
+	for _, e := range entries {
+		p := filepath.Join(dbDir, e.Name())
 		fi, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if e.Name() == "volume.db" {
+			foundDB = true
+		}
 		if fi.Mode().Perm()&0o077 != 0 {
 			t.Errorf("%s is mode %04o: every local account can read this project's paths and authorship", p, fi.Mode().Perm())
 		}
+	}
+	if !foundDB {
+		t.Fatalf("volume.db not found in %s", dbDir)
 	}
 }
