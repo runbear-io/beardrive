@@ -212,3 +212,37 @@ func TestMoveEndpointRefusesNameCollisions(t *testing.T) {
 		t.Fatalf("plain move: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// A collision with a path the caller cannot read answers a generic 409: the
+// specific text would confirm a hidden file or folder exists.
+func TestMoveEndpointCollisionWithHiddenPathIsGeneric(t *testing.T) {
+	f := newMCPHub(t)
+	for _, p := range []string{"a.md", "b.md", "secret/plan.md", "x/hidden"} {
+		if rec := doAs(t, f.h, "PUT", "/api/p/"+f.wiki.ID+"/upload/content?path="+p, []byte("x"), f.cookies["alice"]); rec.Code != 200 {
+			t.Fatalf("seed %s: %d %s", p, rec.Code, rec.Body)
+		}
+	}
+	for prefix, lvl := range map[string]string{"secret/": PermNone, "x/": PermNone, "x/hidden/": PermWrite} {
+		if rec := doAs(t, f.h, "PUT", "/api/p/"+f.wiki.ID+"/folders",
+			map[string]any{"prefix": prefix, "default": lvl}, f.cookies["alice"]); rec.Code != 200 {
+			t.Fatalf("folder rule %s: %d %s", prefix, rec.Code, rec.Body)
+		}
+	}
+	for _, c := range []struct{ from, to string }{
+		{"a.md", "secret"},          // onto a hidden folder
+		{"b.md", "x/hidden/new.md"}, // under a hidden file
+	} {
+		rec := doAs(t, f.h, "POST", "/api/p/"+f.wiki.ID+"/move",
+			map[string]string{"from": c.from, "to": c.to}, f.cookies["bob"])
+		body := rec.Body.String()
+		if rec.Code != 409 || strings.Contains(body, "folder") || strings.Contains(body, "is a file") {
+			t.Fatalf("move %s → %s as bob: %d %q, want a generic 409", c.from, c.to, rec.Code, body)
+		}
+	}
+	// The owner, who can see both, still gets the specific reason.
+	rec := doAs(t, f.h, "POST", "/api/p/"+f.wiki.ID+"/move",
+		map[string]string{"from": "a.md", "to": "secret"}, f.cookies["alice"])
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "folder") {
+		t.Fatalf("owner: %d %s", rec.Code, rec.Body)
+	}
+}

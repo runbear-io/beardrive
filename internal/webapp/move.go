@@ -91,7 +91,7 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 	// that would make one is refused here, where every caller comes through —
 	// not only in the MCP wrapper. Checked against the whole fold, unfiltered:
 	// the collision is physical whoever can see the other path.
-	if msg, err := moveCollision(r.Context(), v, rs, project, to); err != nil {
+	if msg, err := moveCollision(r.Context(), v, rs, project, to, s.visibility(r)); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	} else if msg != "" {
@@ -156,24 +156,42 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 }
 
 // moveCollision names why `to` cannot become a file: it is a folder already,
-// or one of its parent folders is a file. "" means no collision.
-func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to string) (string, error) {
+// or one of its parent folders is a file. "" means no collision. The check
+// is physical, so it reads the whole fold — but the reason is spelled out
+// only when the caller can read the path in the way: naming a hidden one
+// would confirm it exists.
+func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to string, vis pathFilter) (string, error) {
+	const generic = "cannot move to %s: that path is already taken"
+	isFolder := to + " is a folder; name a file inside it instead"
 	var ancestors []string
 	for p := to; strings.Contains(p, "/"); {
 		p = p[:strings.LastIndexByte(p, '/')]
 		ancestors = append(ancestors, p)
 	}
+	parentIsFile := func(a string) string {
+		if !vis.canRead(a) {
+			return fmt.Sprintf(generic, to)
+		}
+		return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder"
+	}
 	if rs.ops != nil {
 		if dir, err := rs.ops.HasLivePrefix(ctx, project, to+"/", pathFilter{}); err != nil {
 			return "", err
 		} else if dir {
-			return to + " is a folder; name a file inside it instead", nil
+			seen, err := rs.ops.HasLivePrefix(ctx, project, to+"/", vis)
+			if err != nil {
+				return "", err
+			}
+			if !seen {
+				return fmt.Sprintf(generic, to), nil
+			}
+			return isFolder, nil
 		}
 		for _, a := range ancestors {
 			if _, isFile, err := rs.ops.LiveFile(ctx, project, a); err != nil {
 				return "", err
 			} else if isFile {
-				return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder", nil
+				return parentIsFile(a), nil
 			}
 		}
 		return "", nil
@@ -184,14 +202,21 @@ func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to
 	}
 	// ponytail: O(files) scan of the fold; the snapshot path is the small,
 	// non-OpStore hub. Add a prefix index if a big one ever lands here.
+	msg := ""
 	for f := range snap.files {
 		if strings.HasPrefix(f, to+"/") {
-			return to + " is a folder; name a file inside it instead", nil
+			if vis.canRead(f) {
+				return isFolder, nil
+			}
+			msg = fmt.Sprintf(generic, to)
 		}
+	}
+	if msg != "" {
+		return msg, nil
 	}
 	for _, a := range ancestors {
 		if _, isFile := snap.files[a]; isFile {
-			return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder", nil
+			return parentIsFile(a), nil
 		}
 	}
 	return "", nil
