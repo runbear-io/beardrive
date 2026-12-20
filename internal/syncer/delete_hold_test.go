@@ -2,10 +2,14 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 func seedFiles(t *testing.T, folder, dir string, n int) {
@@ -361,5 +365,31 @@ func TestHeldCountDropsOnHintedRestore(t *testing.T) {
 	}
 	if res := cycle(t, a); res.HeldDeletes != 0 || res.LocalOps != 1 {
 		t.Fatalf("small delete after restore: LocalOps=%d HeldDeletes=%d, want 1/0", res.LocalOps, res.HeldDeletes)
+	}
+}
+
+// A confirm whose winner lookup fails keeps the path held and mints no
+// delete: an unknown winner may be a teammate's newer put.
+func TestConfirmedDeleteHeldOnLookupError(t *testing.T) {
+	a := newDevice(t, "deva", nil)
+	seedFiles(t, a.Folder, "wiki", 25)
+	cycle(t, a)
+	if err := os.RemoveAll(filepath.Join(a.Folder, "wiki")); err != nil {
+		t.Fatal(err)
+	}
+	cycle(t, a)
+
+	orig := lookupWinner
+	lookupWinner = func(*store.Store, string) (journal.Op, bool, error) {
+		return journal.Op{}, false, errors.New("disk I/O error")
+	}
+	a.ConfirmDeletes = true
+	res := cycle(t, a)
+	lookupWinner = orig
+	if res.LocalOps != 0 || res.HeldDeletes != 25 {
+		t.Fatalf("confirm on lookup error: LocalOps=%d HeldDeletes=%d, want 0/25", res.LocalOps, res.HeldDeletes)
+	}
+	if res = cycle(t, a); res.LocalOps != 25 || res.HeldDeletes != 0 {
+		t.Fatalf("retry: LocalOps=%d HeldDeletes=%d, want 25/0", res.LocalOps, res.HeldDeletes)
 	}
 }

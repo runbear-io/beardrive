@@ -953,6 +953,10 @@ func (s *Store) commitMigratedSyncState(st SyncState) error {
 	if st.SnapshotSeeded {
 		snapInt = 1
 	}
+	delJSON, err := json.Marshal(syncDeletes{Held: st.HeldDeletes, Recent: st.RecentDeletes})
+	if err != nil {
+		return err
+	}
 
 	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
@@ -963,11 +967,11 @@ func (s *Store) commitMigratedSyncState(st SyncState) error {
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_state(
 		id, device, remote, lamport, pushed_ops, pushed_seq, after_seq, own_max_seq,
 		conflict_op_count, access, access_reason, ignore_accepted, ignore_pulled,
-		read_only_json, denied_json, scope_tag, snapshot_seeded
-	) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		read_only_json, denied_json, scope_tag, snapshot_seeded, deletes_json
+	) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		st.Device, st.Remote, st.Lamport, st.PushedOps, st.PushedSeq, st.AfterSeq, st.OwnMaxSeq,
 		st.ConflictOpCount, st.Access, st.AccessReason, st.IgnoreAccepted, st.IgnorePulled,
-		roJSON, denJSON, st.ScopeTag, snapInt,
+		roJSON, denJSON, st.ScopeTag, snapInt, string(delJSON),
 	); err != nil {
 		return err
 	}
