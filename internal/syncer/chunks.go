@@ -205,7 +205,7 @@ func (s *Session) fetchChunked(ctx context.Context, op journal.Op, basis string)
 		}
 		total += c.N
 	}
-	if total > maxPullBytes {
+	if total > maxPullBytes && !(s.AllowLarge && total <= op.Size) {
 		return errNoManifest // too big to assemble; the whole-blob path owns the ceiling
 	}
 

@@ -122,6 +122,10 @@ type Session struct {
 	// be invoked concurrently from upload workers, so it must be safe to call
 	// from multiple goroutines.
 	OnProgress func(Progress)
+	// AllowLarge lifts the 100 MiB download ceiling (maxPullBytes) for the
+	// files this session fetches on request (EnsureContent, Hydrate): the
+	// user named the file and saw its size. A sync cycle never sets it.
+	AllowLarge bool
 
 	// readOnly are the folder prefixes the hub says this account may sync down
 	// but never journal a change to (docs/folder-permissions-prd.md). Loaded
@@ -1435,6 +1439,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 	}
 
+	// A pin follows a teammate's rename, before backfill fetches for it.
+	s.followPinnedRenames(pulled, overlay, target)
+
 	// 4. Materialize the merged state into the working folder.
 	// 4a. Backfill content the merged state names but this store lacks. pull
 	// fetches blobs only for the ops it just downloaded, and a peer journal
@@ -2188,6 +2195,21 @@ func sizeBound(size int64) int64 {
 const maxPullBytes = 100 << 20
 
 func pullBound(size int64) int64 { return min(sizeBound(size), maxPullBytes) }
+
+// MaxDownloadBytes is maxPullBytes for callers outside the package: the
+// largest file a device downloads unless the user asks for it by name
+// (Session.AllowLarge, `bdrive open --allow-large`).
+const MaxDownloadBytes = maxPullBytes
+
+// pullCeiling is this session's absolute read ceiling. AllowLarge lifts it
+// to the declared size (sizeBound): the bytes stay bounded by the number the
+// user saw and chose to download, never by what the server streams.
+func (s *Session) pullCeiling(size int64) int64 {
+	if s.AllowLarge {
+		return sizeBound(size)
+	}
+	return pullBound(size)
+}
 
 // maxPeerJournals caps how many peer journal files one project's listing may
 // mint on this disk. See pull.
@@ -3042,7 +3064,7 @@ func (s *Session) fetchOneBlobOverlay(ctx context.Context, op journal.Op, ov *ca
 	if err != nil {
 		return false, nil, nil
 	}
-	sum, _, err := s.Store.PutBlobReader(io.LimitReader(rc, pullBound(op.Size)))
+	sum, _, err := s.Store.PutBlobReader(io.LimitReader(rc, s.pullCeiling(op.Size)))
 	rc.Close()
 	if err != nil {
 		return false, nil, err

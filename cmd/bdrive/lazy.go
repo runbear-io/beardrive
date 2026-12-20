@@ -237,9 +237,13 @@ With no argument, prints the current setting.`,
 }
 
 func pinCmd(pin bool) *cobra.Command {
-	use, short := "pin <folder|file>...", "Keep folders or files downloaded in lazy mode"
+	use, short := "pin [folder|file]...", "Keep folders or files downloaded in lazy mode (no argument: list the pins)"
 	if !pin {
 		use, short = "unpin <folder|file>...", "Let pinned folders or files go back to on-demand"
+	}
+	minArgs := 0 // bare `pin` lists the pins
+	if !pin {
+		minArgs = 1
 	}
 	return &cobra.Command{
 		Use:   use,
@@ -247,8 +251,9 @@ func pinCmd(pin bool) *cobra.Command {
 		Long: `pin keeps every file under a folder (or one file) on this device, whatever
 its size, when lazy mode is on — use it for anything a tool must open
 directly (a build, an editor, git) or that you need offline. unpin undoes it:
-files already on disk stay, and later versions are fetched on demand.`,
-		Args: cobra.MinimumNArgs(1),
+files already on disk stay, and later versions are fetched on demand.
+With no argument, pin lists what is pinned.`,
+		Args: cobra.MinimumNArgs(minArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := os.Getwd()
 			if err != nil {
@@ -257,6 +262,15 @@ files already on disk stay, and later versions are fetched on demand.`,
 			root, proj, err := findProject(cwd)
 			if err != nil {
 				return err
+			}
+			if len(args) == 0 {
+				if len(proj.Lazy.Pinned) == 0 {
+					fmt.Fprintln(cmd.OutOrStdout(), "nothing is pinned (bdrive pin <folder|file> keeps it downloaded)")
+				}
+				for _, p := range proj.Lazy.Pinned {
+					fmt.Fprintln(cmd.OutOrStdout(), safeField(p, 400))
+				}
+				return nil
 			}
 			v := &projectView{root: root}
 			pins := map[string]bool{}
@@ -303,7 +317,7 @@ files already on disk stay, and later versions are fetched on demand.`,
 var openFile = func(path string) error { return openBrowser(path) }
 
 func openCmd() *cobra.Command {
-	var noLaunch bool
+	var noLaunch, allowLarge bool
 	c := &cobra.Command{
 		Use:   "open <file>...",
 		Short: "Put a file kept on the hub onto disk and open it",
@@ -315,9 +329,13 @@ Opening a file does not count as an edit.
 It writes the version this device last synced. If a teammate saved a newer
 one since, the next sync brings it in (run bdrive sync first to start from
 it). A file already on disk is just opened. --no-launch only puts the files
-on disk (what an agent wants).`,
+on disk (what an agent wants).
+
+A file over 100 MiB is never downloaded by sync; open says so and
+--allow-large downloads it anyway. For a whole folder, use bdrive pin.`,
 		Example: `  bdrive open designs/hero.psd
-  bdrive open --no-launch data/big.csv   # on disk, no app`,
+  bdrive open --no-launch data/big.csv   # on disk, no app
+  bdrive open --allow-large media/talk.mp4   # over the 100 MiB limit`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := os.Getwd()
@@ -329,6 +347,8 @@ on disk (what an agent wants).`,
 				return err
 			}
 			defer v.close()
+			v.sess.AllowLarge = allowLarge
+			out := cmd.OutOrStdout()
 			var rels []string
 			for _, a := range args {
 				rel, err := v.rel(a)
@@ -339,12 +359,18 @@ on disk (what an agent wants).`,
 					return fmt.Errorf("%s is the project folder, not a file", a)
 				}
 				// A file already here (synced or brand new) needs no download.
-				if fi, err := os.Stat(filepath.Join(v.root, filepath.FromSlash(rel))); err == nil && fi.Mode().IsRegular() {
+				fi, err := os.Stat(filepath.Join(v.root, filepath.FromSlash(rel)))
+				if err == nil && fi.Mode().IsRegular() {
+					if noLaunch {
+						fmt.Fprintf(out, "%s is already on disk\n", safeField(rel, 400))
+					}
 					continue
+				}
+				if (err == nil && fi.IsDir()) || v.ix.HasFolder(rel) {
+					return fmt.Errorf("%s is a folder; `bdrive pin %s` keeps every file in it on this device", safeField(rel, 400), safeField(rel, 400))
 				}
 				rels = append(rels, rel)
 			}
-			out := cmd.OutOrStdout()
 			res, err := v.sess.Hydrate(cmd.Context(), rels)
 			gone := map[string]bool{}
 			for _, r := range res {
@@ -377,6 +403,7 @@ on disk (what an agent wants).`,
 		},
 	}
 	c.Flags().BoolVar(&noLaunch, "no-launch", false, "only put the files on disk; do not open an app")
+	c.Flags().BoolVar(&allowLarge, "allow-large", false, "download files over the 100 MiB limit too")
 	return c
 }
 
@@ -476,6 +503,9 @@ func listDir(files map[string]entry, dir string, recursive bool) []string {
 		where := ""
 		if !e.onDisk {
 			where = "  (on hub)"
+			if e.size > syncer.MaxDownloadBytes {
+				where = "  (on hub, over the 100 MiB download limit: bdrive open --allow-large)"
+			}
 		}
 		rows = append(rows, fmt.Sprintf("%-40s %10s%s", name, humanBytes(e.size), where))
 	}

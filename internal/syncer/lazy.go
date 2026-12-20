@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/runbear-io/beardrive/internal/config"
@@ -77,6 +78,16 @@ func (ix *Index) Materialized(rel string) bool {
 	return ok
 }
 
+// HasFolder reports whether the project holds a file below rel.
+func (ix *Index) HasFolder(rel string) bool {
+	for p := range ix.Files {
+		if strings.HasPrefix(p, rel+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // LazyCount is how many files of the project this mount keeps on the hub
 // only, and their total size.
 func (ix *Index) LazyCount() (n int, bytes int64) {
@@ -97,6 +108,12 @@ func (s *Session) EnsureContent(ctx context.Context, rel string, want journal.Fi
 		return fmt.Errorf("%s has no content", rel)
 	}
 	if !s.Store.HasBlob(want.Blob) {
+		// Refused up front on the declared size, unlike the sync engine's
+		// read ceiling: this is a read the user asked for, the refusal names
+		// its own override, and it spares a doomed 100 MiB download.
+		if want.Size > maxPullBytes && !s.AllowLarge {
+			return &TooLargeError{Path: rel, Size: want.Size}
+		}
 		if s.Backend == nil {
 			return fmt.Errorf("%s is not downloaded on this device and the hub is unreachable", rel)
 		}
@@ -116,6 +133,33 @@ func (s *Session) EnsureContent(ctx context.Context, rel string, want journal.Fi
 	now := time.Now()
 	_ = os.Chtimes(s.Store.BlobPath(want.Blob), now, now)
 	return nil
+}
+
+// TooLargeError is a file over the download ceiling (MaxDownloadBytes) that
+// this device does not hold. Sync skips such a file; reading it takes the
+// explicit override.
+type TooLargeError struct {
+	Path string
+	Size int64
+}
+
+func (e *TooLargeError) Error() string {
+	return fmt.Sprintf("%s is larger than this device downloads (%d MiB); `bdrive open --allow-large %s` downloads it anyway",
+		e.Path, maxPullBytes>>20, e.Path)
+}
+
+// TooLarge lists the files over the download ceiling whose current version
+// this mount has not written to disk (sorted), and their total size: what
+// sync skips on this device until `bdrive open --allow-large`.
+func (ix *Index) TooLarge() (paths []string, bytes int64) {
+	for rel, fs := range ix.Files {
+		if c, ok := ix.cache[rel]; fs.Size > maxPullBytes && (!ok || c.Blob != fs.Blob) {
+			paths = append(paths, rel)
+			bytes += fs.Size
+		}
+	}
+	slices.Sort(paths)
+	return paths, bytes
 }
 
 // Source says where Open found a file's bytes.
