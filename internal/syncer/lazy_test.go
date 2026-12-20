@@ -3,7 +3,9 @@ package syncer
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,5 +429,59 @@ func TestQuarantineUnreadableFailsClosed(t *testing.T) {
 		if op.Blob == sha("refused") {
 			t.Fatal("refused content journaled")
 		}
+	}
+}
+
+// A file over the download ceiling is an explicit state, never a silent skip:
+// an eager device lists it as too large, a read names the override, and the
+// override (AllowLarge, `bdrive open --allow-large`) puts it on disk.
+func TestLazy_TooLargeIsExplicit(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	content := make([]byte, maxPullBytes+(1<<20))
+	rand.New(rand.NewSource(7)).Read(content)
+	write(t, a.Folder, "media/huge.bin", string(content))
+	write(t, a.Folder, "small.md", "small")
+	cycle(t, a)
+
+	c := newDevice(t, "devc", be) // eager
+	cycle(t, c)
+	if onDisk(c, "media/huge.bin") || !onDisk(c, "small.md") {
+		t.Fatal("setup: the huge file must be skipped by sync, the small one land")
+	}
+	ix, err := c.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, n := ix.TooLarge(); len(got) != 1 || got[0] != "media/huge.bin" || n != int64(len(content)) {
+		t.Fatalf("TooLarge = %v (%d bytes), want [media/huge.bin]", got, n)
+	}
+	_, _, err = c.Open(context.Background(), ix, "media/huge.bin")
+	var tl *TooLargeError
+	if !errors.As(err, &tl) || !strings.Contains(err.Error(), "larger than this device downloads (100 MiB)") ||
+		!strings.Contains(err.Error(), "--allow-large") {
+		t.Fatalf("Open of a too-large file: %v", err)
+	}
+	if _, err := c.Hydrate(context.Background(), []string{"media/huge.bin"}); !errors.As(err, &tl) {
+		t.Fatalf("Hydrate without the override: %v", err)
+	}
+
+	c.AllowLarge = true
+	res, err := c.Hydrate(context.Background(), []string{"media/huge.bin"})
+	if err != nil || len(res) != 1 || res[0].State != Hydrated {
+		t.Fatalf("Hydrate with AllowLarge = %v, %v", res, err)
+	}
+	c.AllowLarge = false
+	if got := read(t, c.Folder, "media/huge.bin"); got != string(content) {
+		t.Fatal("hydrated bytes differ")
+	}
+	if ix, _ = c.LoadIndex(); ix != nil {
+		if got, _ := ix.TooLarge(); len(got) != 0 {
+			t.Fatalf("TooLarge after the override = %v", got)
+		}
+	}
+	cycle(t, c) // it now syncs like any file: no delete, still on disk
+	if !onDisk(c, "media/huge.bin") || len(ownDeletes(t, c)) != 0 {
+		t.Fatal("the hydrated huge file did not stay a synced file")
 	}
 }

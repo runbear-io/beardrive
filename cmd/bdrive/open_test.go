@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
 )
@@ -68,5 +71,51 @@ func TestPinAcceptsAFile(t *testing.T) {
 	}
 	if !slices.Equal(proj.Lazy.Pinned, []string{"docs/big.bin"}) || !proj.Lazy.IsPinned("docs/big.bin") || proj.Lazy.IsPinned("docs/other.bin") {
 		t.Fatalf("pinned = %v", proj.Lazy.Pinned)
+	}
+}
+
+// runCmd executes c with args and returns its output.
+func runCmd(t *testing.T, c *cobra.Command, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	c.SetOut(&out)
+	c.SetErr(&out)
+	c.SetArgs(args)
+	err := c.Execute()
+	return out.String(), err
+}
+
+// The papercuts: a second --no-launch says the file is there, a folder points
+// at pin, and a bare pin lists the pins.
+func TestOpenAndPinPapercuts(t *testing.T) {
+	folder := grepMount(t)
+	vdir, err := config.VolumeDir("wiki")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	grepWrite(t, folder, "docs/a.md", "hello\n")
+	t.Chdir(folder)
+
+	if out, err := runCmd(t, openCmd(), "--no-launch", "docs/a.md"); err != nil || out != "docs/a.md is already on disk\n" {
+		t.Fatalf("open --no-launch of an on-disk file: %q, %v", out, err)
+	}
+	if _, err := runCmd(t, openCmd(), "--no-launch", "docs"); err == nil || !strings.Contains(err.Error(), "bdrive pin docs") {
+		t.Fatalf("open of a folder: %v, want a bdrive pin hint", err)
+	}
+
+	if out, err := runCmd(t, pinCmd(true)); err != nil || !strings.Contains(out, "nothing is pinned") {
+		t.Fatalf("bare pin with no pins: %q, %v", out, err)
+	}
+	if _, err := runCmd(t, pinCmd(true), "docs", "docs/a.md"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCmd(t, pinCmd(true)); err != nil || out != "docs\ndocs/a.md\n" {
+		t.Fatalf("bare pin: %q, %v", out, err)
+	}
+	if _, err := runCmd(t, pinCmd(false)); err == nil {
+		t.Fatal("bare unpin must still require an argument")
 	}
 }

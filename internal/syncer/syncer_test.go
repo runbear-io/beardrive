@@ -1921,3 +1921,83 @@ func TestHydrateRechecksTheWinnerUnderTheLock(t *testing.T) {
 		t.Fatalf("hydrate minted ops: %+v", puts)
 	}
 }
+
+// A pin follows a teammate's rename: B keeps a big file (and a folder) on
+// disk with pins, A renames them, and B's next cycle moves the pins to the
+// new paths in .bdrive/config.json and writes the files there.
+func TestLazy_PinsFollowRenames(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	write(t, a.Folder, "media/big1.bin", big("one"))
+	write(t, a.Folder, "media/other.bin", big("other"))
+	write(t, a.Folder, "shots/a.png", big("a"))
+	write(t, a.Folder, "shots/sub/b.png", big("b"))
+	cycle(t, a)
+	b := newDevice(t, "devb", be)
+	setLazy(t, b, true, "media/big1.bin", "shots")
+	cycle(t, b)
+	if !onDisk(b, "media/big1.bin") || !onDisk(b, "shots/sub/b.png") || onDisk(b, "media/other.bin") {
+		t.Fatal("setup: pinned files must be on disk, the unpinned big file on the hub")
+	}
+
+	cycle(t, a)
+	for from, to := range map[string]string{
+		"media/big1.bin":  "media/big1-renamed.bin",
+		"shots/a.png":     "screens/a.png",
+		"shots/sub/b.png": "screens/sub/b.png",
+	} {
+		mkParent(t, a.Folder, to)
+		if err := os.Rename(filepath.Join(a.Folder, filepath.FromSlash(from)), filepath.Join(a.Folder, filepath.FromSlash(to))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cycle(t, a)
+	cycle(t, b)
+
+	p, _, err := config.LoadProject(b.Folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(p.Lazy.Pinned, ","), "media/big1-renamed.bin,screens"; got != want {
+		t.Fatalf("pins = %q, want %q", got, want)
+	}
+	for _, rel := range []string{"media/big1-renamed.bin", "screens/a.png", "screens/sub/b.png"} {
+		if !onDisk(b, rel) {
+			t.Fatalf("%s is not on disk after the rename", rel)
+		}
+	}
+	if onDisk(b, "media/big1.bin") || onDisk(b, "shots/a.png") {
+		t.Fatal("old paths still on disk")
+	}
+	if got := read(t, b.Folder, "media/big1-renamed.bin"); got != big("one") {
+		t.Fatal("renamed file has the wrong content")
+	}
+}
+
+// A copy is not a rename: the pinned original stays, so the pin does too.
+func TestLazy_PinStaysOnCopy(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	write(t, a.Folder, "media/big1.bin", big("one"))
+	cycle(t, a)
+	b := newDevice(t, "devb", be)
+	setLazy(t, b, true, "media/big1.bin")
+	cycle(t, b)
+	write(t, a.Folder, "media/copy.bin", big("one"))
+	cycle(t, a)
+	cycle(t, b)
+	p, _, _ := config.LoadProject(b.Folder)
+	if got := strings.Join(p.Lazy.Pinned, ","); got != "media/big1.bin" {
+		t.Fatalf("pins = %q after a copy, want the original", got)
+	}
+	if onDisk(b, "media/copy.bin") {
+		t.Fatal("the unpinned copy downloaded")
+	}
+}
+
+func mkParent(t *testing.T, folder, rel string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(folder, filepath.FromSlash(rel))), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}

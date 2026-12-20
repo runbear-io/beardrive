@@ -23,6 +23,7 @@ classDiagram
         +Prune bool
         +ConfirmDeletes bool
         +OnProgress func
+        +AllowLarge bool
         +Cycle(ctx) Result
         +CycleWithScanHint(ctx, hint) Result
         -cycleLocked(ctx, hint) Result
@@ -41,6 +42,8 @@ classDiagram
         +OpenVersionBytes(ctx, rel, sha, maxBytes) []byte, error
         -lazy config.Lazy
         -lazyUnmaterialized(rel, want, cache) bool
+        -followPinnedRenames(pulled, ov, target)
+        -pullCeiling(size) int64
         -pushChunked(ctx, blob) bytes
         -fetchChunked(ctx, op, basis) error
         -chunkSpans(blob) []span
@@ -63,8 +66,17 @@ classDiagram
         +Lazy config.Lazy
         +Materialized(rel) bool
         +LazyCount() n, bytes
+        +TooLarge() paths, bytes
+        +HasFolder(rel) bool
     }
     Session ..> Index : read side of lazy mode
+    class TooLargeError {
+        <<syncer/lazy.go>>
+        +Path string
+        +Size int64
+    }
+    Session ..> TooLargeError : EnsureContent over MaxDownloadBytes
+    note for TooLargeError "A file over the 100 MiB download ceiling (MaxDownloadBytes = maxPullBytes) that this device does not hold. Sync skips it; EnsureContent refuses it up front by declared size unless Session.AllowLarge (bdrive open --allow-large), which lifts pullCeiling to the declared size. Index.TooLarge lists them for bdrive status. followPinnedRenames runs after the fold, before backfill: a pin whose tracked file (or every file of a pinned folder) left the fold and whose blob(s) a pulled put landed at exactly one new place is rewritten in .bdrive/config.json, so the same cycle downloads it there"
     class HydrateResult {
         +Path string
         +State HydrateState
