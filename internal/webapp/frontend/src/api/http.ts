@@ -2,6 +2,7 @@
 // deep path like /<project>/<dir>/<file> must never break relative
 // resolution.
 
+import { localWrites } from "../lib/collabroute";
 import { track } from "../analytics";
 import type { RenderDoc } from "./types";
 // Product events, derived from the write that just succeeded rather than
@@ -424,10 +425,9 @@ export async function postJSON<T>(url: string, body?: unknown): Promise<T> {
 }
 
 /* putText writes a file's whole contents. It is the browser editor's save
-   (Editor.tsx), and rides the same upload/content route the CLI and the
-   desktop app already use — which is why the desktop gets editing for free:
-   its sidecar proxies that route to the hub, so the write is journaled by the
-   hub under this account exactly like any other. */
+   (Editor.tsx), on the hub's upload/content route — or, in the Mac app, the
+   sidecar's `file` route, which writes the working folder and lets the daemon
+   sync it (collabroute.ts writeRoute). */
 /* Write text, optionally only if the file is still the version we read.
 
    `base` is the sha the caller's buffer was built on. With it, the hub
@@ -463,6 +463,8 @@ export async function putText(
       ...(ifNoneMatch ? { "If-None-Match": "*" } : {}),
       ...(confirmShrink ? { "X-Bdrive-Confirm-Shrink": "1" } : {}),
       ...(parkOnConflict ? { "X-Bdrive-Park-On-Conflict": "1" } : {}),
+      // The sidecar's CSRF guard (see desktopPost) on its local write route.
+      ...(localWrites ? { "X-Bdrive-Desktop": "1" } : {}),
     },
     body: text,
     keepalive: Boolean(keepalive && new TextEncoder().encode(text).byteLength <= KEEPALIVE_MAX_BYTES),

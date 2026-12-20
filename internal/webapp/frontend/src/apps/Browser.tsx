@@ -486,11 +486,12 @@ export default function Browser(props: {
     (!hub ||
       (!!project &&
         atLeast(folderPerm(path) ?? project.perm, "write")));
-  // The desktop sidecar has no co-editing room to connect to (and no local
-  // write path yet), so text typed into its editor was lost: no Edit there,
-  // and /edit/ falls back to the viewer. project.perm alone cannot say so —
-  // on desktop it carries the account's HUB level, usually write.
-  const canEdit = mayWrite && !config.desktop;
+  // The desktop sidecar edits the working folder (solo, no co-editing room —
+  // collabroute.ts), with the same editor. Not HTML there: its visual editor
+  // saves on exit from a worker that only speaks the hub's routes. On desktop
+  // project.perm is the account's HUB level; the sidecar also refuses
+  // read-only folders itself.
+  const canEdit = mayWrite && !(config.desktop && HTML_EXT.test(path));
   const editing = !!route.editing && canEdit;
   useEffect(() => {
     if (!canEdit || !isLiveFile) return;

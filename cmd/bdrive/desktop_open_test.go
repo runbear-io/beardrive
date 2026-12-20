@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,7 +77,7 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 	// Same bytes at paths the test then shadows on disk: a symlink out of the
 	// mount, a directory, and a file under a symlinked parent folder.
 	ops := []journal.Op{op}
-	for i, rel := range []string{"media/link.txt", "media/dir.txt", "outlink/x.txt"} {
+	for i, rel := range []string{"media/link.txt", "media/dir.txt", "outlink/x.txt", "outempty/y.txt"} {
 		o := op
 		o.Seq, o.Lamport, o.Path = int64(i+2), int64(i+2), rel
 		ops = append(ops, o)
@@ -271,6 +272,23 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 		!strings.Contains(string(msg), "larger than this device downloads (100 MiB)") || strings.Contains(string(msg), "bdrive") {
 		t.Fatalf("desktop open of a too-large file: %d %q %q", resp.StatusCode, resp.Header.Get("X-Bdrive-Error"), msg)
 	}
+
+	// The case the guard BEFORE the download exists for: the file is absent
+	// and its parent links out of the mount, so Hydrate would write through
+	// the link. Nothing may land outside.
+	empty := t.TempDir()
+	if err := os.Symlink(empty, filepath.Join(folder, "outempty")); err != nil {
+		t.Fatal(err)
+	}
+	opened = nil
+	// 409 from the sidecar's own guard, before any download — Hydrate's
+	// materialize would also refuse, but only after fetching (a 502).
+	if code, out := open("outempty/y.txt", false, true); code != http.StatusConflict || !strings.Contains(out, "not inside the project folder") || len(opened) != 0 {
+		t.Errorf("open under a symlinked parent: %d %s, launched %v", code, out, opened)
+	}
+	if ents, _ := os.ReadDir(empty); len(ents) != 0 {
+		t.Errorf("open wrote %d entr(ies) outside the mount, through a symlinked parent", len(ents))
+	}
 }
 
 // The sidecar is a fixed loopback port, so a page on evil.example:8990 that
@@ -300,5 +318,28 @@ func TestDesktopRefusesForeignHost(t *testing.T) {
 				t.Errorf("GET %s with Host %q: %d, want %d", path, host, resp.StatusCode, want)
 			}
 		}
+	}
+}
+
+// --addr takes any loopback IP, so the Host check must accept [::1]:<port>
+// when the sidecar listens there.
+func TestDesktopAcceptsIPv6LoopbackHost(t *testing.T) {
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback here:", err)
+	}
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	app := httptest.NewUnstartedServer(desktopHandler())
+	app.Listener.Close()
+	app.Listener = ln
+	app.Start()
+	defer app.Close()
+	resp, err := http.Get(app.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET %s/api/config: %d, want 200", app.URL, resp.StatusCode)
 	}
 }

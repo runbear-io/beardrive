@@ -278,12 +278,16 @@ func newDesktopHandler() (http.Handler, func() error) {
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
 	mux.HandleFunc("GET /api/desktop/p/{project}/absent", handleDesktopAbsent)
 	mux.HandleFunc("POST /api/desktop/p/{project}/open", guarded(handleDesktopOpen))
+	// The Mac app's editor saves here (desktop_write.go): into the working
+	// folder, never through the hub. Not a hub route, so not in desktopRoutes.
+	mux.HandleFunc("PUT /api/p/{project}/file", guarded(originGuard(handleDesktopWrite)))
 	mux.Handle("/", localHandler)
 	return loopbackHostOnly(mux), vb.Close
 }
 
 // loopbackHostOnly refuses every request whose Host is not this listener's own
-// loopback address (127.0.0.1:<port> or localhost:<port>). The sidecar sits on
+// loopback address (127.0.0.1:<port>, [::1]:<port> — --addr takes any
+// loopback IP — or localhost:<port>). The sidecar sits on
 // a fixed port, so without it a page on evil.example:8990 whose name rebinds
 // to 127.0.0.1 is same-origin with the app: it passes originGuard (Origin
 // matches Host), may set X-Bdrive-Desktop itself, and could read files or
@@ -292,7 +296,7 @@ func loopbackHostOnly(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 		host, port, err := net.SplitHostPort(r.Host)
-		ok := err == nil && local != nil && (host == "127.0.0.1" || strings.EqualFold(host, "localhost"))
+		ok := err == nil && local != nil && (net.ParseIP(host).IsLoopback() || strings.EqualFold(host, "localhost"))
 		if ok {
 			_, lport, lerr := net.SplitHostPort(local.String())
 			ok = lerr == nil && port == lport
