@@ -847,6 +847,9 @@ a.ai-main:hover { color: var(--accent-ink); }
 .trestricted { flex: none; display: inline-flex; align-items: center; margin-left: 5px; color: var(--text-faint); }
 .trestricted svg { width: 11px; height: 11px; }
 .dl-restricted { flex: none; font-size: 10.5px; line-height: 1; letter-spacing: .02em; text-transform: uppercase; padding: 3px 6px; border-radius: 999px; border: 1px solid var(--border-2); background: var(--surface); color: var(--text-dim); white-space: nowrap; }
+/* Desktop lazy mode: the file is on the hub, not on this Mac. Muted like a
+   restricted folder — a fact, not a warning. */
+.dl-onhub { flex: none; font-size: 10.5px; line-height: 1; letter-spacing: .02em; text-transform: uppercase; padding: 3px 6px; border-radius: 999px; border: 1px solid var(--border-2); background: var(--surface); color: var(--text-dim); white-space: nowrap; }
 .heatdot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .heatdot.lvl1 { opacity: .3; }
 .heatdot.lvl2 { opacity: .55; }
@@ -2272,6 +2275,7 @@ body.full-view .cm-panel { top: 0; }
   font-size: 11.5px; font-weight: 500; vertical-align: 1px;
 }
 .sync-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.sync-pill.on-hub { background: color-mix(in srgb, var(--text-dim) 14%, transparent); color: var(--text-dim); }
 #topbar .btn.ghost { background: transparent; border-color: transparent; }
 #topbar .btn.ghost:hover { background: var(--hover); color: var(--text); }
 #topbar .btn.ghost[aria-pressed="true"] { background: var(--hover); color: var(--text); border-color: var(--border); }

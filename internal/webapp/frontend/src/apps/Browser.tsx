@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
-import { getJSON, postJSON, putText } from "../api/http";
+import { desktopPost, getJSON, postJSON, putText } from "../api/http";
 import type { DirListDir, DirPage, Project, ResolveStatResult, ServerConfig, UndoPlan } from "../api/types";
 import {
   resolveStatQueryKey,
@@ -479,13 +479,18 @@ export default function Browser(props: {
 
   const folderPerm = (p: string): string | undefined =>
     ruleFor(folderRules, p)?.me;
-  const canEdit =
+  const mayWrite =
     !panel &&
     isLiveFile &&
     !version &&
     (!hub ||
       (!!project &&
         atLeast(folderPerm(path) ?? project.perm, "write")));
+  // The desktop sidecar has no co-editing room to connect to (and no local
+  // write path yet), so text typed into its editor was lost: no Edit there,
+  // and /edit/ falls back to the viewer. project.perm alone cannot say so —
+  // on desktop it carries the account's HUB level, usually write.
+  const canEdit = mayWrite && !config.desktop;
   const editing = !!route.editing && canEdit;
   useEffect(() => {
     if (!canEdit || !isLiveFile) return;
@@ -646,6 +651,27 @@ export default function Browser(props: {
     enabled: !!config.desktop,
     staleTime: 60_000,
   });
+  // Desktop only: which files of the folder on screen the hub keeps rather
+  // than this Mac (lazy mode), for the "on hub" badge and Open.
+  const absentDir = isDir ? path : parentOf(path);
+  const { data: absentData } = useQuery({
+    queryKey: ["desktop-absent", project?.id, absentDir],
+    queryFn: () =>
+      getJSON<{ absent: string[] }>(
+        `/api/desktop/p/${encodeURIComponent(project!.id)}/absent?prefix=${encodeURIComponent(absentDir)}`,
+      ),
+    enabled: !!config.desktop && !!project && (isDir || isLiveFile),
+  });
+  const absent = useMemo(() => new Set(absentData?.absent ?? []), [absentData]);
+  const openOnMac = useCallback(
+    async (reveal: boolean) => {
+      if (!project) return;
+      const r = await desktopPost(`/api/desktop/p/${encodeURIComponent(project.id)}/open`, { path, reveal });
+      if (!r.ok) return toast((await r.text()).trim() || "Could not open " + path, true);
+      void qc.invalidateQueries({ queryKey: ["desktop-absent", project.id] });
+    },
+    [project, path, qc],
+  );
   const webBase = config.desktop && project ? desktopStatus?.mounts.find((m) => m.project === project.id)?.server : undefined;
   const copyWebLink = useCallback(async () => {
     if (!webBase) return;
@@ -1271,6 +1297,7 @@ export default function Browser(props: {
           dirPage={folderListingPage}
           heatMap={heatMap}
           folders={folderRules}
+          absent={absent}
           hub={hub && !!project}
           apiBase={apiBase}
           onOpen={openPath}
@@ -1327,7 +1354,7 @@ export default function Browser(props: {
               conflict={conflict}
               apiBase={apiBase}
               conflictPath={path}
-              canEdit={canEdit}
+              canEdit={mayWrite}
               onResolved={(target) => openPath(target)}
               originalExists={originalExists}
               originalHref={originalExists ? () => openPath(conflict.original) : undefined}
@@ -1428,11 +1455,15 @@ export default function Browser(props: {
   ) : path ? (
     <>
       <Breadcrumbs path={path} onOpenFolder={openPath} />
-      {hub && isLiveFile && !version && !editing && (
+      {hub && isLiveFile && !version && !editing && (absent.has(path) ? (
+        <span className="sync-pill on-hub" title="Kept on the hub, not on this Mac. Open downloads it.">
+          On hub
+        </span>
+      ) : (
         <span className="sync-pill" title="This file is on the hub and syncing to every device">
           Synced
         </span>
-      )}
+      ))}
     </>
   ) : route.view === "dashboard" ? (
     "Insights — " + (route.viewTarget || project?.name || "")
@@ -1476,6 +1507,16 @@ export default function Browser(props: {
               <Icon name="comment" /> <span className="lbl">Comments</span>
               {openThreads > 0 && <span className="cm-count">{openThreads}</span>}
             </Button>
+          )}
+          {config.desktop && !!project && isLiveFile && !version && (
+            <>
+              <Button id="open-btn" variant="toolbar" className="ghost" title="Open in its default app" onClick={() => void openOnMac(false)}>
+                <Icon name="ext" /> <span className="lbl">Open</span>
+              </Button>
+              <Button id="reveal-btn" variant="toolbar" className="ghost" title="Reveal in Finder" aria-label="Reveal in Finder" onClick={() => void openOnMac(true)}>
+                <Icon name="folderopen" /> <span className="lbl">Reveal in Finder</span>
+              </Button>
+            </>
           )}
           {canHistory && (isLiveFile || (!path && !route.view)) && (
             <Button id="history-btn" variant="toolbar" className="ghost" title="History" aria-label="History" onClick={historyNow}>

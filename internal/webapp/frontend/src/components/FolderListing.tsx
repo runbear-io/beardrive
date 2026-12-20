@@ -22,6 +22,8 @@ export function FolderListing(props: {
      will be surprised by. Already fetched once for the project, passed down
      the same way heatMap is. */
   folders: FolderRule[];
+  // Desktop only: files the hub keeps and this Mac does not (lazy mode).
+  absent?: Set<string>;
   hub: boolean; // hub feeds exist; a plain-folder viewer has no journals
   apiBase: string;
   onOpen: (path: string, version?: string) => void;
@@ -130,6 +132,11 @@ export function FolderListing(props: {
                     }
                   >
                     {rule.default === "none" ? "restricted" : rule.default || "shared"}
+                  </span>
+                )}
+                {!c.dir && props.absent?.has(c.path) && (
+                  <span className="dl-onhub" aria-label="On hub: kept on the hub, not on this Mac" title="Kept on the hub, not on this Mac. Open downloads it.">
+                    on hub
                   </span>
                 )}
                 {conflict && (

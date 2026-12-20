@@ -276,6 +276,8 @@ func newDesktopHandler() (http.Handler, func() error) {
 	mux.HandleFunc("POST /api/desktop/p/{project}/pause", guarded(desktopPause))
 	mux.HandleFunc("POST /api/desktop/p/{project}/resume", guarded(desktopResume))
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
+	mux.HandleFunc("GET /api/desktop/p/{project}/absent", handleDesktopAbsent)
+	mux.HandleFunc("POST /api/desktop/p/{project}/open", guarded(handleDesktopOpen))
 	mux.Handle("/", localHandler)
 	return mux, vb.Close
 }
