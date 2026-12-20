@@ -63,7 +63,7 @@ Why not the alternatives:
   mount layer and a macOS spike (research §8, phases 2 and 3). They are the
   post-v2 path and read the same fold and cache, so nothing here is undone.
 
-**Invariants, and why each one holds without new code in the scan:**
+**Invariants, and how each one holds** (one new scan rule, 2.4):
 
 - *A placeholder is never journaled as a delete.* The scan mints a delete only
   for a path that is in the state cache and missing from disk. A lazy path is
@@ -74,9 +74,10 @@ Why not the alternatives:
   only paths absent from disk, so there is no local edit it could overwrite and
   nothing a prior scan would have needed to capture.
 - *Never clobber dirty files.* Hydrate writes only a path that is absent from
-  disk. If a file appeared there meanwhile, the normal adopt path decides
-  (`syncer.go`: a local file at a path the project holds is adopted, or merged
-  as an edit). Free refuses any file whose size or mtime differs from the cache.
+  disk. If a file appeared there meanwhile, materialize leaves it alone (it
+  differs from the fold, or is re-cached by 2.4 if it is identical), and the
+  next scan journals a differing one as a local edit. Free never unlinks bytes
+  it has not just re-hashed against the cached blob (2.3).
 
 ### 2.2 Cache and eviction
 
@@ -100,31 +101,69 @@ Why not the alternatives:
   `IsPinned` already accepts file paths as well as folders. v2 exposes file
   pins in the CLI and the app. A pinned path always downloads and is never
   freed.
-- **Open = hydrate one file:** `bdrive open <path>`, the app's Open button, and
+- **Open = hydrate one file (task d1):** `bdrive open <path>`, the app's Open button, and
   "Reveal in Finder". `Session.Hydrate(paths)` takes the volume flock,
   fetches each blob (`fetchBlob`, chunked over 4 MiB), writes the file with the
   existing materialize writer and records its cache entry. No new state file is
   needed: once a path is in the cache, `lazyUnmaterialized` is false for it and
   it syncs like any file. The opener runs after the write.
-- **Free = dehydrate one file or folder:** `bdrive free <path>`, "Free up
-  space" in the app. Free refuses a pinned path, a dirty file, or a file whose
-  blob is not pushed yet. Otherwise, under the flock, it **drops the cache
-  entry first** (atomic state write), then removes the
-  file. If the process crashes between the two steps, an untracked file stays
-  at a path the project holds, and the next scan adopts it. The reverse order
-  would leave a cached path missing from disk, which is a delete. That is why
-  the order is fixed. A file at or under the eager limit is always local, so
-  Free reports it as kept rather than freeing it and having the next cycle
-  download it again.
-- **Default for new projects:** `bdrive init` and the Mac app's connect flow
-  turn lazy mode on (`--no-lazy` turns it off). Existing mounts keep their
-  setting. Together with `/sync/snapshot`, the tree is browsable as soon as the
-  journals arrive. Small files fill in behind it, pinned folders first.
+- **Free = dehydrate one file or folder (task d2):** `bdrive free <path>`,
+  "Free up space" in the app. Free refuses a pinned path, a file whose blob is
+  not pushed yet, and a file whose size or mtime differs from the cache.
+  Editors and agents do not take the flock, so that check alone could race a
+  save. Under the flock, for each file, Free does these steps in order:
+  1. Rename the file to `.bdrive-tmp-free-<rel-hash>` beside it. The scanner
+     ignores the prefix, and a later save by an editor lands at the real path.
+  2. Re-hash the aside copy, then check the real path:
+     - **Real path recreated** (a save landed after step 1): refuse and keep
+       the cache entry, so the next scan journals the new file as an edit
+       with `base`. If the aside matches the blob, unlink it, since its bytes
+       are in a pushed blob. If it does not match, rename it to a conflict
+       copy, which is visible and synced.
+     - **Aside differs from the blob** (a save landed before step 1): rename
+       it back and refuse ("changed while freeing").
+  3. Otherwise, drop the cache entry (atomic state write), then unlink the
+     aside copy.
+
+  A crash after step 1 leaves a `.bdrive-tmp-` file and a cached path that is
+  missing from disk, so the next scan would mint a delete. To prevent that,
+  `Cycle` first checks every cached path missing from disk for its
+  `.bdrive-tmp-free-<rel-hash>` aside, and renames the aside back when its sha
+  matches the cache entry. A crash after the
+  cache drop but before the unlink leaves an aside nothing references, and the
+  next cycle removes it. Before the cache drop the bytes are always on disk,
+  and after it they are in a pushed blob, so no step loses data. A file at or
+  under the eager limit is always local, so Free reports it as kept rather
+  than freeing it and having the next cycle download it again.
+- **Default:** `bdrive init` keeps main's default (lazy off; `--lazy` opts
+  in). Making it lazy by default is not critical, and a silently incomplete
+  tree would break an agent's `grep -r`, a build or git without warning. Only
+  the **Mac app's connect flow** turns lazy on for a new mount (task e5). Its
+  user browses through the app, which shows every file. Existing mounts keep
+  their setting. With `/sync/snapshot`, the tree is browsable as soon as the
+  journals arrive, and small files fill in behind it.
 - **Agents:** the UserPromptSubmit hook adds one line when a mount has files on
   the hub: how many there are, and "read them with `bdrive cat` or the
   BearDrive MCP `read`; `bdrive open <path>` puts one on disk". An agent's
-  built-in Read on an absent file gets "no such file", so this line is what
-  makes lazy safe as a default.
+  built-in Read on an absent file gets "no such file", and this line tells it
+  where the file is instead.
+
+### 2.4 The one new scan rule: re-cache an identical untracked file
+
+Today adoption (`syncer.go` step 1b) runs only on a mount's first cycle. On a
+normal cycle, the scan journals an untracked file as a fresh `put` with no
+`base` (the scan walk around `syncer.go:1911-1929`). Materialize's
+identical-file adoption runs after the scan, so it never gets a chance. That
+fresh put of old bytes can win LWW over a peer's concurrent edit and show up in
+History under the wrong person.
+
+**New rule (task d1, used by hydrate and Free recovery):** in the scan, an
+untracked regular file whose sha **equals the current fold winner** for its
+path is re-cached with **no op**. This is the same rule materialize already
+applies to an identical file, moved before the decision to journal. A differing
+untracked file is still journaled as before. The rule only ever removes an op
+that would have re-stated the winner's own bytes, so convergence and `Replay`
+do not change.
 
 ## 3. MCP as a file system
 
@@ -159,7 +198,10 @@ delete, which leaves duplicates. v2 changes three things:
 
 1. A move journals `put(to)` with the **source's blob SHA** and then
    `delete(from)`, in one append under the hub's device. No bytes are copied
-   and there is no size cap. These are the two ops a local `mv` produces, so
+   and there is no size cap. It still runs every check a write and a delete
+   run: `writablePath` and folder rules on `to` (write), delete permission and
+   folder rules on `from`, the read-only-grant refusal, and today's refusals
+   for a trailing slash, a target that exists, and a file named like a folder. These are the two ops a local `mv` produces, so
    an old client replays them unchanged.
 2. A move never calls `admit`. The local large-delete hold already treats a
    delete whose blob reappears at another path in the same scan as a move,
@@ -168,7 +210,10 @@ delete, which leaves duplicates. v2 changes three things:
 3. The local server gains `move` as `os.Rename` inside the folder, with the
    hub's refusals (target exists, target is a folder, across projects). The
    next scan journals it, and the hold counts it as a move. A source that is
-   on the hub is hydrated first (2.3), so the scan sees its blob at `to`.
+   on the hub is hydrated first (2.3), so the scan sees its blob at `to`. That
+   costs one download of the file. If renaming large on-hub
+   files turns out to be common, append put+delete to this device's own
+   journal under the flock instead.
 
 **Comments.** The hub tools read and write the existing comment store
 (`comments/` in the project prefix, never synced) through the same handlers as
@@ -236,16 +281,15 @@ task:**
 |---|---|---|
 | Journal | none; move = existing `put` + `delete` ops | replays it like a local `mv` on a peer |
 | `.bdrive/config.json` | `lazy` block already on main; file entries in `pinned` | main reads the same block; a file pin works there too (`IsPinned`) |
-| `init` default | lazy on for **new** mounts only | unaffected; a v2 mount opened by a main binary keeps lazy, which main supports |
+| `init` default | none; only the Mac connect flow defaults new mounts to lazy | unaffected; a lazy mount opened by a main binary stays lazy, which main supports |
+| Scan | re-caches an untracked file identical to the fold winner, with no op | a main peer just sees one fewer redundant `put` |
 | Store schema | none (cache drop and blob mtime already exist) | — |
 | Hub MCP | `move` no longer copies or counts as deletes; new `comments`, `comment` | MCP clients discover the new tools; old tool args unchanged |
 | Hub HTTP | none for the hub; `PUT …/file` and the comment proxy exist only on the sidecar | — |
 | Sidecar | lists from the fold; accepts file writes | the app and its sidecar ship together, so there is no cross-version pair |
 
-The one behavior change a user can notice is the lazy default. An agent's
-built-in Read on a large file in a new project now gets "no such file" until
-the file is opened. This is deliberate: it is what makes a project appear at
-once (goal 2). Two things cover it: the hook line (2.3) and `--no-lazy`.
+The CLI behaves as on main. A user can notice lazy only in a project they
+connected through the Mac app, and there the app lists every file.
 
 ## 6. Tasks
 
@@ -255,8 +299,10 @@ Each task is one PR into `v2` with the test that proves it. Task a is this doc.
 `delete(from)` with no byte copy, no size cap and no `admit`. Local `bdrive
 mcp` gains `move`. *Done:* a hub test makes 30 moves in one minute and all
 succeed with no duplicate left; the journal shows the same blob SHA at `to`; a
-syncing peer replays the two ops and converges; a local-MCP move of 25 files
-is not held by the large-delete hold.
+syncing peer replays the two ops and converges; a move to a hidden or
+read-only destination, or from a source the caller cannot delete, is refused
+with nothing journaled; a local-MCP move of 25 files is not held by the
+large-delete hold.
 
 **c. Comments over MCP.** `comments` and `comment` on both servers, sharing the
 hub comment handlers; the local server proxies with the device token and says
@@ -265,24 +311,44 @@ comments are "not found"; a read-only grant can comment and cannot write;
 `cli_e2e` test: an agent lists, replies to and resolves a thread through local
 `bdrive mcp`, and the viewer API shows it resolved.
 
-**d. Open, free, file pins, hook line.** `Session.Hydrate` / `Session.Free`
-under the flock; `bdrive open`, `bdrive free`, `bdrive pin <file>`; the hook's
-on-hub line. *Done:* multi-device `syncer_test`: free a clean file and no
-device ever sees a delete op; a peer's later edit to a freed file stays on the
-hub; free refuses dirty, pinned and unpushed files; a crash injected between
-the cache drop and the unlink leaves a file the next scan adopts with no
-delete; hydrate onto a path where a local file just appeared adopts instead of
-overwriting.
+**d1. Hydrate, open, file pins, hook line, the re-cache rule.**
+`Session.Hydrate` under the flock; `bdrive open`, `bdrive pin <file>`; the
+2.4 scan rule; the hook's on-hub line. *Done:* `syncer_test`: an untracked file
+identical to the fold winner is re-cached with no op, while a differing one is
+still journaled; hydrate onto a path where a differing local file just appeared
+leaves it for the scan, which journals it as an edit; an opened file then
+receives a peer's update.
 
-**e. Mac app open, edit, comment; lazy by default.** The sidecar lists from
-`projectView`, accepts `PUT …/file` with `base` CAS, proxies comments; the
-frontend gains Open in app, Reveal, Keep on this Mac, Free up space and
-on-hub badges behind `/api/config` flags; `init` and the connect flow default
-to lazy. *Done:* `desktop_test` writes through the sidecar and sees the op
-after one cycle, and a concurrent agent write is kept aside, not lost;
-a desktop Playwright spec opens, edits and comments on an absent file;
-the onboarding e2e shows the tree before small files finish downloading. If
-this PR runs long, split the `init` default into its own PR.
+**d2. Free.** `Session.Free` with the rename-aside, re-hash, cache drop and
+unlink steps, and the `Cycle` recovery of a leftover aside; `bdrive free`.
+*Done:* multi-device `syncer_test`: free a clean file and no device ever sees
+a delete or a put; a peer's later edit to a freed file stays on the hub; free
+refuses dirty, pinned and unpushed files; a write injected between the size
+check and the unlink survives and makes free refuse; a crash injected after
+each step leaves no op and no lost bytes on the next cycle.
+
+**e1. Sidecar lists from the fold.** The sidecar serves the tree and file
+bodies from `projectView`, with `on hub` badges, and Open in app and Reveal
+(through d1). *Done:* `desktop_test` lists an absent file and reads its body
+without creating it on disk; Open puts it on disk.
+
+**e2. Sidecar writes.** `PUT /api/p/<id>/file?base=<sha>` through `swapIn`,
+the CSRF guard and the bearer token; Edit in the frontend. *Done:* a write
+through the sidecar shows up as an op after one cycle; a concurrent agent
+write is kept aside, not lost; a stale `base` is refused.
+
+**e3. Comment proxy.** The sidecar proxies `/api/p/<id>/comments*` to the hub.
+*Done:* the comment pane works in the desktop Playwright spec on an absent
+file; signed out, the pane says so.
+
+**e4. Keep and Free in the frontend.** Keep on this Mac (file pin) and Free up
+space (d2), behind `/api/config` flags. *Done:* a desktop Playwright spec pins,
+frees and reopens a file; the hub build hides both buttons.
+
+**e5. Mac connect flow defaults to lazy.** Only the desktop onboarding sets
+`lazy.enabled`; the CLI is unchanged. *Done:* the onboarding e2e shows the
+tree before small files finish downloading; `init_test` confirms CLI `init`
+is still eager.
 
 **After v2 (not in this plan):** the macOS NFS loopback spike and Linux FUSE
 (research §8 phases 2 and 3), which read the same fold and cache; live
