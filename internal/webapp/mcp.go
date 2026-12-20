@@ -107,7 +107,8 @@ const mcpInstructions = `These tools read and write files stored on a BearDrive 
 They are NOT the local filesystem. A path here is /<project>/... — the first
 segment names one of the projects connected to this session, and it has nothing
 to do with paths on the machine you are running on. Call list with no path to
-see which projects you have.
+see which projects you have. With exactly one project connected, a path without
+the leading slash (docs/a.md) is inside that project, as in bdrive mcp.
 
 If a project is also synced to this machine as a local folder, work on the local
 files with your ordinary file tools: they are the same bytes, and editing
@@ -260,6 +261,27 @@ func splitMCPPath(p string) (project, rest string) {
 	return p, ""
 }
 
+// splitPath is splitMCPPath in both dialects: on a grant that reaches exactly
+// one project, a relative path ("media", "docs/a.md") means a path in that
+// project, as it does on the local `bdrive mcp`. Only a path WITHOUT a
+// leading slash: "/x/..." always names project x, so "/<another project>/a"
+// stays "no such project" rather than becoming a folder in this one. A
+// relative first segment that names the project still reads as the project.
+func (s *Server) splitPath(ctx context.Context, p string) (project, rest string) {
+	project, rest = splitMCPPath(p)
+	if project == "" || strings.HasPrefix(strings.TrimSpace(p), "/") {
+		return project, rest
+	}
+	ps := s.grantProjects(ctx)
+	if len(ps) != 1 {
+		return project, rest
+	}
+	if _, err := s.resolveProject(ctx, project); err == nil {
+		return project, rest
+	}
+	return ps[0].ID, strings.Trim(strings.TrimSpace(p), "/")
+}
+
 // splitGranted is splitMCPPath plus the grant check, for the tools that reach
 // the hub over HTTP. Without it those tools surface the hub's own 403 text —
 // "you have read-only access to this project" — for a project the grant never
@@ -267,7 +289,7 @@ func splitMCPPath(p string) (project, rest string) {
 // caller was not asking about. The natively-implemented tools get the same
 // answer from projectReq; this is that rule for the routed ones.
 func (s *Server) splitGranted(ctx context.Context, p string) (project, rest string, err error) {
-	project, rest = splitMCPPath(p)
+	project, rest = s.splitPath(ctx, p)
 	if project == "" || rest == "" {
 		return "", "", fmt.Errorf("path must name a file inside a project, e.g. /%s/README.md", exampleProject(s, ctx))
 	}
@@ -930,7 +952,7 @@ func (s *Server) mcpData(ctx context.Context, project, verb string, body any) (s
 // ---- read-side tools (native) ----
 
 func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
-	project, rest := splitMCPPath(in.Path)
+	project, rest := s.splitPath(ctx, in.Path)
 	if project == "" {
 		ps := s.grantProjects(ctx)
 		if len(ps) == 0 {
@@ -1661,7 +1683,7 @@ func scanBlob(rc io.Reader, re *regexp.Regexp, ctx int, onMatch func(line int, t
 
 // resolveSearchTargets resolves the project slice and sub-path for search tools.
 func (s *Server) resolveSearchTargets(ctx context.Context, searchPath string) ([]Project, string, error) {
-	project, rest := splitMCPPath(searchPath)
+	project, rest := s.splitPath(ctx, searchPath)
 	targets := s.grantProjects(ctx)
 	if project != "" {
 		id, err := s.resolveProject(ctx, project)
@@ -1939,7 +1961,7 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 	// "/p/" looks exactly like the folder form that DOES work ("/p/tmp/"), so
 	// the generic "path must name a file" hint reads as a syntax complaint
 	// about a request that is really being refused on purpose.
-	if proj, rest := splitMCPPath(in.Path); proj != "" && rest == "" {
+	if proj, rest := s.splitPath(ctx, in.Path); proj != "" && rest == "" {
 		return "", fmt.Errorf("%s is a whole project; this tool deletes files and folders inside one. "+
 			"Delete the project from the hub if that is what you mean", in.Path)
 	}
@@ -2032,8 +2054,8 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 }
 
 func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
-	fromP, fromR := splitMCPPath(in.From)
-	toP, toR := splitMCPPath(in.To)
+	fromP, fromR := s.splitPath(ctx, in.From)
+	toP, toR := s.splitPath(ctx, in.To)
 	if fromP == "" || fromR == "" || toP == "" || toR == "" {
 		return "", fmt.Errorf("both from and to must name a file inside a project")
 	}
@@ -2086,10 +2108,8 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if err := s.checkNoCollision(ctx, toP, toR, in.To); err != nil {
 		return "", err
 	}
-	if victim, taken := pair[toR]; taken {
-		return "", fmt.Errorf("%s already exists (%s, sha %s). "+
-			"Delete it first if you mean to replace it, or move to a different path",
-			in.To, humanSize(victim.Size), short(victim.Blob))
+	if _, taken := pair[toR]; taken {
+		return "", fmt.Errorf(moveTaken, in.To) // the endpoint's words, and the local server's
 	}
 	// One journaled write by the hub's device: put(to) with the source's own
 	// blob, then delete(from) — the two ops a local mv produces. No bytes are
@@ -2105,6 +2125,9 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	}
 	if w.code == http.StatusNotFound {
 		return "", fmt.Errorf("no such file: %s", in.From)
+	}
+	if w.code == http.StatusConflict {
+		return "", callErr(w) // already the endpoint's one sentence
 	}
 	if w.code < 200 || w.code >= 300 {
 		return "", fmt.Errorf("could not move %s: %w", in.From, callErr(w))

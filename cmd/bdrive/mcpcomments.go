@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/runbear-io/beardrive/internal/config"
@@ -105,6 +107,13 @@ func (m *localMCP) comment(_ context.Context, in lComment) (string, error) {
 	}
 	data, _, _, err := m.commentAPI(http.MethodPost, sub, body)
 	if err != nil {
+		// Write-then-comment: the file is here and syncs, the push just has
+		// not landed on the hub yet.
+		if in.Thread == "" && err.Error() == "no such file" && m.v.sess.Writable(rel) == nil {
+			if fi, serr := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(rel))); serr == nil && fi.Mode().IsRegular() {
+				return "", fmt.Errorf("%s is not on the hub yet — retry in a few seconds", rel)
+			}
+		}
 		return "", err
 	}
 	return webapp.CommentResult(in.Thread, in.Resolve, data, func(p string) string { return p })

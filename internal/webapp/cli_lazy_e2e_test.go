@@ -34,6 +34,7 @@ func TestCLILazyE2E(t *testing.T) {
 		"old/big2.html":   bigLine("old", 6000),
 		"media/clip.bin":  bigLine("clip", 5000),
 		"media/open.bin":  bigLine("open-v1", 5000),
+		"media/trash.bin": bigLine("trash", 5000),
 	}
 	for rel, body := range files {
 		p := filepath.Join(aDir, filepath.FromSlash(rel))
@@ -69,7 +70,7 @@ func TestCLILazyE2E(t *testing.T) {
 		_, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
 		return err == nil
 	}
-	for rel, want := range map[string]bool{"old/big2.html": false, "small.md": true, "docs/note.md": true, "big.html": false, "docs/huge.json": false, "keep/pinned.bin": false, "media/clip.bin": false, "media/open.bin": false} {
+	for rel, want := range map[string]bool{"old/big2.html": false, "small.md": true, "docs/note.md": true, "big.html": false, "docs/huge.json": false, "keep/pinned.bin": false, "media/clip.bin": false, "media/open.bin": false, "media/trash.bin": false} {
 		if got := present(bDir, rel); got != want {
 			t.Fatalf("B %s on disk = %v, want %v", rel, got, want)
 		}
@@ -87,7 +88,7 @@ func TestCLILazyE2E(t *testing.T) {
 	if out := mustRun(b, bDir, "grep", "-l", "needle"); !strings.Contains(out, "big.html") || !strings.Contains(out, "small.md") || !strings.Contains(out, "docs/huge.json") {
 		t.Fatalf("combined grep missed a file:\n%s", out)
 	}
-	if out := mustRun(b, bDir, "lazy"); !strings.Contains(out, "on the hub only: 6 files") {
+	if out := mustRun(b, bDir, "lazy"); !strings.Contains(out, "on the hub only: 7 files") {
 		t.Fatalf("lazy status:\n%s", out)
 	}
 
@@ -134,8 +135,9 @@ func TestCLILazyE2E(t *testing.T) {
 	if out, isErr := call("edit", map[string]any{"path": "docs/huge.json", "old_string": "needle-huge", "new_string": "needle-edited", "sha": m[1]}); isErr {
 		t.Fatalf("mcp edit:\n%s", out)
 	}
-	if out, isErr := call("delete", map[string]any{"path": "big.html"}); !isErr || !strings.Contains(out, "kept on the hub") {
-		t.Fatalf("deleting a lazy file must explain itself:\n%s", out)
+	// A lazy file is downloaded, then deleted like any synced file.
+	if out, isErr := call("delete", map[string]any{"path": "media/trash.bin"}); isErr || !strings.Contains(out, "deleted media/trash.bin") {
+		t.Fatalf("deleting a lazy file:\n%s", out)
 	}
 	if out, isErr := call("write", map[string]any{"path": "node_modules/x.js", "content": "x"}); !isErr || !strings.Contains(out, "excluded") {
 		t.Fatalf("a write that would never sync must be refused:\n%s", out)
@@ -217,6 +219,9 @@ func TestCLILazyE2E(t *testing.T) {
 	mustRun(a, aDir, "sync")
 	if present(aDir, "old/big2.html") {
 		t.Fatal("a write-then-delete through MCP never reached the hub")
+	}
+	if present(aDir, "media/trash.bin") {
+		t.Fatal("an MCP delete of a lazy file never reached the hub")
 	}
 	if !present(aDir, "big.html") {
 		t.Fatal("A lost big.html: a lazy file became a delete")

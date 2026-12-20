@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -803,5 +805,105 @@ func TestLocalMCPMoveUnderASymlinkSaysSymlink(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(m.v.root, "a.md")); err != nil {
 		t.Fatalf("refused move touched the source: %v", err)
+	}
+}
+
+// onHubFile puts rel in the fold as a teammate's file this disk never
+// downloaded — lazy mode's "on hub" — with its blob already in the store, so
+// hydrating it needs no network.
+func onHubFile(t *testing.T, m *localMCP, rel, body string) {
+	t.Helper()
+	if _, err := config.SaveProject(m.v.root, config.Project{}); err != nil {
+		t.Fatal(err)
+	}
+	sha, size, err := m.v.sess.Store.PutBlobBytes([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.v.sess.Store.AppendRemoteOps("teammate", []journal.Op{{
+		Seq: 1, Lamport: 99, Time: time.Now(), Device: "teammate", Kind: journal.KindPut,
+		Path: rel, Blob: sha, Size: size,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.v.refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(m.v.root, rel)); !os.IsNotExist(err) {
+		t.Fatalf("fixture: %s is on disk: %v", rel, err)
+	}
+}
+
+// Moving or deleting a file lazy mode keeps on the hub hydrates it first
+// (design §3.3) instead of refusing: the next scan journals the move as
+// put(to)+delete(from) with one blob, and the delete as a delete.
+func TestLocalMCPMoveAndDeleteHydrateAnOnHubFile(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	onHubFile(t, m, "media/report.txt", "REPORT\n")
+	onHubFile(t, m, "media/old.txt", "OLD\n")
+	if out, err := m.move(ctx, lMove{From: "media/report.txt", To: "media/renamed.txt"}); err != nil {
+		t.Fatalf("move of an on-hub file: %v", err)
+	} else if !strings.Contains(out, "moved") {
+		t.Fatalf("move: %s", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(m.v.root, "media", "renamed.txt")); string(b) != "REPORT\n" {
+		t.Fatalf("destination = %q", b)
+	}
+	if _, err := m.delete(ctx, lPath{Path: "media/old.txt"}); err != nil {
+		t.Fatalf("delete of an on-hub file: %v", err)
+	}
+	m.v.sess.Cycle(ctx)
+	ops, _ := m.v.sess.Store.DeviceOps("dev")
+	var put, delFrom, delOld bool
+	for _, op := range ops {
+		put = put || op.Kind == journal.KindPut && op.Path == "media/renamed.txt"
+		delFrom = delFrom || op.Kind == journal.KindDelete && op.Path == "media/report.txt"
+		delOld = delOld || op.Kind == journal.KindDelete && op.Path == "media/old.txt"
+	}
+	if !put || !delFrom || !delOld {
+		t.Fatalf("journal: put=%v delete(from)=%v delete(old)=%v", put, delFrom, delOld)
+	}
+}
+
+// A taken destination is refused in the hub /move endpoint's one sentence,
+// on disk or kept on the hub alike, so both MCP servers say the same thing.
+func TestLocalMCPMoveTakenSaysTheEndpointSentence(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	for _, p := range []string{"a.md", "b.md"} {
+		if _, err := m.write(ctx, lWrite{Path: p, Content: p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.v.sess.Cycle(ctx)
+	onHubFile(t, m, "hub.md", "H\n")
+	for _, to := range []string{"b.md", "hub.md"} {
+		if _, err := m.move(ctx, lMove{From: "a.md", To: to}); err == nil || err.Error() != to+" already exists" {
+			t.Fatalf("move onto %s: %v, want %q", to, err, to+" already exists")
+		}
+	}
+}
+
+// Comment right after a write: the hub has not seen the push yet and answers
+// "no such file". The file is right here, so say it is on its way instead.
+func TestLocalMCPCommentOnAnUnpushedFileSaysRetry(t *testing.T) {
+	m := testLocalMCP(t)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such file", http.StatusNotFound)
+	}))
+	defer hub.Close()
+	m.v.proj.Remote = hub.URL + "/p/proj1"
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "fresh.md", Content: "new\n"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.comment(ctx, lComment{Path: "fresh.md", Text: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "not on the hub yet") || !strings.Contains(err.Error(), "retry in a few seconds") {
+		t.Fatalf("comment on an unpushed file: %v", err)
+	}
+	// A file that is nowhere still gets the hub's own words.
+	if _, err := m.comment(ctx, lComment{Path: "nope.md", Text: "hi"}); err == nil || err.Error() != "no such file" {
+		t.Fatalf("comment on a missing file: %v", err)
 	}
 }
