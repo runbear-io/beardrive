@@ -237,9 +237,9 @@ With no argument, prints the current setting.`,
 }
 
 func pinCmd(pin bool) *cobra.Command {
-	use, short := "pin <folder>...", "Keep folders fully downloaded in lazy mode"
+	use, short := "pin <folder|file>...", "Keep folders or files downloaded in lazy mode"
 	if !pin {
-		use, short = "unpin <folder>...", "Let pinned folders go back to on-demand"
+		use, short = "unpin <folder|file>...", "Let pinned folders or files go back to on-demand"
 	}
 	return &cobra.Command{
 		Use:   use,
@@ -296,6 +296,77 @@ files already on disk stay, and later versions are fetched on demand.`,
 			return nil
 		},
 	}
+}
+
+// openFile hands a file to the OS's default app. A var so tests never launch
+// one.
+var openFile = func(path string) error { return openBrowser(path) }
+
+func openCmd() *cobra.Command {
+	var noLaunch bool
+	c := &cobra.Command{
+		Use:   "open <file>...",
+		Short: "Put a file kept on the hub onto disk and open it",
+		Long: `open downloads files lazy mode keeps on the hub, writes them into the
+working folder, and opens each in its default app. From then on a file is an
+ordinary synced file: teammates' updates land on it and your edits sync. A
+file already on disk is just opened. --no-launch only puts the files on disk
+(what an agent wants). Nothing is journaled.`,
+		Example: `  bdrive open designs/hero.psd
+  bdrive open --no-launch data/big.csv   # on disk, no app`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			v, err := openView(cmd.Context(), cwd, true)
+			if err != nil {
+				return err
+			}
+			defer v.close()
+			var rels []string
+			for _, a := range args {
+				rel, err := v.rel(a)
+				if err != nil {
+					return err
+				}
+				if rel == "" {
+					return fmt.Errorf("%s is the project folder, not a file", a)
+				}
+				// A file already here (synced or brand new) needs no download.
+				if fi, err := os.Stat(filepath.Join(v.root, filepath.FromSlash(rel))); err == nil && fi.Mode().IsRegular() {
+					continue
+				}
+				rels = append(rels, rel)
+			}
+			out := cmd.OutOrStdout()
+			res, err := v.sess.Hydrate(cmd.Context(), rels)
+			for _, r := range res {
+				switch r.State {
+				case syncer.Hydrated:
+					fmt.Fprintf(out, "downloaded %s\n", safeField(r.Path, 400))
+				case syncer.LocalDiffers:
+					fmt.Fprintf(out, "kept the local %s (it differs from the project's; the next sync records it as your edit)\n", safeField(r.Path, 400))
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if noLaunch {
+				return nil
+			}
+			for _, a := range args {
+				abs, _ := filepath.Abs(a)
+				if err := openFile(abs); err != nil {
+					return fmt.Errorf("open %s: %w", a, err)
+				}
+			}
+			return nil
+		},
+	}
+	c.Flags().BoolVar(&noLaunch, "no-launch", false, "only put the files on disk; do not open an app")
+	return c
 }
 
 func catCmd() *cobra.Command {

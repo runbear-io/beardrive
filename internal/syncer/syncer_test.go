@@ -1726,3 +1726,118 @@ func TestPullPrefixAppendRejectsSlotRedefinition(t *testing.T) {
 		t.Fatalf("local peer ops overwritten by rejected append: %+v", stored)
 	}
 }
+
+// ownPuts is s's own journaled puts at rel.
+func ownPuts(t *testing.T, s *Session, rel string) []journal.Op {
+	t.Helper()
+	ops, err := s.Store.DeviceOps(s.Device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []journal.Op
+	for _, op := range ops {
+		if op.Path == rel && op.Kind == journal.KindPut {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// §2.4: an untracked file holding exactly the fold winner's bytes and mode is
+// re-cached with no op; one differing in content or in mode is journaled.
+func TestScanRecachesUntrackedFileIdenticalToWinner(t *testing.T) {
+	const rel = "docs/big.html"
+	for _, tc := range []struct {
+		name    string
+		content string
+		mode    os.FileMode
+		wantOp  bool
+	}{
+		{"identical", big("v1"), 0o644, false},
+		{"content differs", big("mine"), 0o644, true},
+		{"mode differs", big("v1"), 0o755, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := lazyPair(t)
+			if onDisk(b, rel) {
+				t.Fatal("setup: lazy file on disk")
+			}
+			write(t, b.Folder, rel, tc.content)
+			if err := os.Chmod(filepath.Join(b.Folder, rel), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			cycle(t, b)
+			puts := ownPuts(t, b, rel)
+			if got := len(puts) > 0; got != tc.wantOp {
+				t.Fatalf("journaled=%v, want %v (%+v)", got, tc.wantOp, puts)
+			}
+			if c := mustCache(t, b)[rel]; c.Blob == "" {
+				t.Fatal("file not tracked after the scan")
+			}
+			// Either way the peer converges on what B holds.
+			cycle(t, a)
+			if read(t, a.Folder, rel) != tc.content {
+				t.Fatal("peer did not converge")
+			}
+			if fi, err := os.Stat(filepath.Join(a.Folder, rel)); err != nil || fi.Mode().Perm() != tc.mode {
+				t.Fatalf("peer mode = %v, want %v", fi.Mode().Perm(), tc.mode)
+			}
+		})
+	}
+}
+
+// Hydrate onto a path where a differing local file just appeared leaves it
+// alone; the next scan journals it as this device's edit.
+func TestHydrateLeavesAppearedLocalFileForScan(t *testing.T) {
+	const rel = "docs/big.html"
+	a, b := lazyPair(t)
+	write(t, b.Folder, rel, "typed locally\n")
+	res, err := b.Hydrate(context.Background(), []string{rel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].State != LocalDiffers {
+		t.Fatalf("hydrate = %+v, want local kept", res)
+	}
+	if read(t, b.Folder, rel) != "typed locally\n" {
+		t.Fatal("hydrate clobbered the local file")
+	}
+	cycle(t, b)
+	if len(ownPuts(t, b, rel)) != 1 {
+		t.Fatal("the scan did not journal the local file as an edit")
+	}
+	cycle(t, a)
+	if read(t, a.Folder, rel) != "typed locally\n" {
+		t.Fatal("peer did not receive the edit")
+	}
+}
+
+// An opened (hydrated) file is an ordinary synced file: no op is minted for
+// it, and a peer's later update lands on it.
+func TestHydratedFileReceivesPeerUpdate(t *testing.T) {
+	const rel = "docs/big.html"
+	a, b := lazyPair(t)
+	res, err := b.Hydrate(context.Background(), []string{rel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].State != Hydrated || read(t, b.Folder, rel) != big("v1") {
+		t.Fatalf("hydrate = %+v", res)
+	}
+	if again, err := b.Hydrate(context.Background(), []string{rel}); err != nil || again[0].State != AlreadyLocal {
+		t.Fatalf("second hydrate = %+v, %v", again, err)
+	}
+	cycle(t, b)
+	if puts := ownPuts(t, b, rel); len(puts) != 0 {
+		t.Fatalf("hydrate minted ops: %+v", puts)
+	}
+	write(t, a.Folder, rel, big("v2"))
+	cycle(t, a)
+	cycle(t, b)
+	if read(t, b.Folder, rel) != big("v2") {
+		t.Fatal("hydrated file did not receive the peer's update")
+	}
+	if _, err := b.Hydrate(context.Background(), []string{"docs/nope.html"}); err == nil {
+		t.Fatal("hydrating a path the project does not hold succeeded")
+	}
+}

@@ -32,6 +32,8 @@ func TestCLILazyE2E(t *testing.T) {
 		"keep/pinned.bin": bigLine("pinned", 5000),
 		"docs/note.md":    "a note\n",
 		"old/big2.html":   bigLine("old", 6000),
+		"media/clip.bin":  bigLine("clip", 5000),
+		"media/open.bin":  bigLine("open-v1", 5000),
 	}
 	for rel, body := range files {
 		p := filepath.Join(aDir, filepath.FromSlash(rel))
@@ -67,7 +69,7 @@ func TestCLILazyE2E(t *testing.T) {
 		_, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
 		return err == nil
 	}
-	for rel, want := range map[string]bool{"old/big2.html": false, "small.md": true, "docs/note.md": true, "big.html": false, "docs/huge.json": false, "keep/pinned.bin": false} {
+	for rel, want := range map[string]bool{"old/big2.html": false, "small.md": true, "docs/note.md": true, "big.html": false, "docs/huge.json": false, "keep/pinned.bin": false, "media/clip.bin": false, "media/open.bin": false} {
 		if got := present(bDir, rel); got != want {
 			t.Fatalf("B %s on disk = %v, want %v", rel, got, want)
 		}
@@ -85,7 +87,7 @@ func TestCLILazyE2E(t *testing.T) {
 	if out := mustRun(b, bDir, "grep", "-l", "needle"); !strings.Contains(out, "big.html") || !strings.Contains(out, "small.md") || !strings.Contains(out, "docs/huge.json") {
 		t.Fatalf("combined grep missed a file:\n%s", out)
 	}
-	if out := mustRun(b, bDir, "lazy"); !strings.Contains(out, "on the hub only: 4 files") {
+	if out := mustRun(b, bDir, "lazy"); !strings.Contains(out, "on the hub only: 6 files") {
 		t.Fatalf("lazy status:\n%s", out)
 	}
 
@@ -169,6 +171,32 @@ func TestCLILazyE2E(t *testing.T) {
 	mustRun(b, bDir, "sync")
 	if !present(bDir, "keep/pinned.bin") {
 		t.Fatal("pinned folder did not download")
+	}
+
+	// Pin one file: just it downloads.
+	if out := mustRun(b, bDir, "pin", "media/clip.bin"); !strings.Contains(out, "media/clip.bin") {
+		t.Fatalf("pin a file:\n%s", out)
+	}
+	mustRun(b, bDir, "sync")
+	if !present(bDir, "media/clip.bin") || present(bDir, "media/open.bin") {
+		t.Fatal("a file pin should download exactly that file")
+	}
+
+	// Open one file (no app in a test): it lands on disk, then takes A's
+	// later edit like any synced file.
+	if out := mustRun(b, bDir, "open", "--no-launch", "media/open.bin"); !strings.Contains(out, "downloaded media/open.bin") {
+		t.Fatalf("open:\n%s", out)
+	}
+	if got := readFile(t, filepath.Join(bDir, "media/open.bin")); got != files["media/open.bin"] {
+		t.Fatalf("opened file has %d bytes, want %d", len(got), len(files["media/open.bin"]))
+	}
+	if err := os.WriteFile(filepath.Join(aDir, "media/open.bin"), []byte(bigLine("open-v2", 5000)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(a, aDir, "sync")
+	mustRun(b, bDir, "sync")
+	if got := readFile(t, filepath.Join(bDir, "media/open.bin")); !strings.HasPrefix(got, "open-v2\n") {
+		t.Fatalf("opened file missed A's update: %q", got[:min(20, len(got))])
 	}
 
 	// Several more cycles on B, then A: nothing B keeps on the hub was
