@@ -60,7 +60,7 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project := r.PathValue("project")
-	var src, dst FileInfo
+	var src FileInfo
 	var hasSrc, hasDst bool
 	if rs.ops != nil {
 		if err := rs.ops.EnsureBackfilled(r.Context(), project, rs.Backend); err != nil {
@@ -68,7 +68,7 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if src, hasSrc, err = rs.ops.LiveFile(r.Context(), project, from); err == nil {
-			dst, hasDst, err = rs.ops.LiveFile(r.Context(), project, to)
+			_, hasDst, err = rs.ops.LiveFile(r.Context(), project, to)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -81,7 +81,7 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		src, hasSrc = snap.files[from]
-		dst, hasDst = snap.files[to]
+		_, hasDst = snap.files[to]
 	}
 	if !hasSrc {
 		http.Error(w, "no such file", http.StatusNotFound)
@@ -99,7 +99,9 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hasDst {
-		http.Error(w, fmt.Sprintf("%s already exists (sha %s)", to, dst.Blob), http.StatusConflict)
+		// No sha, and the same words as a hidden collision (moveTaken): the
+		// destination may be a file this caller cannot read.
+		http.Error(w, fmt.Sprintf(moveTaken, to), http.StatusConflict)
 		return
 	}
 	// The blob is already stored, so a move adds no bytes — but an org whose
@@ -155,13 +157,17 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
+// moveTaken is the refusal for a destination that is already taken, shared
+// by an existing file there and by any collision with a path the caller
+// cannot read — so the words never tell a hidden path from a visible one.
+const moveTaken = "%s already exists"
+
 // moveCollision names why `to` cannot become a file: it is a folder already,
 // or one of its parent folders is a file. "" means no collision. The check
 // is physical, so it reads the whole fold — but the reason is spelled out
 // only when the caller can read the path in the way: naming a hidden one
 // would confirm it exists.
 func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to string, vis pathFilter) (string, error) {
-	const generic = "cannot move to %s: that path is already taken"
 	isFolder := to + " is a folder; name a file inside it instead"
 	var ancestors []string
 	for p := to; strings.Contains(p, "/"); {
@@ -170,7 +176,7 @@ func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to
 	}
 	parentIsFile := func(a string) string {
 		if !vis.canRead(a) {
-			return fmt.Sprintf(generic, to)
+			return fmt.Sprintf(moveTaken, to)
 		}
 		return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder"
 	}
@@ -183,7 +189,7 @@ func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to
 				return "", err
 			}
 			if !seen {
-				return fmt.Sprintf(generic, to), nil
+				return fmt.Sprintf(moveTaken, to), nil
 			}
 			return isFolder, nil
 		}
@@ -208,7 +214,7 @@ func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to
 			if vis.canRead(f) {
 				return isFolder, nil
 			}
-			msg = fmt.Sprintf(generic, to)
+			msg = fmt.Sprintf(moveTaken, to)
 		}
 	}
 	if msg != "" {
