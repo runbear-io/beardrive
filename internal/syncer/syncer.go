@@ -167,6 +167,9 @@ type Session struct {
 	// reclaimCandidates accumulates blob SHAs materialized or pushed this cycle
 	// to be evaluated for removal strictly after finish() commits.
 	reclaimCandidates map[string]bool
+	// noInbound is set while Hydrate writes: a file this user opened is not
+	// "changed by a teammate since your last turn".
+	noInbound bool
 }
 
 type cacheOverlay struct {
@@ -511,6 +514,9 @@ type ScanHint struct {
 // later process). Both consumers want the same event; neither may consume the
 // other's copy.
 func (s *Session) logInbound(rel string, deleted bool) {
+	if s.noInbound {
+		return
+	}
 	s.inbound = append(s.inbound, store.InboundEvent{Path: rel, Deleted: deleted, Time: time.Now().UTC()})
 	_ = s.Store.LogInboundForMount(s.MountID, rel, deleted) // best-effort: never fails a cycle
 }
@@ -1907,6 +1913,21 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 			s.cacheDirty = true
 			ov.set(rel, c)
 			return nil
+		}
+		// An untracked file holding exactly the project's current version
+		// (bytes AND mode: a chmod +x is an edit) is re-cached with no op —
+		// materialize's identical-file adoption, moved ahead of the decision
+		// to journal. A fresh put of the winner's own bytes would only re-state
+		// it, and could win LWW over a peer's concurrent edit. A hydrate that
+		// lost a race to an identical local copy, or a recovered free aside,
+		// lands here.
+		if !ok {
+			if win, found, lerr := s.Store.LookupWinner(rel); lerr == nil && found &&
+				win.Kind == journal.KindPut && win.Link == "" && win.Blob == sum && (win.Mode == mode || safeMode(win.Mode) == mode) {
+				s.cacheDirty = true
+				ov.set(rel, store.CachedFile{Blob: sum, Size: n, Mode: mode, MTimeNS: mt, Dev: dev, Ino: ino})
+				return nil
+			}
 		}
 		stagedSHA, sn, smt, sdev, sino, err := s.Store.StageBlobFileVerified(p)
 		if err != nil {

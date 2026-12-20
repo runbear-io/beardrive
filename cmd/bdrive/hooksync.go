@@ -193,7 +193,7 @@ func hookLazy(links []hookLink) string {
 	if n == 0 {
 		return ""
 	}
-	return fmt.Sprintf("Lazy mode keeps %s on the hub, not on disk (mostly in %s): your own Read/Grep tools cannot see them — read and search them with `bdrive cat <path>`, `bdrive ls <folder>` and `bdrive grep <pattern>`, or the `bdrive mcp` tools.",
+	return fmt.Sprintf("Lazy mode keeps %s on the hub, not on disk (mostly in %s): your own Read/Grep tools cannot see them — read and search them with `bdrive cat <path>`, `bdrive ls <folder>` and `bdrive grep <pattern>`, or the `bdrive mcp` tools (`read`); `bdrive open --no-launch <path>` puts one on disk.",
 		plural(n, "large file"), strings.Join(where, ", "))
 }
 

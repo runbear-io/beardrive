@@ -290,7 +290,8 @@ hub's own storage, never something a syncing client points at directly:
 | `bdrive mcp [--folder dir]` | Local MCP server (stdio) for one synced project, with the hub MCP's tool names — `list`, `read`, `glob`, `grep`, `write`, `edit` (sha compare-and-swap), `delete`, `history`, `restore`. Reads come from disk, else the local cache, else the hub (then cached); writes land in the folder and sync like an editor's. Register it with e.g. `claude mcp add beardrive -- bdrive mcp --folder ~/team`. See [On-demand files](#on-demand-files-lazy-mode) |
 | `bdrive mcp list|revoke` | Agents connected to your hub over MCP; revoke disconnects one immediately |
 | `bdrive lazy [on\|off]` | On-demand files for this project on this device: files over `--threshold` (default 64 KiB) outside pinned folders stay on the hub until read; `--cache-max` (default 2 GiB) caps what reads keep. No argument prints the setting and how many files stay on the hub. `bdrive init --lazy` turns it on before the first download |
-| `bdrive pin <folder>...` / `bdrive unpin <folder>...` | In lazy mode, keep a folder (or file) fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Unpinning leaves files on disk; later versions are fetched on demand |
+| `bdrive pin <folder\|file>...` / `bdrive unpin <folder\|file>...` | In lazy mode, keep a folder or a single file fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Unpinning leaves files on disk; later versions are fetched on demand |
+| `bdrive open [--no-launch] <file>...` | Put a file lazy mode keeps on the hub onto disk and open it in its default app (`--no-launch`: disk only, for agents). From then on it is an ordinary synced file; nothing is journaled, and a differing local file already at the path is kept and synced as your edit |
 | `bdrive cat <file>...` | Print a synced file — from disk, the local cache, or the hub (and cache it). The way to read a file lazy mode keeps on the hub |
 | `bdrive ls [-R] [folder]` | List a synced folder as the project holds it, including files kept on the hub (marked `(on hub)`) |
 | `bdrive sync [folder]` | Run one sync cycle now. `--note <text>` stamps session context (e.g. an agent session id) onto changes — shown in `bdrive log` and hub history; keeps applying to daemon-committed changes until `--note-ttl` (default 30m) expires. A plain `bdrive sync` with no `--note` clears it, so a hand edit is never stamped with the last agent session's note. `--prune` also removes from the hub what `.bdriveignore` now excludes (files stay on disk everywhere). `--confirm-deletes` syncs deletes held by the large-delete hold (see below). `--hook <label>` is agent-hook plumbing: event JSON on stdin, sync + note, gated-link formula (Claude Code hook JSON) on stdout |
@@ -398,10 +399,16 @@ is fetched from the hub on demand). Its content is fetched only when something r
   If one does, it becomes a visible, syncing `<name>.bdrive-mcp-late-<id>`
   file, and the next tool reply names it. Delete the folder whenever you like. On a
   filesystem with no atomic swap, MCP never overwrites an existing file.
+- **Opening.** `bdrive open <file>` downloads one file, writes it into the
+  folder and opens it; `bdrive pin <file>` keeps one file downloaded for good.
+  Either way it then syncs like any file on disk. A copy of a hub-only file
+  that lands on disk by any other route (a download, a restore) and is
+  byte-for-byte the project's version, mode included, is simply tracked: no
+  new version is recorded.
 - **Agents.** Your agent's own Read and Grep tools cannot see a file that is
   not on disk. When lazy mode is on, the turn hook adds one line that names
-  the folders that hold such files and points at `bdrive cat`, `bdrive grep`
-  and `bdrive mcp`.
+  the folders that hold such files and points at `bdrive cat`, `bdrive grep`,
+  `bdrive mcp` and `bdrive open --no-launch`.
 
 The setting is stored in `.bdrive/config.json` (per device, never synced):
 
