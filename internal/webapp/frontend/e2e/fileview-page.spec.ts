@@ -64,3 +64,12 @@ test("meta names the editor and gives an absolute local time", async ({ page }) 
   await expect(who).not.toContainText("@");
   await expect(page.locator(".fv-meta .fv-when")).toHaveText(/^\s*[A-Z][a-z]{2} \d{1,2}, \d{4} · \d{1,2}:\d{2}\s?[AP]M\s*$/);
 });
+
+test("the web app offers Edit and none of the Mac app's Open / Reveal / on-hub", async ({ page }) => {
+  await login(page);
+  const pid = await wikiId(page);
+  await page.goto(`/${pid}/index.md`);
+  await expect(page.locator("#content h1")).toHaveText("Wiki");
+  await expect(page.locator("#edit-btn")).toBeVisible();
+  await expect(page.locator("#open-btn, #reveal-btn, .sync-pill.on-hub")).toHaveCount(0);
+});

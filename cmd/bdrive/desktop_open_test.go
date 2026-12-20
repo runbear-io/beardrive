@@ -1,0 +1,194 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
+	"github.com/runbear-io/beardrive/internal/store"
+	"github.com/runbear-io/beardrive/internal/webapp"
+)
+
+// The Mac app's Open: a file the hub keeps (journaled here, absent from disk,
+// not in the blob cache) is listed as absent, Open downloads it from a REAL
+// hub through Session.Hydrate with the hub's exact bytes, then launches the
+// (stubbed) opener; paths outside the project are refused.
+func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
+	hubHome := t.TempDir()
+	const (
+		token    = "tok-open-e1"
+		member   = "bob@x.io"
+		filePath = "media/report.bin"
+	)
+	sum := sha256.Sum256([]byte(token))
+	now := time.Now().UTC()
+	authJSON, _ := json.Marshal(map[string]any{
+		"users":  []map[string]any{{"id": "u-bob", "email": member, "name": "Bob", "status": "active", "created": now}},
+		"tokens": []map[string]any{{"hash": hex.EncodeToString(sum[:]), "user": "u-bob", "device": "bob-mac", "created": now}},
+	})
+	authPath := filepath.Join(hubHome, "auth.json")
+	if err := os.WriteFile(authPath, authJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := webapp.OpenBuiltinAuth(authPath, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgs, err := webapp.OpenOrgDB(filepath.Join(hubHome, "orgs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := orgs.Create("acme", member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects, err := webapp.OpenProjectDB(filepath.Join(hubHome, "projects.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := projects.GetOrCreate("wiki", org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(strings.Repeat("report bytes\n", 1000))
+	bs := sha256.Sum256(body)
+	blob := hex.EncodeToString(bs[:])
+	op := journal.Op{Seq: 1, Lamport: 1, Time: now, Device: "seed", Kind: journal.KindPut,
+		Path: filePath, Blob: blob, Size: int64(len(body)), User: member}
+	hubStore := filepath.Join(hubHome, "storage")
+	os.MkdirAll(filepath.Join(hubStore, p.ID, "journal"), 0o755)
+	os.MkdirAll(filepath.Join(hubStore, p.ID, "blobs"), 0o755)
+	os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", blob), body, 0o644)
+	line, err := journal.Marshal([]journal.Op{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(hubStore, p.ID, "journal", "seed.jsonl"), line, 0o644)
+	backend, err := remote.Open(t.Context(), "file://"+hubStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubSrv := &webapp.Server{
+		Root: backend, Projects: projects, Auth: auth,
+		Dir: webapp.LocalDirectory{OrgDB: orgs}, Device: webapp.Identity{ID: "hub", Name: "hub"},
+	}
+	hub := httptest.NewServer(hubSrv.Handler())
+	defer hub.Close()
+
+	// The Mac: the op is journaled locally (a lazy join), the bytes are not.
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	t.Setenv("BDRIVE_TOKEN", "")
+	const mountID = "m-open"
+	folder := t.TempDir()
+	remoteURL := hub.URL + "/p/" + p.ID
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: remoteURL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: remoteURL}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: token, Email: member, Name: "Bob"}); err != nil {
+		t.Fatal(err)
+	}
+	volDir, err := config.VolumeDir(mountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("seed", []journal.Op{op}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	var opened, revealed []string
+	prevO, prevR := openFile, revealFile
+	openFile = func(p string) error { opened = append(opened, p); return nil }
+	revealFile = func(p string) error { revealed = append(revealed, p); return nil }
+	defer func() { openFile, revealFile = prevO, prevR }()
+
+	app := httptest.NewServer(desktopHandler())
+	defer app.Close()
+	absent := func() []string {
+		t.Helper()
+		resp, err := http.Get(app.URL + "/api/desktop/p/" + p.ID + "/absent?prefix=media")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct{ Absent []string }
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != 200 {
+			t.Fatalf("absent: %d %v", resp.StatusCode, err)
+		}
+		return out.Absent
+	}
+	open := func(path string, reveal bool, guard bool) (int, string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"path": path, "reveal": reveal})
+		req, _ := http.NewRequest("POST", app.URL+"/api/desktop/p/"+p.ID+"/open", strings.NewReader(string(b)))
+		if guard {
+			req.Header.Set("X-Bdrive-Desktop", "1")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+
+	if got := absent(); !slices.Equal(got, []string{filePath}) {
+		t.Fatalf("absent before open = %v, want [%s]", got, filePath)
+	}
+	if code, _ := open(filePath, false, false); code != http.StatusForbidden {
+		t.Fatalf("open without the desktop header: %d, want 403", code)
+	}
+	for _, bad := range []string{"../outside.txt", "/etc/passwd", "media/../../x", ".bdrive/config.json", "media/nope.bin"} {
+		if code, out := open(bad, false, true); code != http.StatusBadRequest && code != http.StatusNotFound {
+			t.Errorf("open %q: %d %s, want 400/404", bad, code, out)
+		}
+	}
+	if len(opened) != 0 {
+		t.Fatalf("a refused open launched %v", opened)
+	}
+
+	code, out := open(filePath, false, true)
+	if code != 200 || !strings.Contains(out, `"downloaded":true`) {
+		t.Fatalf("open: %d %s", code, out)
+	}
+	abs := filepath.Join(folder, "media", "report.bin")
+	got, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatalf("open did not put the file on disk: %v", err)
+	}
+	if gs := sha256.Sum256(got); hex.EncodeToString(gs[:]) != blob {
+		t.Fatal("the file on disk does not match the hub's sha")
+	}
+	if !slices.Equal(opened, []string{abs}) {
+		t.Fatalf("opened %v, want [%s]", opened, abs)
+	}
+	if got := absent(); len(got) != 0 {
+		t.Fatalf("absent after open = %v, want none", got)
+	}
+	// Reveal on a file already on disk: no download, Finder only.
+	code, out = open(filePath, true, true)
+	if code != 200 || !strings.Contains(out, `"downloaded":false`) || !slices.Equal(revealed, []string{abs}) {
+		t.Fatalf("reveal: %d %s, revealed %v", code, out, revealed)
+	}
+}

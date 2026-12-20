@@ -10,6 +10,8 @@ package main
 // down after the run.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
@@ -48,11 +50,25 @@ func TestE2EDesktop(t *testing.T) {
 	}
 	t.Setenv("BDRIVE_HOME", home)
 
+	// A file only the hub has the bytes of (a lazy join): journaled locally,
+	// absent from disk and from the blob cache. desktop-open.spec.ts opens it,
+	// which hydrates it from the fake hub below.
+	onHubBody := []byte("kept on the hub until opened\n")
+	onHubSum := sha256.Sum256(onHubBody)
+	onHubSha := hex.EncodeToString(onHubSum[:])
+	// Never launch a real app or Finder from the harness.
+	openFile = func(string) error { return nil }
+	revealFile = func(string) error { return nil }
+
 	// The fake hub behind the proxied surfaces. Deterministic answers only.
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		p := "/api/p/" + e2eDesktopHub
 		switch {
+		case r.Method == "GET" && (r.URL.Path == p+"/store/object" && r.URL.Query().Get("key") == "blobs/"+onHubSha ||
+			r.URL.Path == p+"/blob" && r.URL.Query().Get("sha") == onHubSha):
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Write(onHubBody)
 		case r.URL.Path == p+"/heat":
 			io.WriteString(w, `{"entries":{"index.md":{"human":5,"agent":2,"readers":2,"last_read":"2026-08-19T12:00:00Z"}},"since":"2026-08-01"}`)
 		case r.Method == "GET" && r.URL.Path == p+"/shares":
@@ -134,6 +150,7 @@ func TestE2EDesktop(t *testing.T) {
 		op(1, 1, base, "index.md", indexV1, 25),
 		op(2, 2, base.Add(30*time.Minute), "notes/plan.md", plan, 30),
 		op(3, 3, base.Add(time.Hour), "index.md", indexV2, 48),
+		op(4, 4, base.Add(2*time.Hour), "media/report.txt", onHubSha, int64(len(onHubBody))),
 	})
 	if err != nil {
 		t.Fatal(err)
