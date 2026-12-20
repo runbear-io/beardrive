@@ -1,11 +1,13 @@
 package webapp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/runbear-io/beardrive/internal/journal"
 )
@@ -85,6 +87,17 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such file", http.StatusNotFound)
 		return
 	}
+	// A file and a folder cannot share a name on any device's disk, so a move
+	// that would make one is refused here, where every caller comes through —
+	// not only in the MCP wrapper. Checked against the whole fold, unfiltered:
+	// the collision is physical whoever can see the other path.
+	if msg, err := moveCollision(r.Context(), v, rs, project, to); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	} else if msg != "" {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
 	if hasDst {
 		http.Error(w, fmt.Sprintf("%s already exists (sha %s)", to, dst.Blob), http.StatusConflict)
 		return
@@ -140,4 +153,46 @@ func (s *Server) handleMove(v *volume, w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"ok": true, "from": from, "to": to, "blob": src.Blob, "size": src.Size}
 	stampReceipt(w, resp, sink.String())
 	writeJSON(w, resp)
+}
+
+// moveCollision names why `to` cannot become a file: it is a folder already,
+// or one of its parent folders is a file. "" means no collision.
+func moveCollision(ctx context.Context, v *volume, rs *RemoteSource, project, to string) (string, error) {
+	var ancestors []string
+	for p := to; strings.Contains(p, "/"); {
+		p = p[:strings.LastIndexByte(p, '/')]
+		ancestors = append(ancestors, p)
+	}
+	if rs.ops != nil {
+		if dir, err := rs.ops.HasLivePrefix(ctx, project, to+"/", pathFilter{}); err != nil {
+			return "", err
+		} else if dir {
+			return to + " is a folder; name a file inside it instead", nil
+		}
+		for _, a := range ancestors {
+			if _, isFile, err := rs.ops.LiveFile(ctx, project, a); err != nil {
+				return "", err
+			} else if isFile {
+				return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder", nil
+			}
+		}
+		return "", nil
+	}
+	snap, err := v.snapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	// ponytail: O(files) scan of the fold; the snapshot path is the small,
+	// non-OpStore hub. Add a prefix index if a big one ever lands here.
+	for f := range snap.files {
+		if strings.HasPrefix(f, to+"/") {
+			return to + " is a folder; name a file inside it instead", nil
+		}
+	}
+	for _, a := range ancestors {
+		if _, isFile := snap.files[a]; isFile {
+			return "cannot move to " + to + ": " + a + " is a file, so it cannot also be a folder", nil
+		}
+	}
+	return "", nil
 }

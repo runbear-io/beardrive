@@ -932,6 +932,16 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		}
 		return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
 	}
+	// Not on disk is not absent: lazy mode keeps teammates' files on the hub,
+	// and moving onto one would let the next scan overwrite it silently.
+	if _, known := m.v.ix.Files[to]; known {
+		return "", fmt.Errorf("%s already exists (kept on the hub by lazy mode). Delete it first if you mean to replace it, or move to a different path", to)
+	}
+	for p := range m.v.ix.Files {
+		if strings.HasPrefix(p, to+"/") {
+			return "", fmt.Errorf("%s is a folder; name a file inside it instead (e.g. %s/<name>)", to, to)
+		}
+	}
 	// Same reason as delete: a source the scan does not track yet would
 	// vanish locally while the hub keeps it. Journal it first.
 	if _, known := m.v.ix.Files[from]; known && !m.v.ix.Materialized(from) {

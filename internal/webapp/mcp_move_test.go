@@ -187,3 +187,28 @@ func liveIn(t *testing.T, f *mcpFixture, path string) bool {
 	_, ok := snap.files[path]
 	return ok
 }
+
+// The /move endpoint refuses a file/folder name collision on its own — a
+// direct API or desktop caller does not go through the MCP wrapper's check.
+func TestMoveEndpointRefusesNameCollisions(t *testing.T) {
+	f := newMCPHub(t)
+	for _, p := range []string{"a.md", "docs/x.md", "note"} {
+		if rec := doAs(t, f.h, "PUT", "/api/p/"+f.wiki.ID+"/upload/content?path="+p, []byte("x"), f.cookies["alice"]); rec.Code != 200 {
+			t.Fatalf("seed %s: %d %s", p, rec.Code, rec.Body)
+		}
+	}
+	for _, to := range []string{"docs", "note/a.md"} {
+		rec := doAs(t, f.h, "POST", "/api/p/"+f.wiki.ID+"/move",
+			map[string]string{"from": "a.md", "to": to}, f.cookies["alice"])
+		if rec.Code != 409 {
+			t.Fatalf("move a.md → %s: %d %s, want 409", to, rec.Code, rec.Body)
+		}
+		if liveIn(t, f, to) || !liveIn(t, f, "a.md") {
+			t.Fatalf("refused move a.md → %s changed the project", to)
+		}
+	}
+	if rec := doAs(t, f.h, "POST", "/api/p/"+f.wiki.ID+"/move",
+		map[string]string{"from": "a.md", "to": "docs/a.md"}, f.cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("plain move: %d %s", rec.Code, rec.Body)
+	}
+}

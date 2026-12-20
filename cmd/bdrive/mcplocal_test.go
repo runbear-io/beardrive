@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/store"
 	"github.com/runbear-io/beardrive/internal/syncer"
@@ -664,6 +665,7 @@ func TestLocalMCPMove(t *testing.T) {
 		{"a.md", "locked/a.md", "read-only"},
 		{"locked/c.md", "c.md", "read-only"},
 		{"nope.md", "x.md", "no such file"},
+		{"a.md", "docs/", "ends in a slash"},
 	} {
 		if _, err := m.move(ctx, lMove{From: c.from, To: c.to}); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("move %s → %s: %v, want %q", c.from, c.to, err, c.want)
@@ -688,5 +690,38 @@ func TestLocalMCPMove(t *testing.T) {
 	}
 	if !put || !del {
 		t.Fatalf("journal after move: put=%v delete=%v", put, del)
+	}
+}
+
+// A destination kept on the hub by lazy mode is in the fold but not on disk.
+// Moving onto it must be refused: the next scan would journal put(to) over a
+// teammate's file, last writer wins, with nothing to say it happened.
+func TestLocalMCPMoveRefusesALazyDestination(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "a.md", Content: "A\n"}); err != nil {
+		t.Fatal(err)
+	}
+	m.v.sess.Cycle(ctx)
+	if err := m.v.sess.Store.AppendRemoteOps("teammate", []journal.Op{{
+		Seq: 1, Lamport: 99, Time: time.Now(), Device: "teammate", Kind: journal.KindPut,
+		Path: "b.md", Blob: strings.Repeat("b", 64), Size: 1 << 20,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.v.refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if _, known := m.v.ix.Files["b.md"]; !known {
+		t.Fatal("fixture: b.md is not in the fold")
+	}
+	if _, err := m.move(ctx, lMove{From: "a.md", To: "b.md"}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("move onto a lazy file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "a.md")); err != nil {
+		t.Fatalf("refused move touched the source: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(m.v.root, "b.md")); !os.IsNotExist(err) {
+		t.Fatalf("refused move created the destination: %v", err)
 	}
 }
