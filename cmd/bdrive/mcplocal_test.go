@@ -777,3 +777,31 @@ func TestLocalMCPFailedMoveLeavesNoNewFolders(t *testing.T) {
 		t.Fatalf("a folder that already existed was removed: %v", err)
 	}
 }
+
+// A symlink parent (to a folder, even) is still refused — moving through it
+// would put the file somewhere the project does not journal — but it is not
+// called a file.
+func TestLocalMCPMoveUnderASymlinkSaysSymlink(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "a.md", Content: "A\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(m.v.root, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(m.v.root, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	m.v.sess.Cycle(ctx)
+	if err := m.v.refresh(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.move(ctx, lMove{From: "a.md", To: "lnk/a.md"})
+	if err == nil || !strings.Contains(err.Error(), "symlink") || strings.Contains(err.Error(), "is a file") {
+		t.Fatalf("move under a symlinked folder: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "a.md")); err != nil {
+		t.Fatalf("refused move touched the source: %v", err)
+	}
+}

@@ -966,8 +966,16 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 	// on disk or kept on the hub — cannot also be a folder.
 	for a := to; strings.Contains(a, "/"); {
 		a = a[:strings.LastIndexByte(a, '/')]
-		_, known := m.v.ix.Files[a]
-		if afi, err := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(a))); known || err == nil && !afi.IsDir() {
+		fs, known := m.v.ix.Files[a]
+		afi, err := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(a)))
+		onDisk := err == nil
+		// A symlink — to a folder, even — is synced as a link, never followed,
+		// so a file moved through it would land outside what the project
+		// journals. Still refused; just not called a file.
+		if known && fs.Link != "" || onDisk && afi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("cannot move to %s: %s is a symlink, and a file cannot be moved through one", to, a)
+		}
+		if known || onDisk && !afi.IsDir() {
 			return "", fmt.Errorf("cannot move to %s: %s is a file, so it cannot also be a folder", to, a)
 		}
 	}
