@@ -36,8 +36,9 @@ Signed in as you@example.com
     ☐ infra           you can edit
     ☐ finance         you can view
 
-  ☐ Read only — it can list, read and search files, but not
-    write, edit, move, delete or restore them.
+  ☐ Read only — it can list, read and search files, and post,
+    reply to and resolve comments as you, but not write, edit,
+    move, delete or restore files.
 
               [ Cancel ]  [ Connect selected projects ]
 ```

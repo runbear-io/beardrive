@@ -49,6 +49,31 @@ func TestMCPCommentsHonorFolderRules(t *testing.T) {
 			t.Errorf("%s %v: isErr=%v %q, want no such file", c.tool, c.args, isErr, out)
 		}
 	}
+	// A thread id on a hidden file is "no such comment" for reply and
+	// resolve alike, and nothing is written to it.
+	m := regexp.MustCompile(`(?m)^([0-9a-f]{12})  `).FindStringSubmatch(mustCall(t, alice, "comments", map[string]any{"path": root + "/private/secret.md"}))
+	if m == nil {
+		t.Fatal("no thread id for the hidden file")
+	}
+	for _, args := range []map[string]any{
+		{"path": root, "thread": m[1], "text": "bob was here"},
+		{"path": root, "thread": m[1], "resolve": true},
+	} {
+		if out, isErr := callTool(t, bob, "comment", args); !isErr || !strings.Contains(out, "no such comment") {
+			t.Errorf("comment %v on a hidden thread: isErr=%v %q", args, isErr, out)
+		}
+	}
+	if out := mustCall(t, alice, "comments", map[string]any{"path": root + "/private"}); strings.Contains(out, "bob was here") || strings.Contains(out, "resolved") {
+		t.Fatalf("a refused reply or resolve landed:\n%s", out)
+	}
+	// A visible path with no file lists empty, as the viewer expects; only a
+	// hidden one is "no such file".
+	if out := mustCall(t, bob, "comments", map[string]any{"path": root + "/public/nope.md"}); out != "No open comments.\n" {
+		t.Fatalf("visible missing path: %q", out)
+	}
+	if rec := doAs(t, f.h, "GET", "/api/p/"+f.wiki.ID+"/comments?path=public/nope.md", nil, f.cookies["bob"]); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"comments":[]`) {
+		t.Fatalf("viewer list of a visible missing path: %d %s", rec.Code, rec.Body)
+	}
 	// Alice still sees her thread there.
 	if out := mustCall(t, alice, "comments", map[string]any{"path": root + "/private"}); !strings.Contains(out, "SECRET-THREAD") {
 		t.Fatalf("owner lost the thread:\n%s", out)
