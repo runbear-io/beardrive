@@ -287,7 +287,7 @@ hub's own storage, never something a syncing client points at directly:
 | `bdrive url [path]` | Internal hub link for a file/folder (sign-in + membership required; `--sync` pushes first, and warns on stderr if the hub refused that push; no arg = project home). Computed locally |
 | `bdrive share <file>` | Public URL for a synced file (`--list`, `--revoke`, `--expires`) |
 | `bdrive comments [path...]` | Review comments people left on files in the hub's viewer — open ones by default (`--all`, `--resolved`, `--json`), each with the quoted text and, when it can still be found in your copy of the file, its line. `reply <id> -m`, `resolve <id> [-m note]`, `reopen <id>` act on a thread (`<id>` may be any unique prefix) |
-| `bdrive mcp [--folder dir]` | Local MCP server (stdio) for one synced project, with the hub MCP's tool names — `list`, `read`, `glob`, `grep`, `write`, `edit` (sha compare-and-swap), `delete`, `move`, `history`, `restore`. Reads come from disk, else the local cache, else the hub (then cached); writes land in the folder and sync like an editor's. Register it with e.g. `claude mcp add beardrive -- bdrive mcp --folder ~/team`. See [On-demand files](#on-demand-files-lazy-mode) |
+| `bdrive mcp [--folder dir]` | Local MCP server (stdio) for one synced project, with the hub MCP's tool names — `list`, `read`, `glob`, `grep`, `write`, `edit` (sha compare-and-swap), `delete`, `move`, `history`, `restore`, plus `comments` and `comment` (review comments, through the hub with this device's token; offline they say comments need the hub). Reads come from disk, else the local cache, else the hub (then cached); writes land in the folder and sync like an editor's. Register it with e.g. `claude mcp add beardrive -- bdrive mcp --folder ~/team`. See [On-demand files](#on-demand-files-lazy-mode) |
 | `bdrive mcp list|revoke` | Agents connected to your hub over MCP; revoke disconnects one immediately |
 | `bdrive lazy [on\|off]` | On-demand files for this project on this device: files over `--threshold` (default 64 KiB) outside pinned folders stay on the hub until read; `--cache-max` (default 2 GiB) caps what reads keep. No argument prints the setting and how many files stay on the hub. `bdrive init --lazy` turns it on before the first download |
 | `bdrive pin <folder\|file>...` / `bdrive unpin <folder\|file>...` | In lazy mode, keep a folder or a single file fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Unpinning leaves files on disk; later versions are fetched on demand |
@@ -880,7 +880,8 @@ folder (named by its name or its id):
 
 Tools: `list`, `read`, `glob`, `grep`, `write`, `edit`, `delete`, `move`,
 plus `history` and `restore` — the two no local-filesystem MCP server can
-offer. There is no `mkdir` (directories are implicit; writing a nested path
+offer — and `comments`/`comment` to list, leave, reply to and resolve review
+comments (view access is enough, so a read-only connection can comment). There is no `mkdir` (directories are implicit; writing a nested path
 creates it) and no shell.
 
 Every file those tools name comes back with its **hub link** beside the path,

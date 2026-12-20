@@ -973,6 +973,18 @@ func (s *Server) handleCommentList(v *volume, w http.ResponseWriter, r *http.Req
 		return
 	}
 	path, prefix := q.Get("path"), strings.TrimPrefix(q.Get("prefix"), "/")
+	// A hidden path is "no such file", as on every read door: an empty list
+	// would be a quieter answer, but only the 404 says the same thing for a
+	// file that is absent and one that is hidden behind a folder rule.
+	// A folder rule is on "dir/", so a prefix is checked as a folder too.
+	hidden := func(vis pathFilter, p string) bool {
+		p = strings.TrimSuffix(p, "/")
+		return !vis.canRead(p) || !vis.canRead(p+"/")
+	}
+	if vis := s.visibility(r); (path != "" && hidden(vis, path)) || (prefix != "" && hidden(vis, prefix)) {
+		http.Error(w, "no such file", http.StatusNotFound)
+		return
+	}
 	threads, err := s.loadThreads(r.Context(), r.PathValue("project"))
 	if err != nil {
 		commentsErr(w, err)

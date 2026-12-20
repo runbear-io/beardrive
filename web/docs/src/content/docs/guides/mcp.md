@@ -50,7 +50,8 @@ later, which need a new connection.
 **Tick Read only for an agent that should look but not touch.** Left unticked,
 the agent can do whatever you can do in each project. Ticked, every write tool
 (`write`, `edit`, `move`, `delete`, `restore`) refuses with an error saying the
-connection is read-only. To change it later, disconnect and connect again.
+connection is read-only. It can still leave, reply to and resolve
+[comments](#review-comments), which change no file. To change it later, disconnect and connect again.
 `bdrive mcp list` and the Connected agents page show which connections are
 read-only.
 
@@ -91,6 +92,20 @@ tools have no equivalent on a local filesystem:
 
 Together they are the undo an agent otherwise does not have. "This file looks
 wrong, what did it say yesterday, put that back" is two calls.
+
+### Review comments
+
+- **`comments`** — the open comments people left on files in the hub's
+  viewer (`path` narrows to a file or folder, `status` picks `open`,
+  `resolved` or `all`). Each thread shows its id, the text it is about, every
+  message, and a link that opens it.
+- **`comment`** — leave a comment (`path`, `text`, optionally the `quote` it
+  is about), reply to one (`thread`, `text`), or resolve one (`thread`,
+  `resolve: true`, and a `text` saying what changed).
+
+Commenting needs only view access, so a reviewing agent on a read-only
+connection can leave notes without being able to change a file. A comment on
+a file in a folder you cannot see is "no such file", like the file itself.
 
 There is no `mkdir` — directories exist because files are in them, so writing
 `/wiki/docs/new/deep/note.md` just works. There is no shell either: an agent
