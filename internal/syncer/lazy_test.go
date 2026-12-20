@@ -458,8 +458,7 @@ func TestLazy_TooLargeIsExplicit(t *testing.T) {
 	}
 	_, _, err = c.Open(context.Background(), ix, "media/huge.bin")
 	var tl *TooLargeError
-	if !errors.As(err, &tl) || !strings.Contains(err.Error(), "larger than this device downloads (100 MiB)") ||
-		!strings.Contains(err.Error(), "--allow-large") {
+	if !errors.As(err, &tl) || err.Error() != `"media/huge.bin" is larger than this device downloads (100 MiB)` {
 		t.Fatalf("Open of a too-large file: %v", err)
 	}
 	if _, err := c.Hydrate(context.Background(), []string{"media/huge.bin"}); !errors.As(err, &tl) {
@@ -483,5 +482,24 @@ func TestLazy_TooLargeIsExplicit(t *testing.T) {
 	cycle(t, c) // it now syncs like any file: no delete, still on disk
 	if !onDisk(c, "media/huge.bin") || len(ownDeletes(t, c)) != 0 {
 		t.Fatal("the hydrated huge file did not stay a synced file")
+	}
+}
+
+// A size another device declared is never grounds to refuse a read: an
+// honest small file journaled with an inflated size still opens, since the
+// ceiling is enforced on the bytes actually read.
+func TestLazy_OverDeclaredSizeStillOpens(t *testing.T) {
+	_, b := lazyPair(t)
+	ix, err := b.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ix.Files["docs/big.html"]
+	if b.Store.HasBlob(want.Blob) {
+		t.Fatal("setup: the lazy file must not be held yet")
+	}
+	want.Size = 200 << 20
+	if err := b.EnsureContent(context.Background(), "docs/big.html", want); err != nil {
+		t.Fatalf("over-declared honest file: %v", err)
 	}
 }

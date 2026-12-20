@@ -2001,3 +2001,104 @@ func mkParent(t *testing.T, folder, rel string) {
 		t.Fatal(err)
 	}
 }
+
+func renameIn(t *testing.T, folder, from, to string) {
+	t.Helper()
+	mkParent(t, folder, to)
+	if err := os.Rename(filepath.Join(folder, filepath.FromSlash(from)), filepath.Join(folder, filepath.FromSlash(to))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pinsOf(t *testing.T, s *Session) string {
+	t.Helper()
+	p, _, err := config.LoadProject(s.Folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(p.Lazy.Pinned, ",")
+}
+
+// pinnedPair is A (eager) and B (lazy, pinning media/big1.bin) in sync.
+func pinnedPair(t *testing.T) (a, b *Session) {
+	t.Helper()
+	be := sharedRemote(t)
+	a = newDevice(t, "deva", be)
+	write(t, a.Folder, "media/big1.bin", big("one"))
+	cycle(t, a)
+	b = newDevice(t, "devb", be)
+	setLazy(t, b, true, "media/big1.bin")
+	cycle(t, b)
+	cycle(t, a)
+	return a, b
+}
+
+// A pin follows a rename made on this device.
+func TestLazy_PinFollowsLocalRename(t *testing.T) {
+	_, b := pinnedPair(t)
+	renameIn(t, b.Folder, "media/big1.bin", "media/mine.bin")
+	cycle(t, b)
+	if got := pinsOf(t, b); got != "media/mine.bin" {
+		t.Fatalf("pins = %q after a local rename", got)
+	}
+	if !onDisk(b, "media/mine.bin") || len(ownDeletes(t, b)) != 1 {
+		t.Fatal("the renamed file must stay on disk, journaled as one rename")
+	}
+}
+
+// A teammate renames, then edits, before this device pulls: the put of the
+// old bytes at the new path still identifies the rename, and the edit lands.
+func TestLazy_PinFollowsRenameThenEdit(t *testing.T) {
+	a, b := pinnedPair(t)
+	renameIn(t, a.Folder, "media/big1.bin", "media/new.bin")
+	cycle(t, a)
+	write(t, a.Folder, "media/new.bin", big("edited"))
+	cycle(t, a)
+	cycle(t, b)
+	if got := pinsOf(t, b); got != "media/new.bin" {
+		t.Fatalf("pins = %q after rename-then-edit", got)
+	}
+	if got := read(t, b.Folder, "media/new.bin"); got != big("edited") {
+		t.Fatal("the edited version did not land at the new path")
+	}
+}
+
+// A rename and an edit inside one scan leave no trace of the old bytes at the
+// new path: the pin is not followed, and the index reports it as matching no
+// file (what `bdrive pin` and `bdrive status` show).
+func TestLazy_UnfollowablePinIsReported(t *testing.T) {
+	a, b := pinnedPair(t)
+	renameIn(t, a.Folder, "media/big1.bin", "media/new.bin")
+	write(t, a.Folder, "media/new.bin", big("edited"))
+	cycle(t, a)
+	cycle(t, b)
+	if got := pinsOf(t, b); got != "media/big1.bin" {
+		t.Fatalf("pins = %q, want the unfollowable pin left alone", got)
+	}
+	ix, err := b.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ix.DanglingPins(b.Folder); len(got) != 1 || got[0] != "media/big1.bin" {
+		t.Fatalf("DanglingPins = %v", got)
+	}
+}
+
+// Pins never act in a targeted cycle: its fold and overlay hold only the
+// paths it touched, so neither may be judged (or widened) for a folder pin.
+func TestLazy_PinsNeverWidenATargetedCycle(t *testing.T) {
+	_, b := pinnedPair(t)
+	b.lazy = config.Lazy{Enabled: true, Pinned: []string{"media/big1.bin"}}
+	b.partial = map[string]bool{}
+	defer func() { b.partial = nil }()
+	ov := newCacheOverlay(map[string]store.CachedFile{"media/big1.bin": {Blob: "b1"}})
+	if got := b.pinnedBlobs(ov); got != nil {
+		t.Fatalf("pinnedBlobs in a targeted cycle = %v", got)
+	}
+	b.followPinnedRenames(map[string]string{"media/big1.bin": "b1"},
+		[]journal.Op{{Kind: journal.KindPut, Path: "media/x.bin", Blob: "b1"}, {Kind: journal.KindDelete, Path: "media/big1.bin"}},
+		map[string]journal.FileState{"media/x.bin": {Blob: "b1"}})
+	if got := pinsOf(t, b); got != "media/big1.bin" {
+		t.Fatalf("a targeted cycle moved a pin: %q", got)
+	}
+}

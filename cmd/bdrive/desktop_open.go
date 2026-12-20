@@ -141,6 +141,13 @@ func handleDesktopOpen(w http.ResponseWriter, r *http.Request) {
 	fi, err := os.Lstat(abs)
 	if errors.Is(err, os.ErrNotExist) {
 		res, herr := v.sess.Hydrate(r.Context(), []string{rel})
+		if tl := (*syncer.TooLargeError)(nil); errors.As(herr, &tl) {
+			// A state the app can show, not a hub failure: no command in the
+			// text (the app has no terminal); the header names the state.
+			w.Header().Set("X-Bdrive-Error", "too-large")
+			http.Error(w, herr.Error(), http.StatusConflict)
+			return
+		}
 		if herr != nil {
 			http.Error(w, herr.Error(), http.StatusBadGateway)
 			return

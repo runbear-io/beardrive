@@ -290,7 +290,7 @@ hub's own storage, never something a syncing client points at directly:
 | `bdrive mcp [--folder dir]` | Local MCP server (stdio) for one synced project, with the hub MCP's tool names — `list`, `read`, `glob`, `grep`, `write`, `edit` (sha compare-and-swap), `delete`, `move`, `history`, `restore`, plus `comments` and `comment` (review comments, through the hub with this device's token; offline they say comments need the hub). Reads come from disk, else the local cache, else the hub (then cached); writes land in the folder and sync like an editor's. Register it with e.g. `claude mcp add beardrive -- bdrive mcp --folder ~/team`. See [On-demand files](#on-demand-files-lazy-mode) |
 | `bdrive mcp list|revoke` | Agents connected to your hub over MCP; revoke disconnects one immediately |
 | `bdrive lazy [on\|off]` | On-demand files for this project on this device: files over `--threshold` (default 64 KiB) outside pinned folders stay on the hub until read; `--cache-max` (default 2 GiB) caps what reads keep. No argument prints the setting and how many files stay on the hub. `bdrive init --lazy` turns it on before the first download |
-| `bdrive pin [folder\|file]...` / `bdrive unpin <folder\|file>...` | In lazy mode, keep a folder or a single file fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Bare `bdrive pin` lists the pins. A pin follows a teammate's rename of its file or whole folder. Unpinning leaves files on disk; later versions are fetched on demand |
+| `bdrive pin [folder\|file]...` / `bdrive unpin <folder\|file>...` | In lazy mode, keep a folder or a single file fully downloaded — for anything a build, editor or `git` must open directly, or that you need offline. Bare `bdrive pin` lists the pins and marks any that match no file. A pin follows a rename of its file or whole folder (a teammate's, or yours), including a rename followed by an edit; a rename and an edit seen as one change cannot be followed, and `bdrive pin`/`bdrive status` say so. A pin does not lift the 100 MiB download limit. Unpinning leaves files on disk; later versions are fetched on demand |
 | `bdrive open [--no-launch] [--allow-large] <file>...` | Put a file lazy mode keeps on the hub onto disk and open it in its default app (`--no-launch`: disk only, for agents; a file already there prints `<path> is already on disk`). Sync never downloads a file over 100 MiB: `open`, `cat` and `bdrive status` say so (`too large:`), and `--allow-large` downloads it. A folder is refused with a `bdrive pin <folder>` hint. It writes the version this device last synced (the next sync brings anything newer), and opening does not count as an edit. From then on it is an ordinary synced file. A differing local file already at the path is kept and synced as your edit; a file you deleted locally is not reopened |
 | `bdrive cat <file>...` | Print a synced file — from disk, the local cache, or the hub (and cache it). The way to read a file lazy mode keeps on the hub |
 | `bdrive ls [-R] [folder]` | List a synced folder as the project holds it, including files kept on the hub (marked `(on hub)`) |
@@ -401,16 +401,19 @@ is fetched from the hub on demand). Its content is fetched only when something r
   filesystem with no atomic swap, MCP never overwrites an existing file.
 - **Opening.** `bdrive open <file>` downloads one file, writes it into the
   folder and opens it; `bdrive pin <file>` keeps one file downloaded for good,
-  and keeps it when a teammate renames the file (or its pinned folder).
+  and keeps it when the file (or its pinned folder) is renamed.
   Either way it then syncs like any file on disk. A copy of a hub-only file
   that lands on disk by any other route (a download, a restore) and is
   byte-for-byte the project's version, mode included, is simply tracked: no
   new version is recorded.
 - **Files over 100 MiB.** No device downloads one during sync, lazy or not.
-  `bdrive status` lists them as `too large:`, `bdrive ls` marks them, and
-  `bdrive open`/`cat` answer `<path> is larger than this device downloads
-  (100 MiB)`. `bdrive open --allow-large <path>` downloads it; from then on it
-  is a synced file on disk.
+  A pin does not change that. `bdrive status` counts them as `too large:`
+  (naming the first), `bdrive ls` marks them `(on hub, >100 MiB)`, and
+  `bdrive open`/`cat` answer `"<path>" is larger than this device downloads
+  (100 MiB)`. The limit is checked on the bytes actually downloaded, never on
+  the size another device recorded. `bdrive open --allow-large <path>`
+  downloads it; from then on it is a synced file on disk. The Mac app's Open
+  gets a 409 with `X-Bdrive-Error: too-large`.
 - **Agents.** Your agent's own Read and Grep tools cannot see a file that is
   not on disk. When lazy mode is on, the turn hook adds one line that names
   the folders that hold such files and points at `bdrive cat`, `bdrive grep`,

@@ -17,6 +17,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -88,6 +89,26 @@ func (ix *Index) HasFolder(rel string) bool {
 	return false
 }
 
+// DanglingPins are the pins that match no file of the project and nothing on
+// disk under root: the path was deleted, or renamed in a way a pin cannot
+// follow (followPinnedRenames). A new local file not journaled yet is not.
+func (ix *Index) DanglingPins(root string) []string {
+	var out []string
+	for _, p := range ix.Lazy.Pinned {
+		q := strings.Trim(p, "/")
+		if q == "" || q == "." {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(q))); err == nil {
+			continue
+		}
+		if _, ok := ix.Files[q]; !ok && !ix.HasFolder(q) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // LazyCount is how many files of the project this mount keeps on the hub
 // only, and their total size.
 func (ix *Index) LazyCount() (n int, bytes int64) {
@@ -108,18 +129,19 @@ func (s *Session) EnsureContent(ctx context.Context, rel string, want journal.Fi
 		return fmt.Errorf("%s has no content", rel)
 	}
 	if !s.Store.HasBlob(want.Blob) {
-		// Refused up front on the declared size, unlike the sync engine's
-		// read ceiling: this is a read the user asked for, the refusal names
-		// its own override, and it spares a doomed 100 MiB download.
-		if want.Size > maxPullBytes && !s.AllowLarge {
-			return &TooLargeError{Path: rel, Size: want.Size}
-		}
+		// Never refused on want.Size: that is a peer's number (see
+		// maxPullBytes). The fetch enforces the ceiling on the bytes it
+		// actually reads and says TooLargeError when they run past it.
 		if s.Backend == nil {
 			return fmt.Errorf("%s is not downloaded on this device and the hub is unreachable", rel)
 		}
 		ok, cerr, abort := s.fetchOneBlobOverlay(ctx, journal.Op{Kind: journal.KindPut, Path: rel, Blob: want.Blob, Size: want.Size, Mode: want.Mode}, nil)
 		if abort != nil {
 			return abort
+		}
+		if tl := (*TooLargeError)(nil); errors.As(cerr, &tl) {
+			tl.Path = rel
+			return tl
 		}
 		if cerr != nil {
 			return cerr
@@ -143,14 +165,15 @@ type TooLargeError struct {
 	Size int64
 }
 
+// Error names no command: the CLI and the Mac app each say how to override.
 func (e *TooLargeError) Error() string {
-	return fmt.Sprintf("%s is larger than this device downloads (%d MiB); `bdrive open --allow-large %s` downloads it anyway",
-		e.Path, maxPullBytes>>20, e.Path)
+	return fmt.Sprintf("%q is larger than this device downloads (%d MiB)", e.Path, maxPullBytes>>20)
 }
 
 // TooLarge lists the files over the download ceiling whose current version
 // this mount has not written to disk (sorted), and their total size: what
-// sync skips on this device until `bdrive open --allow-large`.
+// sync skips on this device until `bdrive open --allow-large`. Sizes are the
+// journaled ones, so this is a report, never a refusal.
 func (ix *Index) TooLarge() (paths []string, bytes int64) {
 	for rel, fs := range ix.Files {
 		if c, ok := ix.cache[rel]; fs.Size > maxPullBytes && (!ok || c.Blob != fs.Blob) {

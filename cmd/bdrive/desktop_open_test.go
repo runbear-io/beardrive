@@ -239,6 +239,38 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 			}
 		}
 	}
+
+	// A file over the download limit is a state the app can show (409 plus a
+	// header), never a 502 telling the app user to run a CLI command.
+	huge := make([]byte, 101<<20)
+	for i := range huge {
+		huge[i] = byte(i * 7)
+	}
+	hs := sha256.Sum256(huge)
+	hblob := hex.EncodeToString(hs[:])
+	os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", hblob), huge, 0o644)
+	hop := op
+	hop.Seq, hop.Lamport, hop.Path, hop.Blob, hop.Size = 9, 9, "media/huge.bin", hblob, int64(len(huge))
+	if st, err = store.Open(volDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendOps("seed", []journal.Op{hop}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	b, _ := json.Marshal(map[string]any{"path": "media/huge.bin"})
+	req, _ := http.NewRequest("POST", app.URL+"/api/desktop/p/"+p.ID+"/open", strings.NewReader(string(b)))
+	req.Header.Set("X-Bdrive-Desktop", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || resp.Header.Get("X-Bdrive-Error") != "too-large" ||
+		!strings.Contains(string(msg), "larger than this device downloads (100 MiB)") || strings.Contains(string(msg), "bdrive") {
+		t.Fatalf("desktop open of a too-large file: %d %q %q", resp.StatusCode, resp.Header.Get("X-Bdrive-Error"), msg)
+	}
 }
 
 // The sidecar is a fixed loopback port, so a page on evil.example:8990 that

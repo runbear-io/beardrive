@@ -227,12 +227,15 @@ bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
   it is kept and synced as your edit. It writes the version this device last
   synced; run `bdrive sync` first to start from a teammate's newest save.
   Agents use `bdrive open --no-launch`.
-- A pin follows a teammate's rename: when its file (or its whole folder)
-  moves, `.bdrive/config.json` is rewritten to the new path and the file is
-  downloaded there.
-- Sync never downloads a file over 100 MiB, lazy mode or not. `bdrive status`
-  lists such files (`too large:`), `bdrive ls` marks them, and `bdrive open`
-  or `cat` say `<path> is larger than this device downloads (100 MiB)`.
+- A pin follows a rename, a teammate's or yours: when its file (or its whole
+  folder) moves, `.bdrive/config.json` is rewritten to the new path and the
+  file is downloaded there. A rename and an edit made at once cannot be
+  followed; `bdrive pin` and `bdrive status` then name the pin that matches
+  no file.
+- Sync never downloads a file over 100 MiB, lazy mode or not, and a pin does
+  not change that. `bdrive status` counts such files (`too large:`),
+  `bdrive ls` marks them `(on hub, >100 MiB)`, and `bdrive open` or `cat` say
+  `"<path>" is larger than this device downloads (100 MiB)`.
   `bdrive open --allow-large <path>` downloads one anyway.
 - Files already on disk stay on disk. Lazy mode controls downloads; it never
   removes your files.
