@@ -65,10 +65,14 @@ func TestSec_Store_ReadSpoolIsNotWorldReadable(t *testing.T) {
 			"the read spool names the files this project's agent opened", rel, mode)
 	}
 	if !found {
-		// Prove the spool was actually written, so a green run means the
+		// Prove the DB was actually written, so a green run means the
 		// guard held rather than that nothing was created.
-		if len(secdefModes(t, s.Dir())) == 0 {
+		modes := secdefModes(t, s.Dir())
+		if len(modes) == 0 {
 			t.Fatal("fixture wrong: LogRead created no file to check")
+		}
+		if _, ok := modes[filepath.Join("db", "volume.db")]; !ok {
+			t.Fatalf("fixture wrong: volume.db missing from %+v", modes)
 		}
 	}
 }

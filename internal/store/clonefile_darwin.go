@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func tryCloneFile(srcPath, dstPath string) error {
+func tryCloneFile(src *os.File, dstPath string) error {
 	if fi, err := os.Stat(dstPath); err == nil {
 		if fi.Size() != 0 {
 			return errors.New("clone destination exists")
@@ -21,13 +21,10 @@ func tryCloneFile(srcPath, dstPath string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if _, err := syscall.BytePtrFromString(srcPath); err != nil {
-		return err
-	}
 	if _, err := syscall.BytePtrFromString(dstPath); err != nil {
 		return err
 	}
-	return unix.Clonefile(srcPath, dstPath, 0)
+	return unix.Fclonefileat(int(src.Fd()), unix.AT_FDCWD, dstPath, unix.CLONE_NOFOLLOW)
 }
 
 func FileIdentity(fi os.FileInfo) (dev uint64, ino uint64, ok bool) {

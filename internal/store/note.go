@@ -1,135 +1,136 @@
 package store
 
 import (
-	"encoding/json"
-	"os"
+	"context"
+	"database/sql"
 	"path/filepath"
 	"time"
 )
 
-// The session note is transient per-volume context — "why edits are being
-// made right now" (e.g. a Claude Code session id set by the plugin's sync
-// hook). Whichever scanner commits an op while the note is live (the daemon
-// or a one-shot `bdrive sync`) stamps it into Op.Note, so provenance doesn't
-// depend on winning the race against the daemon's scan interval. The TTL
-// keeps a stale note from mislabeling unrelated edits made hours later.
-
-// Note is the on-disk shape of the session note.
+// Note is the shape of a transient per-volume/per-mount session note.
 type Note struct {
 	Text    string    `json:"text"`
 	Expires time.Time `json:"expires,omitzero"` // zero = never expires
 }
 
-func (s *Store) notePath() string { return filepath.Join(s.dir, "note.json") }
-
-func (s *Store) noteMountPath(mountID string) (string, error) {
-	if mountID == "" {
-		return s.notePath(), nil
-	}
-	return s.mountStatePath("note-", mountID)
-}
-
 // SaveNote sets the session note. ttl > 0 bounds its life; empty text clears.
 func (s *Store) SaveNote(text string, ttl time.Duration) error {
-	if text == "" {
-		return s.ClearNote()
-	}
-	n := Note{Text: text}
-	if ttl > 0 {
-		n.Expires = time.Now().Add(ttl)
-	}
-	return WriteJSONAtomic(s.notePath(), n)
+	return s.SaveNoteForMount("", text, ttl)
 }
 
 // ClearNote removes the session note.
 func (s *Store) ClearNote() error {
-	err := os.Remove(s.notePath())
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
+	return s.ClearNoteForMount("")
 }
 
 // LoadNote returns the live session note, or "" if none is set or it has
 // expired. Never errors: a missing or unreadable note is just no note.
 func (s *Store) LoadNote() string {
-	var n Note
-	if err := readJSON(s.notePath(), &n); err != nil {
-		return ""
-	}
-	if !n.Expires.IsZero() && time.Now().After(n.Expires) {
-		return ""
-	}
-	return n.Text
+	return s.LoadNoteForMount("")
 }
 
 // SaveNoteForMount sets a mount's session note without labeling sibling edits.
 // The primary mount also keeps the legacy note visible to older callers.
 func (s *Store) SaveNoteForMount(mountID, text string, ttl time.Duration) error {
-	if mountID == "" {
-		return s.SaveNote(text, ttl)
+	if err := validateOptionalMountID(mountID); err != nil {
+		return err
 	}
 	if text == "" {
 		return s.ClearNoteForMount(mountID)
 	}
-	p, err := s.noteMountPath(mountID)
+	if err := s.EnsureMigrated(); err != nil {
+		return err
+	}
+	var expiresNS int64
+	if ttl > 0 {
+		expiresNS = time.Now().Add(ttl).UnixNano()
+	}
+
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
-	n := Note{Text: text}
-	if ttl > 0 {
-		n.Expires = time.Now().Add(ttl)
-	}
-	if err := WriteJSONAtomic(p, n); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`INSERT INTO mount_meta(mount_id, has_cache, cache_gen, note_text, note_expires_ns)
+		VALUES (?, 0, 0, ?, ?)
+		ON CONFLICT(mount_id) DO UPDATE SET note_text = excluded.note_text, note_expires_ns = excluded.note_expires_ns`,
+		mountID, text, expiresNS,
+	); err != nil {
 		return err
 	}
-	if mountID == filepath.Base(s.dir) {
-		return s.SaveNote(text, ttl)
+	if mountID != "" && mountID == filepath.Base(s.dir) {
+		if _, err := tx.Exec(`INSERT INTO mount_meta(mount_id, has_cache, cache_gen, note_text, note_expires_ns)
+			VALUES ('', 0, 0, ?, ?)
+			ON CONFLICT(mount_id) DO UPDATE SET note_text = excluded.note_text, note_expires_ns = excluded.note_expires_ns`,
+			text, expiresNS,
+		); err != nil {
+			return err
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	chmodDBSidecars(s.dbDir())
 	return nil
 }
 
 // ClearNoteForMount removes a mount's note and its primary-mount legacy copy.
 func (s *Store) ClearNoteForMount(mountID string) error {
-	if mountID == "" {
-		return s.ClearNote()
+	if err := validateOptionalMountID(mountID); err != nil {
+		return err
 	}
-	p, err := s.noteMountPath(mountID)
+	if err := s.EnsureMigrated(); err != nil {
+		return err
+	}
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE mount_meta SET note_text = '', note_expires_ns = 0 WHERE mount_id = ?`, mountID); err != nil {
 		return err
 	}
-	if mountID == filepath.Base(s.dir) {
-		return s.ClearNote()
+	if mountID != "" && mountID == filepath.Base(s.dir) {
+		if _, err := tx.Exec(`UPDATE mount_meta SET note_text = '', note_expires_ns = 0 WHERE mount_id = ''`); err != nil {
+			return err
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	chmodDBSidecars(s.dbDir())
 	return nil
 }
 
 // LoadNoteForMount returns a live mount note. Only the primary mount may fall
-// back to a legacy note, and only when its mount-specific file is absent.
+// back to a legacy note, and only when its mount-specific note is absent.
 func (s *Store) LoadNoteForMount(mountID string) string {
-	if mountID == "" {
-		return s.LoadNote()
-	}
-	p, err := s.noteMountPath(mountID)
-	if err != nil {
+	if err := validateOptionalMountID(mountID); err != nil {
 		return ""
 	}
-	data, err := os.ReadFile(p)
-	if os.IsNotExist(err) && mountID == filepath.Base(s.dir) {
-		return s.LoadNote()
-	}
-	if err != nil {
+	if err := s.EnsureMigrated(); err != nil {
 		return ""
 	}
-	var n Note
-	if err := json.Unmarshal(data, &n); err != nil {
-		return ""
+	loadOne := func(id string) (string, bool) {
+		var text string
+		var expNS int64
+		err := s.db.r.QueryRow(`SELECT note_text, note_expires_ns FROM mount_meta WHERE mount_id = ?`, id).Scan(&text, &expNS)
+		if err == sql.ErrNoRows || err != nil || text == "" {
+			return "", false
+		}
+		if expNS != 0 && time.Now().UnixNano() > expNS {
+			return "", false
+		}
+		return text, true
 	}
-	if !n.Expires.IsZero() && time.Now().After(n.Expires) {
-		return ""
+	if text, ok := loadOne(mountID); ok {
+		return text
 	}
-	return n.Text
+	if mountID != "" && mountID == filepath.Base(s.dir) {
+		if text, ok := loadOne(""); ok {
+			return text
+		}
+	}
+	return ""
 }

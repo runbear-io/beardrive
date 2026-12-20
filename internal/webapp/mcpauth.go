@@ -96,6 +96,42 @@ const (
 	mcpCodeTTL    = 10 * time.Minute
 )
 
+// OAuth scopes. mcpScopeFull is what every grant meant before scopes did
+// anything: the member's own level over the picked projects. mcpScopeRead
+// asks for a read-only grant up front, for a client that must never write —
+// the consent screen then shows "Read only" ticked and locked, and the grant
+// is made read-only whatever the form says.
+const (
+	mcpScopeFull = "bdrive.projects"
+	mcpScopeRead = "bdrive.projects.read"
+)
+
+// scopeReadOnly reports whether the authorization request asked for read
+// access only: mcpScopeRead without mcpScopeFull. Read from the URL query on
+// both GET and POST — consent posts back to the same URL — so the form can
+// never widen what the client asked for. No scope, or only scopes this hub
+// does not know, keeps the old meaning (full).
+func scopeReadOnly(r *http.Request) bool {
+	read, full := false, false
+	for _, s := range strings.Fields(r.URL.Query().Get("scope")) {
+		switch s {
+		case mcpScopeRead:
+			read = true
+		case mcpScopeFull:
+			full = true
+		}
+	}
+	return read && !full
+}
+
+// grantScope is the scope a token response reports for a grant.
+func grantScope(g MCPGrant) string {
+	if g.readOnly() {
+		return mcpScopeRead
+	}
+	return mcpScopeFull
+}
+
 // MCPAuth owns grants, registered clients, and the OAuth endpoints.
 type MCPAuth struct {
 	repo MCPRepo
@@ -157,8 +193,49 @@ type mcpCode struct {
 	Level      string   `json:"level,omitempty"`
 }
 
+// consentPath is where the consent form posts. A hub binary from before
+// read-only grants has no route here (it answers 405), so during a rolling
+// deploy a consent page this binary rendered — with Read only ticked, or for
+// a read-only scope — can never be submitted to an old instance that would
+// ignore both and issue a full grant. /oauth/authorize still takes a POST,
+// for pages an old instance rendered: those offer no read-only choice.
+const consentPath = "/oauth/authorize/consent"
+
 // pendingMCPCode is the PendingGrant kind these live under.
 const pendingMCPCode = "mcp-code"
+
+// pendingMCPCodeRO is the kind a read-only consent's code lives under. A hub
+// binary from before read-only grants looks codes up under pendingMCPCode
+// only, so it cannot find this one and refuses the exchange — rather than
+// redeeming it, dropping the level it does not know, and storing a full grant
+// that every instance would honour long after the deploy finishes.
+const pendingMCPCodeRO = "mcp-code-ro"
+
+// roDigest prefixes the stored token digests of a read-only grant, for the
+// same reason: an older binary indexes the stored digest as-is and looks a
+// bearer token up by its bare hash, so during a rolling deploy it answers a
+// read-only token 401 instead of serving it with full access. This binary
+// tries both, and a prefixed digest is read-only even if Level was lost.
+const roDigest = "ro:"
+
+// credDigest is the stored digest of one of g's tokens.
+func credDigest(g MCPGrant, token string) string {
+	if g.readOnly() {
+		return roDigest + hashToken(token)
+	}
+	return hashToken(token)
+}
+
+// lookupCred finds a grant id by token in one of the digest indexes,
+// reporting whether it matched a read-only digest.
+func lookupCred(index map[string]string, token string) (id string, readOnly, ok bool) {
+	h := hashToken(token)
+	if id, ok = index[h]; ok {
+		return id, false, true
+	}
+	id, ok = index[roDigest+h]
+	return id, true, ok
+}
 
 // NewMCPAuth loads the grants and clients already on disk.
 func NewMCPAuth(repo MCPRepo, pending PendingRepo, session func(*http.Request) (User, bool), projects func(string) []MCPProject) (*MCPAuth, error) {
@@ -271,13 +348,16 @@ func (m *MCPAuth) Grant(token string) (MCPGrant, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refresh()
-	id, ok := m.byToken[hashToken(token)]
+	id, ro, ok := lookupCred(m.byToken, token)
 	if !ok {
 		return MCPGrant{}, false
 	}
 	g, ok := m.grants[id]
 	if !ok {
 		return MCPGrant{}, false
+	}
+	if ro && !g.readOnly() {
+		g.Level = PermRead
 	}
 	if !g.Expires.IsZero() && time.Now().After(g.Expires) {
 		return MCPGrant{}, false
@@ -421,6 +501,9 @@ func (m *MCPAuth) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/register", m.register)
 	mux.HandleFunc("GET /oauth/authorize", m.authorize)
 	mux.HandleFunc("POST /oauth/authorize", m.authorize)
+	// The consent form posts here, not to /oauth/authorize. See consentPath.
+	mux.HandleFunc("GET "+consentPath, m.authorize)
+	mux.HandleFunc("POST "+consentPath, m.authorize)
 	mux.HandleFunc("POST /oauth/token", m.token)
 	mux.HandleFunc("GET /api/mcp/grants", m.apiList)
 	mux.HandleFunc("DELETE /api/mcp/grants/{id}", m.apiRevoke)
@@ -445,7 +528,7 @@ func (m *MCPAuth) metaResource(w http.ResponseWriter, r *http.Request) {
 		"resource":                 iss + "/mcp",
 		"authorization_servers":    []string{iss},
 		"bearer_methods_supported": []string{"header"},
-		"scopes_supported":         []string{"bdrive.projects"},
+		"scopes_supported":         []string{mcpScopeFull, mcpScopeRead},
 	})
 }
 
@@ -460,7 +543,7 @@ func (m *MCPAuth) metaAS(w http.ResponseWriter, r *http.Request) {
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
-		"scopes_supported":                      []string{"bdrive.projects"},
+		"scopes_supported":                      []string{mcpScopeFull, mcpScopeRead},
 	})
 }
 
@@ -630,11 +713,17 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 		ClientID: c.ID, ClientName: c.Name, Projects: projects,
 		Created: time.Now().UTC(),
 	}
-	if r.Form.Get("read_only") != "" {
+	// The client's scope is a floor the form cannot lift: a request for
+	// mcpScopeRead makes a read-only grant even if the box arrives unticked.
+	if scopeReadOnly(r) || r.Form.Get("read_only") != "" {
 		g.Level = PermRead
 	}
 	code := "mcpa_" + randHex(24)
 	expires := time.Now().Add(mcpCodeTTL)
+	kind := pendingMCPCode
+	if g.readOnly() {
+		kind = pendingMCPCodeRO
+	}
 	payload, err := json.Marshal(mcpCode{
 		GrantID: g.ID, ClientID: c.ID, Redirect: redirect,
 		Challenge: challenge, Expires: expires,
@@ -643,7 +732,7 @@ func (m *MCPAuth) authorize(w http.ResponseWriter, r *http.Request) {
 	})
 	if err == nil {
 		err = m.pending.Put(PendingGrant{
-			Kind: pendingMCPCode, Key: code, Payload: payload, Expires: expires,
+			Kind: kind, Key: code, Payload: payload, Expires: expires,
 		})
 	}
 	if err != nil {
@@ -715,9 +804,17 @@ func (m *MCPAuth) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 	// Single use, consumed even on failure below — and consumed ATOMICALLY,
 	// so two clients racing one code cannot both win it.
 	row, ok, err := m.pending.Take(pendingMCPCode, code)
+	fromRO := false
+	if !ok && err == nil {
+		row, ok, err = m.pending.Take(pendingMCPCodeRO, code)
+		fromRO = ok
+	}
 	var c mcpCode
 	if ok && err == nil {
 		ok = json.Unmarshal(row.Payload, &c) == nil
+	}
+	if fromRO && c.Level == "" {
+		c.Level = PermRead
 	}
 	if err != nil {
 		log.Printf("beardrive: could not read an MCP consent: %v", err)
@@ -750,7 +847,7 @@ func (m *MCPAuth) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 			Created: time.Now().UTC(),
 		}
 	}
-	m.issue(w, c.GrantID, fresh)
+	m.issue(w, c.GrantID, fresh, fromRO)
 }
 
 func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
@@ -758,7 +855,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 	// Re-read first: a grant revoked on another instance must not be found in
 	// this one's stale map, or issue() would write it straight back.
 	m.refresh()
-	id, ok := m.byFresh[hashToken(r.Form.Get("refresh_token"))]
+	id, ro, ok := lookupCred(m.byFresh, r.Form.Get("refresh_token"))
 	var idle time.Duration
 	if ok {
 		if g, live := m.grants[id]; live {
@@ -784,7 +881,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, http.StatusBadRequest, "invalid_grant", "this connection expired after 30 days unused; reconnect")
 		return
 	}
-	m.issue(w, id, nil)
+	m.issue(w, id, nil, ro)
 }
 
 // issue mints a fresh access/refresh pair for a grant and forgets the old
@@ -792,7 +889,7 @@ func (m *MCPAuth) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 // refresh token detectable-and-finite rather than permanent. fresh is a grant
 // a code exchange is creating; it goes in under the same lock that mints its
 // tokens, so no concurrent re-read can drop it in between.
-func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) {
+func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant, readOnly bool) {
 	access := "mcpt_" + randHex(32)
 	refresh := "mcpr_" + randHex(32)
 
@@ -806,9 +903,14 @@ func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) 
 		oauthErr(w, http.StatusBadRequest, "invalid_grant", "grant has been revoked")
 		return
 	}
+	// A credential found under a read-only digest stays read-only, even if
+	// the grant's level did not survive the store.
+	if readOnly && !g.readOnly() {
+		g.Level = PermRead
+	}
 	m.deindex(grantID)
-	g.TokenDigest = hashToken(access)
-	g.RefreshDigest = hashToken(refresh)
+	g.TokenDigest = credDigest(g, access)
+	g.RefreshDigest = credDigest(g, refresh)
 	g.Expires = time.Now().UTC().Add(mcpAccessTTL)
 	m.index(g)
 	m.ver.noteMutation()
@@ -824,7 +926,7 @@ func (m *MCPAuth) issue(w http.ResponseWriter, grantID string, fresh *MCPGrant) 
 		"token_type":    "Bearer",
 		"expires_in":    int(mcpAccessTTL.Seconds()),
 		"refresh_token": refresh,
-		"scope":         "bdrive.projects",
+		"scope":         grantScope(g),
 	})
 }
 
@@ -982,7 +1084,7 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 	if warn != nil {
 		fmt.Fprintf(&b, "<p class=warn>%s</p>", html.EscapeString(warn.Error()))
 	}
-	fmt.Fprintf(&b, `<form method=post action="%s">`, html.EscapeString(r.URL.RequestURI()))
+	fmt.Fprintf(&b, `<form method=post action="%s">`, html.EscapeString(consentPath+"?"+r.URL.RawQuery))
 
 	if len(available) == 0 {
 		b.WriteString(`<p class=empty>You have no projects yet. Create one first, then connect.</p>`)
@@ -1009,13 +1111,22 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 	if r.Method == http.MethodPost && r.Form.Get("read_only") != "" {
 		checked = " checked"
 	}
+	// A client that asked for read-only gets the box ticked and locked, and a
+	// note that says only "read". Disabled inputs are not submitted, which is
+	// fine: authorize takes read-only from the scope, not from this box.
+	note := fmt.Sprintf(`%s will be able to read and change files in the projects you select, acting as you
+(only read, if you tick Read only). Folders you cannot see stay hidden.`, html.EscapeString(name))
+	if scopeReadOnly(r) {
+		checked = " checked disabled"
+		note = fmt.Sprintf(`%s asked for read-only access. It will be able to read files in the projects you select,
+acting as you, but not change them. Folders you cannot see stay hidden.`, html.EscapeString(name))
+	}
 	fmt.Fprintf(&b, `
 <label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
-<p class=note>%s will be able to read and change files in the projects you select, acting as you
-(only read, if you tick Read only). Folders you cannot see stay hidden.</p>
+<p class=note>%s</p>
 <div class=row><a class=btn href="/">Cancel</a>
 <button class=go type=submit>Connect selected projects</button></div>
-</form></div>`, checked, html.EscapeString(name))
+</form></div>`, checked, note)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

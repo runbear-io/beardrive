@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/runbear-io/beardrive/internal/journal"
 )
 
 // Every hub endpoint must turn a 403 into ErrForbidden: that sentinel is what
@@ -701,5 +704,354 @@ func TestHubRateLimitIsSentinelWithRetryAfter(t *testing.T) {
 	}
 	if ra, ok := RateLimitRetryAfter(err); !ok || ra != 60*time.Second {
 		t.Fatalf("default RateLimitRetryAfter = (%v, %v), want (60s, true)", ra, ok)
+	}
+}
+
+func TestHTTPBackend_PullSnapshotAndV020Fallback(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	var mode atomic.Value
+	mode.Store("ok")
+	var lastAfter, lastLimit atomic.Value
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/p/p-0123abcd/scope":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"scope":"tag-old","readonly":[],"deny":[]}`))
+		case "/api/p/p-0123abcd/sync/snapshot":
+			lastAfter.Store(r.URL.Query().Get("after_path"))
+			lastLimit.Store(r.URL.Query().Get("limit"))
+			switch mode.Load().(string) {
+			case "v020-404":
+				w.Header().Set("X-Bdrive-Sync", "2")
+				http.NotFound(w, r)
+			case "v020-501":
+				w.Header().Set("X-Bdrive-Sync", "2")
+				http.Error(w, "not implemented", http.StatusNotImplemented)
+			case "v021-404":
+				w.Header().Set("X-Bdrive-Sync", "2")
+				w.Header().Set("X-Bdrive-Snapshot", "1")
+				http.Error(w, "no such project", http.StatusNotFound)
+			case "v021-501":
+				w.Header().Set("X-Bdrive-Snapshot", "1")
+				http.Error(w, "op store unavailable", http.StatusNotImplemented)
+			case "403":
+				w.Header().Set("X-Bdrive-Snapshot", "1")
+				http.Error(w, "forbidden", http.StatusForbidden)
+			case "429":
+				w.Header().Set("X-Bdrive-Snapshot", "1")
+				w.Header().Set("Retry-After", "15")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+			default:
+				w.Header().Set("X-Bdrive-Sync", "2")
+				w.Header().Set("X-Bdrive-Snapshot", "1")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(SyncSnapshotPage{
+					Ops: []journal.Op{
+						{Seq: 3, Lamport: 9, Kind: journal.KindPut, Path: "a.md", Blob: "abc", Size: 5, Device: "dev-1"},
+					},
+					NextPath:   "tok-page-2",
+					HasMore:    true,
+					Seq:        12,
+					MaxLamport: 20,
+					ScopeTag:   "tag-new",
+					OwnMaxSeq:  4,
+				})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	be, err := Open(context.Background(), ts.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	ss := be.(SnapshotSyncer)
+	ctx := context.Background()
+
+	// Happy path decodes full payload and preserves query params.
+	page, err := ss.PullSnapshot(ctx, "tok-page-1", 250)
+	if err != nil {
+		t.Fatalf("PullSnapshot ok: %v", err)
+	}
+	if lastAfter.Load() != "tok-page-1" || lastLimit.Load() != "250" {
+		t.Fatalf("query params = (%v, %v), want (tok-page-1, 250)", lastAfter.Load(), lastLimit.Load())
+	}
+	if len(page.Ops) != 1 || page.Ops[0].Path != "a.md" || page.NextPath != "tok-page-2" ||
+		!page.HasMore || page.Seq != 12 || page.MaxLamport != 20 || page.ScopeTag != "tag-new" || page.OwnMaxSeq != 4 {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+
+	// v0.20 hub 404 (without X-Bdrive-Snapshot) and any 501 (with or without X-Bdrive-Snapshot) -> ErrSnapshotUnsupported.
+	for _, m := range []string{"v020-404", "v020-501", "v021-501"} {
+		mode.Store(m)
+		if _, err := ss.PullSnapshot(ctx, "", 10); !errors.Is(err, ErrSnapshotUnsupported) {
+			t.Fatalf("%s: err = %v, want ErrSnapshotUnsupported", m, err)
+		}
+	}
+
+	// v0.21 404 WITH X-Bdrive-Snapshot: 1 (e.g. missing project) must NOT map to ErrSnapshotUnsupported.
+	mode.Store("v021-404")
+	_, err = ss.PullSnapshot(ctx, "", 10)
+	if err == nil || errors.Is(err, ErrSnapshotUnsupported) {
+		t.Fatalf("v021-404: err = %v, must not be ErrSnapshotUnsupported", err)
+	}
+
+	mode.Store("403")
+	if _, err := ss.PullSnapshot(ctx, "", 10); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("403 err = %v, want ErrForbidden", err)
+	}
+
+	mode.Store("429")
+	_, err = ss.PullSnapshot(ctx, "", 10)
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("429 err = %v, want ErrRateLimited", err)
+	}
+	if ra, ok := RateLimitRetryAfter(err); !ok || ra != 15*time.Second {
+		t.Fatalf("429 retry-after = (%v, %v), want (15s, true)", ra, ok)
+	}
+}
+
+func TestHTTPBackend_GetHistory(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	var gotQuery atomic.Value
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/p/p-0123abcd/history" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery.Store(r.URL.RawQuery)
+		if code := int(status.Load()); code != http.StatusOK {
+			http.Error(w, "denied", code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
+		_, _ = w.Write([]byte(`{
+			"entries": [
+				{
+					"time": "2026-12-17T10:00:00Z",
+					"op_time": "2026-12-17T10:00:00.123456789Z",
+					"mtime": "2026-12-17T09:59:59.5Z",
+					"kind": "add",
+					"path": "docs/a.md",
+					"size": 10,
+					"blob": "sha-add",
+					"user": "alice@x.io",
+					"user_name": "Alice",
+					"author": "alice",
+					"device": {"id": "dev-a", "name": "Mac", "os": "darwin"},
+					"note": "init",
+					"session": "sess-1",
+					"seq": 1,
+					"lamport": 42
+				},
+				{
+					"time": "2026-12-17T10:01:00Z",
+					"kind": "edit",
+					"path": "docs/a.md",
+					"size": 12,
+					"blob": "sha-edit",
+					"prev": "sha-add",
+					"device": {"id": "dev-b", "name": "Linux", "os": "linux"},
+					"seq": 2
+				},
+				{
+					"time": "2026-12-17T10:02:00Z",
+					"kind": "delete",
+					"path": "docs/b.md",
+					"prev": "sha-old",
+					"device": {"id": "dev-b"},
+					"seq": 3
+				}
+			],
+			"current_blob": "sha-edit",
+			"next_cursor": "cur-2"
+		}`))
+	}))
+	defer ts.Close()
+
+	be, err := Open(context.Background(), ts.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	hc := be.(HistoryClient)
+	ctx := context.Background()
+
+	// path XOR prefix enforced client-side.
+	if _, err := hc.GetHistory(ctx, HistoryRequest{Path: "a.md", Prefix: "docs/"}); err == nil {
+		t.Fatal("expected error when both Path and Prefix are set")
+	}
+
+	page, err := hc.GetHistory(ctx, HistoryRequest{Path: "docs/a.md", Limit: 50, Cursor: "cur-1"})
+	if err != nil {
+		t.Fatalf("GetHistory path: %v", err)
+	}
+	q, _ := gotQuery.Load().(string)
+	if !strings.Contains(q, "path=docs%2Fa.md") || strings.Contains(q, "prefix=") ||
+		!strings.Contains(q, "n=50") || !strings.Contains(q, "cursor=cur-1") {
+		t.Fatalf("unexpected query for path request: %q", q)
+	}
+	if page.NextCursor != "cur-2" || page.CurrentBlob != "sha-edit" || len(page.Ops) != 3 {
+		t.Fatalf("unexpected page metadata: %+v", page)
+	}
+	if page.Ops[0].Kind != journal.KindPut || page.Ops[0].Device != "dev-a" || page.Ops[0].DeviceName != "Mac" ||
+		page.Ops[0].User != "alice@x.io" || page.Ops[0].Session != "sess-1" || page.Ops[0].Seq != 1 || page.Ops[0].Lamport != 42 ||
+		page.Ops[0].Time.Nanosecond() != 123456789 || page.Ops[0].Mtime.Nanosecond() != 500000000 || !page.HasCausalOrder || !page.HasDisplayOrder {
+		t.Fatalf("add op mismatch: %+v HasCausalOrder=%v HasDisplayOrder=%v", page.Ops[0], page.HasCausalOrder, page.HasDisplayOrder)
+	}
+	if page.Ops[1].Kind != journal.KindPut || page.Ops[1].Base != "sha-add" || page.Ops[1].Blob != "sha-edit" {
+		t.Fatalf("edit op mismatch: %+v", page.Ops[1])
+	}
+	if page.Ops[2].Kind != journal.KindDelete || page.Ops[2].Base != "sha-old" {
+		t.Fatalf("delete op mismatch: %+v", page.Ops[2])
+	}
+
+	// Prefix query sets prefix= and omits path=.
+	if _, err := hc.GetHistory(ctx, HistoryRequest{Prefix: "docs/", Limit: 25}); err != nil {
+		t.Fatalf("GetHistory prefix: %v", err)
+	}
+	pq, _ := gotQuery.Load().(string)
+	if !strings.Contains(pq, "prefix=docs%2F") || strings.Contains(pq, "path=") || !strings.Contains(pq, "n=25") {
+		t.Fatalf("unexpected query for prefix request: %q", pq)
+	}
+
+	status.Store(http.StatusForbidden)
+	if _, err := hc.GetHistory(ctx, HistoryRequest{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("403 err = %v, want ErrForbidden", err)
+	}
+
+	// Legacy v0.20 hub omitting lamport, op_time, and X-Bdrive-History-Order -> HasCausalOrder == false.
+	legacyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1}]}`)
+	}))
+	defer legacyHub.Close()
+	lbe, err := Open(ctx, legacyHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lbe.Close()
+	lpage, err := lbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("legacy GetHistory: %v", err)
+	}
+	if lpage.HasCausalOrder {
+		t.Fatalf("expected HasCausalOrder=false for legacy v0.20 hub response, got true")
+	}
+
+	// Causal-header-only hub (without X-Bdrive-History-Display: mtime and without entry mtime)
+	// sets HasCausalOrder=true while HasDisplayOrder=false so log -n falls back to local store.
+	causalOnlyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00.25Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer causalOnlyHub.Close()
+	cobe, err := Open(ctx, causalOnlyHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cobe.Close()
+	copage, err := cobe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("causal-only GetHistory: %v", err)
+	}
+	if !copage.HasCausalOrder || copage.HasDisplayOrder {
+		t.Fatalf("causal-only hub: HasCausalOrder=%v (want true), HasDisplayOrder=%v (want false)",
+			copage.HasCausalOrder, copage.HasDisplayOrder)
+	}
+
+	// Partial response without X-Bdrive-History-Order where lamport is present but op_time is missing -> HasCausalOrder == false.
+	partialHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer partialHub.Close()
+	pbe, err := Open(ctx, partialHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pbe.Close()
+	ppage, err := pbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("partial GetHistory: %v", err)
+	}
+	if ppage.HasCausalOrder {
+		t.Fatalf("expected HasCausalOrder=false when op_time and header are missing even with lamport>0")
+	}
+
+	// Without explicit header, complete (op_time + lamport) on every entry sets HasCausalOrder=true,
+	// while omitting mtime leaves HasDisplayOrder=false so log -n falls back to local Mtime order.
+	completeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00.25Z","kind":"add","path":"a.md","blob":"sha-1","device":{"id":"d1"},"seq":1,"lamport":7}]}`)
+	}))
+	defer completeHub.Close()
+	cbe, err := Open(ctx, completeHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cbe.Close()
+	cpage, err := cbe.(HistoryClient).GetHistory(ctx, HistoryRequest{Path: "a.md"})
+	if err != nil {
+		t.Fatalf("complete GetHistory: %v", err)
+	}
+	if !cpage.HasCausalOrder || cpage.HasDisplayOrder || cpage.Ops[0].Time.Nanosecond() != 250000000 {
+		t.Fatalf("expected HasCausalOrder=true HasDisplayOrder=false without mtime/header, got %+v", cpage)
+	}
+
+	// Non-UTF-8 paths recover via path_raw only when lossy(path_raw) matches path; forged path_raw is ignored.
+	rawPath := "caf\xe9\xff.md"
+	rawB64 := journal.EncodePathRaw(rawPath)
+	rawHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Bdrive-History-Order", "causal")
+		w.Header().Set("X-Bdrive-History-Display", "mtime")
+		_, _ = fmt.Fprintf(w, `{"entries":[{"time":"2026-12-17T10:00:00Z","op_time":"2026-12-17T10:00:00Z","kind":"add","path":"caf\ufffd\ufffd.md","path_raw":%q,"blob":"sha-raw","device":{"id":"d1"},"seq":1,"lamport":1},{"time":"2026-12-17T10:01:00Z","op_time":"2026-12-17T10:01:00Z","kind":"add","path":"safe.md","path_raw":"ZXZpbC5tZA==","blob":"sha-forged","device":{"id":"d1"},"seq":2,"lamport":2}]}`, rawB64)
+	}))
+	defer rawHub.Close()
+	rbe, err := Open(ctx, rawHub.URL+"/p/p-0123abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbe.Close()
+	rpage, err := rbe.(HistoryClient).GetHistory(ctx, HistoryRequest{})
+	if err != nil {
+		t.Fatalf("raw GetHistory: %v", err)
+	}
+	if len(rpage.Ops) != 2 || rpage.Ops[0].Path != rawPath || rpage.Ops[1].Path != "safe.md" {
+		t.Fatalf("path_raw resolution mismatch: got [%q, %q], want [%q, %q]",
+			rpage.Ops[0].Path, rpage.Ops[1].Path, rawPath, "safe.md")
+	}
+}
+
+func TestHTTPBackend_PullSnapshotCursorInvalid(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Bdrive-Snapshot", "1")
+		http.Error(w, "invalid after_path", http.StatusBadRequest)
+	}))
+	defer ts.Close()
+
+	be, err := Open(context.Background(), ts.URL+"/p/p-snap400")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	ss := be.(SnapshotSyncer)
+	if _, err := ss.PullSnapshot(context.Background(), "sealed-cursor-1", 100); !errors.Is(err, ErrSnapshotCursorInvalid) {
+		t.Fatalf("PullSnapshot(afterPath!=empty) err = %v, want ErrSnapshotCursorInvalid", err)
+	}
+	if _, err := ss.PullSnapshot(context.Background(), "", 100); err == nil || errors.Is(err, ErrSnapshotCursorInvalid) {
+		t.Fatalf("PullSnapshot(afterPath==empty) err = %v, want non-cursor error", err)
 	}
 }

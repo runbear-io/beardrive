@@ -134,11 +134,7 @@ func TestReplayCarriesTheLinkTarget(t *testing.T) {
 // journalOps reads back every op this device has committed.
 func journalOps(t *testing.T, s *Session) []journal.Op {
 	t.Helper()
-	data, err := os.ReadFile(s.Store.JournalPath(s.Device.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ops, err := journal.Parse(data)
+	ops, err := s.Store.DeviceOps(s.Device.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

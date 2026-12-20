@@ -66,6 +66,7 @@ Safe to run while syncing: it waits for the daemon's current cycle.`,
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 			unlock, ok := st.LockWithin(time.Minute)
 			if !ok {
 				return fmt.Errorf("a sync cycle kept %s busy; try again in a moment", root)
@@ -74,6 +75,9 @@ Safe to run while syncing: it waits for the daemon's current cycle.`,
 			n, freed, err := daemon.PruneVolumeBlobs(st, olderThan, !apply)
 			if err != nil {
 				return err
+			}
+			if apply {
+				_ = st.Checkpoint("TRUNCATE")
 			}
 			out := cmd.OutOrStdout()
 			if !apply {

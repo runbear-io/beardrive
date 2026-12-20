@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
-	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/store"
 	"github.com/runbear-io/beardrive/internal/syncer"
 )
@@ -107,15 +106,16 @@ func runStale(cmd *cobra.Command, folderArg []string, filesOnly bool, limit int)
 	// daemon never blocks this.
 	var (
 		accepted string
-		ops      []journal.Op
+		written  map[string]time.Time
 	)
 	if vdir, verr := config.VolumeDir(proj.ID); verr == nil && dirExists(vdir) {
 		if st, serr := store.Open(vdir); serr == nil {
+			defer st.Close()
 			if sync, serr := st.LoadSync(); serr == nil {
 				accepted = sync.IgnoreAccepted
 			}
-			if all, serr := st.AllOps(); serr == nil {
-				ops = all
+			if times, serr := st.PathDisplayTimes(); serr == nil {
+				written = times
 			}
 		}
 	}
@@ -126,7 +126,6 @@ func runStale(cmd *cobra.Command, folderArg []string, filesOnly bool, limit int)
 	}
 
 	out := cmd.OutOrStdout()
-	written := staleWriteTimes(ops)
 	if len(written) == 0 {
 		fmt.Fprintln(out, "no history yet")
 		return nil
@@ -202,29 +201,6 @@ func runStale(cmd *cobra.Command, folderArg []string, filesOnly bool, limit int)
 	// here — it would fail on a clean project — and this is advisory in the
 	// same sense the agent hook's context is: nothing is blocked by it.
 	return nil
-}
-
-// staleWriteTimes dates every path from the journal, newest write wins.
-//
-// Max by DisplayTime, not the newest op under journal.Less: DisplayTime is
-// what `bdrive log` sorts by, and it returns the zero time for an op stamped
-// in the future — so taking the causally-newest op would date that path to
-// year 1 and flag every doc referencing it. Max discards the zero naturally.
-func staleWriteTimes(ops []journal.Op) map[string]time.Time {
-	written := make(map[string]time.Time, len(ops))
-	for _, op := range ops {
-		if op.Kind != journal.KindPut {
-			continue
-		}
-		t := syncer.DisplayTime(op)
-		if t.IsZero() {
-			continue // an op we cannot date does not get to date a path
-		}
-		if cur, ok := written[op.Path]; !ok || t.After(cur) {
-			written[op.Path] = t
-		}
-	}
-	return written
 }
 
 func isMarkdownPath(rel string) bool {

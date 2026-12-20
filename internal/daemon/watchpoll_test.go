@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/store"
@@ -863,6 +865,59 @@ func TestMaterializationEchoSuppressionKeepsChangedEvents(t *testing.T) {
 	}
 }
 
+func TestMaterializationEchoDirectoryChanges(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	dir := filepath.Join(root, "a%_")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "child")
+	if err := os.WriteFile(file, []byte("one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCache("m", map[string]store.CachedFile{
+		"a%_/child":  {Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano()},
+		"a%_0/other": {}, "abc/other": {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string, op fsnotify.Op, directory, wantKeep bool) {
+		t.Helper()
+		w := &localFolderWatcher{suppress: func(_ string, _ uint64, keep func(localWatchEvent) bool) {
+			got := keep(localWatchEvent{path: path, op: op, directory: directory})
+			if got != wantKeep {
+				t.Errorf("%v %s: keep=%v, want %v", op, path, got, wantKeep)
+			}
+		}}
+		suppressMaterializationEchoes(w, root, root, "m", st, 1)
+	}
+	check(dir, fsnotify.Create, true, false)
+	check(filepath.Join(root, "a"), fsnotify.Rename, false, false)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	check(dir, fsnotify.Create, true, true)
+	check(file, fsnotify.Remove, false, true)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	// A directory's type may no longer be available by the time it vanishes.
+	check(dir, fsnotify.Rename, false, true)
+	if err := st.ApplyCacheDelta("m", nil, []string{"a%_/child"}); err != nil {
+		t.Fatal(err)
+	}
+	check(dir, fsnotify.Remove, false, false)
+}
+
 func TestSuppressMaterializationEchoesSkipsCacheLoadWhenNoPendingEvents(t *testing.T) {
 	setLocalWatchBackendForTest(t, "fsnotify")
 	root := t.TempDir()
@@ -1023,6 +1078,7 @@ func TestWorkerSuppressesLateMaterializationEchoes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer st.Close()
 			dev, err := config.LoadDevice()
 			if err != nil {
 				t.Fatal(err)
@@ -1150,20 +1206,35 @@ func TestWorkerSuppressesLateMaterializationEchoes(t *testing.T) {
 			}
 			unblock()
 			if concurrentEdit {
+				roots := map[string]string{m.mountID: m.folder}
 				waitFor("concurrent edits journaled and pushed", func() bool {
 					ops, err := st.DeviceOps(dev.ID)
 					if err != nil {
 						return false
 					}
 					syncState, err := st.LoadSync()
-					if err != nil || syncState.PushedOps != int64(len(ops)) {
+					if err != nil {
+						return false
+					}
+					unpushed, err := st.OwnUnpushedCount(dev.ID, syncState.PushedSeq)
+					if err != nil || unpushed != 0 || syncState.PushedSeq == 0 {
 						return false
 					}
 					found := make(map[string]bool)
 					for _, op := range ops {
 						if op.Path == "notes.md" || op.Path == "peer/user.md" {
-							data, err := os.ReadFile(st.BlobPath(op.Blob))
-							found[op.Path] = op.Kind == journal.KindPut && err == nil && string(data) == "concurrent user edit\n"
+							if op.Kind != journal.KindPut || syncState.PushedSeq < op.Seq {
+								found[op.Path] = false
+								continue
+							}
+							f, err := st.OpenVersionContent(roots, op.Blob)
+							if err != nil {
+								found[op.Path] = false
+								continue
+							}
+							data, rerr := io.ReadAll(f)
+							_ = f.Close()
+							found[op.Path] = rerr == nil && string(data) == "concurrent user edit\n"
 						}
 					}
 					return found["notes.md"] && found["peer/user.md"]
@@ -1190,7 +1261,7 @@ func TestWatchSuppressesThePoll(t *testing.T) {
 	hub := newFakeHub(t)
 	m := watchMount(t, hub)
 
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Long enough to be unambiguous: at remoteInterval=300ms an ungated poll
@@ -1221,7 +1292,7 @@ func TestPollResumesWhenTheStreamDies(t *testing.T) {
 	hub := newFakeHub(t)
 	m := watchMount(t, hub)
 
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Let it settle into the watched cadence first, or this measures the
@@ -1437,8 +1508,9 @@ func writeJSON(w http.ResponseWriter, v any) {
 // --- fixture ----------------------------------------------------------------
 
 type watchFixture struct {
-	folder string
-	volDir string
+	folder  string
+	volDir  string
+	mountID string
 }
 
 func watchMount(t *testing.T, hub *fakeHub) watchFixture {
@@ -1461,15 +1533,15 @@ func watchMount(t *testing.T, hub *fakeHub) watchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return watchFixture{folder: folder, volDir: vdir}
+	return watchFixture{folder: folder, volDir: vdir, mountID: p.ID}
 }
 
-func watchRun(t *testing.T, m watchFixture) chan error {
+func watchRun(t *testing.T) chan error {
 	t.Helper()
 	done := make(chan error, 1)
 	// remoteInterval 300ms keeps an ungated poll loud (~10 listings in 3s)
 	// while the watched cadence derived from it stays well outside the window.
-	go func() { done <- Run(m.folder, 100*time.Millisecond, 300*time.Millisecond) }()
+	go func() { done <- Run(100*time.Millisecond, 300*time.Millisecond) }()
 	return done
 }
 
@@ -1491,7 +1563,7 @@ func TestDaemon_PushConflictBacksOffWithoutKillingSSE(t *testing.T) {
 	hub.conflictPushes = true
 	hub.mu.Unlock()
 	m := watchMount(t, hub)
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	// Wait for the initial journal push 409 and open SSE stream.
@@ -1532,7 +1604,7 @@ func TestDaemon_PushConflictFailClosedUnparksOnLocalEditAndPullsPeers(t *testing
 	hub.conflictPushes = true
 	hub.mu.Unlock()
 	m := watchMount(t, hub)
-	done := watchRun(t, m)
+	done := watchRun(t)
 	defer watchStop(t, m, done)
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -1617,7 +1689,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.status426 = true
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)
@@ -1639,7 +1711,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.retryAfter = "5"
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)
@@ -1660,7 +1732,7 @@ func TestDaemon_426And429AndOfflineDoNotStormSSE(t *testing.T) {
 		hub.failList = true
 		hub.mu.Unlock()
 		m := watchMount(t, hub)
-		done := watchRun(t, m)
+		done := watchRun(t)
 		defer watchStop(t, m, done)
 
 		time.Sleep(1200 * time.Millisecond)

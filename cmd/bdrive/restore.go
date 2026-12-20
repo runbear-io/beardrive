@@ -80,23 +80,72 @@ delete the file here and let the next sync carry it.`,
 				return err
 			}
 			defer closeSession(sess)
-			all, err := syncer.LogEntries(sess.Store, "", 0) // newest first
-			if err != nil {
-				return err
+			if sess.Store != nil {
+				defer sess.Store.Close()
+			}
+			// Align local worktree and fold_winners with online history before picking a
+			// version when mutating (!list): abort if pre-sync did not complete (Offline,
+			// RateLimited, NoAccess, UpgradeRequired) while /history answered, and retry
+			// sync if the hub advanced between Cycle and SessionLogEntriesWithSource.
+			var all []journal.Op
+			if list {
+				var lerr error
+				all, lerr = syncer.SessionLogEntries(cmd.Context(), sess, rel, false, 0)
+				if lerr != nil {
+					return lerr
+				}
+			} else {
+				const maxConvergeAttempts = 3
+				converged := false
+				for attempt := 0; attempt < maxConvergeAttempts; attempt++ {
+					preRes, cerr := sess.Cycle(cmd.Context())
+					if cerr != nil {
+						return cerr
+					}
+					syncErr := preRestoreSyncFailure(preRes)
+					var fromRemote bool
+					all, fromRemote, err = syncer.SessionLogEntriesWithSource(cmd.Context(), sess, rel, false, 0)
+					if err != nil {
+						return err
+					}
+					if !fromRemote {
+						converged = true
+						break
+					}
+					if syncErr != nil {
+						return fmt.Errorf("sync with hub failed before restore (%w); refusing to mix online history with an unpulled local worktree", syncErr)
+					}
+					var localWinBlob string
+					if win, ok, lerr := sess.Store.LookupWinner(rel); lerr != nil {
+						return lerr
+					} else if ok && win.Kind == journal.KindPut {
+						localWinBlob = win.Blob
+					}
+					if currentBlob(all, rel) == localWinBlob {
+						converged = true
+						break
+					}
+				}
+				if !converged {
+					return fmt.Errorf("hub history for %s changed concurrently before restore; retry", rel)
+				}
 			}
 			versions := versionsOf(all, rel)
 			if len(versions) == 0 {
 				return fmt.Errorf("no history for %s", rel)
 			}
+			// Compute current winner from the same merged causal history used for versions
+			// so a stale local fold_winners entry never lags behind online hub state.
+			curBlob := currentBlob(all, rel)
 			if list {
-				printVersions(cmd.OutOrStdout(), versions, currentBlob(all, rel))
+				printVersions(cmd.OutOrStdout(), versions, curBlob)
 				return nil
 			}
 			want := ""
 			if len(args) == 2 {
 				want = args[1]
 			}
-			op, err := pickVersion(versions, currentBlob(all, rel), want)
+			op, err := pickVersion(versions, curBlob, want)
 			if err != nil {
 				return err
 			}
@@ -136,6 +185,24 @@ delete the file here and let the next sync carry it.`,
 	}
 	c.Flags().BoolVar(&list, "list", false, "list this file's versions instead of restoring one")
 	return c
+}
+
+func preRestoreSyncFailure(res *syncer.Result) error {
+	if res == nil {
+		return nil
+	}
+	switch {
+	case res.Offline:
+		return fmt.Errorf("offline: %v", res.OfflineErr)
+	case res.RateLimited:
+		return fmt.Errorf("rate limited: %v", res.RateLimitErr)
+	case res.NoAccess:
+		return fmt.Errorf("access denied: %v", res.AccessErr)
+	case res.UpgradeRequired:
+		return fmt.Errorf("upgrade required: %v", res.UpgradeErr)
+	default:
+		return nil
+	}
 }
 
 // hashFileAt is the content address of what is on disk right now — the same

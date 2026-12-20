@@ -81,7 +81,7 @@ func Running(volDir string) (int, bool) {
 // RunningCurrent reports workers owned by the current-version global daemon.
 // Resume must not mistake a standalone legacy daemon for a current supervisor.
 func RunningCurrent(volDir string) (int, bool) {
-	pid, running := Running(volDir)
+	pid, running := lockPid(volDir)
 	if !running || pid <= 0 {
 		return 0, false
 	}
@@ -422,9 +422,6 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		return 0, err
 	}
 	defer logf.Close()
-	if err := reapLegacyDaemonIfNeeded(volDir); err != nil {
-		return 0, err
-	}
 	if pid, upgrade := globalNeedsUpgrade(); upgrade {
 		path, err := GlobalLockPath()
 		if err != nil {
@@ -435,7 +432,7 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		}
 	}
 	if volDir != "" {
-		if pid, running := Running(volDir); running && pid > 0 {
+		if pid, running := RunningCurrent(volDir); running {
 			return pid, nil
 		}
 	}
@@ -460,12 +457,15 @@ func Start(folder, volDir string, scanInterval, remoteInterval time.Duration) (i
 		}
 		time.Sleep(20 * time.Millisecond)
 		if volDir != "" {
-			if pid, running := Running(volDir); running && pid > 0 {
+			if pid, running := RunningCurrent(volDir); running {
 				return pid, nil
 			}
 		} else if pid, running := GlobalRunning(); running && pid > 0 {
 			return pid, nil
 		}
+	}
+	if volDir != "" && locked(LockPath(volDir)) {
+		return 0, fmt.Errorf("the supervisor could not take %s; stop the previous daemon before upgrading", LockPath(volDir))
 	}
 	return 0, fmt.Errorf("daemon did not come up within %s; see %s", startTimeout, globalLog)
 }
@@ -511,7 +511,7 @@ func Stop(volDir string) (bool, error) {
 		return false, nil
 	}
 	if pid <= 0 {
-		return stopLegacyUnannouncedDaemon(volDir)
+		return false, fmt.Errorf("daemon holds %s without a verified PID; retry after startup or stop it manually", LockPath(volDir))
 	}
 	otherActive, err := otherSupervisorVolumeRunning(volDir, pid)
 	if err != nil {
@@ -775,12 +775,7 @@ func activeVolumes() (map[string][]mountTarget, error) {
 }
 
 // Run owns the user-session lock and reconciles independently locked workers.
-func Run(folder string, scanInterval, remoteInterval time.Duration) error {
-	if folder != "" {
-		if err := ValidateLegacyRunFolder(folder); err != nil {
-			return err
-		}
-	}
+func Run(scanInterval, remoteInterval time.Duration) error {
 	if scanInterval <= 0 || remoteInterval <= 0 {
 		return fmt.Errorf("daemon intervals must be positive")
 	}
@@ -806,9 +801,6 @@ func Run(folder string, scanInterval, remoteInterval time.Duration) error {
 	}
 	pidPath, _ := GlobalPidPath()
 	defer os.Remove(pidPath)
-	if err := reapAllLegacyDaemons(); err != nil {
-		return err
-	}
 	// First-use identity creation must finish before workers start concurrently.
 	if _, err := config.LoadDevice(); err != nil {
 		return err
@@ -884,9 +876,6 @@ func Run(folder string, scanInterval, remoteInterval time.Duration) error {
 			}
 			if until, ok := backoffUntil[volDir]; ok && time.Now().Before(until) {
 				continue
-			}
-			if err := reapLegacyDaemonIfNeeded(volDir); err != nil {
-				return err
 			}
 			wctx, cancel := context.WithCancel(ctx)
 			w := &volumeWorker{
@@ -1709,29 +1698,7 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 	if lw == nil || lw.suppress == nil || upto == 0 {
 		return
 	}
-	var cache map[string]store.CachedFile
-	var loadErr error
-	var loadOnce sync.Once
-	getCache := func() map[string]store.CachedFile {
-		loadOnce.Do(func() {
-			cache, loadErr = st.LoadCacheReadOnly(mountID)
-		})
-		return cache
-	}
-	hasCachedDescendant := func(rel string) bool {
-		prefix := rel + "/"
-		for cachedRel := range cache {
-			if strings.HasPrefix(cachedRel, prefix) {
-				return true
-			}
-		}
-		return false
-	}
-	sameCachedFile := func(rel, abs string) bool {
-		cached, ok := cache[rel]
-		if !ok {
-			return false
-		}
+	sameCachedFile := func(abs string, cached store.CachedFile) bool {
 		info, err := os.Lstat(abs)
 		if err != nil {
 			return false
@@ -1745,14 +1712,17 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 			info.Size() == cached.Size && info.ModTime().UnixNano() == cached.MTimeNS
 	}
 	knownDirectory := func(rel, abs string) bool {
-		prefix := rel + "/"
-		known := false
-		found := make(map[string]bool)
-		err := filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
+		// A directory notification may hide edits to any descendant. Consume
+		// the matching subtree so a missing tracked child keeps the event too.
+		children, err := st.Subtree(mountID, rel)
+		if err != nil || len(children) == 0 {
+			return false
+		}
+		err = filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if path == abs {
+			if path == abs || d.IsDir() {
 				return nil
 			}
 			childRel, err := filepath.Rel(folder, path)
@@ -1760,31 +1730,16 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 				return err
 			}
 			childRel = filepath.ToSlash(childRel)
-			if d.IsDir() {
-				return nil
-			}
-			if !strings.HasPrefix(childRel, prefix) || !sameCachedFile(childRel, path) {
+			cached, ok := children[childRel]
+			if !ok || !sameCachedFile(path, cached) {
 				return os.ErrInvalid
 			}
-			known = true
-			found[childRel] = true
+			delete(children, childRel)
 			return nil
 		})
-		if err != nil || !known {
-			return false
-		}
-		for cachedRel := range cache {
-			if strings.HasPrefix(cachedRel, prefix) && !found[cachedRel] {
-				return false
-			}
-		}
-		return true
+		return err == nil && len(children) == 0
 	}
 	lw.suppress(root, upto, func(ev localWatchEvent) bool {
-		cache = getCache()
-		if loadErr != nil {
-			return true
-		}
 		rel, err := filepath.Rel(folder, ev.path)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true // keep: the path cannot be proven to be an echo
@@ -1797,13 +1752,15 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 		}
 		abs := filepath.Join(folder, filepath.FromSlash(rel))
 		if ev.op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-			_, cached := cache[rel]
 			_, statErr := os.Lstat(abs)
 			// A missing, untracked path is the only remove/rename that can be
 			// known to be a materialization echo. A tracked path must remain
 			// queued so scan can journal the deletion.
-			safe := !cached && !hasCachedDescendant(rel) && os.IsNotExist(statErr)
-			return !safe
+			if !os.IsNotExist(statErr) {
+				return true
+			}
+			tracked, err := st.TracksPathOrDescendant(mountID, rel)
+			return err != nil || tracked
 		}
 		if ev.directory {
 			// Directory creates from materialization are safe only when every
@@ -1812,7 +1769,8 @@ func suppressMaterializationEchoes(lw *localFolderWatcher, root, folder, mountID
 		}
 		// Unknown paths, missing cache entries, and any stat/read mismatch stay
 		// queued for the next scan.
-		return !sameCachedFile(rel, abs)
+		cached, ok, err := st.CacheAt(mountID, rel)
+		return err != nil || !ok || !sameCachedFile(abs, cached)
 	})
 }
 
@@ -1835,117 +1793,6 @@ func cycleSafely(ctx context.Context, sess *syncer.Session, volDir string, logge
 	return
 }
 
-func pruneVolumeBlobsSafely(volDir string) {
-	st, err := store.Open(volDir)
-	if err != nil {
-		return
-	}
-	unlock, err := st.TryLock()
-	if err != nil || unlock == nil {
-		return
-	}
-	defer unlock()
-	_, _, _ = PruneVolumeBlobs(st, localBlobGCMinAge, false)
-}
-
-// PruneVolumeBlobs removes (or, with dryRun, only counts) the local copies of
-// old versions in one volume store that the hub already holds. It keeps every
-// blob a mount of the volume has on disk, the current merged tree, and
-// everything behind this device's push cursor; blobs younger than minAge stay
-// too, covering content spooled by a cycle that has not journaled it yet.
-// The caller must hold the volume flock.
-func PruneVolumeBlobs(st *store.Store, minAge time.Duration, dryRun bool) (removed int, freed int64, err error) {
-	extraKeep := make(map[string]bool)
-	// The lazy policy of every mount of the volume. A blob is evictable from
-	// the on-demand cache only when EVERY mount treats its path as lazy, so a
-	// worktree that syncs everything never has its content evicted.
-	var policies []config.Lazy
-	allLazy := true
-	mounts, err := config.LoadMounts()
-	if err == nil {
-		volID := filepath.Base(st.Dir())
-		for mountID, m := range mounts {
-			if m.VolumeID != volID && mountID != volID {
-				continue
-			}
-			proj, ok, perr := config.LoadProject(m.Path)
-			if perr != nil || !ok || !proj.Lazy.Enabled {
-				allLazy = false
-			} else {
-				policies = append(policies, proj.Lazy)
-			}
-			cache, err := st.LoadCache(mountID)
-			if err != nil {
-				allLazy = false
-				continue
-			}
-			for _, c := range cache {
-				if c.Blob != "" {
-					extraKeep[c.Blob] = true
-				}
-			}
-		}
-	} else {
-		allLazy = false
-	}
-	var ownDevice string
-	if dev, err := config.LoadDevice(); err == nil {
-		ownDevice = dev.ID
-	}
-	if dryRun {
-		removed, freed, err = st.PlanPruneLocalBlobsForDevice(ownDevice, extraKeep, minAge)
-	} else {
-		removed, freed, err = st.PruneLocalBlobsForDevice(ownDevice, extraKeep, minAge)
-	}
-	if err != nil || !allLazy || len(policies) == 0 {
-		return removed, freed, err
-	}
-	n, f, err := evictLazyCache(st, ownDevice, policies, extraKeep, minAge, dryRun)
-	return removed + n, freed + f, err
-}
-
-// evictLazyCache applies the on-demand cache cap (config.Lazy.CacheMax, the
-// smallest across the volume's mounts). Candidates are the current blobs of
-// paths every mount treats as lazy, minus everything the ordinary prune would
-// keep for another reason (store.UnevictableBlobs: every mount cache in the
-// volume, every blob and base of an unpushed op and the history at its
-// path) and minus any blob a non-lazy path also uses. What is left is
-// content the hub already holds and syncer.EnsureContent fetches back.
-func evictLazyCache(st *store.Store, ownDevice string, policies []config.Lazy, keep map[string]bool, minAge time.Duration, dryRun bool) (int, int64, error) {
-	capBytes := policies[0].CacheBytes()
-	for _, p := range policies[1:] {
-		capBytes = min(capBytes, p.CacheBytes())
-	}
-	fold, err := st.ReplayFold()
-	if err != nil {
-		return 0, 0, err
-	}
-	never, err := st.UnevictableBlobs(ownDevice, keep)
-	if err != nil {
-		return 0, 0, err
-	}
-	lazyEverywhere := func(rel string, size int64) bool {
-		for _, p := range policies {
-			if !p.Applies(rel, size) {
-				return false
-			}
-		}
-		return rel != ".bdriveignore"
-	}
-	candidates := map[string]bool{}
-	for rel, fs := range fold.Target {
-		if fs.Blob != "" && !never[fs.Blob] && lazyEverywhere(rel, fs.Size) {
-			candidates[fs.Blob] = true
-		}
-	}
-	for rel, fs := range fold.Target {
-		if candidates[fs.Blob] && !lazyEverywhere(rel, fs.Size) {
-			delete(candidates, fs.Blob) // same bytes at a small or pinned path
-		}
-	}
-	return st.EvictLazyBlobs(candidates, capBytes, minAge, dryRun)
-}
-
 // passPulled reports whether a tick just pulled every mount of the volume from
 // the hub, which is what the pulled marker vouches for to the agent hooks.
 // res merges every mount's result, so one offline or refused mount fails the
@@ -1965,6 +1812,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 	if err != nil {
 		return err
 	}
+	defer st.Close()
 	dev, err := config.LoadDevice()
 	if err != nil {
 		return err
@@ -1985,6 +1833,9 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		return err
 	}
 	defer os.Remove(PidPath(volDir))
+	if err := st.EnsureMigrated(); err != nil {
+		return err
+	}
 	logf, err := os.OpenFile(LogPath(volDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -2359,18 +2210,18 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		skipPush := false
 		if syncSt, sErr := st.LoadSync(); sErr == nil {
 			if syncSt.Access == store.AccessConflict && syncSt.ConflictOpCount > 0 {
-				curOps, oErr := st.OwnOpCount(dev.ID)
+				curUnpushed, oErr := st.OwnUnpushedCount(dev.ID, syncSt.PushedSeq)
 				curMaxSeq, mErr := st.OwnMaxSeq(dev.ID)
-				if oErr == nil && mErr == nil && int64(curOps) > syncSt.PushedOps &&
-					int64(curOps) == syncSt.ConflictOpCount &&
-					(!pushConflictParked || (int64(curOps) == parkedConflictOps && curMaxSeq == parkedConflictMaxSeq && syncSt.PushedOps == parkedConflictPushed)) {
+				if oErr == nil && mErr == nil && curUnpushed > 0 &&
+					curUnpushed == syncSt.ConflictOpCount &&
+					(!pushConflictParked || (curUnpushed == parkedConflictOps && curMaxSeq == parkedConflictMaxSeq && syncSt.PushedSeq == parkedConflictPushed)) {
 					pushConflictParked = true
-					parkedConflictOps = int64(curOps)
+					parkedConflictOps = curUnpushed
 					parkedConflictMaxSeq = curMaxSeq
-					parkedConflictPushed = syncSt.PushedOps
+					parkedConflictPushed = syncSt.PushedSeq
 					skipPush = true
 					lastAccess = store.AccessConflict
-				} else if pushConflictParked && ((oErr == nil && int64(curOps) != parkedConflictOps) || (mErr == nil && curMaxSeq != parkedConflictMaxSeq) || syncSt.PushedOps != parkedConflictPushed || int64(curOps) <= syncSt.PushedOps) {
+				} else if pushConflictParked && ((oErr == nil && curUnpushed != parkedConflictOps) || (mErr == nil && curMaxSeq != parkedConflictMaxSeq) || syncSt.PushedSeq != parkedConflictPushed || curUnpushed == 0) {
 					pushConflictParked = false
 				}
 			} else {
@@ -2515,7 +2366,7 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 		if cycleErr == nil && !res.Offline &&
 			(lastBlobGC.IsZero() || time.Since(lastBlobGC) >= localBlobGCInterval) {
 			lastBlobGC = time.Now()
-			pruneVolumeBlobsSafely(volDir)
+			pruneVolumeBlobsSafely(volDir, st)
 		}
 		if ctx.Err() == nil {
 			if passPulled(doRemote, be != nil, cycleErr, res) {
@@ -2566,14 +2417,14 @@ func runVolumeWorker(ctx context.Context, volDir, expectedRemote string, scanInt
 				logger.Printf("journal conflict on push, pulling only; push parked until local journal changes or 'bdrive sync' runs (%v)", res.PushConflictErr)
 				lastAccess = store.AccessConflict
 			}
-			if curOps, oErr := st.OwnOpCount(dev.ID); oErr == nil {
-				parkedConflictOps = int64(curOps)
+			if syncSt, sErr := st.LoadSync(); sErr == nil {
+				parkedConflictPushed = syncSt.PushedSeq
+				if curUnpushed, oErr := st.OwnUnpushedCount(dev.ID, syncSt.PushedSeq); oErr == nil {
+					parkedConflictOps = curUnpushed
+				}
 			}
 			if curMaxSeq, mErr := st.OwnMaxSeq(dev.ID); mErr == nil {
 				parkedConflictMaxSeq = curMaxSeq
-			}
-			if syncSt, sErr := st.LoadSync(); sErr == nil {
-				parkedConflictPushed = syncSt.PushedOps
 			}
 			pushConflictParked = true
 			// Keep the backend and SSE watch stream open so remote pulls keep flowing.

@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/restic/chunker"
 
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/store"
 )
 
 const (
@@ -63,14 +65,8 @@ type span struct {
 	n    int64
 }
 
-// chunkSpans splits a local blob into content-defined chunks.
-func (s *Session) chunkSpans(sum string) ([]span, error) {
-	f, err := s.Store.OpenBlob(sum)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	ch := chunker.NewWithBoundaries(f, chunkPol, chunkMin, chunkMax)
+func chunkReaderSpans(r io.Reader) ([]span, error) {
+	ch := chunker.NewWithBoundaries(r, chunkPol, chunkMin, chunkMax)
 	buf := make([]byte, chunkMax)
 	var spans []span
 	var off int64
@@ -86,6 +82,25 @@ func (s *Session) chunkSpans(sum string) ([]span, error) {
 		spans = append(spans, span{sha: hex.EncodeToString(h[:]), off: off, n: int64(len(c.Data))})
 		off += int64(len(c.Data))
 	}
+}
+
+func chunkAndHashReader(r io.Reader) ([]span, string, error) {
+	fileHash := sha256.New()
+	spans, err := chunkReaderSpans(io.TeeReader(r, fileHash))
+	if err != nil {
+		return nil, "", err
+	}
+	return spans, hex.EncodeToString(fileHash.Sum(nil)), nil
+}
+
+// chunkSpans splits a local blob into content-defined chunks.
+func (s *Session) chunkSpans(sum string) ([]span, error) {
+	f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sum)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return chunkReaderSpans(f)
 }
 
 // pushChunked uploads one large blob as chunks + manifest, skipping only the
@@ -104,15 +119,15 @@ func (s *Session) chunkSpans(sum string) ([]span, error) {
 // so ask. ~1 HEAD per unchanged chunk per push of a changed file, still
 // three orders of magnitude cheaper than uploading it.
 func (s *Session) pushChunked(ctx context.Context, blob string) (int64, error) {
-	spans, err := s.chunkSpans(blob)
-	if err != nil {
-		return 0, err
-	}
-	f, err := s.Store.OpenBlob(blob)
+	f, err := s.Store.OpenVersionContent(s.activeMountRoots(), blob)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
+	spans, err := chunkReaderSpans(f)
+	if err != nil {
+		return 0, err
+	}
 	var uploaded int64
 	man := manifest{V: 1}
 	for _, sp := range spans {
@@ -141,17 +156,17 @@ func (s *Session) pushChunked(ctx context.Context, blob string) (int64, error) {
 		// and move on. Costs one full upload for that file; costs nothing in
 		// correctness, and turns a future chunker-parameter change into a
 		// non-event.
-		f, ferr := s.Store.OpenBlob(blob)
+		wf, ferr := s.Store.OpenVersionContent(s.activeMountRoots(), blob)
 		if ferr != nil {
 			return uploaded, err
 		}
-		fi, serr := f.Stat()
+		fi, serr := wf.Stat()
 		if serr != nil {
-			f.Close()
+			wf.Close()
 			return uploaded, err
 		}
-		perr := s.Backend.Put(ctx, "blobs/"+blob, f, fi.Size())
-		f.Close()
+		perr := s.Backend.Put(ctx, "blobs/"+blob, wf, fi.Size())
+		wf.Close()
 		if perr != nil {
 			return uploaded, err
 		}
@@ -196,14 +211,56 @@ func (s *Session) fetchChunked(ctx context.Context, op journal.Op, basis string)
 
 	local := map[string]span{}
 	var bf *os.File
-	if basis != "" && s.Store.HasBlob(basis) {
-		if bspans, err := s.chunkSpans(basis); err == nil {
-			if bf, err = s.Store.OpenBlob(basis); err == nil {
-				defer bf.Close()
-				for _, sp := range bspans {
-					local[sp.sha] = sp
+	if basis != "" && hexSha(basis) {
+		if f, err := s.Store.OpenBlob(basis); err == nil {
+			if bspans, serr := chunkReaderSpans(f); serr == nil {
+				if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+					bf = f
+					for _, sp := range bspans {
+						local[sp.sha] = sp
+					}
+				} else {
+					_ = f.Close()
+				}
+			} else {
+				_ = f.Close()
+			}
+		}
+		if bf == nil && s.Folder != "" && op.Path != "" {
+			abs := filepath.Join(s.Folder, filepath.FromSlash(op.Path))
+			if wf, _, werr := store.OpenRegularUnderRoot(s.Folder, abs); werr == nil {
+				if bspans, gotSHA, serr := chunkAndHashReader(wf); serr == nil && gotSHA == basis {
+					if _, seekErr := wf.Seek(0, io.SeekStart); seekErr == nil {
+						bf = wf
+						for _, sp := range bspans {
+							local[sp.sha] = sp
+						}
+					} else {
+						_ = wf.Close()
+					}
+				} else {
+					_ = wf.Close()
 				}
 			}
+		}
+		if bf == nil {
+			if mf, merr := s.Store.FindMaterializedBlob(s.activeMountRoots(), basis); merr == nil {
+				if bspans, serr := chunkReaderSpans(mf); serr == nil {
+					if _, seekErr := mf.Seek(0, io.SeekStart); seekErr == nil {
+						bf = mf
+						for _, sp := range bspans {
+							local[sp.sha] = sp
+						}
+					} else {
+						_ = mf.Close()
+					}
+				} else {
+					_ = mf.Close()
+				}
+			}
+		}
+		if bf != nil {
+			defer bf.Close()
 		}
 	}
 

@@ -49,7 +49,7 @@ func (s *Session) LoadIndex() (*Index, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", IgnoreFile, err)
 	}
-	fold, err := s.Store.ReplayFold()
+	fold, err := s.Store.ReplayFoldReadOnly()
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (s *Session) EnsureContent(ctx context.Context, rel string, want journal.Fi
 		if s.Backend == nil {
 			return fmt.Errorf("%s is not downloaded on this device and the hub is unreachable", rel)
 		}
-		ok, cerr, abort := s.fetchOneBlob(ctx, journal.Op{Kind: journal.KindPut, Path: rel, Blob: want.Blob, Size: want.Size, Mode: want.Mode}, nil)
+		ok, cerr, abort := s.fetchOneBlobOverlay(ctx, journal.Op{Kind: journal.KindPut, Path: rel, Blob: want.Blob, Size: want.Size, Mode: want.Mode}, nil)
 		if abort != nil {
 			return abort
 		}

@@ -880,7 +880,7 @@ func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
 	return "deleted " + rel + "; the delete syncs within seconds", nil
 }
 
-func (m *localMCP) history(_ context.Context, in lHistory) (string, error) {
+func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
 	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file")
@@ -889,7 +889,7 @@ func (m *localMCP) history(_ context.Context, in lHistory) (string, error) {
 	if limit <= 0 {
 		limit = localHistoryLimit
 	}
-	ops, err := syncer.LogEntries(m.v.sess.Store, rel, 0)
+	ops, err := syncer.SessionLogEntries(ctx, m.v.sess, rel, false, 0)
 	if err != nil {
 		return "", err
 	}
@@ -904,6 +904,9 @@ func (m *localMCP) history(_ context.Context, in lHistory) (string, error) {
 			break
 		}
 		who := op.UserName
+		if who == "" {
+			who = op.User
+		}
 		if who == "" {
 			who = op.DeviceName
 		}
@@ -928,28 +931,27 @@ func (m *localMCP) restore(ctx context.Context, in lRestore) (string, error) {
 	if err := m.v.sess.Writable(rel); err != nil {
 		return "", err
 	}
-	ops, err := syncer.LogEntries(m.v.sess.Store, rel, 0)
+	ops, err := syncer.SessionLogEntries(ctx, m.v.sess, rel, false, 0)
 	if err != nil {
 		return "", err
 	}
 	for _, op := range ops {
 		if op.Path == rel && op.Kind == journal.KindPut && strings.HasPrefix(op.Blob, strings.ToLower(in.SHA)) {
-			// Through put, like write: the same conditional swap and the same
-			// keeping of whatever it displaces.
-			if err := m.v.sess.EnsureContent(ctx, rel, journal.FileState{Blob: op.Blob, Size: op.Size}); err != nil {
-				return "", err
-			}
 			// Bounded like every read here; a larger version is restored with
 			// the CLI (bdrive restore), which streams it.
-			bp := m.v.sess.Store.BlobPath(op.Blob)
-			if fi, err := os.Stat(bp); err != nil {
-				return "", err
-			} else if fi.Size() > localReadMax {
-				return "", fmt.Errorf("that version of %s is %s, larger than this tool restores (%s); use `bdrive restore %s %s`", rel, humanBytes(fi.Size()), humanBytes(localReadMax), rel, op.Blob[:12])
+			blobShort := op.Blob
+			if len(blobShort) > 12 {
+				blobShort = blobShort[:12]
 			}
-			content, err := os.ReadFile(bp)
+			if op.Size > localReadMax {
+				return "", fmt.Errorf("that version of %s is %s, larger than this tool restores (%s); use `bdrive restore %s %s`", rel, humanBytes(op.Size), humanBytes(localReadMax), rel, blobShort)
+			}
+			content, err := m.v.sess.OpenVersionBytes(ctx, rel, op.Blob, localReadMax)
 			if err != nil {
 				return "", err
+			}
+			if int64(len(content)) > localReadMax {
+				return "", fmt.Errorf("that version of %s is %s, larger than this tool restores (%s); use `bdrive restore %s %s`", rel, humanBytes(int64(len(content))), humanBytes(localReadMax), rel, blobShort)
 			}
 			base, err := m.nowSHA(rel)
 			if err != nil {

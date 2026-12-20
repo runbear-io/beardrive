@@ -73,12 +73,15 @@ bdrive import.`,
 				return err
 			}
 			defer closeSession(sess)
+			if sess.Store != nil {
+				defer sess.Store.Close()
+			}
 			if sess.Backend == nil {
 				return fmt.Errorf("the project's hub is unreachable — export copies from the hub, not this folder")
 			}
 			if st, err := sess.Store.LoadSync(); err == nil {
-				if ops, err := sess.Store.DeviceOps(sess.Device.ID); err == nil && int64(len(ops)) > st.PushedOps {
-					fmt.Fprintf(os.Stderr, "warning: %d local change(s) not pushed yet — run `bdrive sync` first for a complete export\n", int64(len(ops))-st.PushedOps)
+				if n, err := sess.Store.OwnUnpushedCount(sess.Device.ID, st.PushedSeq); err == nil && n > 0 {
+					fmt.Fprintf(os.Stderr, "warning: %d local change(s) not pushed yet — run `bdrive sync` first for a complete export\n", n)
 				}
 			}
 			if out == "" {

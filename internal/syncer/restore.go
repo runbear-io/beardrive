@@ -2,6 +2,9 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +13,8 @@ import (
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
 )
+
+var errVersionTooLarge = errors.New("version exceeds size limit")
 
 // Restore writes the historical version sha of path back into the working
 // folder as an ordinary local edit. The next Cycle journals it like any other
@@ -42,11 +47,22 @@ func (s *Session) Restore(ctx context.Context, path, sha string) error {
 	return s.writeFile(abs, journal.FileState{Blob: sha, Mode: fileMode(abs)})
 }
 
-// fetchBlob makes sure the content is in the local store, pulling it from the
-// remote when this device never held that version.
+// fetchBlob makes sure the content is in the local store, pulling it from a
+// verified active worktree first and falling back to the remote when this
+// device never held that version.
 func (s *Session) fetchBlob(ctx context.Context, sha string) error {
 	if s.Store.HasBlob(sha) {
 		return nil
+	}
+	if f, err := s.Store.FindMaterializedBlob(s.activeMountRoots(), sha); err == nil {
+		got, _, perr := s.Store.PutBlobReader(f)
+		_ = f.Close()
+		if perr != nil {
+			return perr
+		}
+		if got == sha {
+			return nil
+		}
 	}
 	if s.Backend == nil {
 		return fmt.Errorf("that version isn't on this device and the hub is unreachable")
@@ -70,6 +86,50 @@ func (s *Session) fetchBlob(ctx context.Context, sha string) error {
 		return fmt.Errorf("version %s arrived corrupt (hashed to %s)", sha, got)
 	}
 	return nil
+}
+
+// OpenVersionBytes reads sha from the local blob store, verified active
+// worktrees, or the hub (bounded by maxBytes).
+func (s *Session) OpenVersionBytes(ctx context.Context, rel, sha string, maxBytes int64) ([]byte, error) {
+	if !hexSha(sha) {
+		return nil, fmt.Errorf("invalid version hash %q", sha)
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxPullBytes
+	}
+	readBounded := func(f *os.File) ([]byte, error) {
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > maxBytes {
+			name := rel
+			if name == "" {
+				name = shortSha(sha)
+			}
+			return nil, fmt.Errorf("%w: %s exceeds %d byte limit", errVersionTooLarge, name, maxBytes)
+		}
+		sum := sha256.Sum256(b)
+		if got := hex.EncodeToString(sum[:]); got != sha {
+			return nil, fmt.Errorf("version %s hash mismatch (got %s)", sha, got)
+		}
+		return b, nil
+	}
+	if f, err := s.Store.OpenVersionContent(s.activeMountRoots(), sha); err == nil {
+		b, rerr := readBounded(f)
+		if rerr == nil || errors.Is(rerr, errVersionTooLarge) {
+			return b, rerr
+		}
+	}
+	if err := s.fetchBlob(ctx, sha); err != nil {
+		return nil, err
+	}
+	f, err := s.Store.OpenBlob(sha)
+	if err != nil {
+		return nil, err
+	}
+	return readBounded(f)
 }
 
 // fileMode keeps the file's current permissions when it still exists —

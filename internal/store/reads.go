@@ -1,10 +1,8 @@
 package store
 
 import (
-	"bytes"
-	"encoding/json"
-	"os"
-	"path/filepath"
+	"context"
+	"database/sql"
 	"time"
 )
 
@@ -24,110 +22,135 @@ type ReadEvent struct {
 	Time    time.Time `json:"time"`
 }
 
-// readSpoolMax caps the spool: past it new events are dropped rather than
-// letting an unreachable hub grow telemetry without bound.
-const readSpoolMax = 1 << 20
-
-// readReportMax bounds one drained batch to what the hub accepts per report.
+// readReportMax bounds one drained batch and caps undrained rows in read_spool.
 const readReportMax = 4096
 
-func (s *Store) readSpoolPath() string { return filepath.Join(s.dir, "reads.jsonl") }
-func (s *Store) readFlushPath() string { return filepath.Join(s.dir, "reads-flushing.jsonl") }
-
-// LogRead appends one read event to the spool. Single-line O_APPEND writes
-// keep concurrent hook invocations from interleaving.
+// LogRead appends one read event to read_spool.
 func (s *Store) LogRead(rel, session string) error {
-	unlock, err := lockSpool(s.readSpoolPath())
+	if rel == "" {
+		return nil
+	}
+	if err := s.EnsureMigrated(); err != nil {
+		return err
+	}
+
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	if fi, err := os.Stat(s.readSpoolPath()); err == nil && fi.Size() > readSpoolMax {
-		return nil // spool full: drop, never grow unbounded
-	}
-	line, err := json.Marshal(ReadEvent{Path: rel, Session: session, Time: time.Now().UTC()})
-	if err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	err = tx.QueryRow(`SELECT 1 FROM read_spool WHERE path = ? AND session = ? AND draining = 0`, rel, session).Scan(&exists)
+	if err == sql.ErrNoRows {
+		var count int
+		if cerr := tx.QueryRow(`SELECT COUNT(*) FROM read_spool WHERE draining = 0`).Scan(&count); cerr != nil {
+			return cerr
+		}
+		if count >= readReportMax {
+			return nil
+		}
+	} else if err != nil {
 		return err
 	}
-	// 0600: the spool is a list of the files this project's agent opened.
-	f, err := os.OpenFile(s.readSpoolPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+
+	if _, err := tx.Exec(
+		`INSERT INTO read_spool(path, session, ts_ns, draining) VALUES (?, ?, ?, 0)
+		 ON CONFLICT(path, session, draining) DO UPDATE SET ts_ns = MAX(read_spool.ts_ns, excluded.ts_ns)`,
+		rel, session, time.Now().UTC().UnixNano(),
+	); err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	chmodDBSidecars(s.dbDir())
+	return nil
 }
 
 // PendingReads returns the queued batch awaiting report, deduplicated by
-// (path, session) — latest time wins. Not by path alone: two agent sessions
-// on one device between syncs both reading wiki/a.md are two reads by two
-// sessions, and collapsing them would report one, carrying whichever session
-// happened to flush last — one session's reads silently credited to another.
-// The spool is rotated aside first, so events logged after this call land in
-// a fresh spool; the batch survives until ClearPendingReads — a failed report
-// is simply retried next cycle.
+// (path, session) — latest time wins. Reuses existing draining=1 rows if
+// present, else promotes draining=0 rows to draining=1 atomically.
 func (s *Store) PendingReads() ([]ReadEvent, error) {
-	unlock, err := lockSpool(s.readSpoolPath())
+	if err := s.EnsureMigrated(); err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	if _, err := os.Stat(s.readFlushPath()); os.IsNotExist(err) {
-		if err := os.Rename(s.readSpoolPath(), s.readFlushPath()); err != nil {
-			if os.IsNotExist(err) {
-				return nil, nil // nothing queued
-			}
+	defer func() { _ = tx.Rollback() }()
+
+	var drainingCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM read_spool WHERE draining = 1`).Scan(&drainingCount); err != nil {
+		return nil, err
+	}
+	if drainingCount == 0 {
+		if _, err := tx.Exec(`INSERT INTO read_spool(path, session, ts_ns, draining)
+			SELECT path, session, ts_ns, 1 FROM read_spool WHERE draining = 0
+			ON CONFLICT(path, session, draining) DO UPDATE SET ts_ns = MAX(read_spool.ts_ns, excluded.ts_ns)`); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM read_spool WHERE draining = 0`); err != nil {
 			return nil, err
 		}
 	}
-	data, err := os.ReadFile(s.readFlushPath())
+
+	rows, err := tx.Query(`SELECT path, session, ts_ns FROM read_spool
+		WHERE draining = 1
+		ORDER BY ts_ns ASC, path ASC, session ASC
+		LIMIT ?`, readReportMax)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	type readKey struct{ path, session string }
-	latest := map[readKey]time.Time{}
-	var order []readKey
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		if len(bytes.TrimSpace(line)) == 0 {
+	var out []ReadEvent
+	for rows.Next() {
+		var p, sess string
+		var tsNS int64
+		if err := rows.Scan(&p, &sess, &tsNS); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if p == "" {
 			continue
 		}
-		var e ReadEvent
-		if json.Unmarshal(line, &e) != nil || e.Path == "" {
-			continue // torn or corrupt line; drop it
-		}
-		k := readKey{e.Path, e.Session}
-		if _, ok := latest[k]; !ok {
-			order = append(order, k)
-		}
-		if e.Time.After(latest[k]) {
-			latest[k] = e.Time
-		}
+		out = append(out, ReadEvent{
+			Path:    p,
+			Session: sess,
+			Time:    time.Unix(0, tsNS).UTC(),
+		})
 	}
-	if len(order) > readReportMax {
-		order = order[len(order)-readReportMax:]
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
 	}
-	out := make([]ReadEvent, 0, len(order))
-	for _, k := range order {
-		out = append(out, ReadEvent{Path: k.path, Session: k.session, Time: latest[k]})
+	_ = rows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
+	chmodDBSidecars(s.dbDir())
 	return out, nil
 }
 
 // ClearPendingReads drops the batch PendingReads returned, after a
 // successful report.
 func (s *Store) ClearPendingReads() error {
-	unlock, err := lockSpool(s.readSpoolPath())
+	if err := s.EnsureMigrated(); err != nil {
+		return err
+	}
+	tx, err := s.db.w.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	err = os.Remove(s.readFlushPath())
-	if os.IsNotExist(err) {
-		return nil
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM read_spool WHERE draining = 1`); err != nil {
+		return err
 	}
-	return err
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	chmodDBSidecars(s.dbDir())
+	return nil
 }

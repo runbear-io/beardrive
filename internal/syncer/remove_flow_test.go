@@ -1,11 +1,11 @@
 package syncer
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -39,7 +39,10 @@ func TestHubRemoveReachesDevices(t *testing.T) {
 	if read(t, b.Folder, "ideas.md") != "an agent dumped this" {
 		t.Fatal("b never received the file")
 	}
-	ownBefore := journalBytes(t, a, "deva")
+	ownBefore, err := a.Store.DeviceOps("deva")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	post(t, ts.URL+"/api/p/"+p.ID+"/remove", `{"path":"ideas.md"}`)
 
@@ -50,8 +53,12 @@ func TestHubRemoveReachesDevices(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.Folder, "ideas.md")); !os.IsNotExist(err) {
 		t.Fatal("the hub's removal did not unlink the file on a")
 	}
-	if !bytes.Equal(journalBytes(t, a, "deva"), ownBefore) {
-		t.Fatal("the hub's removal rewrote the device's own journal")
+	ownAfter, err := a.Store.DeviceOps("deva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ownAfter, ownBefore) {
+		t.Fatal("the hub's removal rewrote the device's own ops")
 	}
 	// and onward to a device that talks to storage directly
 	cycle(t, b)

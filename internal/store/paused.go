@@ -67,15 +67,12 @@ func SetPausedMount(dir, mountID string, on bool) error {
 			if ownerID := filepath.Base(dir); ownerID != "" {
 				ids[ownerID] = true
 			}
-			entries, readErr := os.ReadDir(dir)
-			if readErr != nil {
-				return readErr
+			knownIDs, listErr := listMountIDsNonMigrating(dir)
+			if listErr != nil {
+				return listErr
 			}
-			for _, entry := range entries {
-				name := entry.Name()
-				if strings.HasPrefix(name, "state-") && strings.HasSuffix(name, ".json") {
-					ids[strings.TrimSuffix(strings.TrimPrefix(name, "state-"), ".json")] = true
-				}
+			for _, id := range knownIDs {
+				ids[id] = true
 			}
 			mountsPath := filepath.Join(filepath.Dir(filepath.Dir(dir)), "mounts.json")
 			data, readErr := os.ReadFile(mountsPath)

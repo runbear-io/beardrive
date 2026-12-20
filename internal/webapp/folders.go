@@ -174,6 +174,9 @@ func (s *Server) pathPermOf(r *http.Request, p Project, filePath string) string 
 	if base == PermAdmin || len(p.Folders) == 0 {
 		return base
 	}
+	if s.readOnlyAdmin(r, p) {
+		return PermRead // admin everywhere, read under the grant
+	}
 	// A folder rule may RAISE as well as lower, so the grant's ceiling is
 	// applied again after it: a read-only MCP grant stays read-only inside a
 	// writable drop-box folder.
@@ -465,7 +468,7 @@ func (s *Server) visibilityAt(r *http.Request, p Project, base string) pathFilte
 	if len(p.Folders) == 0 {
 		return pathFilter{}
 	}
-	if base == PermAdmin {
+	if base == PermAdmin || s.readOnlyAdmin(r, p) {
 		return pathFilter{} // admin everywhere; nothing to hide
 	}
 	// "on" means something is hidden FROM THIS ACCOUNT, not merely that the
@@ -844,4 +847,18 @@ func (s *Server) handleProjectFolderClear(w http.ResponseWriter, r *http.Request
 	}
 	s.publishScope(id)
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// readOnlyAdmin reports whether the request carries a read-only MCP grant for
+// p from an account that is an admin there. capByGrant has already lowered
+// that admin's level to read, so the "admin everywhere" short-circuits would
+// otherwise treat them as a reader and hide the folders a rule closes to
+// readers — folders the admin can read. The read-only ceiling is meant to take
+// away writing, never reading.
+func (s *Server) readOnlyAdmin(r *http.Request, p Project) bool {
+	g, ok := grantFrom(r.Context())
+	if !ok || !g.readOnly() || !g.covers(p.ID) {
+		return false
+	}
+	return s.resolveProjectPerm(r, p) == PermAdmin
 }

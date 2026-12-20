@@ -423,11 +423,16 @@ func TestCollabCloseCancelsOnLoadStorageWhileRequestLives(t *testing.T) {
 				srv.rooms().drop(room)
 				srv.rooms().settle()
 			})
+			if step == "room_history" {
+				if err := srv.seedDoc(context.Background(), room, crdt.New()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			blocked.mu.Lock()
 			blocked.method = "GET"
 			blocked.prefix = p.ID + "/ydoc/head/"
 			if step == "room_history" {
-				blocked.prefix = p.ID + "/ydoc/" + shaOf("before\n")
+				blocked.prefix = p.ID + "/ydoc/state/"
 			}
 			blocked.mu.Unlock()
 			requestCtx, cancelRequest := context.WithCancel(context.Background())
