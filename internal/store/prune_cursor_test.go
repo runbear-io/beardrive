@@ -680,3 +680,28 @@ func TestSyncStateDeletesColumnUpgrade(t *testing.T) {
 		t.Fatalf("held deletes after upgrade = %+v, %v", got.HeldDeletes, err)
 	}
 }
+
+// A pre-SQLite sync.json's large-delete hold survives the migration: losing it
+// would let the held deletes commit on the next scan with nothing held.
+func TestMigrateLegacySyncJSONKeepsHeldDeletes(t *testing.T) {
+	volDir := t.TempDir()
+	if err := WriteJSONAtomic(filepath.Join(volDir, "sync.json"), SyncState{
+		Device:        "dev-own",
+		HeldDeletes:   map[string]int{"m1": 21},
+		RecentDeletes: map[string][]DeleteBatch{"m1": {{At: 100, N: 3}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HeldDeletes["m1"] != 21 || len(got.RecentDeletes["m1"]) != 1 || got.RecentDeletes["m1"][0].N != 3 {
+		t.Fatalf("after migration: held=%+v recent=%+v", got.HeldDeletes, got.RecentDeletes)
+	}
+}

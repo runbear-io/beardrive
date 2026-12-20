@@ -2044,7 +2044,15 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 		// cycle's pull, i.e. the replayed state the hold was measured against.
 		c, _ := ov.get(rel)
 		if s.ConfirmDeletes {
-			if w, ok, _ := s.Store.LookupWinner(rel); ok && w.Kind == journal.KindPut && !sameValue(c.Blob, c.Link, w.Blob, w.Link) {
+			w, ok, err := lookupWinner(s.Store, rel)
+			if err != nil {
+				// Unknown winner: a delete minted now could beat a teammate's
+				// newer put, so the path stays held (cache entry kept) and the
+				// next scan retries.
+				s.held++
+				continue
+			}
+			if ok && w.Kind == journal.KindPut && !sameValue(c.Blob, c.Link, w.Blob, w.Link) {
 				ov.del(rel)
 				s.cacheDirty = true
 				continue
@@ -2066,6 +2074,9 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 // two devices, still slips under the limit; make it a project setting (or
 // count at the hub) if that bites.
 const deleteWindow = 10 * time.Minute
+
+// lookupWinner is store.LookupWinner, swappable so a test can fail the read.
+var lookupWinner = (*store.Store).LookupWinner
 
 // redefinesApplied reports whether have re-uses the (device, seq) of an op in
 // applied for a DIFFERENT op. That slot is an op's identity within a journal —
