@@ -279,7 +279,30 @@ func newDesktopHandler() (http.Handler, func() error) {
 	mux.HandleFunc("GET /api/desktop/p/{project}/absent", handleDesktopAbsent)
 	mux.HandleFunc("POST /api/desktop/p/{project}/open", guarded(handleDesktopOpen))
 	mux.Handle("/", localHandler)
-	return mux, vb.Close
+	return loopbackHostOnly(mux), vb.Close
+}
+
+// loopbackHostOnly refuses every request whose Host is not this listener's own
+// loopback address (127.0.0.1:<port> or localhost:<port>). The sidecar sits on
+// a fixed port, so without it a page on evil.example:8990 whose name rebinds
+// to 127.0.0.1 is same-origin with the app: it passes originGuard (Origin
+// matches Host), may set X-Bdrive-Desktop itself, and could read files or
+// launch them through /open. One check here covers every route.
+func loopbackHostOnly(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		host, port, err := net.SplitHostPort(r.Host)
+		ok := err == nil && local != nil && (host == "127.0.0.1" || strings.EqualFold(host, "localhost"))
+		if ok {
+			_, lport, lerr := net.SplitHostPort(local.String())
+			ok = lerr == nil && port == lport
+		}
+		if !ok {
+			http.Error(w, "this server answers only on its own loopback address", http.StatusMisdirectedRequest)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 type bufferedResponseWriter struct {

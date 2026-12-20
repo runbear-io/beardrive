@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,7 +73,15 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 	os.MkdirAll(filepath.Join(hubStore, p.ID, "journal"), 0o755)
 	os.MkdirAll(filepath.Join(hubStore, p.ID, "blobs"), 0o755)
 	os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", blob), body, 0o644)
-	line, err := journal.Marshal([]journal.Op{op})
+	// Same bytes at paths the test then shadows on disk: a symlink out of the
+	// mount, a directory, and a file under a symlinked parent folder.
+	ops := []journal.Op{op}
+	for i, rel := range []string{"media/link.txt", "media/dir.txt", "outlink/x.txt"} {
+		o := op
+		o.Seq, o.Lamport, o.Path = int64(i+2), int64(i+2), rel
+		ops = append(ops, o)
+	}
+	line, err := journal.Marshal(ops)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +120,7 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AppendOps("seed", []journal.Op{op}); err != nil {
+	if err := st.AppendOps("seed", ops); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -153,7 +162,7 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 		return resp.StatusCode, string(out)
 	}
 
-	if got := absent(); !slices.Equal(got, []string{filePath}) {
+	if got := absent(); !slices.Equal(got, []string{"media/dir.txt", "media/link.txt", filePath}) {
 		t.Fatalf("absent before open = %v, want [%s]", got, filePath)
 	}
 	if code, _ := open(filePath, false, false); code != http.StatusForbidden {
@@ -183,12 +192,81 @@ func TestDesktopOpenHydratesAnAbsentFile(t *testing.T) {
 	if !slices.Equal(opened, []string{abs}) {
 		t.Fatalf("opened %v, want [%s]", opened, abs)
 	}
-	if got := absent(); len(got) != 0 {
-		t.Fatalf("absent after open = %v, want none", got)
+	if got := absent(); slices.Contains(got, filePath) {
+		t.Fatalf("absent after open = %v, still lists %s", got, filePath)
 	}
 	// Reveal on a file already on disk: no download, Finder only.
 	code, out = open(filePath, true, true)
 	if code != 200 || !strings.Contains(out, `"downloaded":false`) || !slices.Equal(revealed, []string{abs}) {
 		t.Fatalf("reveal: %d %s, revealed %v", code, out, revealed)
+	}
+
+	// A tracked file the user deleted is a local delete, not "on hub", and
+	// Open refuses it rather than bringing it back.
+	if err := os.Remove(abs); err != nil {
+		t.Fatal(err)
+	}
+	if got := absent(); slices.Contains(got, filePath) {
+		t.Fatalf("a locally deleted tracked file is listed as on hub: %v", got)
+	}
+	opened = nil
+	if code, out := open(filePath, false, true); code != http.StatusConflict || len(opened) != 0 {
+		t.Fatalf("open of a locally deleted file: %d %s, opened %v; want 409, nothing launched", code, out, opened)
+	}
+	if _, err := os.Lstat(abs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("open brought a locally deleted file back: %v", err)
+	}
+
+	// Never follow anything out of the mount, never launch a non-file.
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("outside"), 0o644)
+	os.WriteFile(filepath.Join(outside, "x.txt"), body, 0o644)
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(folder, "media", "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(folder, "media", "dir.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(folder, "outlink")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"media/link.txt", "media/dir.txt", "outlink/x.txt"} {
+		for _, reveal := range []bool{false, true} {
+			opened, revealed = nil, nil
+			code, out := open(rel, reveal, true)
+			if code == 200 || len(opened)+len(revealed) != 0 {
+				t.Errorf("open %s (reveal=%v): %d %s, launched %v %v; want a refusal", rel, reveal, code, out, opened, revealed)
+			}
+		}
+	}
+}
+
+// The sidecar is a fixed loopback port, so a page on evil.example:8990 that
+// rebinds its name to 127.0.0.1 is "same-origin" with it. Every route refuses
+// a Host that is not this listener's own loopback address.
+func TestDesktopRefusesForeignHost(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	app := httptest.NewServer(desktopHandler())
+	defer app.Close()
+	port := app.URL[strings.LastIndex(app.URL, ":")+1:]
+	for host, want := range map[string]int{
+		"127.0.0.1:" + port:    200,
+		"localhost:" + port:    200,
+		"evil.example:" + port: http.StatusMisdirectedRequest,
+		"127.0.0.1:1":          http.StatusMisdirectedRequest,
+		"127.0.0.1":            http.StatusMisdirectedRequest,
+	} {
+		for _, path := range []string{"/api/config", "/api/desktop/status", "/"} {
+			req, _ := http.NewRequest("GET", app.URL+path, nil)
+			req.Host = host
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if (want == 200) != (resp.StatusCode < 400) || want != 200 && resp.StatusCode != want {
+				t.Errorf("GET %s with Host %q: %d, want %d", path, host, resp.StatusCode, want)
+			}
+		}
 	}
 }
