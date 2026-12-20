@@ -73,7 +73,7 @@ func CommentResult(thread string, resolve bool, reply []byte, show func(string) 
 	}
 	verb := "added"
 	switch {
-	case thread == "":
+	case strings.TrimSpace(thread) == "":
 	case resolve:
 		verb = "resolved"
 	default:
