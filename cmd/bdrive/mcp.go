@@ -28,9 +28,11 @@ func mcpCmd() *cobra.Command {
 		Short: "Run a local MCP server for this project, or manage hub MCP connections",
 		Long: `With no subcommand, bdrive mcp is a local MCP server (stdio) for the synced
 project containing the current folder (or --folder). Its tools have the hub
-MCP's names — list, read, glob, grep, write, edit, delete, move, history, restore —
-and read files from disk, from the local cache, or, for files lazy mode keeps
-on the hub (bdrive lazy), from the hub. report_bug returns a prefilled GitHub
+MCP's names — list, read, glob, grep, write, edit, delete, move, history,
+restore, comments, comment — and read files from disk, from the local cache, or, for
+files lazy mode keeps on the hub (bdrive lazy), from the hub. comments and
+comment list, leave, reply to and resolve review comments on the hub with this
+device's token; offline they answer that comments need the hub. report_bug returns a prefilled GitHub
 issue link for the user to open; it sends nothing. Register it with an agent, e.g.:
 
   claude mcp add beardrive -- bdrive mcp --folder /path/to/project

@@ -131,6 +131,12 @@ func TestAppKeyReadsOnlyWhatItIsGranted(t *testing.T) {
 		{"GET", "/api/p/" + pid + "/file?path=notes/plan.md"},
 		{"PUT", "/api/p/" + pid + "/upload/content?path=x.json"},
 		{"GET", "/api/p/" + pid + "/events"},
+		// Comments need only read, which this key holds: the app gate, not
+		// the level, must be what refuses them.
+		{"GET", "/api/p/" + pid + "/comments"},
+		{"POST", "/api/p/" + pid + "/comments"},
+		{"POST", "/api/p/" + pid + "/comments/0123456789ab"},
+		{"DELETE", "/api/p/" + pid + "/comments/0123456789ab"},
 		{"GET", "/api/projects"},
 		{"GET", "/api/orgs/" + org + "/apps"},
 		{"PUT", "/api/p/" + pid + "/permissions/" + principal},

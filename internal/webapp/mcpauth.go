@@ -1115,14 +1115,16 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 	// note that says only "read". Disabled inputs are not submitted, which is
 	// fine: authorize takes read-only from the scope, not from this box.
 	note := fmt.Sprintf(`%s will be able to read and change files in the projects you select, acting as you
-(only read, if you tick Read only). Folders you cannot see stay hidden.`, html.EscapeString(name))
+(only read, if you tick Read only). Either way it can post, reply to and resolve comments as you.
+Folders you cannot see stay hidden.`, html.EscapeString(name))
 	if scopeReadOnly(r) {
 		checked = " checked disabled"
 		note = fmt.Sprintf(`%s asked for read-only access. It will be able to read files in the projects you select,
-acting as you, but not change them. Folders you cannot see stay hidden.`, html.EscapeString(name))
+acting as you, but not change them. It can still post, reply to and resolve comments as you.
+Folders you cannot see stay hidden.`, html.EscapeString(name))
 	}
 	fmt.Fprintf(&b, `
-<label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, but not write, edit, move, delete or restore them.</small></span></label>
+<label class=ro><input type=checkbox name=read_only value=1%s><span>Read only<small>It can list, read and search files, and post, reply to and resolve comments as you, but not write, edit, move, delete or restore files.</small></span></label>
 <p class=note>%s</p>
 <div class=row><a class=btn href="/">Cancel</a>
 <button class=go type=submit>Connect selected projects</button></div>

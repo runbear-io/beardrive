@@ -225,6 +225,7 @@ func TestMCPConnectAndListTools(t *testing.T) {
 		"list": false, "read": false, "glob": false, "grep": false,
 		"write": false, "edit": false, "delete": false, "move": false,
 		"history": false, "restore": false, "query": false, "describe": false,
+		"comments": false, "comment": false,
 	}
 	for _, tl := range tools.Tools {
 		if _, ok := want[tl.Name]; !ok {
@@ -256,8 +257,10 @@ func TestMCPToolsDeclareTitleAndSafety(t *testing.T) {
 	}
 	readOnly := map[string]bool{
 		"list": true, "read": true, "glob": true, "grep": true,
-		"history": true, "query": true, "describe": true,
+		"history": true, "query": true, "describe": true, "comments": true,
 	}
+	// Changes hub state but never a file: neither hint may claim otherwise.
+	noteOnly := map[string]bool{"comment": true}
 	for _, tl := range tools.Tools {
 		a := tl.Annotations
 		if tl.Title == "" || a == nil || a.Title == "" {
@@ -265,7 +268,11 @@ func TestMCPToolsDeclareTitleAndSafety(t *testing.T) {
 			continue
 		}
 		destructive := a.DestructiveHint != nil && *a.DestructiveHint
-		if readOnly[tl.Name] {
+		if noteOnly[tl.Name] {
+			if a.ReadOnlyHint || destructive {
+				t.Errorf("tool %q changes no file but is annotated readOnly=%v destructive=%v", tl.Name, a.ReadOnlyHint, destructive)
+			}
+		} else if readOnly[tl.Name] {
 			if !a.ReadOnlyHint || destructive {
 				t.Errorf("tool %q reads only but is not annotated readOnlyHint", tl.Name)
 			}
