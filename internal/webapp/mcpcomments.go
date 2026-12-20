@@ -242,7 +242,10 @@ func (s *Server) mcpComment(ctx context.Context, in commentIn) (string, error) {
 			ids = append(ids, p.ID)
 		}
 	} else {
-		project, r := s.splitPath(ctx, in.Path)
+		project, r, err := s.splitPath(ctx, in.Path)
+		if err != nil {
+			return "", err
+		}
 		if project == "" {
 			return "", fmt.Errorf("path must name a file inside a project, e.g. /%s/README.md", exampleProject(s, ctx))
 		}
@@ -265,6 +268,10 @@ func (s *Server) mcpComment(ctx context.Context, in commentIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// Only a 404 moves on: handleCommentUpdate answers a hidden or absent
+		// thread with the same 404, and before that only project-independent
+		// 400s. A project-specific refusal added there (403, quota) would end
+		// the search here and hide a thread in a later project.
 		if w.code == http.StatusNotFound && i < len(ids)-1 {
 			continue // not this project's thread
 		}

@@ -265,21 +265,62 @@ func splitMCPPath(p string) (project, rest string) {
 // one project, a relative path ("media", "docs/a.md") means a path in that
 // project, as it does on the local `bdrive mcp`. Only a path WITHOUT a
 // leading slash: "/x/..." always names project x, so "/<another project>/a"
-// stays "no such project" rather than becoming a folder in this one. A
-// relative first segment that names the project still reads as the project.
-func (s *Server) splitPath(ctx context.Context, p string) (project, rest string) {
+// stays "no such project" rather than becoming a folder in this one.
+//
+// A relative first segment that names the project still reads as the
+// project (older clients drop the slash) — unless that segment is also a
+// path in the project, where "wiki/old.md" means two different files and a
+// guess deletes the wrong one. That is refused. The check reads the whole
+// fold, hidden paths included, and the refusal echoes only what was typed, so
+// it reads the same whether the caller can see the path or not.
+func (s *Server) splitPath(ctx context.Context, p string) (project, rest string, err error) {
 	project, rest = splitMCPPath(p)
 	if project == "" || strings.HasPrefix(strings.TrimSpace(p), "/") {
-		return project, rest
+		return project, rest, nil
 	}
 	ps := s.grantProjects(ctx)
 	if len(ps) != 1 {
-		return project, rest
+		return project, rest, nil
 	}
-	if _, err := s.resolveProject(ctx, project); err == nil {
-		return project, rest
+	relative := strings.Trim(strings.TrimSpace(p), "/")
+	if _, err := s.resolveProject(ctx, project); err != nil {
+		return ps[0].ID, relative, nil
 	}
-	return ps[0].ID, strings.Trim(strings.TrimSpace(p), "/")
+	for _, seg := range []string{project, ps[0].Name} {
+		if taken, err := s.pathInProject(ctx, ps[0].ID, seg); err != nil {
+			return "", "", err
+		} else if taken {
+			label := s.projectLabels(ctx)[ps[0].ID]
+			return "", "", fmt.Errorf("%q is ambiguous: %q names this project and may also be a path in it. "+
+				"Write /%s/%s for a path in the project folder named %s, or /%s/%s for the project's own %s",
+				p, project, label, relative, project, label, rest, rest)
+		}
+	}
+	return project, rest, nil
+}
+
+// pathInProject reports whether p is a file or a folder in the project's
+// fold, whoever can see it: callers must never put that answer in words.
+func (s *Server) pathInProject(ctx context.Context, project, p string) (bool, error) {
+	if p == "" || strings.Contains(p, "/") {
+		return false, nil
+	}
+	v, _, _, rs, err := s.projectOpReq(ctx, project, PermRead)
+	if err != nil {
+		return false, err
+	}
+	if rs != nil {
+		if _, isFile, err := rs.ops.LiveFile(ctx, rs.project, p); err != nil || isFile {
+			return isFile, err
+		}
+		return rs.ops.HasLivePrefix(ctx, rs.project, p+"/", pathFilter{})
+	}
+	snap, err := v.snapshot(ctx)
+	if err != nil {
+		return false, err
+	}
+	_, isFile := snap.files[p]
+	return isFile || hasPrefixIn(snap.files, p+"/"), nil
 }
 
 // splitGranted is splitMCPPath plus the grant check, for the tools that reach
@@ -289,7 +330,9 @@ func (s *Server) splitPath(ctx context.Context, p string) (project, rest string)
 // caller was not asking about. The natively-implemented tools get the same
 // answer from projectReq; this is that rule for the routed ones.
 func (s *Server) splitGranted(ctx context.Context, p string) (project, rest string, err error) {
-	project, rest = s.splitPath(ctx, p)
+	if project, rest, err = s.splitPath(ctx, p); err != nil {
+		return "", "", err
+	}
 	if project == "" || rest == "" {
 		return "", "", fmt.Errorf("path must name a file inside a project, e.g. /%s/README.md", exampleProject(s, ctx))
 	}
@@ -952,7 +995,10 @@ func (s *Server) mcpData(ctx context.Context, project, verb string, body any) (s
 // ---- read-side tools (native) ----
 
 func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
-	project, rest := s.splitPath(ctx, in.Path)
+	project, rest, err := s.splitPath(ctx, in.Path)
+	if err != nil {
+		return "", err
+	}
 	if project == "" {
 		ps := s.grantProjects(ctx)
 		if len(ps) == 0 {
@@ -1001,7 +1047,7 @@ func (s *Server) mcpList(ctx context.Context, in listIn) (string, error) {
 		}
 		return b.String(), nil
 	}
-	project, err := s.resolveProject(ctx, project)
+	project, err = s.resolveProject(ctx, project)
 	if err != nil {
 		return "", err
 	}
@@ -1683,7 +1729,10 @@ func scanBlob(rc io.Reader, re *regexp.Regexp, ctx int, onMatch func(line int, t
 
 // resolveSearchTargets resolves the project slice and sub-path for search tools.
 func (s *Server) resolveSearchTargets(ctx context.Context, searchPath string) ([]Project, string, error) {
-	project, rest := s.splitPath(ctx, searchPath)
+	project, rest, err := s.splitPath(ctx, searchPath)
+	if err != nil {
+		return nil, "", err
+	}
 	targets := s.grantProjects(ctx)
 	if project != "" {
 		id, err := s.resolveProject(ctx, project)
@@ -1961,7 +2010,7 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 	// "/p/" looks exactly like the folder form that DOES work ("/p/tmp/"), so
 	// the generic "path must name a file" hint reads as a syntax complaint
 	// about a request that is really being refused on purpose.
-	if proj, rest := s.splitPath(ctx, in.Path); proj != "" && rest == "" {
+	if proj, rest, err := s.splitPath(ctx, in.Path); err == nil && proj != "" && rest == "" {
 		return "", fmt.Errorf("%s is a whole project; this tool deletes files and folders inside one. "+
 			"Delete the project from the hub if that is what you mean", in.Path)
 	}
@@ -2054,12 +2103,18 @@ func (s *Server) mcpDelete(ctx context.Context, in deleteIn) (string, error) {
 }
 
 func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
-	fromP, fromR := s.splitPath(ctx, in.From)
-	toP, toR := s.splitPath(ctx, in.To)
+	fromP, fromR, err := s.splitPath(ctx, in.From)
+	if err != nil {
+		return "", err
+	}
+	toP, toR, err := s.splitPath(ctx, in.To)
+	if err != nil {
+		return "", err
+	}
 	if fromP == "" || fromR == "" || toP == "" || toR == "" {
 		return "", fmt.Errorf("both from and to must name a file inside a project")
 	}
-	fromP, err := s.resolveProject(ctx, fromP)
+	fromP, err = s.resolveProject(ctx, fromP)
 	if err != nil {
 		return "", err
 	}

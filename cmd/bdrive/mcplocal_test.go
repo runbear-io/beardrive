@@ -890,7 +890,8 @@ func TestLocalMCPMoveTakenSaysTheEndpointSentence(t *testing.T) {
 func TestLocalMCPCommentOnAnUnpushedFileSaysRetry(t *testing.T) {
 	m := testLocalMCP(t)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "no such file", http.StatusNotFound)
+		// Any wording: the hint keys on the 404, not the hub's text.
+		http.Error(w, "file not found here", http.StatusNotFound)
 	}))
 	defer hub.Close()
 	m.v.proj.Remote = hub.URL + "/p/proj1"
@@ -903,7 +904,30 @@ func TestLocalMCPCommentOnAnUnpushedFileSaysRetry(t *testing.T) {
 		t.Fatalf("comment on an unpushed file: %v", err)
 	}
 	// A file that is nowhere still gets the hub's own words.
-	if _, err := m.comment(ctx, lComment{Path: "nope.md", Text: "hi"}); err == nil || err.Error() != "no such file" {
+	if _, err := m.comment(ctx, lComment{Path: "nope.md", Text: "hi"}); err == nil || err.Error() != "file not found here" {
 		t.Fatalf("comment on a missing file: %v", err)
+	}
+}
+
+// A move the destination refuses downloads nothing: the on-hub source stays
+// on the hub, whatever the reason the move was refused.
+func TestLocalMCPRefusedMoveLeavesTheOnHubSourceOnTheHub(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "taken.md", Content: "T\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(m.v.root, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.v.sess.Cycle(ctx)
+	onHubFile(t, m, "media/report.txt", "REPORT\n")
+	for _, to := range []string{"taken.md", "dir", "taken.md/x.md"} {
+		if _, err := m.move(ctx, lMove{From: "media/report.txt", To: to}); err == nil {
+			t.Fatalf("move onto %s succeeded", to)
+		}
+		if _, err := os.Lstat(filepath.Join(m.v.root, "media", "report.txt")); !os.IsNotExist(err) {
+			t.Fatalf("refused move onto %s downloaded the source: %v", to, err)
+		}
 	}
 }

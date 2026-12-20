@@ -77,3 +77,47 @@ func TestMCPMoveTakenSaysTheEndpointSentence(t *testing.T) {
 		t.Fatalf("taken destination: isErr=%v %q", isErr, out)
 	}
 }
+
+// A relative path whose first segment is BOTH the project's name and a path
+// in the project means two different files. It is refused, never guessed:
+// read as the project it once deleted root old.md for "WIKI/old.md" while
+// wiki/old.md stayed. The refusal echoes only what the caller typed, so a
+// hidden wiki/ reads the same as a visible one. With no such path, the old
+// slashless "<project>/x" form still names the project.
+func TestMCPRelativePathNamingProjectAndFolderIsAmbiguous(t *testing.T) {
+	f := newMCPHub(t)
+	root := "/" + f.wiki.ID // the fixture project is named "wiki"
+	alice := f.session(f.connect("alice", f.wiki.ID))
+	mustCall(t, alice, "write", map[string]any{"path": root + "/notes/x.md", "content": "x\n"})
+	if out := mustCall(t, alice, "read", map[string]any{"path": "wiki/notes/x.md"}); !strings.Contains(out, "x") {
+		t.Fatalf("slashless <project>/x with no wiki/ path: %s", out)
+	}
+	mustCall(t, alice, "write", map[string]any{"path": root + "/old.md", "content": "root\n"})
+	mustCall(t, alice, "write", map[string]any{"path": root + "/wiki/old.md", "content": "folder\n"})
+	var aliceText string
+	for _, p := range []string{"WIKI/old.md", "wiki/old.md"} {
+		for _, tool := range []string{"delete", "read"} {
+			out, isErr := callTool(t, alice, tool, map[string]any{"path": p})
+			if !isErr || !strings.Contains(out, "ambiguous") {
+				t.Fatalf("%s %s: isErr=%v %s", tool, p, isErr, out)
+			}
+			if p == "wiki/old.md" && tool == "delete" {
+				aliceText = out
+			}
+		}
+	}
+	if !liveIn(t, f, "old.md") || !liveIn(t, f, "wiki/old.md") {
+		t.Fatal("an ambiguous delete removed a file")
+	}
+	if rec := doAs(t, f.h, "PUT", "/api/p/"+f.wiki.ID+"/folders",
+		map[string]any{"prefix": "wiki/", "default": PermNone}, f.cookies["alice"]); rec.Code != 200 {
+		t.Fatalf("set folder rule: %d %s", rec.Code, rec.Body)
+	}
+	bob := f.session(f.connect("bob", f.wiki.ID))
+	if out, _ := callTool(t, bob, "delete", map[string]any{"path": "wiki/old.md"}); out != aliceText {
+		t.Fatalf("hidden wiki/ reads differently:\n bob:   %q\n alice: %q", out, aliceText)
+	}
+	if !liveIn(t, f, "old.md") {
+		t.Fatal("bob's ambiguous delete removed root old.md")
+	}
+}

@@ -65,10 +65,19 @@ func (m *localMCP) commentAPI(method, sub string, body []byte) ([]byte, string, 
 		if len(msg) > 400 {
 			msg = msg[:400]
 		}
-		return nil, "", "", fmt.Errorf("%s", msg)
+		return nil, "", "", hubErr{resp.StatusCode, msg}
 	}
 	return data, server, project, nil
 }
+
+// hubErr is a comment API refusal: the hub's own text, plus its status so a
+// caller can branch without matching words.
+type hubErr struct {
+	code int
+	msg  string
+}
+
+func (e hubErr) Error() string { return e.msg }
 
 func (m *localMCP) comments(_ context.Context, in lComments) (string, error) {
 	status, err := webapp.CommentsStatus(in.Status)
@@ -109,7 +118,8 @@ func (m *localMCP) comment(_ context.Context, in lComment) (string, error) {
 	if err != nil {
 		// Write-then-comment: the file is here and syncs, the push just has
 		// not landed on the hub yet.
-		if in.Thread == "" && err.Error() == "no such file" && m.v.sess.Writable(rel) == nil {
+		var he hubErr
+		if in.Thread == "" && errors.As(err, &he) && he.code == http.StatusNotFound && m.v.sess.Writable(rel) == nil {
 			if fi, serr := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(rel))); serr == nil && fi.Mode().IsRegular() {
 				return "", fmt.Errorf("%s is not on the hub yet — retry in a few seconds", rel)
 			}

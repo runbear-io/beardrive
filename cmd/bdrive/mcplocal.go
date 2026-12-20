@@ -957,19 +957,26 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		if _, known := m.v.ix.Files[from]; !known {
 			return "", fmt.Errorf("no such file: %s", from)
 		}
-		// Hydrated first (design §3.3), so the scan sees its blob at `to`.
-		if fi, err = m.hydrate(ctx, from); err != nil {
-			return "", err
-		}
+		// On the hub: hydrated (design §3.3) only once every check on `to`
+		// has passed, so a refused move downloads nothing.
+		fi, err = nil, nil
 	}
 	if err != nil {
 		return "", err
 	}
-	if fi.IsDir() {
-		return "", fmt.Errorf("%s is a folder; move handles one file at a time", from)
+	sourceIsFile := func() error {
+		if fi.IsDir() {
+			return fmt.Errorf("%s is a folder; move handles one file at a time", from)
+		}
+		if !fi.Mode().IsRegular() || !store.UnderRoot(m.v.root, filepath.Dir(absFrom)) {
+			return fmt.Errorf("%s is not a file", from)
+		}
+		return nil
 	}
-	if !fi.Mode().IsRegular() || !store.UnderRoot(m.v.root, filepath.Dir(absFrom)) {
-		return "", fmt.Errorf("%s is not a file", from)
+	if fi != nil {
+		if err := sourceIsFile(); err != nil {
+			return "", err
+		}
 	}
 	for _, p := range []string{from, to} {
 		if err := m.v.sess.Writable(p); err != nil {
@@ -1007,6 +1014,15 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		}
 		if known || onDisk && !afi.IsDir() {
 			return "", fmt.Errorf("cannot move to %s: %s is a file, so it cannot also be a folder", to, a)
+		}
+	}
+	if fi == nil {
+		// Hydrated so the scan sees its blob at `to`.
+		if fi, err = m.hydrate(ctx, from); err != nil {
+			return "", err
+		}
+		if err := sourceIsFile(); err != nil {
+			return "", err
 		}
 	}
 	// Same reason as delete: a source the scan does not track yet would
