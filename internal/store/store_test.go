@@ -89,7 +89,8 @@ func TestJournalAndState(t *testing.T) {
 	// SyncState holding a slice can no longer be compared with !=, and the
 	// scope a device is holding is exactly the field a silent drop would
 	// widen back to "everything is writable".
-	st := SyncState{Lamport: 7, PushedOps: 3, OwnMaxSeq: 12, ConflictOpCount: 4, ReadOnly: []string{"locked/"}, ScopeTag: "t1"}
+	st := SyncState{Lamport: 7, PushedOps: 3, OwnMaxSeq: 12, ConflictOpCount: 4, ReadOnly: []string{"locked/"}, ScopeTag: "t1",
+		HeldDeletes: map[string]int{"m1": 25}, RecentDeletes: map[string][]DeleteBatch{"m1": {{At: 100, N: 3}}}}
 	if err := s.SaveSync(st); err != nil {
 		t.Fatal(err)
 	}

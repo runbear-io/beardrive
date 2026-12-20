@@ -645,3 +645,38 @@ func TestPruneRevalidatesUnderWriter(t *testing.T) {
 		})
 	}
 }
+
+// A schema-3 volume gains sync_state.deletes_json, and the large-delete hold
+// round-trips through it.
+func TestSyncStateDeletesColumnUpgrade(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "volume")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.w.Exec(`ALTER TABLE sync_state DROP COLUMN deletes_json`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.w.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	st, err := s.LoadSync()
+	if err != nil || st.HeldDeletes != nil {
+		t.Fatalf("upgraded LoadSync = %+v, %v", st, err)
+	}
+	st.SetHeldDeletes("m1", 21)
+	if err := s.SaveSync(st); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadSync(); err != nil || got.HeldDeletes["m1"] != 21 {
+		t.Fatalf("held deletes after upgrade = %+v, %v", got.HeldDeletes, err)
+	}
+}
