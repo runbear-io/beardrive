@@ -428,8 +428,8 @@ func staleSHA(rel, want, have string) error {
 	return fmt.Errorf("%s changed since you read it (now sha:%s); read it again and redo the change", rel, have)
 }
 
-// mcpBeforeRename is a test seam: it runs between put's final check and its
-// rename, where an outside writer would race.
+// mcpBeforeRename is a test seam: it runs between put's (or move's) final
+// check and its rename or link, where an outside writer would race.
 var mcpBeforeRename func()
 
 // nowSHA is the sha of rel as it stands right now: the working file when on
@@ -942,6 +942,15 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 			return "", fmt.Errorf("%s is a folder; name a file inside it instead (e.g. %s/<name>)", to, to)
 		}
 	}
+	// And the reverse, as the hub's /move checks it: a parent that is a file —
+	// on disk or kept on the hub — cannot also be a folder.
+	for a := to; strings.Contains(a, "/"); {
+		a = a[:strings.LastIndexByte(a, '/')]
+		_, known := m.v.ix.Files[a]
+		if afi, err := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(a))); known || err == nil && !afi.IsDir() {
+			return "", fmt.Errorf("cannot move to %s: %s is a file, so it cannot also be a folder", to, a)
+		}
+	}
 	// Same reason as delete: a source the scan does not track yet would
 	// vanish locally while the hub keeps it. Journal it first.
 	if _, known := m.v.ix.Files[from]; known && !m.v.ix.Materialized(from) {
@@ -955,25 +964,45 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 			return "", fmt.Errorf("%s is not synced from this device yet; try again after the next sync", from)
 		}
 	}
+	// link(2) then unlink, never rename(2): link fails if anything appeared
+	// at the destination since the check, so a move never clobbers. Under the
+	// volume lock so a scan never sees the file at both paths — and folders
+	// are made only once every check has passed, and removed again if the
+	// move then fails.
+	unlock, locked := m.v.sess.Store.LockWithin(30 * time.Second)
+	if !locked {
+		return "", fmt.Errorf("a sync cycle kept this project busy; nothing was moved — try again")
+	}
+	defer unlock()
 	// Containment before AND after MkdirAll, as in put: MkdirAll follows
 	// symlinks.
 	if !store.UnderRoot(m.v.root, filepath.Dir(absTo)) {
 		return "", fmt.Errorf("%s: not a path in this project", to)
 	}
+	var made []string // folders this move creates, deepest first
+	for d := filepath.Dir(absTo); d != m.v.root; d = filepath.Dir(d) {
+		if _, err := os.Lstat(d); err == nil {
+			break
+		}
+		made = append(made, d)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			for _, d := range made {
+				os.Remove(d) // only ever empty; a folder someone filled meanwhile stays
+			}
+		}
+	}()
 	if err := os.MkdirAll(filepath.Dir(absTo), 0o755); err != nil {
 		return "", err
 	}
 	if !store.UnderRoot(m.v.root, filepath.Dir(absTo)) {
 		return "", fmt.Errorf("%s: not a path in this project", to)
 	}
-	// link(2) then unlink, never rename(2): link fails if anything appeared
-	// at the destination since the check, so a move never clobbers. Under the
-	// volume lock so a scan never sees the file at both paths.
-	unlock, locked := m.v.sess.Store.LockWithin(30 * time.Second)
-	if !locked {
-		return "", fmt.Errorf("a sync cycle kept this project busy; nothing was moved — try again")
+	if mcpBeforeRename != nil {
+		mcpBeforeRename()
 	}
-	defer unlock()
 	if err := os.Link(absFrom, absTo); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
@@ -984,6 +1013,7 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		os.Remove(absTo)
 		return "", err
 	}
+	ok = true
 	daemon.WakeSupervisor()
 	return fmt.Sprintf("moved %s → %s; it syncs within seconds", from, to), nil
 }

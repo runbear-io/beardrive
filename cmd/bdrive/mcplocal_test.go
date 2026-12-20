@@ -725,3 +725,55 @@ func TestLocalMCPMoveRefusesALazyDestination(t *testing.T) {
 		t.Fatalf("refused move created the destination: %v", err)
 	}
 }
+
+// A parent of the destination that lazy mode keeps on the hub as a FILE is
+// still a file: making it a folder here would journal docs/x next to the file
+// docs, the clash the hub's /move refuses. Refused, and no folder is made.
+func TestLocalMCPMoveRefusesALazyParentFile(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "a.md", Content: "A\n"}); err != nil {
+		t.Fatal(err)
+	}
+	m.v.sess.Cycle(ctx)
+	if err := m.v.sess.Store.AppendRemoteOps("teammate", []journal.Op{{
+		Seq: 1, Lamport: 99, Time: time.Now(), Device: "teammate", Kind: journal.KindPut,
+		Path: "docs", Blob: strings.Repeat("d", 64), Size: 1 << 20,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.v.refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.move(ctx, lMove{From: "a.md", To: "docs/sub/a.md"}); err == nil || !strings.Contains(err.Error(), "is a file") {
+		t.Fatalf("move under a lazy file: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(m.v.root, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("refused move created a folder over the lazy file: %v", err)
+	}
+}
+
+// A move that fails after its checks leaves no folders it created behind.
+func TestLocalMCPFailedMoveLeavesNoNewFolders(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	if _, err := m.write(ctx, lWrite{Path: "a.md", Content: "A\n"}); err != nil {
+		t.Fatal(err)
+	}
+	m.v.sess.Cycle(ctx)
+	if err := os.MkdirAll(filepath.Join(m.v.root, "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The source vanishes between the checks and the link.
+	mcpBeforeRename = func() { os.Remove(filepath.Join(m.v.root, "a.md")) }
+	defer func() { mcpBeforeRename = nil }()
+	if _, err := m.move(ctx, lMove{From: "a.md", To: "keep/new/deeper/a.md"}); err == nil {
+		t.Fatal("move of a vanished source succeeded")
+	}
+	if _, err := os.Lstat(filepath.Join(m.v.root, "keep", "new")); !os.IsNotExist(err) {
+		t.Fatalf("failed move left keep/new behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "keep")); err != nil {
+		t.Fatalf("a folder that already existed was removed: %v", err)
+	}
+}
