@@ -291,16 +291,22 @@ func (s *Server) splitPath(ctx context.Context, p string) (project, rest string,
 			return "", "", err
 		} else if taken {
 			label := s.projectLabels(ctx)[ps[0].ID]
+			root := fmt.Sprintf("/%s/ for the project's root", label)
+			if rest != "" {
+				root = fmt.Sprintf("/%s/%s for %s at the project's root", label, rest, rest)
+			}
 			return "", "", fmt.Errorf("%q is ambiguous: %q names this project and may also be a path in it. "+
-				"Write /%s/%s for a path in the project folder named %s, or /%s/%s for the project's own %s",
-				p, project, label, relative, project, label, rest, rest)
+				"Write /%s/%s for the path inside the project, or %s",
+				p, project, label, relative, root)
 		}
 	}
 	return project, rest, nil
 }
 
-// pathInProject reports whether p is a file or a folder in the project's
-// fold, whoever can see it: callers must never put that answer in words.
+// pathInProject reports whether a top-level file or folder named p, in ANY
+// casing, is in the project's fold, whoever can see it: callers must never
+// put that answer in words. Any casing because a case-insensitive disk (the
+// local server on macOS) reads "WIKI" as the folder Wiki/.
 func (s *Server) pathInProject(ctx context.Context, project, p string) (bool, error) {
 	if p == "" || strings.Contains(p, "/") {
 		return false, nil
@@ -313,14 +319,33 @@ func (s *Server) pathInProject(ctx context.Context, project, p string) (bool, er
 		if _, isFile, err := rs.ops.LiveFile(ctx, rs.project, p); err != nil || isFile {
 			return isFile, err
 		}
-		return rs.ops.HasLivePrefix(ctx, rs.project, p+"/", pathFilter{})
+		if dir, err := rs.ops.HasLivePrefix(ctx, rs.project, p+"/", pathFilter{}); err != nil || dir {
+			return dir, err
+		}
+		// The upload twin checks' lookups: other casings (and NFC forms).
+		if err := rs.ops.ensureDirsReady(ctx, rs.project); err != nil {
+			return false, err
+		}
+		nfc, folded, err := rs.ops.findDirTwins(ctx, rs.project, p, pathFilter{})
+		if err != nil || len(nfc)+len(folded) > 0 {
+			return err == nil, err
+		}
+		nfc, folded, err = rs.ops.findFileTwins(ctx, rs.project, p, pathFilter{})
+		return err == nil && len(nfc)+len(folded) > 0, err
 	}
 	snap, err := v.snapshot(ctx)
 	if err != nil {
 		return false, err
 	}
-	_, isFile := snap.files[p]
-	return isFile || hasPrefixIn(snap.files, p+"/"), nil
+	// ponytail: O(files), only for a relative path whose first segment names
+	// the project on a small non-OpStore hub; index top-level names if needed.
+	for f := range snap.files {
+		top, _, _ := strings.Cut(f, "/")
+		if strings.EqualFold(top, p) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // splitGranted is splitMCPPath plus the grant check, for the tools that reach

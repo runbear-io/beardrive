@@ -57,7 +57,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: metadata conformance on postgres
-        run: go test ./internal/webapp -run 'Conformance|Pending|SQL|PostgresRelay|MoveEndpoint' -count=1 -v
+        run: go test ./internal/webapp -run 'Conformance|Pending|SQL|PostgresRelay|MoveEndpoint|MCPRelativePathAnyCasing' -count=1 -v
         env:
           BDRIVE_TEST_POSTGRES: postgres://bdrive:bdrive@localhost:5544/bdrive?sslmode=disable
 
