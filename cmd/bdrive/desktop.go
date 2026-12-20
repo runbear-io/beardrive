@@ -137,6 +137,7 @@ var desktopRoutes = []struct {
 	{"POST /api/p/{project}/store/sign", routeLocal, "refused: the local backend presigns nothing, and a device syncing this Mac talks to its hub directly"},
 	{"POST /api/p/{project}/restore", routeProxy, ""},
 	{"POST /api/p/{project}/remove", routeProxy, ""},
+	{"POST /api/p/{project}/move", routeProxy, ""},
 	{"POST /api/p/{project}/undo-run", routeProxy, ""},
 	{"PATCH /api/projects/{project}", routeProxy, ""},
 	{"DELETE /api/projects/{project}", routeProxy, ""},
