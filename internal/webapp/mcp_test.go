@@ -31,11 +31,12 @@ type mcpFixture struct {
 	h       http.Handler
 	cookies map[string]*http.Cookie
 	wiki    Project
+	root    string // the hub's file:// storage root; projects live under <root>/<id>
 }
 
 func newMCPHub(t *testing.T) *mcpFixture {
 	t.Helper()
-	h, srv, cookies, p, _ := permHubAt(t)
+	h, srv, cookies, p, root := permHubAt(t)
 	mcpAuth, err := OpenMCPAuth(filepath.Join(t.TempDir(), "mcp.json"), srv.SessionUser, srv.ConnectableProjects)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +48,7 @@ func newMCPHub(t *testing.T) *mcpFixture {
 	h = srv.Handler()
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
-	return &mcpFixture{t: t, srv: srv, ts: ts, h: h, cookies: cookies, wiki: p}
+	return &mcpFixture{t: t, srv: srv, ts: ts, h: h, cookies: cookies, wiki: p, root: root}
 }
 
 // connect runs the whole OAuth dance the way a real MCP client does —

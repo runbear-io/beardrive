@@ -62,7 +62,6 @@ const (
 	binaryScanHead = 8 << 10 // a NUL in the first 8 KB means "not text"
 	maxReadBytes   = 1 << 20
 	maxListEntries = 1000
-	maxMoveBytes   = 64 << 20
 	maxInlineImage = 1 << 20
 	// maxReadScan bounds a paged read. Past it a file is grep's problem, and
 	// the response says so rather than silently serving a prefix.
@@ -2029,9 +2028,9 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if fromP != toP {
 		return "", fmt.Errorf("move works within one project; copy the content across instead")
 	}
-	// from == to is a no-op, and it MUST be: move is write-then-delete, so
-	// moving a file onto itself wrote the bytes and then deleted the path it
-	// had just written — destroying the file and reporting "moved". Normalizing
+	// from == to is a no-op, and it MUST be: move is put-then-delete, so
+	// moving a file onto itself would put the path and then delete it —
+	// destroying the file and reporting "moved". Normalizing
 	// a batch of filenames is a stock agent task, and in any such batch the
 	// files already correctly named are exactly the ones this hit.
 	if fromR == toR {
@@ -2041,7 +2040,7 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	if err2 != nil {
 		return "", err2
 	}
-	fi, ok := pair[fromR]
+	_, ok := pair[fromR]
 	if !ok {
 		// A folder is a plausible thing to try to move, and "no such file"
 		// contradicts the listing the agent just saw.
@@ -2055,11 +2054,6 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 	// "create or overwrite" so clobbering there is the contract; move is
 	// documented as "move or rename", which does not imply destroying an
 	// unrelated file that happens to be in the way.
-	//
-	// ponytail: checked against the snapshot, so a file created in the gap
-	// between this check and the write is still overwritten. The journal keeps
-	// every version either way, and closing the race needs a conditional write
-	// the upload endpoint does not offer — add one there if this ever bites.
 	// A trailing slash on the destination reads as "move it INTO this folder"
 	// to anyone who types it, and silently created a FILE named after the
 	// folder. write refuses the same shape; move must agree.
@@ -2078,37 +2072,23 @@ func (s *Server) mcpMove(ctx context.Context, in moveIn) (string, error) {
 			"Delete it first if you mean to replace it, or move to a different path",
 			in.To, humanSize(victim.Size), short(victim.Blob))
 	}
-	_, v, err := s.projectVolume(fromP)
+	// One journaled write by the hub's device: put(to) with the source's own
+	// blob, then delete(from) — the two ops a local mv produces. No bytes are
+	// copied, so there is no size cap, and a move is not a loss, so it never
+	// counts toward the delete window (the daemon's hold reads a delete whose
+	// blob reappears elsewhere as a move the same way). The endpoint holds both
+	// ends in the append's compare-and-swap, so a file created at the
+	// destination after the check above is refused, not overwritten.
+	body, _ := json.Marshal(map[string]string{"from": fromR, "to": toR})
+	w, err := s.call(ctx, http.MethodPost, "/api/p/"+url.PathEscape(fromP)+"/move", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
-	// Bounded: move is a read-and-rewrite (the hub has no rename endpoint), so
-	// an unbounded ReadAll here would pull an arbitrarily large blob into the
-	// hub's memory on one tool call. Every other reader in this file is
-	// capped; this one was not.
-	if fi.Size > maxMoveBytes {
-		return "", fmt.Errorf("%s is %s; move copies content and is capped at %s. "+
-			"Use the viewer or a synced device for files this large",
-			in.From, humanSize(fi.Size), humanSize(maxMoveBytes))
+	if w.code == http.StatusNotFound {
+		return "", fmt.Errorf("no such file: %s", in.From)
 	}
-	rc, err := v.source.Open(ctx, fromR, fi)
-	if err != nil {
-		return "", err
-	}
-	data, err := io.ReadAll(io.LimitReader(rc, maxMoveBytes+1))
-	rc.Close()
-	if err != nil {
-		return "", err
-	}
-	// ponytail: write-then-delete, not an atomic rename — the hub has no move
-	// endpoint, and a put + delete is exactly what one would journal anyway.
-	// The window where both paths exist is one cycle; if a crash lands in it,
-	// the copy survives and nothing is lost.
-	if _, err := s.putFile(ctx, toP, toR, data, "wrote", ""); err != nil {
-		return "", err
-	}
-	if _, err := s.mcpDelete(ctx, deleteIn{Path: in.From}); err != nil {
-		return "", fmt.Errorf("copied to %s but could not remove %s: %w", in.To, in.From, err)
+	if w.code < 200 || w.code >= 300 {
+		return "", fmt.Errorf("could not move %s: %w", in.From, callErr(w))
 	}
 	return fmt.Sprintf("moved %s → %s\n%s%s", in.From, in.To, urlLine(ctx, toP, toR),
 		s.guideLine(ctx, toP, nil, toR)), nil

@@ -641,3 +641,52 @@ func TestLocalMCPSameContentRetryCannotReleaseTheQuarantine(t *testing.T) {
 		t.Fatal("the refused write synced after a same-content retry")
 	}
 }
+
+// move is mv inside the folder: the next scan journals put(to) + delete(from)
+// with one blob. It refuses the hub's refusals — an existing destination, a
+// folder, a read-only folder at either end — and touches neither path then.
+func TestLocalMCPMove(t *testing.T) {
+	m := testLocalMCP(t)
+	ctx := context.Background()
+	for p, body := range map[string]string{"a.md": "A\n", "b.md": "B\n", "locked/c.md": "C\n"} {
+		if _, err := m.write(ctx, lWrite{Path: p, Content: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.v.sess.Cycle(ctx)
+	st, _ := m.v.sess.Store.LoadSync()
+	st.ReadOnly = []string{"locked/"}
+	if err := m.v.sess.Store.SaveSync(st); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ from, to, want string }{
+		{"a.md", "b.md", "already exists"},
+		{"a.md", "locked/a.md", "read-only"},
+		{"locked/c.md", "c.md", "read-only"},
+		{"nope.md", "x.md", "no such file"},
+	} {
+		if _, err := m.move(ctx, lMove{From: c.from, To: c.to}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("move %s → %s: %v, want %q", c.from, c.to, err, c.want)
+		}
+	}
+	if _, err := m.move(ctx, lMove{From: "a.md", To: "docs/a.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "a.md")); !os.IsNotExist(err) {
+		t.Fatalf("source still on disk: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(m.v.root, "docs", "a.md")); string(b) != "A\n" {
+		t.Fatalf("destination = %q", b)
+	}
+	m.v.sess.Cycle(ctx)
+	want, _ := fileSHAOf("A\n")
+	ops, _ := m.v.sess.Store.DeviceOps("dev")
+	var put, del bool
+	for _, op := range ops {
+		put = put || op.Kind == "put" && op.Path == "docs/a.md" && op.Blob == want
+		del = del || op.Kind == "delete" && op.Path == "a.md"
+	}
+	if !put || !del {
+		t.Fatalf("journal after move: put=%v delete=%v", put, del)
+	}
+}

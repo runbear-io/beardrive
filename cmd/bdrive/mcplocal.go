@@ -128,6 +128,10 @@ type lEdit struct {
 type lPath struct {
 	Path string `json:"path" jsonschema:"File path relative to the project root"`
 }
+type lMove struct {
+	From string `json:"from" jsonschema:"File path to move, relative to the project root"`
+	To   string `json:"to" jsonschema:"Destination file path, relative to the project root"`
+}
 type lHistory struct {
 	Path  string `json:"path" jsonschema:"File path relative to the project root"`
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum versions (default 20)"`
@@ -178,6 +182,7 @@ func (m *localMCP) register(srv *mcp.Server) {
 	localTool(srv, m, "write", "Write file", "Create or overwrite a file in the local folder; it syncs within seconds. Pass the sha you read when changing an existing file.", false, m.write)
 	localTool(srv, m, "edit", "Edit file", "Replace exact text in a file. Pass the sha you read to be refused if it changed meanwhile.", false, m.edit)
 	localTool(srv, m, "delete", "Delete file", "Delete a file from the local folder; the delete syncs to everyone.", false, m.delete)
+	localTool(srv, m, "move", "Move or rename file", "Move or rename one file within the project, like mv. Refuses if something already exists at the destination — delete it first if you mean to replace it.", false, m.move)
 	localTool(srv, m, "history", "File history", "Who changed a file, when, and the sha of each version, from this device's journals.", true, m.history)
 	localTool(srv, m, "restore", "Restore file version", "Bring back a past version of a file, by a sha from history.", false, m.restore)
 }
@@ -878,6 +883,99 @@ func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
 	}
 	daemon.WakeSupervisor()
 	return "deleted " + rel + "; the delete syncs within seconds", nil
+}
+
+// move is mv inside the folder. The next scan journals it as put(to) +
+// delete(from) with one blob, which the large-delete hold counts as a move,
+// not a loss — the same two ops the hub's move journals.
+func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
+	from, err := cleanToolPath(in.From)
+	if err != nil || from == "" {
+		return "", fmt.Errorf("both from and to must name a file inside the project")
+	}
+	to, err := cleanToolPath(in.To)
+	if err != nil || to == "" {
+		return "", fmt.Errorf("both from and to must name a file inside the project")
+	}
+	if strings.HasSuffix(strings.TrimSpace(in.To), "/") {
+		return "", fmt.Errorf("%s ends in a slash. Name the destination FILE, e.g. %s%s", in.To, in.To, path.Base(from))
+	}
+	if from == to {
+		return fmt.Sprintf("%s is already at that path; nothing to do", from), nil
+	}
+	absFrom := filepath.Join(m.v.root, filepath.FromSlash(from))
+	absTo := filepath.Join(m.v.root, filepath.FromSlash(to))
+	fi, err := os.Lstat(absFrom)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, known := m.v.ix.Files[from]; known {
+			return "", fmt.Errorf("%s is kept on the hub (lazy mode), not on this disk: move it with the hub's MCP, or `bdrive pin` its folder first", from)
+		}
+		return "", fmt.Errorf("no such file: %s", from)
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return "", fmt.Errorf("%s is a folder; move handles one file at a time", from)
+	}
+	if !fi.Mode().IsRegular() || !store.UnderRoot(m.v.root, filepath.Dir(absFrom)) {
+		return "", fmt.Errorf("%s is not a file", from)
+	}
+	for _, p := range []string{from, to} {
+		if err := m.v.sess.Writable(p); err != nil {
+			return "", err
+		}
+	}
+	if dfi, err := os.Lstat(absTo); err == nil {
+		if dfi.IsDir() {
+			return "", fmt.Errorf("%s is a folder; name a file inside it instead (e.g. %s/<name>)", to, to)
+		}
+		return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
+	}
+	// Same reason as delete: a source the scan does not track yet would
+	// vanish locally while the hub keeps it. Journal it first.
+	if _, known := m.v.ix.Files[from]; known && !m.v.ix.Materialized(from) {
+		if _, err := m.v.sess.Cycle(ctx); err != nil {
+			return "", fmt.Errorf("%s is not synced from this device yet, and syncing it failed: %v", from, err)
+		}
+		if err := m.v.refresh(); err != nil {
+			return "", err
+		}
+		if !m.v.ix.Materialized(from) {
+			return "", fmt.Errorf("%s is not synced from this device yet; try again after the next sync", from)
+		}
+	}
+	// Containment before AND after MkdirAll, as in put: MkdirAll follows
+	// symlinks.
+	if !store.UnderRoot(m.v.root, filepath.Dir(absTo)) {
+		return "", fmt.Errorf("%s: not a path in this project", to)
+	}
+	if err := os.MkdirAll(filepath.Dir(absTo), 0o755); err != nil {
+		return "", err
+	}
+	if !store.UnderRoot(m.v.root, filepath.Dir(absTo)) {
+		return "", fmt.Errorf("%s: not a path in this project", to)
+	}
+	// link(2) then unlink, never rename(2): link fails if anything appeared
+	// at the destination since the check, so a move never clobbers. Under the
+	// volume lock so a scan never sees the file at both paths.
+	unlock, locked := m.v.sess.Store.LockWithin(30 * time.Second)
+	if !locked {
+		return "", fmt.Errorf("a sync cycle kept this project busy; nothing was moved — try again")
+	}
+	defer unlock()
+	if err := os.Link(absFrom, absTo); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
+		}
+		return "", err
+	}
+	if err := os.Remove(absFrom); err != nil {
+		os.Remove(absTo)
+		return "", err
+	}
+	daemon.WakeSupervisor()
+	return fmt.Sprintf("moved %s → %s; it syncs within seconds", from, to), nil
 }
 
 func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
