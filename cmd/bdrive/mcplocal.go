@@ -867,12 +867,14 @@ func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
 	abs := filepath.Join(m.v.root, filepath.FromSlash(rel))
 	fi, err := os.Lstat(abs)
 	if errors.Is(err, os.ErrNotExist) {
-		if _, known := m.v.ix.Files[rel]; known {
-			// Lazy mode never treats an absent file as deleted, so there is
-			// no local action that deletes one. Say how, rather than pretend.
-			return "", fmt.Errorf("%s is kept on the hub (lazy mode), not on this disk: delete it from the hub (its web page or the hub's MCP), or `bdrive pin` its folder first", rel)
+		if _, known := m.v.ix.Files[rel]; !known {
+			return "", fmt.Errorf("%s: no such file", rel)
 		}
-		return "", fmt.Errorf("%s: no such file", rel)
+		// Lazy mode never reads an absent file as deleted: download it, then
+		// rm it like any synced file.
+		if fi, err = m.hydrate(ctx, rel); err != nil {
+			return "", err
+		}
 	}
 	if err != nil {
 		return "", err
@@ -905,6 +907,31 @@ func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
 	return "deleted " + rel + "; the delete syncs within seconds", nil
 }
 
+// moveTaken is the hub /move endpoint's refusal for a taken destination
+// (webapp move.go), word for word, so both MCP servers say the same thing.
+const moveTaken = "%s already exists"
+
+// hydrate puts a file lazy mode keeps on the hub onto this disk — what
+// `bdrive open` does — so a move or delete acts on a real file the next scan
+// journals. It returns the file's Lstat once it is there.
+func (m *localMCP) hydrate(ctx context.Context, rel string) (os.FileInfo, error) {
+	if err := m.v.sess.Writable(rel); err != nil {
+		return nil, err // refused anyway: never download for nothing
+	}
+	if _, err := m.v.sess.Hydrate(ctx, []string{rel}); err != nil {
+		return nil, fmt.Errorf("%s is on the hub, not on this disk, and downloading it failed: %v (`bdrive open %s` puts it here)", rel, err, rel)
+	}
+	if err := m.v.refresh(); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(rel)))
+	if errors.Is(err, os.ErrNotExist) {
+		// Hydrate never writes back a file this device deleted.
+		return nil, fmt.Errorf("%s: no such file", rel)
+	}
+	return fi, err
+}
+
 // move is mv inside the folder. The next scan journals it as put(to) +
 // delete(from) with one blob, which the large-delete hold counts as a move,
 // not a loss — the same two ops the hub's move journals.
@@ -927,19 +954,29 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 	absTo := filepath.Join(m.v.root, filepath.FromSlash(to))
 	fi, err := os.Lstat(absFrom)
 	if errors.Is(err, os.ErrNotExist) {
-		if _, known := m.v.ix.Files[from]; known {
-			return "", fmt.Errorf("%s is kept on the hub (lazy mode), not on this disk: move it with the hub's MCP, or `bdrive pin` its folder first", from)
+		if _, known := m.v.ix.Files[from]; !known {
+			return "", fmt.Errorf("no such file: %s", from)
 		}
-		return "", fmt.Errorf("no such file: %s", from)
+		// On the hub: hydrated (design §3.3) only once every check on `to`
+		// has passed, so a refused move downloads nothing.
+		fi, err = nil, nil
 	}
 	if err != nil {
 		return "", err
 	}
-	if fi.IsDir() {
-		return "", fmt.Errorf("%s is a folder; move handles one file at a time", from)
+	sourceIsFile := func() error {
+		if fi.IsDir() {
+			return fmt.Errorf("%s is a folder; move handles one file at a time", from)
+		}
+		if !fi.Mode().IsRegular() || !store.UnderRoot(m.v.root, filepath.Dir(absFrom)) {
+			return fmt.Errorf("%s is not a file", from)
+		}
+		return nil
 	}
-	if !fi.Mode().IsRegular() || !store.UnderRoot(m.v.root, filepath.Dir(absFrom)) {
-		return "", fmt.Errorf("%s is not a file", from)
+	if fi != nil {
+		if err := sourceIsFile(); err != nil {
+			return "", err
+		}
 	}
 	for _, p := range []string{from, to} {
 		if err := m.v.sess.Writable(p); err != nil {
@@ -950,12 +987,12 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		if dfi.IsDir() {
 			return "", fmt.Errorf("%s is a folder; name a file inside it instead (e.g. %s/<name>)", to, to)
 		}
-		return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
+		return "", fmt.Errorf(moveTaken, to)
 	}
 	// Not on disk is not absent: lazy mode keeps teammates' files on the hub,
 	// and moving onto one would let the next scan overwrite it silently.
 	if _, known := m.v.ix.Files[to]; known {
-		return "", fmt.Errorf("%s already exists (kept on the hub by lazy mode). Delete it first if you mean to replace it, or move to a different path", to)
+		return "", fmt.Errorf(moveTaken, to)
 	}
 	for p := range m.v.ix.Files {
 		if strings.HasPrefix(p, to+"/") {
@@ -977,6 +1014,15 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 		}
 		if known || onDisk && !afi.IsDir() {
 			return "", fmt.Errorf("cannot move to %s: %s is a file, so it cannot also be a folder", to, a)
+		}
+	}
+	if fi == nil {
+		// Hydrated so the scan sees its blob at `to`.
+		if fi, err = m.hydrate(ctx, from); err != nil {
+			return "", err
+		}
+		if err := sourceIsFile(); err != nil {
+			return "", err
 		}
 	}
 	// Same reason as delete: a source the scan does not track yet would
@@ -1033,7 +1079,7 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 	}
 	if err := os.Link(absFrom, absTo); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return "", fmt.Errorf("%s already exists. Delete it first if you mean to replace it, or move to a different path", to)
+			return "", fmt.Errorf(moveTaken, to)
 		}
 		return "", err
 	}

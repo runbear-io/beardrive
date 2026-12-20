@@ -181,7 +181,7 @@ type commentsIn struct {
 }
 
 type commentIn struct {
-	Path    string `json:"path" jsonschema:"The file to comment on, e.g. /my-project/report.md. With thread, any path in the thread's project."`
+	Path    string `json:"path,omitempty" jsonschema:"The file to comment on, e.g. /my-project/report.md. Not needed with thread."`
 	Text    string `json:"text,omitempty" jsonschema:"The comment, reply, or (with resolve) a note saying what changed"`
 	Quote   string `json:"quote,omitempty" jsonschema:"New comment only: the exact text in the file it is about"`
 	Thread  string `json:"thread,omitempty" jsonschema:"Reply to or resolve this thread (its id from comments) instead of starting one"`
@@ -231,29 +231,55 @@ func (s *Server) mcpComments(ctx context.Context, in commentsIn) (string, error)
 }
 
 func (s *Server) mcpComment(ctx context.Context, in commentIn) (string, error) {
-	project, rest := splitMCPPath(in.Path)
-	if project == "" {
-		return "", fmt.Errorf("path must name a file inside a project, e.g. /%s/README.md", exampleProject(s, ctx))
-	}
-	id, err := s.resolveProject(ctx, project)
-	if err != nil {
-		return "", err
-	}
-	if g, ok := grantFrom(ctx); ok && !g.covers(id) {
-		return "", fmt.Errorf("no such project %q", id)
+	var ids []string
+	rest := ""
+	if strings.TrimSpace(in.Path) == "" && strings.TrimSpace(in.Thread) != "" {
+		// A reply or resolve names its thread; the thread's project is
+		// whichever one the grant reaches knows it, as on the local server.
+		// ponytail: one POST per project until one knows the thread; a
+		// thread→project index if grants ever span many projects.
+		for _, p := range s.grantProjects(ctx) {
+			ids = append(ids, p.ID)
+		}
+	} else {
+		project, r, err := s.splitPath(ctx, in.Path)
+		if err != nil {
+			return "", err
+		}
+		if project == "" {
+			return "", fmt.Errorf("path must name a file inside a project, e.g. /%s/README.md", exampleProject(s, ctx))
+		}
+		id, err := s.resolveProject(ctx, project)
+		if err != nil {
+			return "", err
+		}
+		if g, ok := grantFrom(ctx); ok && !g.covers(id) {
+			return "", fmt.Errorf("no such project %q", id)
+		}
+		ids, rest = []string{id}, r
 	}
 	sub, body, err := CommentRequest(rest, in.Text, in.Quote, in.Thread, in.Resolve)
 	if err != nil {
 		return "", err
 	}
-	w, err := s.call(ctx, http.MethodPost, "/api/p/"+url.PathEscape(id)+"/comments"+sub, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	if w.code != http.StatusOK {
-		return "", callErr(w)
-	}
 	labels := s.projectLabels(ctx)
-	return CommentResult(in.Thread, in.Resolve, w.body.Bytes(),
-		func(p string) string { return labelPath(labels, id, p) })
+	for i, id := range ids {
+		w, err := s.call(ctx, http.MethodPost, "/api/p/"+url.PathEscape(id)+"/comments"+sub, bytes.NewReader(body))
+		if err != nil {
+			return "", err
+		}
+		// Only a 404 moves on: handleCommentUpdate answers a hidden or absent
+		// thread with the same 404, and before that only project-independent
+		// 400s. A project-specific refusal added there (403, quota) would end
+		// the search here and hide a thread in a later project.
+		if w.code == http.StatusNotFound && i < len(ids)-1 {
+			continue // not this project's thread
+		}
+		if w.code != http.StatusOK {
+			return "", callErr(w)
+		}
+		return CommentResult(in.Thread, in.Resolve, w.body.Bytes(),
+			func(p string) string { return labelPath(labels, id, p) })
+	}
+	return "", fmt.Errorf("no such comment")
 }
