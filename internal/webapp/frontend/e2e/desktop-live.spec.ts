@@ -143,3 +143,138 @@ test("hub drops mid-edit: nothing typed is lost, the Mac saves it locally", asyn
   await saved;
   await expect(state).toContainText("Offline");
 });
+
+const REJOIN = "notes/rejoin.md";
+const BLIP = "notes/blip.md";
+
+async function openWeb(browser: import("@playwright/test").Browser, pid: string, file: string) {
+  const web = await browser.newContext({ baseURL: HUB });
+  const wp = await web.newPage();
+  await wp.goto(`/${pid}/edit/${file}`);
+  await wp.waitForURL(/auth\/login/);
+  await wp.fill('input[name="email"]', "bob@x.io");
+  await wp.fill('input[name="password"]', "e2e-comments-pass");
+  await wp.click("button[type=submit]");
+  await wp.waitForURL(new RegExp(`/${pid}/edit/`));
+  await expect(wp.locator("#editor-state")).toHaveAttribute("data-collab", "live");
+  return { web, wp };
+}
+
+// The Mac's /ycollab sockets, which a test can cut (the hub "goes away") and
+// restore. While `down`, every reconnect is refused.
+async function cuttableRoom(page: Page) {
+  const sockets: WebSocketRoute[] = [];
+  const ctl = { down: false, sockets };
+  await page.routeWebSocket(/\/ycollab/, (ws) => {
+    if (ctl.down) return ws.close();
+    sockets.push(ws);
+    ws.connectToServer();
+  });
+  return {
+    async cut() {
+      ctl.down = true;
+      for (const ws of sockets.splice(0)) await ws.close();
+    },
+    restore() {
+      ctl.down = false;
+    },
+  };
+}
+
+// The document as typed: each line without the peers' caret labels in it.
+const editorText = (p: Page) =>
+  p.evaluate(() =>
+    Array.from(document.querySelectorAll(".cm-host .cm-line"))
+      .map((l) => {
+        const c = l.cloneNode(true) as HTMLElement;
+        c.querySelectorAll(".cm-ySelectionCaret").forEach((e) => e.remove());
+        return c.textContent;
+      })
+      .join("\n"),
+  );
+const count = (s: string, needle: string) => s.split(needle).length - 1;
+
+test("hub comes back: the Mac rejoins live, every edit lands once", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${REJOIN}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, REJOIN);
+
+  await typeAtEnd(page, "\nMac before.");
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac before.");
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /Mac before\.\nMac offline\.$/);
+  await typeAtEnd(page, "\nMac offline.");
+  await saved; // the offline edit is on the Mac's disk
+  await typeAtEnd(wp, "\nWeb meanwhile.");
+
+  // The hub is back: no reopen, the pill goes live by itself.
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(state).toContainText("Live");
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac offline.");
+  await expect(page.locator(".cm-host .cm-content")).toContainText("Web meanwhile.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  const text = await editorText(page);
+  for (const line of ["The hub comes back.", "Mac before.", "Mac offline.", "Web meanwhile."]) {
+    expect(count(text, line), line).toBe(1);
+  }
+
+  // Live again for real: typing on either side reaches the other.
+  await typeAtEnd(page, "\nMac after.");
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac after.");
+  // And the hub's file ends up holding every line, once.
+  await expect
+    .poll(async () => {
+      const r = await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(REJOIN)}`);
+      return r.ok() ? await r.text() : "";
+    }, { timeout: 15_000 })
+    .toMatch(/Mac before\.[\s\S]*Mac after\./);
+  const file = await (await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(REJOIN)}`)).text();
+  for (const line of ["Mac before.", "Mac offline.", "Web meanwhile.", "Mac after."]) {
+    expect(count(file, line), line).toBe(1);
+  }
+  await page.screenshot({ path: "test-results/desktop-live-rejoin.png" });
+  await web.close();
+});
+
+test("a socket blip shorter than the grace never shows Offline", async ({ page }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${BLIP}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  // Every value the pill takes from here on.
+  await page.evaluate(() => {
+    const el = document.getElementById("editor-state")!;
+    const w = window as unknown as { seen: string[] };
+    w.seen = [];
+    new MutationObserver(() => w.seen.push(el.getAttribute("data-collab") + "|" + el.textContent)).observe(el, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  });
+  await room.cut();
+  await typeAtEnd(page, "\nTyped in the blip.");
+  await page.waitForTimeout(1_500);
+  room.restore();
+  await page.waitForTimeout(5_000); // past the grace
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+  expect(seen.filter((s) => /offline|solo|Offline/.test(s))).toEqual([]);
+  // The typing rode the socket back: the hub's file holds it, once.
+  await expect
+    .poll(async () => {
+      const r = await page.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(BLIP)}`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      return r.ok() ? count(await r.text(), "Typed in the blip.") : -1;
+    }, { timeout: 15_000 })
+    .toBe(1);
+});

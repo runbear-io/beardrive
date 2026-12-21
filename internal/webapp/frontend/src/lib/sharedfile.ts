@@ -63,6 +63,13 @@ export const SAVE_RETRY_MS = [2_000, 4_000, 8_000, 15_000];
 // they are handed to the hub over HTTP instead.
 const OFFLINE_FLUSH_MS = 2_000;
 
+// The Mac app: how long a held room's socket may stay down before the editor
+// leaves the room for the solo local save. Short blips (Wi-Fi, a deploy) heal
+// inside it without the user ever seeing "Offline".
+export const LEAVE_GRACE_MS = 4_000;
+// How often a rejoin waits for a save or a park on the wire to settle first.
+const REJOIN_RETRY_MS = 500;
+
 // Consecutive refusals one save may rebase across before its text is parked
 // beside the file. A path contended this hard is not a race any more.
 const MAX_REBASES = 4;
@@ -311,6 +318,14 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      the Y.Text, which is now this file's own buffer, saved solo. */
   let leftRoom = false;
   let leaving = false; // leaveRoom is reading the disk: no save goes out yet
+  /* Text that did not come from this keyboard entered the buffer after it
+     left the room (an outside write merged in, a rebase): those characters
+     are new items in this Y.Doc, and rejoining with it would put them into
+     the room a second time. Such a file stays solo until it is reopened. */
+  let foreign = false;
+  let leaveTimer: ReturnType<typeof setTimeout> | null = null; // the grace before leaving
+  let rejoinTimer: ReturnType<typeof setTimeout> | null = null;
+  let probe: CollabDoc | null = null; // asks whether the room answers again
   let live = false;
   let gone = false;
   let pending = 0;
@@ -488,6 +503,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     const cur = current();
     if (cur === next) return true;
     const splices = diffSplices(cur, next);
+    if (leftRoom) foreign = true;
     if (onShared()) {
       collab.applySplices(splices);
       return true;
@@ -1204,11 +1220,26 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     (s) => {
       live = s === "live";
       if (s === "solo") solo = true;
-      // The Mac app: a held room whose socket dropped means the hub is gone.
-      if (s === "offline" && localWrites && !joining && !pendingJoin) {
-        queueMicrotask(leaveRoom);
+      /* The Mac app: a socket that drops means the hub may be gone. A room it
+         never held is left at once; a held one gets LEAVE_GRACE_MS to come
+         back first, since a Wi-Fi hiccup or a deploy drops every socket for
+         a second or two. Meanwhile typing queues in the Y.Doc as usual, and
+         the pill keeps saying what it said. */
+      let quiet = false;
+      if (localWrites && !live && s !== "solo" && !joining && !pendingJoin) {
+        if (!hubHoldsIt) {
+          if (s === "offline") queueMicrotask(leaveRoom);
+        } else {
+          quiet = true;
+          leaveTimer ??= setTimeout(() => {
+            leaveTimer = null;
+            if (!live) leaveRoom();
+          }, LEAVE_GRACE_MS);
+        }
       }
       if (live) {
+        clearTimeout(leaveTimer ?? undefined);
+        leaveTimer = null;
         if (offlineTimer) clearTimeout(offlineTimer);
         offlineTimer = null;
         cancelRetry(); // the room holds the buffer now, and the hub writes it
@@ -1219,7 +1250,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
           opts.onPending?.(0);
         }
       }
-      opts.onCollab?.(s);
+      if (!quiet) opts.onCollab?.(s);
     },
     // The editor moves onto the shared document only once the join is done:
     // a buffer still waiting for its conflict copy to land stays mounted.
@@ -1238,16 +1269,18 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   );
 
   /* The Mac app only (v2 e4): the hub stopped answering, so stop editing
-     through it. For good, for this open file — rejoining would merge this
-     buffer into the room a second time. Every byte stays: the queued edits are
-     in the buffer (the Y.Text once held, else the caller's own), and the solo
-     loop PUTs it to the working folder with If-Match; the daemon carries it to
-     the hub, which splices it into the room as one outside write. */
+     through it. Every byte stays: the queued edits are in the buffer (the
+     Y.Text once held, else the caller's own), and the solo loop PUTs it to
+     the working folder with If-Match. A held room is rejoined once it answers
+     again (rejoin); one never held stays solo until the file is reopened. */
   const leaveRoom = () => {
+    clearTimeout(leaveTimer ?? undefined);
+    leaveTimer = null;
     if (gone || solo || (live && hubHoldsIt)) return;
     const held = hubHoldsIt;
     hubHoldsIt = false;
     leftRoom = held;
+    if (held) armRejoin();
     clearTimeout(offlineTimer ?? undefined);
     offlineTimer = null;
     offlineAckedSeq = offlineEditSeq;
@@ -1287,6 +1320,57 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     })();
   };
 
+  /* Back into a room this file left (the Mac app, leaveRoom). A probe on a
+     throwaway document finds out when the room answers again; the buffer's
+     own Y.Doc then reconnects, and the provider's state-vector handshake
+     hands the room just the items it lacks: typing made offline lands once,
+     next to whatever peers typed meanwhile, with no text merge to get wrong.
+     The local saves made meanwhile stay on disk for the daemon; the room
+     already holds the same items, and its snapshot is the newer version.
+     Not when `foreign` text entered the buffer: it would land twice. */
+  const armRejoin = () => {
+    if (gone || foreign || probe) return;
+    const p = new CollabDoc(
+      opts.apiBase + "ycollab?path=" + encodeURIComponent(opts.path),
+      () => {},
+      () =>
+        queueMicrotask(() => {
+          if (probe !== p) return;
+          probe = null;
+          p.destroy();
+          rejoin();
+        }),
+      () => {},
+    );
+    // Not a person: never listed among the room's editors.
+    p.awareness.setLocalState(null);
+    probe = p;
+    p.connect();
+  };
+  const rejoin = () => {
+    rejoinTimer = null;
+    if (gone || foreign || !leftRoom) return;
+    if (saving || exitSaving || leaving || asking || stagingConflict || pendingJoin) {
+      rejoinTimer = setTimeout(rejoin, REJOIN_RETRY_MS);
+      return;
+    }
+    if (timer) clearTimeout(timer);
+    timer = null;
+    cancelRetry();
+    leftRoom = false;
+    solo = false;
+    hubHoldsIt = true;
+    // What the room has not seen yet is unsaved until its write comes back.
+    const text = collab.text.toString();
+    if (text !== saved) {
+      localDirtyInRoom = true;
+      lastLocalRoomText = text;
+      localRoomSeq += 1;
+    }
+    seeRoomText(text, localRoomSeq);
+    collab.reconnect();
+  };
+
   /* MY changes restart the idle timer. A peer's do not — and in a held room
      nothing here writes at all: N clients saving one shared document is N
      identical PUTs and N history entries every time the room goes quiet
@@ -1311,10 +1395,13 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
         pending = offlineEditSeq - offlineAckedSeq;
         opts.onPending?.(pending);
         clearTimeout(offlineTimer ?? undefined);
-        offlineTimer = setTimeout(() => {
-          offlineTimer = null;
-          if (!live && !gone) void flushOffline(false);
-        }, OFFLINE_FLUSH_MS);
+        // The Mac app hands nothing over HTTP: inside the grace the socket
+        // carries it on reconnect; past it leaveRoom saves it locally.
+        if (!localWrites)
+          offlineTimer = setTimeout(() => {
+            offlineTimer = null;
+            if (!live && !gone) void flushOffline(false);
+          }, OFFLINE_FLUSH_MS);
       }
       // "dirty" clears when the hub's write comes back through the change
       // stream and merge() finds the file equal to the document.
@@ -1818,6 +1905,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       cancelRetry();
       clearTimeout(joinTimer ?? undefined);
       joinTimer = null;
+      clearTimeout(leaveTimer ?? undefined);
+      clearTimeout(rejoinTimer ?? undefined);
+      probe?.destroy();
+      probe = null;
       const text = current();
       gone = true;
       finalText = text;

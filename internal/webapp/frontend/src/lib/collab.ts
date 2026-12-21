@@ -175,6 +175,18 @@ export class CollabDoc {
     this.onStatus("solo");
   }
 
+  /* Join again after stop(), with the same document: the Mac app rejoining a
+     room it left (sharedfile.ts rejoin). The provider's state-vector
+     handshake hands the room exactly the items it lacks, so edits made
+     meanwhile land once. Never for a document that took text from anywhere
+     but this keyboard while it was out — that text would arrive twice. */
+  reconnect() {
+    if (!this.closed || this.doc.isDestroyed) return;
+    this.closed = false;
+    this.reached = false;
+    this.connect();
+  }
+
   /* This document's whole state as one Yjs update, base64: what a client that
      cannot reach the socket hands the hub over HTTP. Applying it to the room
      is idempotent — whatever the room already holds is not added twice. */
