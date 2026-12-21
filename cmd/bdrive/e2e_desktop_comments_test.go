@@ -112,6 +112,8 @@ func TestE2EDesktopComments(t *testing.T) {
 		{"notes/drop.md", []byte("# Drop\n\nThe hub goes away mid-edit.\n")},
 		{"notes/rejoin.md", []byte("# Rejoin\n\nThe hub comes back.\n")},
 		{"notes/blip.md", []byte("# Blip\n\nThe socket blinks.\n")},
+		{"notes/raced.md", []byte("# Raced\n\nThe daemon gets there first.\n")},
+		{"notes/alone.md", []byte("# Alone\n\nNobody else is here.\n")},
 	}
 	var ops []journal.Op
 	for i, f := range files {

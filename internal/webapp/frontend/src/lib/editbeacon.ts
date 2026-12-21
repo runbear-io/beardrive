@@ -92,6 +92,10 @@ export type ExitWorkerState = {
   docText: string;
   // Earlier ambiguous exit-save bodies whose HTTP outcome was never confirmed.
   priorSent?: ReadonlyArray<string>;
+  // The hub holds the file's room (the Mac app live): the way out goes to
+  // the room too. A local PUT built on the hub's sha would be refused by a
+  // disk that has not caught up, and park a stray conflict copy.
+  room?: boolean;
 };
 
 // Far more than one render has elements; a body claiming more is not one.
@@ -187,7 +191,7 @@ export function buildExitSaveRequest(
   const hasAmbiguous = (state.priorSent?.length ?? 0) > 0;
   if (mergedOk && want === state.savedText && want === latest && !hasAmbiguous) return null;
 
-  if (hasCollabRoute(state.apiBase)) {
+  if (hasCollabRoute(state.apiBase) || state.room) {
     const priorList: string[] = [];
     if (ancestor !== state.savedText) priorList.push(ancestor);
     for (const ps of state.priorSent ?? []) {

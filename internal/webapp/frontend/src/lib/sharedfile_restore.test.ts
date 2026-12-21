@@ -52,7 +52,7 @@ registerHooks({
 
 // Dynamic, not static: static imports are linked before the hooks above exist.
 const { CollabDoc } = await import("./collab.ts");
-const { openSharedFile, SAVE_RETRY_MS, sha256Hex } = await import("./sharedfile.ts");
+const { openSharedFile, SAVE_RETRY_MS, sha256Hex, leaveBase } = await import("./sharedfile.ts");
 const { parseConflict } = await import("./conflict.ts");
 const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await import("./merge3.ts");
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
@@ -3487,4 +3487,48 @@ test("isCurrentFileVersion trusts Lamport current_blob over skewed chronological
   // Deleted file or symlink (empty current_blob) or absent current_blob must never hide Restore.
   assert.equal(isCurrentFileVersion(winSha, ""), false);
   assert.equal(isCurrentFileVersion(winSha, undefined), false);
+});
+
+/* The Mac app in a live room: its page closes with typing the room holds.
+   The way out goes to the room (ycollab/sync, which the sidecar proxies to
+   the hub), never a local PUT built on the hub's sha that a lagging disk
+   would refuse and park as a stray conflict copy. */
+test("buildExitSaveRequest: a held room on the Mac app exits through the room", () => {
+  const v0 = "<p>Lead.</p>\n";
+  const lead = { start: v0.indexOf("Lead."), end: v0.indexOf("Lead.") + "Lead.".length };
+  const state = {
+    apiBase: "/api/", // no project room in the route: the Mac app's local apiBase shape
+    path: "page.html",
+    renderText: v0,
+    renderLen: v0.length,
+    allowedRanges: new Set([lead.start + "," + lead.end]),
+    savedText: v0,
+    baseSha: "hub-sha",
+    docText: v0,
+  };
+  const edit = { ...lead, html: "Lead. Typed live." };
+  const solo = buildExitSaveRequest(state, [edit]);
+  assert.ok(solo && solo.url.includes("upload/content"), "solo: the local file");
+  const held = buildExitSaveRequest({ ...state, room: true }, [edit]);
+  assert.ok(held && held.url.includes("ycollab/sync"), "held room: the room");
+  assert.equal(held.method, "POST");
+});
+
+/* After the Mac leaves a room, a disk text it does not recognise is merged
+   from the known text closest to it, not from the text the file opened on:
+   a line the room added and then deleted must stay deleted. */
+test("leaveBase: the newest room state the disk carries, not the opened text", () => {
+  const seed = "# Notes\n\nOne.\n";
+  const withX = seed + "X from a teammate.\n"; // the room, then the disk's snapshot
+  const deleted = seed + "Two.\n"; // the room since: X deleted, Two added
+  const disk = withX + "Agent line.\n"; // the snapshot, plus a local write on top
+  const buffer = deleted; // the Mac's buffer when it left
+  const base = leaveBase([seed, withX, deleted], disk);
+  assert.equal(base, withX);
+  const merged = merge3(base, disk, buffer);
+  assert.ok(merged.ok);
+  assert.ok(!merged.text.includes("X from a teammate."), merged.text);
+  assert.ok(merged.text.includes("Agent line.") && merged.text.includes("Two."), merged.text);
+  // The opened text as the base (the old choice) brings X back.
+  assert.ok(merge3(seed, disk, buffer).text.includes("X from a teammate."));
 });

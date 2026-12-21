@@ -278,3 +278,74 @@ test("a socket blip shorter than the grace never shows Offline", async ({ page }
     }, { timeout: 15_000 })
     .toBe(1);
 });
+
+const RACED = "notes/raced.md";
+const ALONE = "notes/alone.md";
+
+test("daemon pushes the offline save before the rejoin: the text lands once", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${RACED}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, RACED);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /Mac offline\.$/);
+  await typeAtEnd(page, "\nMac offline.");
+  const disk = (await saved).request().postData() ?? "";
+  // The daemon carries the Mac's local save to the hub (no daemon runs here:
+  // the same text, PUT the way any outside write arrives). The hub splices it
+  // into the room as new items, before the Mac gets back in.
+  const put = await page.request.put(`${HUB}/api/p/${pid}/upload/content?path=${encodeURIComponent(RACED)}`, {
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "text/plain; charset=utf-8" },
+    data: disk,
+  });
+  expect(put.ok(), await put.text()).toBe(true);
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac offline.");
+  // Typing within about a second of an outside write lands it in the hub's
+  // file twice even with no Mac in the room — a separate hub race, reproduced
+  // web-only. Let the room settle first, so this test measures the rejoin.
+  await page.waitForTimeout(3_000);
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await typeAtEnd(wp, "\nWeb after.");
+  await expect(page.locator(".cm-host .cm-content")).toContainText("Web after.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) expect(count(await editorText(p), "Mac offline.")).toBe(1);
+  await expect
+    .poll(async () => {
+      const r = await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(RACED)}`);
+      return r.ok() ? await r.text() : "";
+    }, { timeout: 15_000 })
+    .toContain("Web after.");
+  const file = await (await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(RACED)}`)).text();
+  expect(count(file, "Mac offline.")).toBe(1);
+  await web.close();
+});
+
+test("alone in the room: the Mac rejoins with its own document", async ({ page }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${ALONE}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /Alone offline\.$/);
+  await typeAtEnd(page, "\nAlone offline.");
+  await saved;
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await typeAtEnd(page, "\nAlone after.");
+  await expect
+    .poll(async () => {
+      const r = await page.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(ALONE)}`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      return r.ok() ? await r.text() : "";
+    }, { timeout: 15_000 })
+    .toMatch(/Nobody else is here\.\n+Alone offline\.\nAlone after\.\n?$/);
+});
