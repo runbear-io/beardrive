@@ -958,6 +958,9 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	// Determine joining before raising the clock. Existing ops also identify
 	// a populated store whose sync state was not saved before a crash; a mount
 	// without a cache must adopt that state rather than start a fresh import.
+	// Before the cache is read and the folder scanned: a Free a crash
+	// interrupted puts a cached file back, so its absence is never a delete.
+	s.recoverFrees()
 	eligible := s.reconcileEligible(proj, st, joining, hadCache, unpushedCount)
 	overlay, err := s.openOverlay(s.reconcilePolicy(proj, st), eligible && reconcileHint(hint), hint)
 	if err != nil {

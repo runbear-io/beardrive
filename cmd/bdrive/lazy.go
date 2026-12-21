@@ -435,6 +435,77 @@ so, and --allow-large downloads it anyway.`,
 	return c
 }
 
+func freeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "free <file|folder>...",
+		Short: "Take downloaded files off disk; they stay on the hub (lazy mode)",
+		Long: `free is the reverse of open: it removes the local copy of a synced file
+so lazy mode keeps it on the hub again, and frees its disk space. Nothing is
+deleted from the project and no teammate sees a change; bdrive cat reads it
+and bdrive open brings it back. A folder frees each of its clean large files.
+
+A file stays on disk, with the reason, when it has local changes, is not on
+the hub yet, is pinned, or is at or under the lazy size threshold. Lazy mode
+must be on (bdrive lazy on); otherwise sync would download it straight back.`,
+		Example: `  bdrive free designs/hero.psd
+  bdrive free media/            # every clean large file under media/`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			v, err := openView(cmd.Context(), cwd, false)
+			if err != nil {
+				return err
+			}
+			defer v.close()
+			named := map[string]bool{}
+			var rels []string
+			for _, a := range args {
+				rel, err := v.rel(a)
+				if err != nil {
+					return err
+				}
+				named[rel] = true
+				rels = append(rels, rel)
+			}
+			res, err := v.sess.Free(rels)
+			out := cmd.OutOrStdout()
+			var n, small, refused int
+			var bytes int64
+			for _, r := range res {
+				switch {
+				case r.Freed:
+					n++
+					bytes += r.Size
+					fmt.Fprintf(out, "freed %s (%s)\n", safeField(r.Path, 400), humanBytes(r.Size))
+				case r.Small && !named[r.Path]:
+					small++
+				default:
+					if named[r.Path] {
+						refused++
+					}
+					fmt.Fprintf(out, "kept %s: %s\n", safeField(r.Path, 400), r.Reason)
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if small > 0 {
+				fmt.Fprintf(out, "kept %s at or under the lazy threshold (small files always stay on disk)\n", plural(small, "small file"))
+			}
+			if n > 0 || len(res) == 0 {
+				fmt.Fprintf(out, "freed %s, %s; they stay on the hub (bdrive open brings one back)\n", plural(n, "file"), humanBytes(bytes))
+			}
+			if refused > 0 {
+				return fmt.Errorf("%s not freed", plural(refused, "file"))
+			}
+			return nil
+		},
+	}
+}
+
 func catCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "cat <file>...",
