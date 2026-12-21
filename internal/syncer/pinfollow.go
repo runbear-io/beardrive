@@ -32,6 +32,11 @@ func (s *Session) pinnedBlobs(ov *cacheOverlay, ops []journal.Op) map[string]str
 			break
 		}
 	}
+	// ponytail: a pin is re-checked only in the cycle whose ops delete
+	// under it. One left behind with no such delete now (the delete was
+	// committed by an earlier targeted cycle, where pins never act) is never
+	// followed; DanglingPins reports it in `bdrive pin` and status. Re-check
+	// pins against the fold on full cycles if that case ever shows up.
 	if !touched {
 		return nil
 	}

@@ -180,6 +180,9 @@ func (e *TooLargeError) Error() string {
 // over-declared honest file, which then drops off the list.
 func (ix *Index) TooLarge() (paths []string, bytes int64) {
 	for rel, fs := range ix.Files {
+		if fs.Size <= maxPullBytes {
+			continue // the cheap test first: a stat only for oversized files
+		}
 		if c, ok := ix.cache[rel]; ok && c.Blob == fs.Blob {
 			continue // on disk at this version
 		}
@@ -189,10 +192,8 @@ func (ix *Index) TooLarge() (paths []string, bytes int64) {
 			// they fit), and open needs no download.
 			continue
 		}
-		if fs.Size > maxPullBytes {
-			paths = append(paths, rel)
-			bytes += fs.Size
-		}
+		paths = append(paths, rel)
+		bytes += fs.Size
 	}
 	slices.Sort(paths)
 	return paths, bytes
