@@ -155,6 +155,13 @@ function losesNothing(drop: string, base: string, room: string, mine: string): b
   for (const [line, n] of lineCounts(mine)) {
     if (line.trim() && (kept.get(line) ?? 0) < Math.min(n, v2kept.get(line) ?? 0)) return false;
   }
+  // And the Mac's own inserted runs: v2's merge can keep words typed inside
+  // an existing line within a combined line that is neither side's.
+  const occ = (t: string, w: string) => t.split(w).length - 1;
+  for (const sp of diffSplices(drop, mine)) {
+    const w = sp.insertText;
+    if (w.trim() && occ(now.text, w) < Math.min(occ(mine, w), occ(v2.text, w))) return false;
+  }
   return true;
 }
 

@@ -120,6 +120,7 @@ func TestE2EDesktopComments(t *testing.T) {
 		{"notes/exitmatch.md", []byte("# Exit match\n\nThe disk moves before the close.\n")},
 		{"notes/deleted.md", []byte("# Deleted\n\nThe Mac deletes offline.\n")},
 		{"notes/nearcopy.md", []byte("# Plan\n\nNotes.\n")},
+		{"notes/intraline.md", []byte("# Status\n\nStatus: draft")},
 	}
 	var ops []journal.Op
 	for i, f := range files {

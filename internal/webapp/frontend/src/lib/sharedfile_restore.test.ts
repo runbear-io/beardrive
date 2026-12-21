@@ -3606,6 +3606,24 @@ test("rejoinBase: a Mac line that repeats one already in the file is still count
   assert.ok(m.text.includes("- [ ] todo!"), m.text);
 });
 
+/* Re-review 2 of #461: both sides typed inside one existing line. v2's
+   merge keeps the Mac's words in a combined line that is neither side's, so
+   counting whole lines found nothing at risk; built on the Mac's save, the
+   merge read its words as reworded away. */
+test("rejoinBase: a teammate's similar edit inside the Mac's edited line keeps both", () => {
+  for (const [drop, macTail, webTail] of [
+    ["# Status\n\nStatus: draft", ", ready for review Friday", ", ready for review Monday"],
+    ["# Meeting\n\nAttendees: Alice", ", Bob", ", Bo"],
+    ["# Kept\n\nTyping goes on.", " Mac offline.", " Mac offline!"],
+  ]) {
+    const mine = drop + macTail;
+    const room = drop + webTail;
+    const m = merge3(rejoinBase(drop, [mine], room, mine), room, mine);
+    assert.ok(m.ok, drop);
+    assert.ok(m.text.includes(macTail) && m.text.includes(webTail), JSON.stringify(m.text));
+  }
+});
+
 /* S1 is pushed, then a later save S2 deletes a line and is not. S2's own
    edit relative to the drop is in the room, so it used to pass — and the
    room's copy of the deleted line then read as a teammate's insert. */

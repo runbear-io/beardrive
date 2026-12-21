@@ -585,3 +585,32 @@ test("offline, the Mac and a teammate write near-copies of one line: both stay",
   }
   await web.close();
 });
+
+const INTRALINE = "notes/intraline.md";
+
+test("offline, the Mac and a teammate both add to one existing line: both stay", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${INTRALINE}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, INTRALINE);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /review Friday$/);
+  await typeAtEnd(page, ", ready for review Friday");
+  await saved;
+  await typeAtEnd(wp, ", ready for review Monday");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Friday");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(t).toContain("Friday");
+    expect(t).toContain("Monday");
+  }
+  await web.close();
+});
