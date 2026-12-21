@@ -44,7 +44,8 @@ classDiagram
         +OpenVersionBytes(ctx, rel, sha, maxBytes) []byte, error
         -lazy config.Lazy
         -lazyUnmaterialized(rel, want, cache) bool
-        -pinnedBlobs(ov) map
+        -pinnedBlobs(ov, ops) map
+        -largeLogged map
         -followPinnedRenames(before, ops, target)
         -pullCeiling(size) int64
         -pushChunked(ctx, blob) bytes
@@ -80,7 +81,7 @@ classDiagram
         +Size int64
     }
     Session ..> TooLargeError : EnsureContent over MaxDownloadBytes
-    note for TooLargeError "A file whose real bytes run past the 100 MiB download ceiling (MaxDownloadBytes = maxPullBytes; the chunked path judges by the manifest when no whole blob exists). Never refused on a peer-declared op.Size. Sync skips it quietly; EnsureContent returns it (no command in the text: the CLI adds bdrive open --allow-large, the Mac app gets 409 + X-Bdrive-Error: too-large). Session.AllowLarge lifts pullCeiling to the declared size. Index.TooLarge lists them for bdrive status. Pins: pinnedBlobs snapshots pinned blobs before the scan; followPinnedRenames (after the fold, before backfill, never in a targeted cycle) rewrites a pin when everything it held left the fold and each old blob was put (pulled or by this scan) at one new place; DanglingPins reports a pin that could not follow"
+    note for TooLargeError "A file whose real bytes run past the 100 MiB download ceiling (MaxDownloadBytes = maxPullBytes; the chunked path judges by the manifest when no whole blob exists). Never refused on a peer-declared op.Size. Sync skips it quietly; EnsureContent returns it (no command in the text: the CLI adds bdrive open --allow-large, the Mac app gets 409 + X-Bdrive-Error: too-large). Session.AllowLarge lifts pullCeiling to the declared size. Index.TooLarge lists them for bdrive status. A cycle skips it (never Offline) and logs it once per session (largeLogged). Index.TooLarge skips a held blob (real bytes known). Under AllowLarge a manifest larger than the declared size is a content mismatch, not too-large. Pins: pinnedBlobs reads the overlay base (the pre-cycle cache, untouched by scan and pull) and walks it only when ops delete a non-root pinned path; followPinnedRenames (after the fold, before backfill, never in a targeted cycle) rewrites a pin when everything it held left the fold and each old blob was put (pulled or by this scan) at one new place; DanglingPins reports a pin that could not follow"
     class HydrateResult {
         +Path string
         +State HydrateState

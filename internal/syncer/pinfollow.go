@@ -7,22 +7,45 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
-	"github.com/runbear-io/beardrive/internal/store"
 )
 
-// pinnedBlobs is the blob of every tracked file under a lazy pin, read from
-// the cache overlay BEFORE the scan: a rename made on this device leaves the
-// cache at scan time, so the pin's old content must be known first.
-func (s *Session) pinnedBlobs(ov *cacheOverlay) map[string]string {
-	if !s.lazy.Enabled || len(s.lazy.Pinned) == 0 || s.partial != nil {
+// pinnedBlobs is the blob of every tracked file under a lazy pin as this
+// mount held it when the cycle began: the overlay's base, which the scan and
+// pull never edit (they write puts and deletes on top), so a rename made on
+// this device is still visible here after the scan. It walks the cache only
+// when ops delete a pinned path — the one way a pin can be left behind — so
+// a cycle that touched no pin costs one pass over its own ops.
+func (s *Session) pinnedBlobs(ov *cacheOverlay, ops []journal.Op) map[string]string {
+	if !s.lazy.Enabled || s.partial != nil || ov == nil {
+		return nil
+	}
+	var pins config.Lazy // the pins a rename can move: never the root
+	for _, p := range s.lazy.Pinned {
+		if q := strings.Trim(p, "/"); q != "" && q != "." {
+			pins.Pinned = append(pins.Pinned, q)
+		}
+	}
+	touched := false
+	for _, op := range ops {
+		if op.Kind == journal.KindDelete && pins.IsPinned(op.Path) {
+			touched = true
+			break
+		}
+	}
+	// ponytail: a pin is re-checked only in the cycle whose ops delete
+	// under it. One left behind with no such delete now (the delete was
+	// committed by an earlier targeted cycle, where pins never act) is never
+	// followed; DanglingPins reports it in `bdrive pin` and status. Re-check
+	// pins against the fold on full cycles if that case ever shows up.
+	if !touched {
 		return nil
 	}
 	out := map[string]string{}
-	ov.forEach(func(rel string, c store.CachedFile) {
-		if c.Blob != "" && s.lazy.IsPinned(rel) {
+	for rel, c := range ov.base {
+		if c.Blob != "" && pins.IsPinned(rel) {
 			out[rel] = c.Blob
 		}
-	})
+	}
 	return out
 }
 

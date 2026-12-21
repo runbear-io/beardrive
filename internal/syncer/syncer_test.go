@@ -2092,7 +2092,7 @@ func TestLazy_PinsNeverWidenATargetedCycle(t *testing.T) {
 	b.partial = map[string]bool{}
 	defer func() { b.partial = nil }()
 	ov := newCacheOverlay(map[string]store.CachedFile{"media/big1.bin": {Blob: "b1"}})
-	if got := b.pinnedBlobs(ov); got != nil {
+	if got := b.pinnedBlobs(ov, []journal.Op{{Kind: journal.KindDelete, Path: "media/big1.bin"}}); got != nil {
 		t.Fatalf("pinnedBlobs in a targeted cycle = %v", got)
 	}
 	b.followPinnedRenames(map[string]string{"media/big1.bin": "b1"},
@@ -2100,5 +2100,23 @@ func TestLazy_PinsNeverWidenATargetedCycle(t *testing.T) {
 		map[string]journal.FileState{"media/x.bin": {Blob: "b1"}})
 	if got := pinsOf(t, b); got != "media/big1.bin" {
 		t.Fatalf("a targeted cycle moved a pin: %q", got)
+	}
+}
+
+// A cycle whose ops delete no pinned path never walks the cache for pins,
+// and a root pin (which no rename can move) never makes it walk either.
+func TestLazy_PinnedBlobsOnlyWhenAPinIsTouched(t *testing.T) {
+	_, b := pinnedPair(t)
+	ov := newCacheOverlay(map[string]store.CachedFile{"media/big1.bin": {Blob: "b1"}, "other.md": {Blob: "b2"}})
+	b.lazy = config.Lazy{Enabled: true, Pinned: []string{"media/big1.bin"}}
+	if got := b.pinnedBlobs(ov, []journal.Op{{Kind: journal.KindDelete, Path: "other.md"}, {Kind: journal.KindPut, Path: "media/big1.bin", Blob: "b3"}}); got != nil {
+		t.Fatalf("no pinned delete: pinnedBlobs = %v, want no walk", got)
+	}
+	if got := b.pinnedBlobs(ov, []journal.Op{{Kind: journal.KindDelete, Path: "media/big1.bin"}}); len(got) != 1 || got["media/big1.bin"] != "b1" {
+		t.Fatalf("pinned delete: pinnedBlobs = %v", got)
+	}
+	b.lazy.Pinned = []string{"."}
+	if got := b.pinnedBlobs(ov, []journal.Op{{Kind: journal.KindDelete, Path: "other.md"}}); got != nil {
+		t.Fatalf("root pin: pinnedBlobs = %v, want no walk", got)
 	}
 }

@@ -38,6 +38,7 @@ type Index struct {
 	Lazy   config.Lazy
 	cache  map[string]store.CachedFile
 	filter *Filter
+	store  *store.Store // for the real size of a held blob (TooLarge)
 }
 
 // LoadIndex folds the local journals into the project's current file list.
@@ -69,7 +70,7 @@ func (s *Session) LoadIndex() (*Index, error) {
 		}
 		files[rel] = fs
 	}
-	return &Index{Files: files, Lazy: proj.Lazy, cache: cache, filter: filter}, nil
+	return &Index{Files: files, Lazy: proj.Lazy, cache: cache, filter: filter, store: s.Store}, nil
 }
 
 // Materialized reports whether this mount wrote rel to disk (its state cache
@@ -172,14 +173,27 @@ func (e *TooLargeError) Error() string {
 
 // TooLarge lists the files over the download ceiling whose current version
 // this mount has not written to disk (sorted), and their total size: what
-// sync skips on this device until `bdrive open --allow-large`. Sizes are the
-// journaled ones, so this is a report, never a refusal.
+// sync skips on this device until `bdrive open --allow-large`. A held blob
+// is judged by its real bytes (it is never too large: it needs no download);
+// otherwise the journaled size is all there is to go on, so this is a
+// report, never a refusal — and on an eager device sync fetches an
+// over-declared honest file, which then drops off the list.
 func (ix *Index) TooLarge() (paths []string, bytes int64) {
 	for rel, fs := range ix.Files {
-		if c, ok := ix.cache[rel]; fs.Size > maxPullBytes && (!ok || c.Blob != fs.Blob) {
-			paths = append(paths, rel)
-			bytes += fs.Size
+		if fs.Size <= maxPullBytes {
+			continue // the cheap test first: a stat only for oversized files
 		}
+		if c, ok := ix.cache[rel]; ok && c.Blob == fs.Blob {
+			continue // on disk at this version
+		}
+		if ix.store != nil && ix.store.HasBlob(fs.Blob) {
+			// Held: the real bytes are here (a read, or a fetch that
+			// landed — so whatever another device journaled as the size,
+			// they fit), and open needs no download.
+			continue
+		}
+		paths = append(paths, rel)
+		bytes += fs.Size
 	}
 	slices.Sort(paths)
 	return paths, bytes

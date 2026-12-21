@@ -174,6 +174,9 @@ type Session struct {
 	// noInbound is set while Hydrate writes: a file this user opened is not
 	// "changed by a teammate since your last turn".
 	noInbound bool
+	// largeLogged is the blobs a cycle skipped as too large and already
+	// logged, so the daemon says it once per session.
+	largeLogged map[string]bool
 }
 
 type cacheOverlay struct {
@@ -1096,7 +1099,6 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		(filter.RawIgnoreText() == st.IgnoreAccepted || !filter.HasUpGuard()) &&
 		s.Store.IgnoreFingerprintMatches(s.mountID(), preScanIgnoreFP)
 	res.ScanFull = hint.Full
-	pinnedBefore := s.pinnedBlobs(overlay) // before the scan drops a local rename
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
 	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan)
@@ -1447,9 +1449,12 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 
 	// A pin follows a rename (a teammate's or this device's), before
 	// backfill fetches for it.
-	if len(pinnedBefore) > 0 {
+	if s.lazy.Enabled && len(s.lazy.Pinned) > 0 {
 		renames := make([]journal.Op, 0, len(pulled)+len(committedLocal))
-		s.followPinnedRenames(pinnedBefore, append(append(renames, pulled...), committedLocal...), target)
+		renames = append(append(renames, pulled...), committedLocal...)
+		if before := s.pinnedBlobs(overlay, renames); len(before) > 0 {
+			s.followPinnedRenames(before, renames, target)
+		}
 	}
 
 	// 4. Materialize the merged state into the working folder.
@@ -3031,7 +3036,19 @@ func (s *Session) fetchBlobsOverlay(ctx context.Context, ops []journal.Op, ov *c
 				landed.Add(1)
 			}
 			if tl := (*TooLargeError)(nil); errors.As(cerr, &tl) {
-				cerr = nil // sync skips it quietly; status and open report it
+				// Not offline, not corrupt: skipped, and said once per
+				// session so the daemon log shows it without repeating it
+				// every remote pass. status and open report it too.
+				cerr = nil
+				mu.Lock()
+				if !s.largeLogged[op.Blob] {
+					if s.largeLogged == nil {
+						s.largeLogged = map[string]bool{}
+					}
+					s.largeLogged[op.Blob] = true
+					log.Printf("beardrive: %v: sync skips it (`bdrive open --allow-large` fetches it)", tl)
+				}
+				mu.Unlock()
 			}
 			if cerr != nil {
 				mu.Lock()
