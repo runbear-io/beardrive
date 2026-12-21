@@ -40,12 +40,26 @@ local state: mounts.json → projects; working folders → file browse;
   stdin (`--token-stdin`; never argv, which `ps` shows every local user, nor
   the environment, which the sidecar's children inherit). The tray sends it
   as `Authorization: Bearer`; the web view opens `/desktop/auth?code=<one-time
-  code>`, which the sidecar swaps for an HttpOnly, SameSite=Strict cookie and
+  code>`, which the sidecar swaps for an HttpOnly, SameSite=Strict cookie
+  holding a separate per-launch session value (never the bearer) and
   redirects to `/`. Every route is gated (websockets included) except that
   swap and the HMAC-signed `/raw/<token>/` frame route, which a sandboxed
   HTML preview must reach without cookies. Run by hand, `bdrive desktop`
   draws its own token and prints a one-time URL; there is no auth-off
   switch.
+  - **SameSite is not a port boundary.** Cookies ignore ports, and to
+    SameSite `127.0.0.1:8990` and `127.0.0.1:9999` are one site, so anything
+    our own document loads from another loopback port would carry the cookie
+    there. `on_navigation` keeps top-level navigation on :8990, and every
+    sidecar response carries a CSP whose fetch directives admit only this
+    exact origin, `https:`, `data:` and `blob:` (`desktopCSP`) — so a synced
+    page's `![](http://127.0.0.1:9999/x.png)` is never requested.
+  - **The sidecar dies with the app.** The shell keeps the stdin pipe open
+    for its whole life; on EOF (Quit, crash, Force Quit, SIGKILL alike) the
+    sidecar closes its listener and exits, so no orphan holds :8990 with a
+    token nobody has. If something else still answers :8990 and refuses our
+    token, the shell says so (alert + tray line) instead of opening a window
+    onto a 401.
 
 ## Workspace root and projects (decided 2026-09-01, Snow)
 

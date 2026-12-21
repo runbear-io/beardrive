@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -60,8 +62,9 @@ func desktopCmd() *cobra.Command {
 			// The app hands over this launch's token on stdin (desktop_auth.go);
 			// run by hand, draw one and print a one-time URL instead.
 			token := randomHex(32)
+			stdin := bufio.NewReader(cmd.InOrStdin())
 			if tokenStdin {
-				if token, err = readDesktopToken(os.Stdin); err != nil {
+				if token, err = readDesktopToken(stdin); err != nil {
 					return err
 				}
 			}
@@ -70,14 +73,22 @@ func desktopCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("BearDrive Desktop on http://%s\n", ln.Addr())
-			if !tokenStdin {
-				fmt.Printf("Open http://%s/desktop/auth?code=%s (one-time; expires in 15 minutes)\n", ln.Addr(), auth.mint(15*time.Minute))
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "BearDrive Desktop on http://%s\n", ln.Addr())
+			var appGone atomic.Bool
+			if tokenStdin {
+				// The app keeps this pipe open while it lives; EOF = it died.
+				go exitOnEOF(stdin, ln, &appGone)
+			} else {
+				fmt.Fprintf(out, "Open http://%s/desktop/auth?code=%s (one-time; expires in 15 minutes)\n", ln.Addr(), auth.mint(15*time.Minute))
 			}
 			startReadReporter(cmd.Context())
 			h, closeHandler := newDesktopHandler(auth)
 			defer closeHandler()
-			return http.Serve(ln, h)
+			if err := http.Serve(ln, h); err != nil && !appGone.Load() {
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8990", "loopback listen address")

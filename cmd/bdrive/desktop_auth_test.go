@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +38,17 @@ func desktopHandler() http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// e2eDesktopHandler is the gated sidecar the Playwright harnesses serve. The
+// cookie value is a random per-process session in production; here every
+// harness shares one, because cookies ignore ports and the single swap in
+// desktop-auth.setup.ts has to hold on :8994–:8998 alike.
+func e2eDesktopHandler() http.Handler {
+	a := newDesktopAuth(e2eDesktopToken)
+	a.session = []byte("e2e-desktop-session-0123456789abcdef0123456789")
+	h, _ := newDesktopHandler(a)
+	return h
 }
 
 func gatedDesktopHandler(token string) http.Handler {
@@ -171,6 +183,9 @@ func TestDesktopTokenGatesEveryRoute(t *testing.T) {
 	if ck == nil {
 		t.Fatal("no session cookie after the swap")
 	}
+	if ck.Value == testDesktopToken {
+		t.Fatal("the cookie carries the bearer token itself; it must be a separate session value")
+	}
 	resp, _ = browser.Get(app.URL + "/api/p/p-12345678/file?path=docs/a.md")
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -246,4 +261,166 @@ func TestReadDesktopToken(t *testing.T) {
 			t.Errorf("accepted %q", in)
 		}
 	}
+}
+
+// Nothing below the gate ever sees the bearer: a proxy that copied headers
+// wholesale would otherwise hand this launch's token to a hub.
+func TestDesktopGateStripsAuthorization(t *testing.T) {
+	var seen []string
+	stub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+	})
+	a := newDesktopAuth(testDesktopToken)
+	ts := httptest.NewServer(a.gate(stub))
+	defer ts.Close()
+	req, _ := http.NewRequest("GET", ts.URL+"/api/config", nil)
+	req.Header.Set("Authorization", "Bearer "+testDesktopToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(seen) != 1 || seen[0] != "" {
+		t.Fatalf("the handler below the gate saw Authorization %q", seen)
+	}
+}
+
+// The session cookie is not port-scoped, and to SameSite every port on
+// 127.0.0.1 is the same site: a synced markdown file's
+// ![](http://127.0.0.1:9999/x.png) would carry it to whatever listens there.
+// The desktop's CSP is what stops that: no fetch directive admits http: at
+// all, so only this origin (and https:, data:, blob:) can be loaded.
+func TestDesktopCSPBlocksOtherLoopbackPorts(t *testing.T) {
+	folder := grepMount(t)
+	grepWrite(t, folder, "docs/a.html", "<p>hi</p>")
+	seedCycle(t, folder)
+	app := httptest.NewServer(desktopHandler())
+	defer app.Close()
+	for _, p := range []string{"/", "/p-12345678/docs/a.md", "/api/p/p-12345678/file?path=docs/a.html", "/api/config"} {
+		resp, err := http.Get(app.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		policies := resp.Header.Values("Content-Security-Policy")
+		var desk string
+		for _, pol := range policies {
+			if strings.Contains(pol, "default-src") {
+				desk = pol
+			}
+		}
+		if desk == "" {
+			t.Errorf("%s: no desktop CSP among %q", p, policies)
+			continue
+		}
+		for _, d := range strings.Split(desk, ";") {
+			f := strings.Fields(d)
+			if len(f) == 0 || !strings.HasSuffix(f[0], "-src") {
+				continue
+			}
+			for _, src := range f[1:] {
+				own := src == app.URL || src == "ws://"+strings.TrimPrefix(app.URL, "http://")
+				if !own && (src == "*" || src == "http:" || src == "ws:" || strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "ws://") || strings.Contains(src, "127.0.0.1:9999")) {
+					t.Errorf("%s: %s admits %s", p, f[0], src)
+				}
+			}
+		}
+		if !strings.Contains(desk, "default-src 'self' "+app.URL+" data: blob: https:") {
+			t.Errorf("%s: desktop CSP %q", p, desk)
+		}
+	}
+	// The shell keeps its own anti-framing policy beside the desktop one.
+	resp, _ := http.Get(app.URL + "/")
+	resp.Body.Close()
+	if !strings.Contains(strings.Join(resp.Header.Values("Content-Security-Policy"), "|"), "frame-ancestors 'none'") {
+		t.Errorf("the shell lost frame-ancestors: %q", resp.Header.Values("Content-Security-Policy"))
+	}
+}
+
+func seedCycle(t *testing.T, folder string) {
+	t.Helper()
+	proj, _, _ := config.LoadProject(folder)
+	vdir, err := config.VolumeDir(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(vdir, 0o755)
+	sess, _, err := openSession(context.Background(), folder, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSession(sess)
+	if _, err := sess.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The app keeps the sidecar's stdin open for its whole life. When the app
+// goes — Quit, crash, Force Quit, SIGKILL — the OS closes that pipe, and the
+// sidecar must go with it: an orphan would hold :8990 with a token nobody
+// has, and every relaunch would find the port taken and get 401s.
+func TestDesktopExitsWhenTheAppGoes(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	pr, pw := io.Pipe()
+	out := &lockedBuf{}
+	cmd := desktopCmd()
+	cmd.SetIn(pr)
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"--addr", "127.0.0.1:0", "--token-stdin"})
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(context.Background()) }()
+	if _, err := io.WriteString(pw, testDesktopToken+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	var base string
+	for i := 0; i < 100 && base == ""; i++ {
+		if _, after, ok := strings.Cut(out.String(), "BearDrive Desktop on "); ok {
+			base = strings.TrimSpace(strings.SplitN(after, "\n", 2)[0])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if base == "" {
+		t.Fatalf("sidecar never announced its address: %q", out.String())
+	}
+	req, _ := http.NewRequest("GET", base+"/api/config", nil)
+	req.Header.Set("Authorization", "Bearer "+testDesktopToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("sidecar not serving with its token: %v %v", resp, err)
+	}
+	resp.Body.Close()
+	select {
+	case err := <-done:
+		t.Fatalf("sidecar exited while the app was still there: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	pw.Close() // the app died
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("exit on stdin EOF: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sidecar outlived the app's stdin pipe")
+	}
+	if _, err := http.Get(base + "/api/config"); err == nil {
+		t.Fatal("the port still answers after the sidecar exited")
+	}
+}
+
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
