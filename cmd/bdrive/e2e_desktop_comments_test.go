@@ -119,6 +119,7 @@ func TestE2EDesktopComments(t *testing.T) {
 		{"notes/reworded.md", []byte("# Reworded\n\nA teammate edits the pushed line.\n")},
 		{"notes/exitmatch.md", []byte("# Exit match\n\nThe disk moves before the close.\n")},
 		{"notes/deleted.md", []byte("# Deleted\n\nThe Mac deletes offline.\n")},
+		{"notes/nearcopy.md", []byte("# Plan\n\nNotes.\n")},
 	}
 	var ops []journal.Op
 	for i, f := range files {

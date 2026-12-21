@@ -121,14 +121,15 @@ export function leaveBase(known: string[], disk: string): string {
    deleted passes for any room that never had the deleted text, and its own
    text then reads as the room's deletion.
 
-   Last, a safety net: a base other than the drop is used only if its merge
-   loses nothing the drop's merge (v2's) would keep. The drop's merge
-   conflicting means v2 parks the buffer; a line of the buffer's own (not in
-   the base) that the drop's merge keeps must survive this one too.
-   ponytail: a teammate typing a near-copy of an UNPUSHED Mac line spells
-   exactly what a teammate rewording a pushed one does, so the Mac's version
-   is taken as reworded. Telling them apart needs the hub to say which
-   versions it received. */
+   Last, a safety net that prefers a duplicate to a loss: a base other than
+   the drop is used only if its merge keeps every line of the buffer (counted,
+   so a repeated `---` or `- [ ] todo` counts each time) as many times as the
+   drop's merge (v2's) does, and the drop's merge does not conflict (v2 parks
+   the buffer). That includes lines in the base: a teammate typing a near-copy
+   of an UNPUSHED Mac line spells exactly what one rewording a pushed line
+   does, and taking the save as the base would read the Mac's line as
+   reworded away. Both cases therefore keep both versions, as v2 did; the
+   reword dedupe comes back once the hub says which versions it received. */
 export function rejoinBase(drop: string, saves: string[], room: string, mine: string): string {
   const chain = [drop, ...saves];
   for (let i = chain.length - 1; i >= 1; i--) {
@@ -149,14 +150,18 @@ function losesNothing(drop: string, base: string, room: string, mine: string): b
   if (!v2.ok) return false; // v2 parks the buffer: keep that
   const now = merge3(base, room, mine);
   if (!now.ok) return true; // parks too
-  const inBase = new Set(base.split("\n"));
-  const kept = new Set(now.text.split("\n"));
-  const v2kept = new Set(v2.text.split("\n"));
-  for (const line of mine.split("\n")) {
-    if (!line.trim() || inBase.has(line)) continue;
-    if (v2kept.has(line) && !kept.has(line)) return false;
+  const v2kept = lineCounts(v2.text);
+  const kept = lineCounts(now.text);
+  for (const [line, n] of lineCounts(mine)) {
+    if (line.trim() && (kept.get(line) ?? 0) < Math.min(n, v2kept.get(line) ?? 0)) return false;
   }
   return true;
+}
+
+function lineCounts(text: string): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const l of text.split("\n")) m.set(l, (m.get(l) ?? 0) + 1);
+  return m;
 }
 
 // Characters inserted plus deleted to turn one text into the other.

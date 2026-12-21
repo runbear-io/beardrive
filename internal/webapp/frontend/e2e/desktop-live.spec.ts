@@ -431,7 +431,10 @@ test("page closed inside the leave grace: the typing reaches the local file", as
 const REWORDED = "notes/reworded.md";
 const EXITMATCH = "notes/exitmatch.md";
 
-test("a teammate rewords the pushed line while the Mac is offline: it shows once", async ({ page, browser }) => {
+// Option A (a duplicate over a loss): a teammate's version of the Mac's line
+// is the same bytes whether the Mac's line was pushed (reworded) or not (a
+// near-copy), so both keep both versions, as v2 did.
+test("a teammate rewords the pushed line while the Mac is offline: both versions stay", async ({ page, browser }) => {
   const pid = await projectId(page);
   const room = await cuttableRoom(page);
   await page.goto(`/${pid}/edit/${REWORDED}`);
@@ -464,8 +467,9 @@ test("a teammate rewords the pushed line while the Mac is offline: it shows once
   await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
   for (const p of [page, wp]) {
     const t = await editorText(p);
-    expect(count(t, "Mac offline"), t).toBe(1);
-    expect(t).toContain("Mac offline!");
+    expect(count(t, "Mac offline."), t).toBe(1);
+    expect(count(t, "Mac offline!"), t).toBe(1);
+    expect(count(t, "Mac more."), t).toBe(1);
   }
   await expect
     .poll(async () => {
@@ -474,7 +478,8 @@ test("a teammate rewords the pushed line while the Mac is offline: it shows once
     }, { timeout: 15_000 })
     .toContain("Mac more.");
   const file = await (await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(REWORDED)}`)).text();
-  expect(count(file, "Mac offline"), file).toBe(1);
+  expect(count(file, "Mac offline."), file).toBe(1);
+  expect(count(file, "Mac offline!"), file).toBe(1);
   await web.close();
 });
 
@@ -548,6 +553,35 @@ test("the Mac deletes part of its offline typing, a teammate edits: the rest sur
     expect(count(t, "Alpha line."), t).toBe(1);
     expect(count(t, "Web line."), t).toBe(1);
     expect(t).not.toContain("Bravo");
+  }
+  await web.close();
+});
+
+const NEARCOPY = "notes/nearcopy.md";
+
+test("offline, the Mac and a teammate write near-copies of one line: both stay", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${NEARCOPY}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, NEARCOPY);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /ship Friday$/);
+  await typeAtEnd(page, "\n- Decision: ship Friday");
+  await saved; // never pushed: no daemon here
+  await typeAtEnd(wp, "\n- Decision: ship Monday");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("ship Friday");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "ship Friday"), t).toBe(1);
+    expect(count(t, "ship Monday"), t).toBe(1);
   }
   await web.close();
 });
