@@ -121,3 +121,53 @@ func TestMCPRelativePathNamingProjectAndFolderIsAmbiguous(t *testing.T) {
 		t.Fatal("bob's ambiguous delete removed root old.md")
 	}
 }
+
+// The casing the agent types can differ from both the folder and the project
+// name ("WIKI" for project wiki and folder Wiki/): a case-insensitive disk —
+// the local server on macOS — reads it as the folder, so it must be refused
+// here too, never stripped to the project root. And a path that is only the
+// project's name says what it is in words, not with an empty file name.
+func TestMCPRelativePathAnyCasingOfAFolderIsAmbiguous(t *testing.T) {
+	run := func(t *testing.T, f *mcpFixture) {
+		for _, p := range []string{"old.md", "Wiki/old.md"} {
+			if rec := doAs(t, f.h, "PUT", "/api/p/"+f.wiki.ID+"/upload/content?path="+p, []byte(p), f.cookies["alice"]); rec.Code != 200 {
+				t.Fatalf("seed %s: %d %s", p, rec.Code, rec.Body)
+			}
+		}
+		cs := f.session(f.connect("alice", f.wiki.ID))
+		for _, tool := range []string{"read", "delete"} {
+			if out, isErr := callTool(t, cs, tool, map[string]any{"path": "WIKI/old.md"}); !isErr || !strings.Contains(out, "ambiguous") {
+				t.Fatalf("%s WIKI/old.md: isErr=%v %s", tool, isErr, out)
+			}
+		}
+		if !liveIn(t, f, "old.md") || !liveIn(t, f, "Wiki/old.md") {
+			t.Fatal("an ambiguous delete removed a file")
+		}
+		out, isErr := callTool(t, cs, "list", map[string]any{"path": "wiki"})
+		if !isErr || !strings.Contains(out, "ambiguous") || strings.Contains(out, "own \n") || strings.HasSuffix(strings.TrimSpace(out), "own") {
+			t.Fatalf("list wiki: isErr=%v %q", isErr, out)
+		}
+		if !strings.Contains(out, "the project's root") {
+			t.Fatalf("list wiki should name the project's root: %q", out)
+		}
+	}
+	t.Run("snapshot", func(t *testing.T) {
+		f := newMCPHub(t)
+		_, v, err := f.srv.projectVolume(f.wiki.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.source.(*RemoteSource).ops = nil
+		run(t, f)
+	})
+	forEachOpStoreBackend(t, func(t *testing.T, ops *OpStore, _ string) {
+		f := newMCPHub(t)
+		f.srv.Ops = ops
+		_, v, err := f.srv.projectVolume(f.wiki.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.source.(*RemoteSource).ops = ops
+		run(t, f)
+	})
+}
