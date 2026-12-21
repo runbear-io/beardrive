@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/config"
+	"github.com/runbear-io/beardrive/internal/syncer"
 )
 
 // open hands a file already on disk straight to the (stubbed) OS opener, and
@@ -125,5 +126,17 @@ func TestOpenAndPinPapercuts(t *testing.T) {
 	}
 	if out, _ := runCmd(t, pinCmd(true)); !strings.Contains(out, "gone/x.bin  (matches no file in the project") || strings.Contains(out, "docs/a.md  (") {
 		t.Fatalf("bare pin with a dangling pin: %q", out)
+	}
+}
+
+// The CLI adds --allow-large to a too-large error, except when it is
+// already on: never tell the user to run the command they just ran.
+func TestLargeHintNeverRepeatsTheOverride(t *testing.T) {
+	err := &syncer.TooLargeError{Path: "media/huge.bin", Size: 200 << 20}
+	if got := largeHint(err, false).Error(); !strings.Contains(got, "bdrive open --allow-large media/huge.bin") {
+		t.Fatalf("hint missing: %q", got)
+	}
+	if got := largeHint(err, true).Error(); strings.Contains(got, "--allow-large") {
+		t.Fatalf("hint repeats the override already on: %q", got)
 	}
 }

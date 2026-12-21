@@ -205,7 +205,13 @@ func (s *Session) fetchChunked(ctx context.Context, op journal.Op, basis string)
 		}
 		total += c.N
 	}
-	if total > maxPullBytes && !(s.AllowLarge && total <= op.Size) {
+	if total > maxPullBytes && s.AllowLarge && total > op.Size {
+		// The user agreed to download op.Size bytes, and the hub holds more:
+		// not "too large" (the override is already on), a size mismatch.
+		return fmt.Errorf("%w: %w", errNoManifest, fmt.Errorf("%w: %q is %d bytes on the hub, more than the %d its history records; not downloaded",
+			errBlobContent, op.Path, total, op.Size))
+	}
+	if total > maxPullBytes && !s.AllowLarge {
 		// Too big to assemble; the whole-blob path owns the ceiling. Where
 		// there is no whole blob, the manifest's chunk sizes are the bytes.
 		return fmt.Errorf("%w: %w", errNoManifest, &TooLargeError{Path: op.Path, Size: total})

@@ -1,15 +1,19 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"io"
+	"log"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
@@ -445,7 +449,18 @@ func TestLazy_TooLargeIsExplicit(t *testing.T) {
 	cycle(t, a)
 
 	c := newDevice(t, "devc", be) // eager
-	cycle(t, c)
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	for range 3 { // a skip is not offline, and the daemon log says it once
+		if res := cycle(t, c); res.Offline {
+			log.SetOutput(os.Stderr)
+			t.Fatalf("a too-large skip marked the cycle offline: %v", res.OfflineErr)
+		}
+	}
+	log.SetOutput(os.Stderr)
+	if n := strings.Count(logged.String(), `"media/huge.bin" is larger than this device downloads (100 MiB): sync skips it`); n != 1 {
+		t.Fatalf("too-large skip logged %d times over 3 cycles, want 1:\n%s", n, logged.String())
+	}
 	if onDisk(c, "media/huge.bin") || !onDisk(c, "small.md") {
 		t.Fatal("setup: the huge file must be skipped by sync, the small one land")
 	}
@@ -466,6 +481,14 @@ func TestLazy_TooLargeIsExplicit(t *testing.T) {
 	}
 
 	c.AllowLarge = true
+	// Under the override, a size the history under-declared is a mismatch,
+	// never "too large" (whose fix is the override already in effect).
+	under := ix.Files["media/huge.bin"]
+	under.Size -= 2 << 20
+	if err := c.EnsureContent(context.Background(), "media/huge.bin", under); err == nil || errors.As(err, &tl) ||
+		!strings.Contains(err.Error(), "more than the") {
+		t.Fatalf("AllowLarge with an under-declared size: %v", err)
+	}
 	res, err := c.Hydrate(context.Background(), []string{"media/huge.bin"})
 	if err != nil || len(res) != 1 || res[0].State != Hydrated {
 		t.Fatalf("Hydrate with AllowLarge = %v, %v", res, err)
@@ -501,5 +524,36 @@ func TestLazy_OverDeclaredSizeStillOpens(t *testing.T) {
 	want.Size = 200 << 20
 	if err := b.EnsureContent(context.Background(), "docs/big.html", want); err != nil {
 		t.Fatalf("over-declared honest file: %v", err)
+	}
+}
+
+// status/ls judge too-large on the real bytes where this device knows them:
+// once an over-declared honest file's blob is held, it is not listed.
+func TestLazy_TooLargeUsesRealBytesWhenHeld(t *testing.T) {
+	_, b := lazyPair(t)
+	ix, err := b.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	honest := ix.Files["docs/big.html"]
+	lie := journal.Op{Seq: 1, Lamport: 1 << 20, Time: time.Now().UTC(), Device: "liar", Kind: journal.KindPut,
+		Path: "docs/big.html", Blob: honest.Blob, Size: 200 << 20}
+	if err := b.Store.AppendOps("liar", []journal.Op{lie}); err != nil {
+		t.Fatal(err)
+	}
+	if ix, err = b.LoadIndex(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ix.TooLarge(); !slices.Equal(got, []string{"docs/big.html"}) {
+		t.Fatalf("not held: TooLarge = %v, want the declared size as the fallback", got)
+	}
+	if err := b.EnsureContent(context.Background(), "docs/big.html", ix.Files["docs/big.html"]); err != nil {
+		t.Fatal(err)
+	}
+	if ix, err = b.LoadIndex(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ix.TooLarge(); len(got) != 0 {
+		t.Fatalf("held, real bytes small: TooLarge = %v, want none", got)
 	}
 }

@@ -99,6 +99,9 @@ type entry struct {
 	size   int64
 	onDisk bool
 	blob   string // the journaled version; "" for a new local file
+	// tooLarge: over the download limit and not on this device
+	// (Index.TooLarge — the real bytes where they are known).
+	tooLarge bool
 }
 
 // files is every file of the project: the journal's, plus new local files
@@ -107,6 +110,12 @@ func (v *projectView) files() map[string]entry {
 	out := make(map[string]entry, len(v.ix.Files))
 	for rel, fs := range v.ix.Files {
 		out[rel] = entry{size: fs.Size, blob: fs.Blob}
+	}
+	big, _ := v.ix.TooLarge()
+	for _, rel := range big {
+		e := out[rel]
+		e.tooLarge = true
+		out[rel] = e
 	}
 	var accepted string
 	if sync, err := v.sess.Store.LoadSync(); err == nil {
@@ -329,9 +338,9 @@ any pin that matches no file in the project.`,
 
 // largeHint adds the CLI's override to a too-large error. The syncer's
 // message names no command, since the Mac app shows it too.
-func largeHint(err error) error {
+func largeHint(err error, allowLarge bool) error {
 	var tl *syncer.TooLargeError
-	if errors.As(err, &tl) {
+	if !allowLarge && errors.As(err, &tl) { // never "run what you just ran"
 		return fmt.Errorf("%s; `bdrive open --allow-large %s` downloads it anyway", safeField(err.Error(), 600), safeField(tl.Path, 400))
 	}
 	return err
@@ -413,7 +422,7 @@ so, and --allow-large downloads it anyway.`,
 				}
 			}
 			if err != nil {
-				return largeHint(err)
+				return largeHint(err, v.sess.AllowLarge)
 			}
 			if noLaunch {
 				return nil
@@ -531,7 +540,7 @@ hub and cached.`,
 				}
 				rc, _, err := v.open(cmd.Context(), rel)
 				if err != nil {
-					return largeHint(err)
+					return largeHint(err, v.sess.AllowLarge)
 				}
 				_, err = io.Copy(cmd.OutOrStdout(), rc)
 				rc.Close()
@@ -602,7 +611,7 @@ func listDir(files map[string]entry, dir string, recursive bool) []string {
 		where := ""
 		if !e.onDisk {
 			where = "  (on hub)"
-			if e.size > syncer.MaxDownloadBytes {
+			if e.tooLarge {
 				where = "  (on hub, >100 MiB)"
 			}
 		}

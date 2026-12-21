@@ -417,7 +417,9 @@ is fetched from the hub on demand). Its content is fetched only when something r
   (naming the first), `bdrive ls` marks them `(on hub, >100 MiB)`, and
   `bdrive open`/`cat` answer `"<path>" is larger than this device downloads
   (100 MiB)`. The limit is checked on the bytes actually downloaded, never on
-  the size another device recorded. `bdrive open --allow-large <path>`
+  the size another device recorded; `status`/`ls` use the real bytes for any
+  file this device already holds, and the daemon log names each skipped file
+  once. `bdrive open --allow-large <path>`
   downloads it; from then on it is a synced file on disk. The Mac app's Open
   gets a 409 with `X-Bdrive-Error: too-large`.
 - **Agents.** Your agent's own Read and Grep tools cannot see a file that is
