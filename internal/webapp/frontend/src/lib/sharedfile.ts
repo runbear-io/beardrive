@@ -107,6 +107,20 @@ export function leaveBase(known: string[], disk: string): string {
   return best;
 }
 
+/* The base a rejoin merges the buffer into the room from: the newest text
+   the working folder held since the drop that the room still carries every
+   edit of (the daemon pushed it, the hub spliced it in), else the text at
+   the drop. Older than that, the typing after a pushed save reads as a
+   second insert of the same words; newer — a save the room never got — and
+   the room reads as having deleted it. Line-based (retainsChanges), never
+   "closest": a room that merely looks like a save has not seen it. */
+export function rejoinBase(drop: string, saves: string[], room: string): string {
+  for (let i = saves.length - 1; i >= 0; i--) {
+    if (retainsChanges(drop, saves[i], room)) return saves[i];
+  }
+  return drop;
+}
+
 /* A hash of the document, when the browser will give us one.
    crypto.subtle is only defined in a secure context; returning null on plain HTTP
    LAN origins lets callers fall back cleanly. */
@@ -292,6 +306,9 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      wrote can come back legitimately — a History restore from B back to A —
      and must then be merged like any other outside write. */
   const adopt = (text: string, sha?: string) => {
+    // Out of the room, every text adopted is the disk's (this Mac's save, or
+    // a write merged in): the daemon may push any of them to the hub.
+    if (leftRoom) diskSinceDrop.push(text);
     saveWatermark += 1;
     saved = text;
     savedSha = sha;
@@ -342,6 +359,12 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      the Y.Text, which is now this file's own buffer, saved solo. */
   let leftRoom = false;
   let leaving = false; // leaveRoom is reading the disk: no save goes out yet
+  /* The texts the working folder held since the drop (adopt while out of the
+     room). The daemon pushes each to the hub, which splices it into the room,
+     so by the time the probe gets in the room may hold any of them: the
+     merge base is the newest one the room still carries (rejoinBase), or
+     the typing after it reads as a second insert of the same words. */
+  const diskSinceDrop: string[] = [];
   /* Text that did not come from this keyboard entered the buffer after it
      left the room (an outside write merged in, a rebase): those characters
      are new items in this Y.Doc, and reconnecting it would put them into the
@@ -1444,6 +1467,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     solo = false;
     foreign = false;
     dropText = null;
+    diskSinceDrop.length = 0;
     hubHoldsIt = true;
     const text = collab.text.toString();
     // What the room has not written yet is unsaved until its write comes back.
@@ -1462,7 +1486,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const mergeRejoin = async (p: CollabDoc) => {
     const room = p.text.toString();
     const mine = collab.text.toString();
-    const res = mergeForPath(dropText ?? saved, room, mine);
+    const res = mergeForPath(rejoinBase(dropText ?? saved, diskSinceDrop, room), room, mine);
     if (!res.ok) {
       // The same words changed two ways: the buffer is kept beside the file
       // before the editor moves onto the room's text.
@@ -1800,6 +1824,19 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   };
   const flushExit = (text: string, unloading: boolean) => {
     if (asking) return;
+    /* The Mac app inside the leave grace: the room may already be gone, and
+       a keepalive POST that fails after the page is gone has nobody left to
+       fall back. The working folder is always there: typing since the drop
+       goes to the local file, unconditionally (the buffer carries everything
+       the room held), and the daemon carries it on. */
+    if (hubHoldsIt && localWrites && !live) {
+      if (offlineAckedSeq >= offlineEditSeq) return;
+      const key = "local\u0000" + text;
+      if (exitSent === key) return;
+      exitSent = key;
+      putText(contentURL(opts.path), text, undefined, false, true).then(() => opts.onSaved?.(text), exitFailed(key));
+      return;
+    }
     if (hubHoldsIt) {
       const offline = !live && pending > 0;
       if (!offline && !(live && localDirtyInRoom)) return;

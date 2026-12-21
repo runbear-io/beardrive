@@ -52,7 +52,7 @@ registerHooks({
 
 // Dynamic, not static: static imports are linked before the hooks above exist.
 const { CollabDoc } = await import("./collab.ts");
-const { openSharedFile, SAVE_RETRY_MS, sha256Hex, leaveBase } = await import("./sharedfile.ts");
+const { openSharedFile, SAVE_RETRY_MS, sha256Hex, leaveBase, rejoinBase } = await import("./sharedfile.ts");
 const { parseConflict } = await import("./conflict.ts");
 const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await import("./merge3.ts");
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
@@ -3531,4 +3531,27 @@ test("leaveBase: the newest room state the disk carries, not the opened text", (
   assert.ok(merged.text.includes("Agent line.") && merged.text.includes("Two."), merged.text);
   // The opened text as the base (the old choice) brings X back.
   assert.ok(merge3(seed, disk, buffer).text.includes("X from a teammate."));
+});
+
+/* A rejoin merges the buffer into the room from the disk text closest to the
+   room: once the daemon has pushed a save, the room holds it, and measuring
+   from the drop instead reads the typing after it as a second insert. */
+test("rejoinBase: a rejoin measures from the save the room already holds", () => {
+  const drop = "# Kept\n\nTyping goes on.\n";
+  const pushed = drop + "Mac offline.\n";
+  const room = pushed + "Web line.\n";
+  const mine = pushed + "Mac more.\n";
+  const base = rejoinBase(drop, [pushed], room);
+  assert.equal(base, pushed);
+  const m = merge3(base, room, mine);
+  assert.ok(m.ok);
+  assert.equal(m.text.split("Mac offline.").length - 1, 1, m.text);
+  assert.ok(m.text.includes("Web line.") && m.text.includes("Mac more."), m.text);
+  // From the drop (the old base) the pushed line lands twice.
+  assert.equal(merge3(drop, room, mine).text.split("Mac offline.").length - 1, 2);
+  // A room that has not seen any save keeps measuring from the drop.
+  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop);
+  // ...and keeps the offline line: it is the buffer's edit, not a deletion.
+  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop + "Web line.\n", mine);
+  assert.ok(unseen.ok && unseen.text.includes("Mac offline.") && unseen.text.includes("Web line."), unseen.text);
 });

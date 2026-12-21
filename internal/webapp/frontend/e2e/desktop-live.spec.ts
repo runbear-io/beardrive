@@ -349,3 +349,81 @@ test("alone in the room: the Mac rejoins with its own document", async ({ page }
     }, { timeout: 15_000 })
     .toMatch(/Nobody else is here\.\n+Alone offline\.\nAlone after\.\n?$/);
 });
+
+const KEPT = "notes/kept.md";
+const EXITGRACE = "notes/exitgrace.md";
+
+test("typing goes on after the pushed save: the rejoin lands it once", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${KEPT}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, KEPT);
+  const copies = localPuts(page);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /Mac offline\.$/);
+  await typeAtEnd(page, "\nMac offline.");
+  const disk = (await saved).request().postData() ?? "";
+  // The daemon pushes that save; the hub splices it into the room.
+  const put = await page.request.put(`${HUB}/api/p/${pid}/upload/content?path=${encodeURIComponent(KEPT)}`, {
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "text/plain; charset=utf-8" },
+    data: disk,
+  });
+  expect(put.ok(), await put.text()).toBe(true);
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac offline.");
+  await page.waitForTimeout(3_000); // past the separate hub race (see the test above)
+  // The Mac keeps typing: the buffer now has more than the pushed save.
+  await typeAtEnd(page, "\nMac more.");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac more.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "Mac offline."), t).toBe(1);
+    expect(count(t, "Mac more."), t).toBe(1);
+  }
+  await expect
+    .poll(async () => {
+      const r = await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(KEPT)}`);
+      return r.ok() ? await r.text() : "";
+    }, { timeout: 15_000 })
+    .toContain("Mac more.");
+  const file = await (await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(KEPT)}`)).text();
+  expect(count(file, "Mac offline."), file).toBe(1);
+  // No conflict copy: nothing was parked, here or on the hub.
+  expect(copies.filter((u) => /conflict/i.test(decodeURIComponent(u)))).toEqual([]);
+  const tree = await (await wp.request.get(`${HUB}/api/p/${pid}/files`)).text().catch(() => "");
+  expect(tree).not.toMatch(/kept[^"]*conflict/i);
+  await web.close();
+});
+
+test("page closed inside the leave grace: the typing reaches the local file", async ({ page }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${EXITGRACE}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  await room.cut();
+  // The hub is really gone: its room answers nothing over HTTP either.
+  await page.route(/\/ycollab\/sync/, (r) => r.abort());
+  await typeAtEnd(page, "\nClosed in the grace.");
+  await expect(state).toHaveAttribute("data-collab", "live"); // still inside the grace
+  const saved = page.context().waitForEvent("response", {
+    predicate: (r) =>
+      r.request().method() === "PUT" &&
+      r.url().includes("/file?path=") &&
+      r.status() === 200 &&
+      /Closed in the grace\.$/.test(r.request().postData() ?? ""),
+    timeout: 10_000,
+  });
+  // Close the editor: open another file. (A real tab close sends the same
+  // request with keepalive; Playwright's request interception aborts those
+  // on unload, so the page stays up here.)
+  await page.getByRole("button", { name: /^blip\.md/ }).first().click();
+  await saved;
+});
