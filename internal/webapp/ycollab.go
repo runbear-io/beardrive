@@ -2678,10 +2678,11 @@ func (s *Server) copyHolds(ctx context.Context, project, path, text string) bool
 	if err != nil {
 		return false
 	}
-	prefix := path + ".bdrive-conflict-"
 	for p, fi := range snap.files {
-		if strings.HasPrefix(p, prefix) && fi.Blob == want {
-			return true
+		if fi.Blob == want {
+			if orig, _, _, ok := journal.ParseConflictName(p); ok && orig == path {
+				return true
+			}
 		}
 	}
 	return false
@@ -2992,7 +2993,7 @@ func reportedSha(w *memWriter) string {
 }
 
 // conflictPath is the sync path's conflict name, for a room's version parked
-// beside a file somebody else wrote: <name>.bdrive-conflict-<who>-<utc>.
+// beside a file somebody else wrote: <stem>.bdrive-conflict-<who>-<utc><ext>.
 func conflictPath(path string, who User, at time.Time) string {
 	name := who.Name
 	if name == "" {
@@ -3001,27 +3002,14 @@ func conflictPath(path string, who User, at time.Time) string {
 	if name == "" {
 		name = "hub"
 	}
-	// The sync engine's slug, so every copy's <who> parses the same way
-	// (and fits the 32 the parsers allow).
-	return path + ".bdrive-conflict-" + journal.ConflictSlug(name) + "-" + at.UTC().Format(conflictStampLayout)
+	// The sync engine's rule, so every copy parses the same way.
+	return journal.ConflictName(path, name, at)
 }
-
-// conflictStampLayout is the second a conflict copy's name ends in. The sync
-// engine and the browser parse exactly this form.
-const conflictStampLayout = "20060102T150405Z"
 
 // shiftConflictName is a conflict copy's name moved step seconds on, and
 // whether name is one at all.
 func shiftConflictName(name string, step int) (string, bool) {
-	i := strings.LastIndex(name, "-")
-	if i < 0 || !strings.Contains(name[:i], ".bdrive-conflict-") {
-		return "", false
-	}
-	at, err := time.Parse(conflictStampLayout, name[i+1:])
-	if err != nil {
-		return "", false
-	}
-	return name[:i+1] + at.Add(time.Duration(step)*time.Second).UTC().Format(conflictStampLayout), true
+	return journal.ShiftConflictName(name, step)
 }
 
 // roomRegistry keeps a live room's document addressable, and remembers who may

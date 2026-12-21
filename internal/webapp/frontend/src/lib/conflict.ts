@@ -1,7 +1,10 @@
 // Conflict copies: the one guarantee the shared-folder promise rests on.
 // When two devices edit the same file between syncs, the loser is preserved
-// beside the winner as `<name>.bdrive-conflict-<device>-<utc>` — see
-// conflictName in internal/syncer/syncer.go. That name is a pure function of
+// beside the winner as `<stem>.bdrive-conflict-<device>-<utc><ext>` (the
+// ending last, so plan.md's copy still opens as markdown; copies from before
+// that, `plan.md.bdrive-conflict-…`, still parse) — see ConflictName in
+// internal/journal/conflictname.go, pinned with this file by
+// internal/journal/testdata/conflict_names.json. That name is a pure function of
 // the path, so the hub can recognise a conflict copy, and recover the device
 // and the moment, from the string alone: no server route, no journal field.
 // Unit-tested in conflict.test.ts (`npm test`).
@@ -16,7 +19,7 @@ export type Conflict = {
 // the middle (a folder named after a conflict copy) is an ordinary file.
 // The character class mirrors syncer.go's sanitize (everything outside
 // [A-Za-z0-9_-] becomes '-') and the 32 mirrors its clip.
-const RE = /\.bdrive-conflict-([A-Za-z0-9_-]{0,32})-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/;
+const RE = /\.bdrive-conflict-([A-Za-z0-9_-]{0,32})-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(\.[^./]{1,15})?$/;
 
 /* The conflict copy behind a path, or null for an ordinary file. Anything
    malformed — a truncated suffix, a device name too long, a date that isn't
@@ -24,7 +27,7 @@ const RE = /\.bdrive-conflict-([A-Za-z0-9_-]{0,32})-(\d{4})(\d{2})(\d{2})T(\d{2}
 export function parseConflict(path: string): Conflict | null {
   const m = RE.exec(path);
   if (!m) return null;
-  const [, device, y, mo, d, h, mi, s] = m;
+  const [, device, y, mo, d, h, mi, s, ext] = m;
   // 20260814T060945Z is not ISO-8601, and new Date() on it is
   // implementation-defined — build it by field instead, then round-trip to
   // reject the impossible (month 13, February 30, hour 25).
@@ -39,7 +42,9 @@ export function parseConflict(path: string): Conflict | null {
   ) {
     return null;
   }
-  return { original: path.slice(0, m.index), device, when };
+  const original = path.slice(0, m.index);
+  if (!original || original.endsWith("/")) return null;
+  return { original: original + (ext ?? ""), device, when };
 }
 
 /* The <who> in a conflict copy's name — journal.ConflictSlug in Go, which
@@ -54,7 +59,7 @@ export function conflictSlug(name: string): string {
 
 /* The inverse: the name a losing version is preserved under.
 
-   Must agree with conflictName in internal/syncer/syncer.go character for
+   Must agree with journal.ConflictName (internal/journal) character for
    character — a browser and a syncing device produce copies that sit in the
    same folder and are read by the same parser above, so a second format would
    be a second thing to explain to the same reader. Round-tripped through
@@ -78,7 +83,19 @@ export function conflictName(path: string, device: string, when: Date): string {
   const cut = path.lastIndexOf("/");
   const dir = cut < 0 ? "" : path.slice(0, cut + 1);
   const base = cut < 0 ? path : path.slice(cut + 1);
-  return dir + base.slice(0, Math.max(0, 255 - suffix.length)) + suffix;
+  const ext = conflictExt(base);
+  const stem = base.slice(0, base.length - ext.length);
+  return dir + stem.slice(0, Math.max(0, 255 - suffix.length - ext.length)) + suffix + ext;
+}
+
+/* The ending moved past the marker: Go's path.Ext, minus a dotfile's whole
+   name and anything over 16 bytes (journal.conflictExt). */
+function conflictExt(base: string): string {
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return "";
+  const ext = base.slice(dot);
+  const bytes = new TextEncoder().encode(ext).length;
+  return bytes < 2 || bytes > 16 ? "" : ext;
 }
 
 /* The banner over a file with conflict copies says whose edits each copy

@@ -67,7 +67,8 @@ page.
   becomes reachable again.
 - **Conflict-safe** — concurrent edits resolve deterministically
   (last-writer-wins), and the losing version is preserved as a
-  `name.bdrive-conflict-<device>-<time>` file.
+  `name.bdrive-conflict-<device>-<time>.ext` file (the ending stays last, so
+  `plan.md`'s copy still opens as markdown).
 - **Selective sync** — a gitignore-style `.bdriveignore` opts files out, and
   `bdrive init . --only <dirs>` narrows sync to chosen subfolders.
 - **macOS and Linux.**

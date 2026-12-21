@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/runbear-io/beardrive/internal/journal"
 )
 
 func isPGLockTimeoutErr(err error) bool {
@@ -2446,7 +2448,6 @@ func utf8PrefixUpper(p string) (string, bool) {
 }
 
 func (s *OpStore) findConflictCopiesFor(ctx context.Context, project, origPath string, vis pathFilter) ([]string, error) {
-	prefix := origPath + ".bdrive-conflict-"
 	parent := parentDir(origPath)
 	rows, err := s.r.QueryContext(ctx,
 		s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND parent_dir = ? AND path LIKE '%.bdrive-conflict-%' ORDER BY path ASC`),
@@ -2473,7 +2474,6 @@ func (s *OpStore) findConflictCopiesFor(ctx context.Context, project, origPath s
 			out = append(out, p)
 		}
 	}
-	_ = prefix
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
@@ -2495,37 +2495,46 @@ func (s *OpStore) findConflictCopiesFor(ctx context.Context, project, origPath s
 }
 
 // HasConflictCopyWithBlob reports whether any live conflict copy of origPath
-// (matching prefix origPath + ".bdrive-conflict-", regardless of actor slug length)
-// currently holds wantBlob.
+// (either name shape: journal.ConflictPrefixes, regardless of actor slug
+// length) currently holds wantBlob.
 func (s *OpStore) HasConflictCopyWithBlob(ctx context.Context, project, origPath, wantBlob string) (bool, error) {
-	prefix := origPath + ".bdrive-conflict-"
-	var rows *sql.Rows
-	var err error
-	if hi, ok := utf8PrefixUpper(prefix); ok {
-		rows, err = s.r.QueryContext(ctx,
-			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ? AND blob = ?`),
-			project, sqlPathKey(prefix), sqlPathKey(hi), wantBlob,
-		)
-	} else {
-		rows, err = s.r.QueryContext(ctx,
-			s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND blob = ?`),
-			project, sqlPathKey(prefix), wantBlob,
-		)
-	}
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+	for _, prefix := range journal.ConflictPrefixes(origPath) {
+		var rows *sql.Rows
+		var err error
+		if hi, ok := utf8PrefixUpper(prefix); ok {
+			rows, err = s.r.QueryContext(ctx,
+				s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND path < ? AND blob = ?`),
+				project, sqlPathKey(prefix), sqlPathKey(hi), wantBlob,
+			)
+		} else {
+			rows, err = s.r.QueryContext(ctx,
+				s.q(`SELECT path FROM project_files WHERE project = ? AND deleted = 0 AND path >= ? AND blob = ?`),
+				project, sqlPathKey(prefix), wantBlob,
+			)
+		}
+		if err != nil {
 			return false, err
 		}
-		if strings.HasPrefix(decodeSQLPathKey(raw), prefix) {
-			return true, nil
+		found := false
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return false, err
+			}
+			p := decodeSQLPathKey(raw)
+			if orig, _, _, ok := journal.ParseConflictName(p); ok && strings.HasPrefix(p, prefix) && orig == origPath {
+				found = true
+				break
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if found || err != nil {
+			return found, err
 		}
 	}
-	return false, rows.Err()
+	return false, nil
 }
 
 func (s *OpStore) findDirTwins(ctx context.Context, project, cleanPath string, vis pathFilter) (nfcDirs, caseDirs []string, err error) {

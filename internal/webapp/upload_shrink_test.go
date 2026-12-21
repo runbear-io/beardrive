@@ -137,7 +137,7 @@ func TestFinalSnapshotParksARefusedShrink(t *testing.T) {
 		}
 		n := 0
 		for _, e := range out.Entries {
-			if strings.HasPrefix(e.Path, "notes.md.bdrive-conflict-") {
+			if isConflictCopyOf(e.Path, "notes.md") {
 				n++
 			}
 		}
@@ -225,7 +225,7 @@ func TestRefusedShrinkCopyIsRetriedAfterTheRoomCloses(t *testing.T) {
 		_ = json.Unmarshal(get(t, h, "/api/p/"+p.ID+"/history?n=50").Body.Bytes(), &out)
 		n := 0
 		for _, e := range out.Entries {
-			if strings.HasPrefix(e.Path, "notes.md.bdrive-conflict-") {
+			if isConflictCopyOf(e.Path, "notes.md") {
 				n++
 			}
 		}

@@ -193,7 +193,7 @@ func TestUploadContentParkOnConflictWritesCopyInOneRequest(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.OK || out.Merged || !strings.HasPrefix(out.Parked, path+".bdrive-conflict-") {
+	if !out.OK || out.Merged || !isConflictCopyOf(out.Parked, path) {
 		t.Fatalf("answer %s: want ok naming a conflict copy", rec.Body)
 	}
 	if out.SHA != shaOf(head) {
@@ -227,20 +227,21 @@ func TestUploadContentParkOnConflictWritesCopyInOneRequest(t *testing.T) {
 }
 
 // conflictStamp checks name is a conflict copy of path in the form the sync
-// engine recognises — <path>.bdrive-conflict-<who>-<UTC second> — and
+// engine recognises — <stem>.bdrive-conflict-<who>-<UTC second><ext> — and
 // returns its second.
 func conflictStamp(t *testing.T, path, name string) time.Time {
 	t.Helper()
-	rest, ok := strings.CutPrefix(name, path+".bdrive-conflict-")
-	i := strings.LastIndex(rest, "-")
-	if !ok || i <= 0 {
+	orig, who, at, ok := parseConflictPath(name)
+	if !ok || orig != path || name != conflictPath(path, User{Name: who}, at) {
 		t.Fatalf("%q is not a conflict copy of %s", name, path)
 	}
-	at, err := time.Parse("20060102T150405Z", rest[i+1:])
-	if err != nil {
-		t.Fatalf("%q: %v", name, err)
-	}
 	return at
+}
+
+// isConflictCopyOf: p is a conflict copy of orig, in either name shape.
+func isConflictCopyOf(p, orig string) bool {
+	o, _, _, ok := parseConflictPath(p)
+	return ok && o == orig
 }
 
 // parkAs is a closing tab's save: conditional on base, asking the hub to
