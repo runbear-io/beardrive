@@ -209,6 +209,7 @@ export default function Browser(props: {
   const ambiguousNfcTwins = content.kind === "nfc-ambiguous" ? content.twins : undefined;
   const isMissing = content.kind === "missing";
   const conflictCopies = content.kind === "file" ? content.conflictCopies : [];
+  const mySlug = (config.me?.name || config.me?.email || "").replace(/[^A-Za-z0-9]/g, "-");
   const originalExists = content.kind === "file" ? content.originalExists : undefined;
   const fileSymlink = content.kind === "file" ? content.symlink : undefined;
   const fileSize =
@@ -530,7 +531,7 @@ export default function Browser(props: {
      Not on a pinned ?v=: a comment there would quote bytes the file no
      longer has. Not while editing: the editor owns selection then. */
   const commentsOn = !panel && hub && !!project && !!config.comments && (isLiveFile || speculativeFile) && !version && !route.editing;
-  const { data: threads } = useComments(apiBase, path, commentsOn);
+  const { data: threads, error: threadsError } = useComments(apiBase, path, commentsOn);
   const fileThreads = useMemo(() => threads || [], [threads]);
   const openThreads = fileThreads.filter((t) => !t.resolved).length;
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -1342,7 +1343,12 @@ export default function Browser(props: {
           )}
           {!version && !conflict && conflictCopies.length > 0 && (
             <div className="banner" role="status">
-              Other edits to this file were preserved separately.{" "}
+              {/* A copy holds the edits that LOST, so say whose: the Mac
+                  app parks your own typing under your name (hub
+                  conflictPath: Name, else Email, non-alphanumerics as '-'). */}
+              {!!mySlug && conflictCopies.some((c) => parseConflict(c)?.device === mySlug)
+                ? "Your edits were saved as a copy because someone else changed this file at the same time."
+                : "Someone's edits were saved as a copy because this file changed at the same time."}{" "}
               {conflictCopies.map((copyPath) => (
                 <Button key={copyPath} variant="link" onClick={() => openPath(copyPath)}>
                   Resolve conflict copy
@@ -1836,6 +1842,7 @@ export default function Browser(props: {
           apiBase={apiBase}
           path={path}
           threads={fileThreads}
+          loadError={threadsError && !threads ? threadsError.message : undefined}
           focus={commentFocus}
           onFocus={setCommentFocus}
           onClose={() => {

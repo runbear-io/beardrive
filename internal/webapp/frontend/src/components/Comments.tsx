@@ -398,8 +398,11 @@ export function CommentPanel(props: {
   onPicking: (on: boolean) => void;
   me?: string;
   admin: boolean;
+  // Why the list could not be loaded (offline, hub error), shown in place
+  // of "No open comments", which would claim there are none.
+  loadError?: string;
 }) {
-  const { apiBase, path, threads, focus, onFocus, onClose, framed, picking, onPicking, me, admin } = props;
+  const { apiBase, path, threads, focus, onFocus, onClose, framed, picking, onPicking, me, admin, loadError } = props;
   const actions = useCommentActions(apiBase);
   const numbered = useMemo(() => numberThreads(threads), [threads]);
   const open = numbered.filter((t) => !t.resolved);
@@ -463,7 +466,12 @@ export function CommentPanel(props: {
         </div>
       )}
       <div className="cm-list">
-        {list.length === 0 && (
+        {loadError && (
+          <p className="cm-empty" role="alert">
+            Comments couldn't load. {loadError}
+          </p>
+        )}
+        {!loadError && list.length === 0 && (
           <p className="cm-empty">
             {tab === "open"
               ? framed
