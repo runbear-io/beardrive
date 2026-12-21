@@ -2526,6 +2526,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Desktop {
 		out["desktop"] = true
+		// Keep on this Mac / Free up space: the sidecar's own routes over
+		// this Mac's working folder. A hub has no disk of the reader's.
+		out["keepFree"] = true
 		if s.DesktopMe != nil {
 			if email, name := s.DesktopMe(); email != "" {
 				out["me"] = map[string]string{"email": email, "name": name}

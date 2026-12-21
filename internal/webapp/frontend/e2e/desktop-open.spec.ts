@@ -77,7 +77,7 @@ test("an absent file is badged on hub, and Open puts it on disk", async ({ page,
 
   await page.locator("#open-btn").click();
   await expect(page.locator(".sync-pill.on-hub")).toHaveCount(0);
-  await expect(page.locator(".sync-pill")).toHaveText("Synced");
+  await expect(page.locator(".sync-pill")).toHaveText("On this Mac");
   absent = await (await request.get(`/api/desktop/p/${HUB_ID}/absent?prefix=media`)).json();
   expect(absent.absent).toEqual([]);
   await expect(page.locator("#reveal-btn")).toBeVisible();

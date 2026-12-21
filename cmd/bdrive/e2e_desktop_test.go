@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,14 +38,20 @@ func TestE2EDesktop(t *testing.T) {
 	if os.Getenv("BDRIVE_E2E_DESKTOP") == "" {
 		t.Skip("frontend e2e desktop harness; set BDRIVE_E2E_DESKTOP=1 to run")
 	}
+	// BDRIVE_E2E_DESKTOP_ADDR runs a second harness beside a live one (the
+	// suite owns 8993-8996; pick a port outside it), with its own home.
+	addr, home := e2eDesktopAddr, filepath.Join(os.TempDir(), "bdrive-e2e-desktop")
+	if a := os.Getenv("BDRIVE_E2E_DESKTOP_ADDR"); a != "" {
+		_, port, _ := net.SplitHostPort(a)
+		addr, home = a, home+"-"+port
+	}
 	// Bind before wiping: a busy port must not cost a live harness its state.
-	ln, err := net.Listen("tcp", e2eDesktopAddr)
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		t.Fatalf("cannot bind %s (is a desktop harness already running?): %v", e2eDesktopAddr, err)
+		t.Fatalf("cannot bind %s (is a desktop harness already running?): %v", addr, err)
 	}
 	defer ln.Close()
 
-	home := filepath.Join(os.TempDir(), "bdrive-e2e-desktop")
 	if err := os.RemoveAll(home); err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +63,11 @@ func TestE2EDesktop(t *testing.T) {
 	onHubBody := []byte("kept on the hub until opened\n")
 	onHubSum := sha256.Sum256(onHubBody)
 	onHubSha := hex.EncodeToString(onHubSum[:])
+	// desktop-keep.spec.ts keeps, frees and reopens this one.
+	keepBody := []byte("keep me on this Mac, or free me\n")
+	keepSum := sha256.Sum256(keepBody)
+	keepSha := hex.EncodeToString(keepSum[:])
+	hubBlobs := map[string][]byte{onHubSha: onHubBody, keepSha: keepBody}
 	// Never launch a real app or Finder from the harness.
 	openFile = func(string) error { return nil }
 	revealFile = func(string) error { return nil }
@@ -65,10 +77,14 @@ func TestE2EDesktop(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		p := "/api/p/" + e2eDesktopHub
 		switch {
-		case r.Method == "GET" && (r.URL.Path == p+"/store/object" && r.URL.Query().Get("key") == "blobs/"+onHubSha ||
-			r.URL.Path == p+"/blob" && r.URL.Query().Get("sha") == onHubSha):
+		case r.Method == "GET" && (r.URL.Path == p+"/store/object" && hubBlobs[strings.TrimPrefix(r.URL.Query().Get("key"), "blobs/")] != nil ||
+			r.URL.Path == p+"/blob" && hubBlobs[r.URL.Query().Get("sha")] != nil):
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Write(onHubBody)
+			sha := r.URL.Query().Get("sha")
+			if sha == "" {
+				sha = strings.TrimPrefix(r.URL.Query().Get("key"), "blobs/")
+			}
+			w.Write(hubBlobs[sha])
 		case r.URL.Path == p+"/heat":
 			io.WriteString(w, `{"entries":{"index.md":{"human":5,"agent":2,"readers":2,"last_read":"2026-08-19T12:00:00Z"}},"since":"2026-08-01"}`)
 		case r.Method == "GET" && r.URL.Path == p+"/shares":
@@ -107,7 +123,10 @@ func TestE2EDesktop(t *testing.T) {
 		t.Fatal(err)
 	}
 	remoteURL := hub.URL + "/p/" + e2eDesktopHub
-	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: remoteURL}); err != nil {
+	// Lazy, as the Mac app's connect flow sets it (e5), with every file
+	// over the threshold so Free has something to take.
+	lazy := config.Lazy{Enabled: true, Threshold: 1}
+	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: remoteURL, Lazy: lazy}); err != nil {
 		t.Fatal(err)
 	}
 	if err := config.SaveMounts(map[string]config.MountInfo{mountID: {Path: folder, Remote: remoteURL}}); err != nil {
@@ -159,6 +178,7 @@ func TestE2EDesktop(t *testing.T) {
 		op(4, 4, base.Add(2*time.Hour), "media/report.txt", onHubSha, int64(len(onHubBody))),
 		op(5, 5, base.Add(3*time.Hour), "drafts/todo.md", todo, 22),
 		op(6, 6, base.Add(4*time.Hour), "notes/probe.md", probe, int64(len(probeBody))),
+		op(7, 7, base.Add(5*time.Hour), "archive/keep.txt", keepSha, int64(len(keepBody))),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -70,7 +70,14 @@ func handleDesktopAbsent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sort.Strings(absent)
-	writeDesktopJSON(w, map[string]any{"absent": absent})
+	// Keep on this Mac (desktop_keep.go): the pins say which files are kept,
+	// and lazy off means every file downloads anyway, so the app offers
+	// neither Keep nor Free.
+	pins := v.ix.Lazy.Pinned
+	if pins == nil {
+		pins = []string{}
+	}
+	writeDesktopJSON(w, map[string]any{"absent": absent, "lazy": v.ix.Lazy.Enabled, "pinned": pins})
 }
 
 // resolvesInside reports whether p, or its nearest existing ancestor, resolves

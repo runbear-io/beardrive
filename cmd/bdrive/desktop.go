@@ -308,6 +308,8 @@ func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 	mux.HandleFunc("POST /api/desktop/p/{project}/sync", guarded(desktopSync))
 	mux.HandleFunc("GET /api/desktop/p/{project}/absent", handleDesktopAbsent)
 	mux.HandleFunc("POST /api/desktop/p/{project}/open", guarded(handleDesktopOpen))
+	mux.HandleFunc("POST /api/desktop/p/{project}/keep", guarded(originGuard(handleDesktopKeep)))
+	mux.HandleFunc("POST /api/desktop/p/{project}/free", guarded(originGuard(handleDesktopFree)))
 	// The Mac app's editor saves here (desktop_write.go): into the working
 	// folder, never through the hub. Not a hub route, so not in desktopRoutes.
 	mux.HandleFunc("PUT /api/p/{project}/file", guarded(originGuard(handleDesktopWrite)))

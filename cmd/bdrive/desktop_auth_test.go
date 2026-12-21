@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,9 @@ func TestDesktopTokenGatesEveryRoute(t *testing.T) {
 		{"file write", "PUT", "/api/p/p-12345678/file?path=docs/a.md&base=" + shaOf("v1\n"), "evil\n", map[string]string{"X-Bdrive-Desktop": "1"}},
 		{"tray status", "GET", "/api/desktop/status", "", nil},
 		{"tray pause", "POST", "/api/desktop/p/p-12345678/pause", "", map[string]string{"X-Bdrive-Desktop": "1"}},
+		{"keep on this Mac", "POST", "/api/desktop/p/p-12345678/keep", `{"path":"docs/a.md","keep":true}`, map[string]string{"X-Bdrive-Desktop": "1"}},
+		{"free up space", "POST", "/api/desktop/p/p-12345678/free", `{"path":"docs/a.md"}`, map[string]string{"X-Bdrive-Desktop": "1"}},
+		{"keep state", "GET", "/api/desktop/p/p-12345678/absent?prefix=docs", "", nil},
 		{"auth code", "POST", "/api/desktop/auth/code", "", nil},
 		{"websocket", "GET", "/api/p/p-12345678/ycollab?path=docs/a.md", "", ws},
 		{"spa shell", "GET", "/", "", nil},
@@ -125,6 +129,9 @@ func TestDesktopTokenGatesEveryRoute(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(folder, "docs", "a.md")); string(b) != "v1\n" {
 		t.Fatalf("an unauthenticated write reached the file: %q", b)
 	}
+	if p, _, _ := config.LoadProject(folder); len(p.Lazy.Pinned) != 0 {
+		t.Fatalf("an unauthenticated keep pinned %v", p.Lazy.Pinned)
+	}
 	if t.Failed() {
 		return
 	}
@@ -136,6 +143,14 @@ func TestDesktopTokenGatesEveryRoute(t *testing.T) {
 		if c.name == "file write" || c.name == "tray pause" || c.name == "websocket" || c.name == "raw frame" {
 			continue // side effects or a hub dial; covered below
 		}
+		if c.name == "keep on this Mac" || c.name == "free up space" {
+			// Past the gate; the route answers on its own terms (this
+			// mount is not lazy, so free says no in words).
+			if code := do(c, good); code == http.StatusUnauthorized {
+				t.Errorf("%s with the token: 401, want it past the gate", c.name)
+			}
+			continue
+		}
 		if code := do(c, good); code != http.StatusOK {
 			t.Errorf("%s with the token: %d, want 200", c.name, code)
 		}
@@ -146,7 +161,7 @@ func TestDesktopTokenGatesEveryRoute(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(folder, "docs", "a.md")); string(b) != "evil\n" {
 		t.Errorf("the authorized write did not land: %q", b)
 	}
-	if code := do(calls[5], good); code == http.StatusUnauthorized {
+	if code := do(calls[slices.IndexFunc(calls, func(c call) bool { return c.name == "websocket" })], good); code == http.StatusUnauthorized {
 		t.Errorf("websocket with the token: 401, want it past the gate")
 	}
 

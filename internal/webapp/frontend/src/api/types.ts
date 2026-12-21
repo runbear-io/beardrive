@@ -25,6 +25,9 @@ export interface ServerConfig {
   // share links — are proxied to the hub, which enforces the real
   // permission, so desktop-aware gates key off this instead of perm.
   desktop?: boolean;
+  // Desktop only: the sidecar offers Keep on this Mac / Free up space on the
+  // file page (cmd/bdrive/desktop_keep.go). A hub never does.
+  keepFree?: boolean;
   // Desktop only: this machine's device name, the <who> its sync engine
   // writes into conflict copies (lib/conflict.ts conflictCopyLine).
   device_name?: string;

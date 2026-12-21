@@ -297,10 +297,6 @@ any pin that matches no file in the project.`,
 				return nil
 			}
 			v := &projectView{root: root}
-			pins := map[string]bool{}
-			for _, p := range proj.Lazy.Pinned {
-				pins[p] = true
-			}
 			var named []string
 			for _, a := range args {
 				rel, err := v.rel(a)
@@ -311,23 +307,10 @@ any pin that matches no file in the project.`,
 					rel = "."
 				}
 				named = append(named, rel)
-				if pin {
-					pins[rel] = true
-				} else if !pins[rel] {
-					return fmt.Errorf("%s is not pinned (pinned: %s)", rel, pinList(proj.Lazy.Pinned))
-				} else {
-					delete(pins, rel)
-				}
 			}
-			proj.Lazy.Pinned = proj.Lazy.Pinned[:0]
-			for p := range pins {
-				proj.Lazy.Pinned = append(proj.Lazy.Pinned, p)
-			}
-			sort.Strings(proj.Lazy.Pinned)
-			if _, err := config.SaveProject(root, proj); err != nil {
+			if proj, err = setPins(root, proj, named, pin); err != nil {
 				return err
 			}
-			daemon.WakeSupervisor()
 			out := cmd.OutOrStdout()
 			if !pin {
 				fmt.Fprintf(out, "unpinned: %s\n", strings.Join(named, ", "))
@@ -339,6 +322,35 @@ any pin that matches no file in the project.`,
 			return nil
 		},
 	}
+}
+
+// setPins pins (or unpins) project paths in the folder's config and wakes
+// the daemon; `bdrive pin` and the Mac app's Keep on this Mac share it.
+// Unpinning a path that is not itself pinned is an error.
+func setPins(root string, proj config.Project, rels []string, pin bool) (config.Project, error) {
+	pins := map[string]bool{}
+	for _, p := range proj.Lazy.Pinned {
+		pins[p] = true
+	}
+	for _, rel := range rels {
+		if pin {
+			pins[rel] = true
+		} else if !pins[rel] {
+			return proj, fmt.Errorf("%s is not pinned (pinned: %s)", rel, pinList(proj.Lazy.Pinned))
+		} else {
+			delete(pins, rel)
+		}
+	}
+	proj.Lazy.Pinned = make([]string, 0, len(pins))
+	for p := range pins {
+		proj.Lazy.Pinned = append(proj.Lazy.Pinned, p)
+	}
+	sort.Strings(proj.Lazy.Pinned)
+	if _, err := config.SaveProject(root, proj); err != nil {
+		return proj, err
+	}
+	daemon.WakeSupervisor()
+	return proj, nil
 }
 
 // pinList names the pins, or says there are none.
