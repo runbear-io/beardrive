@@ -137,6 +137,11 @@ function errorFor(status: number, body: string): string {
     case 429:
       return "Too many requests. Give it a moment.";
     default:
+      // The Mac app's local server answers this when it cannot reach the hub
+      // it proxies to (cmd/bdrive/desktop.go proxyHub): the machine is
+      // offline, not the server broken.
+      if (status === 502 && raw.startsWith("hub unreachable"))
+        return "Can't reach the hub. Check your connection; this works again once you're back online.";
       if (status >= 500) return "The server had a problem. Try again.";
       return raw
         ? raw[0].toUpperCase() + raw.slice(1)

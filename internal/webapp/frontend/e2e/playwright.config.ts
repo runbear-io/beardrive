@@ -66,5 +66,13 @@ export default defineConfig({
       reuseExistingServer: false,
       timeout: 60_000,
     },
+    {
+      // desktop-comments.spec.ts: the sidecar on :8998 in front of a real hub on :8999.
+      command:
+        "cd ../../../.. && BDRIVE_E2E_DESKTOP=1 go test -count=1 -timeout 3h -run 'TestE2EDesktopComments$' ./cmd/bdrive",
+      url: "http://localhost:8998/api/config",
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
   ],
 });

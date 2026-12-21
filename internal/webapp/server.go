@@ -2525,6 +2525,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if s.DesktopMe != nil {
 			if email, name := s.DesktopMe(); email != "" {
 				out["me"] = map[string]string{"email": email, "name": name}
+				// Comments live on the hub, never here (commentsAvailable is
+				// false for the desktop); the sidecar proxies their routes, so
+				// they are on whenever there is a hub to proxy to. Offline,
+				// the panel says the hub can't be reached.
+				out["comments"] = true
 			}
 		}
 	}

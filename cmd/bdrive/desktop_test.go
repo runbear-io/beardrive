@@ -659,3 +659,50 @@ func TestDesktopProjectsMarkOtherHub(t *testing.T) {
 		t.Fatalf("other_hub per project = %v, want %s=false %s=true", got, idA, idB)
 	}
 }
+
+// The Mac app offers Comments only while signed in to a hub (comments live
+// there; the sidecar proxies their routes), and an unreachable hub answers
+// the list with the 502 "hub unreachable" the panel turns into its offline
+// message (frontend api/http.ts errorFor) rather than an empty list.
+func TestDesktopConfigComments(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	ts := httptest.NewServer(desktopHandler())
+	defer ts.Close()
+	comments := func() (bool, bool) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var cfg map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		v, ok := cfg["comments"]
+		return v == true, ok
+	}
+	if _, present := comments(); present {
+		t.Fatal("signed out: config offers comments with no hub to keep them")
+	}
+
+	hub := httptest.NewServer(http.NotFoundHandler())
+	hubURL := hub.URL
+	hub.Close() // offline from here on
+	if err := config.SaveSettings(config.Settings{Server: hubURL, Token: "tokX", Email: "snow@runbear.io", Name: "Snow"}); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := comments(); !on {
+		t.Fatal("signed in: config does not offer comments")
+	}
+
+	resp, err := http.Get(ts.URL + "/api/p/nosuch/comments?status=all&path=a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || !strings.HasPrefix(string(body), "hub unreachable") {
+		t.Fatalf("offline comments list = %d %q, want 502 hub unreachable…", resp.StatusCode, body)
+	}
+}
