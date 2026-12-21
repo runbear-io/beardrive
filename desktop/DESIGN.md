@@ -33,9 +33,33 @@ local state: mounts.json → projects; working folders → file browse;
 - **Frontend**: the existing `internal/webapp/frontend` — one codebase. A
   `desktop`/local flag in `/api/config` switches off hub-only affordances
   (uploads, shares management, org/admin) instead of forking.
-- **Binding**: loopback only, random port, and a per-launch bearer token the
-  shell passes to the webview — localhost is not an auth boundary on a
-  multi-user machine.
+- **Binding**: loopback only (the port stayed fixed at 8990), and a
+  per-launch bearer token — localhost is not an auth boundary on a
+  multi-user machine. Done 2026-12-21 (`cmd/bdrive/desktop_auth.go`): the
+  shell draws 32 bytes from `/dev/urandom` and writes them to the sidecar's
+  stdin (`--token-stdin`; never argv, which `ps` shows every local user, nor
+  the environment, which the sidecar's children inherit). The tray sends it
+  as `Authorization: Bearer`; the web view opens `/desktop/auth?code=<one-time
+  code>`, which the sidecar swaps for an HttpOnly, SameSite=Strict cookie
+  holding a separate per-launch session value (never the bearer) and
+  redirects to `/`. Every route is gated (websockets included) except that
+  swap and the HMAC-signed `/raw/<token>/` frame route, which a sandboxed
+  HTML preview must reach without cookies. Run by hand, `bdrive desktop`
+  draws its own token and prints a one-time URL; there is no auth-off
+  switch.
+  - **SameSite is not a port boundary.** Cookies ignore ports, and to
+    SameSite `127.0.0.1:8990` and `127.0.0.1:9999` are one site, so anything
+    our own document loads from another loopback port would carry the cookie
+    there. `on_navigation` keeps top-level navigation on :8990, and every
+    sidecar response carries a CSP whose fetch directives admit only this
+    exact origin, `https:`, `data:` and `blob:` (`desktopCSP`) — so a synced
+    page's `![](http://127.0.0.1:9999/x.png)` is never requested.
+  - **The sidecar dies with the app.** The shell keeps the stdin pipe open
+    for its whole life; on EOF (Quit, crash, Force Quit, SIGKILL alike) the
+    sidecar closes its listener and exits, so no orphan holds :8990 with a
+    token nobody has. If something else still answers :8990 and refuses our
+    token, the shell says so (alert + tray line) instead of opening a window
+    onto a 401.
 
 ## Workspace root and projects (decided 2026-09-01, Snow)
 
@@ -325,8 +349,8 @@ can POST to loopback).
   the `config.json` that section first specified — a separate name keeps the
   agent-hook walk-up correct without it having to know what a workspace is.
 - **Phase 3 — remaining for "shipped"**: signing + notarization + updater;
-  per-launch bearer token between shell and sidecar (loopback is not an
-  auth boundary on multi-user machines); frontend `config.desktop` polish
+  ~~per-launch bearer token between shell and sidecar~~ (done 2026-12-21,
+  see §Binding); frontend `config.desktop` polish
   (hide the Installation page and the project-create "+", which today
   no-op/404 harmlessly); goreleaser/CI wiring for the app artifact.
 

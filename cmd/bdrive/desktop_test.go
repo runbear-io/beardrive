@@ -717,7 +717,7 @@ func TestDesktopConfigComments(t *testing.T) {
 		t.Fatalf("device_name = %q, want this device's %q", cfg.DeviceName, dev.Name)
 	}
 
-	resp, err := http.Get(ts.URL + "/api/p/nosuch/comments?status=all&path=a.md")
+	resp, err := http.Get(ts.URL + "/api/p/p-0000dead/comments?status=all&path=a.md")
 	if err != nil {
 		t.Fatal(err)
 	}

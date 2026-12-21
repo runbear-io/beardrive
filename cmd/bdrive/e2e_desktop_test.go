@@ -140,6 +140,11 @@ func TestE2EDesktop(t *testing.T) {
 	indexV2 := blob("# Wiki-local\n\nStart at [the plan](notes/plan.md).\n")
 	plan := blob("# Plan\n\nShip the desktop app.\n")
 	todo := blob("# Todo\n\nfirst item\n") // desktop-open.spec.ts edits it
+	// desktop-csp.spec.ts: a synced page whose image points at ANOTHER
+	// loopback port. Cookies ignore ports, so without the desktop CSP the
+	// web view would send the session cookie to whatever listens on :8979.
+	probeBody := "# Probe\n\n![probe](http://127.0.0.1:8979/leak.png)\n"
+	probe := blob(probeBody)
 	base := time.Date(2026, 8, 18, 10, 0, 0, 0, time.UTC)
 	op := func(seq, lamport int64, at time.Time, path, sha string, size int64) journal.Op {
 		return journal.Op{
@@ -153,6 +158,7 @@ func TestE2EDesktop(t *testing.T) {
 		op(3, 3, base.Add(time.Hour), "index.md", indexV2, 48),
 		op(4, 4, base.Add(2*time.Hour), "media/report.txt", onHubSha, int64(len(onHubBody))),
 		op(5, 5, base.Add(3*time.Hour), "drafts/todo.md", todo, 22),
+		op(6, 6, base.Add(4*time.Hour), "notes/probe.md", probe, int64(len(probeBody))),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +166,7 @@ func TestE2EDesktop(t *testing.T) {
 
 	// Serve until Playwright kills the process (or the generous cap).
 	errc := make(chan error, 1)
-	go func() { errc <- http.Serve(ln, desktopHandler()) }()
+	go func() { errc <- http.Serve(ln, e2eDesktopHandler()) }()
 	select {
 	case err := <-errc:
 		t.Fatalf("serve: %v", err)

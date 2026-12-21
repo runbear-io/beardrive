@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -46,6 +48,7 @@ import (
 // and makes the heat proxy a same-path pass-through.
 func desktopCmd() *cobra.Command {
 	var addr string
+	var tokenStdin bool
 	cmd := &cobra.Command{
 		Use:    "desktop",
 		Short:  "Serve the local desktop viewer (loopback only)",
@@ -56,22 +59,44 @@ func desktopCmd() *cobra.Command {
 			if err != nil || host == "" || !net.ParseIP(host).IsLoopback() {
 				return fmt.Errorf("desktop serves loopback only; got --addr %q", addr)
 			}
+			// The app hands over this launch's token on stdin (desktop_auth.go);
+			// run by hand, draw one and print a one-time URL instead.
+			token := randomHex(32)
+			stdin := bufio.NewReader(cmd.InOrStdin())
+			if tokenStdin {
+				if token, err = readDesktopToken(stdin); err != nil {
+					return err
+				}
+			}
+			auth := newDesktopAuth(token)
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("BearDrive Desktop on http://%s\n", ln.Addr())
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "BearDrive Desktop on http://%s\n", ln.Addr())
+			var appGone atomic.Bool
+			if tokenStdin {
+				// The app keeps this pipe open while it lives; EOF = it died.
+				go exitOnEOF(stdin, ln, &appGone)
+			} else {
+				fmt.Fprintf(out, "Open http://%s/desktop/auth?code=%s (one-time; expires in 15 minutes)\n", ln.Addr(), auth.mint(15*time.Minute))
+			}
 			startReadReporter(cmd.Context())
-			h, closeHandler := newDesktopHandler()
+			h, closeHandler := newDesktopHandler(auth)
 			defer closeHandler()
-			return http.Serve(ln, h)
+			if err := http.Serve(ln, h); err != nil && !appGone.Load() {
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8990", "loopback listen address")
+	cmd.Flags().BoolVar(&tokenStdin, "token-stdin", false, "read this launch's bearer token from stdin (the app does this)")
 	return cmd
 }
 
-// desktopHandler builds the full handler: the hub-mode webapp over the local
+// newDesktopHandler builds the full handler: the hub-mode webapp over the local
 // volume stores, with GET /api/p/<id>/heat intercepted and proxied to the
 // project's own hub.
 // routeMode says where the desktop answers a per-project hub route.
@@ -190,12 +215,7 @@ var desktopRoutes = []struct {
 	{"POST /api/p/{project}/reads", routeLocal, "the sync client posts these straight to the hub, never through here; the app's own viewer reads go out through desktop_reads.go instead, as human traffic"},
 }
 
-func desktopHandler() http.Handler {
-	h, _ := newDesktopHandler()
-	return h
-}
-
-func newDesktopHandler() (http.Handler, func() error) {
+func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 	// Sign-ins from here are the app's, not the CLI's: the hub records
 	// "<host> (BearDrive Desktop)" for the device.
 	appLabel = "BearDrive Desktop"
@@ -292,7 +312,9 @@ func newDesktopHandler() (http.Handler, func() error) {
 	// folder, never through the hub. Not a hub route, so not in desktopRoutes.
 	mux.HandleFunc("PUT /api/p/{project}/file", guarded(originGuard(handleDesktopWrite)))
 	mux.Handle("/", localHandler)
-	return loopbackHostOnly(mux), vb.Close
+	// Host first (a rebinding page never reaches the token check), then the
+	// token: every request, every route, websockets included.
+	return loopbackHostOnly(auth.gate(mux)), vb.Close
 }
 
 // loopbackHostOnly refuses every request whose Host is not this listener's own
@@ -1072,6 +1094,13 @@ func originGuard(h http.HandlerFunc) http.HandlerFunc {
 // desktop keys projects by hub id — so only host and Authorization change,
 // and the hub enforces the caller's real permission on its side.
 func proxyProject(w http.ResponseWriter, r *http.Request) {
+	// Only a real project id is ever forwarded. Anything else (a %2F-laden
+	// segment, a traversal) would otherwise fall through to the default hub
+	// with the device token attached.
+	if !webapp.ValidProjectID(r.PathValue("project")) {
+		http.Error(w, "invalid project id", http.StatusNotFound)
+		return
+	}
 	if m, ok := desktopMounts()[r.PathValue("project")]; ok {
 		proxyHub(w, r, m.server)
 		return
@@ -1129,7 +1158,9 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 		proxyHubSocket(w, r, server, token)
 		return
 	}
-	u := server + r.URL.Path
+	// The escaped path, byte for byte as it arrived: decoding here would turn
+	// a %2F or %3F inside one segment into new segments or a query on the hub.
+	u := server + r.URL.EscapedPath()
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
 	}

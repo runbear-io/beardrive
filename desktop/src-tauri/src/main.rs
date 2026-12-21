@@ -8,9 +8,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process::{Child, Command};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -37,20 +38,114 @@ fn api(path: &str) -> String {
     format!("http://{ADDR}{path}")
 }
 
-/// Wait for the sidecar to answer. Also succeeds against a sidecar some other
-/// instance already runs on the port — then our spawn failed and that's fine.
-fn wait_ready() -> bool {
+/// This launch's sidecar token: 32 bytes from the OS CSPRNG, hex. It goes to
+/// the sidecar on its stdin (never argv, which every local user can read with
+/// ps, and never the environment, which the sidecar's children would inherit)
+/// and rides every request we make as a bearer. The sidecar refuses anything
+/// without it — see cmd/bdrive/desktop_auth.go.
+static TOKEN: OnceLock<String> = OnceLock::new();
+
+fn token() -> &'static str {
+    TOKEN.get_or_init(|| {
+        let mut b = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut b))
+            .expect("no OS randomness for the sidecar token");
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    })
+}
+
+fn bearer() -> String {
+    format!("Bearer {}", token())
+}
+
+/// A one-time code for the web view: the sidecar swaps it at /desktop/auth for
+/// an HttpOnly cookie, so the token itself never appears in a URL or in JS.
+fn window_url() -> String {
+    #[derive(serde::Deserialize)]
+    struct Code {
+        code: String,
+    }
+    ureq::post(&api("/api/desktop/auth/code"))
+        .set("Authorization", &bearer())
+        .timeout(Duration::from_secs(3))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Code>().ok())
+        .map(|c| api(&format!("/desktop/auth?code={}", c.code)))
+        // No code (sidecar down, or the port is someone else's): the page
+        // says 401, which is the truth.
+        .unwrap_or_else(|| api("/"))
+}
+
+#[derive(Debug, PartialEq)]
+enum Readiness {
+    Ours,
+    /// Something answered :8990 but refused this launch's token: another
+    /// program holds the port (e.g. a sidecar from an older build that did
+    /// not exit with its app). Our own sidecar could not bind.
+    Squatter,
+}
+
+/// What one probe of :8990 says. `status` is the HTTP status if anything
+/// answered at all; None (nothing listening yet) means keep waiting.
+fn classify(status: Option<u16>) -> Option<Readiness> {
+    match status {
+        Some(200..=299) => Some(Readiness::Ours),
+        Some(_) => Some(Readiness::Squatter),
+        None => None,
+    }
+}
+
+/// Whether :8990 belongs to someone else. `ours` = our child printed its
+/// listening line and has not exited.
+fn port_taken(ours: bool, ready: Option<Readiness>) -> bool {
+    match ready {
+        Some(Readiness::Squatter) => true,
+        // Something answered 200 but our sidecar never bound (or died):
+        // whatever answered is not ours, however friendly it looks.
+        Some(Readiness::Ours) => !ours,
+        None => false,
+    }
+}
+
+/// Wait for OUR sidecar to answer: the probe carries this launch's token, so
+/// a squatter on the port is told apart instead of counted as ready.
+fn wait_ready() -> Option<Readiness> {
     for _ in 0..50 {
-        if ureq::get(&api("/api/config"))
+        let status = match ureq::get(&api("/api/config"))
+            .set("Authorization", &bearer())
             .timeout(Duration::from_millis(500))
             .call()
-            .is_ok()
         {
-            return true;
+            Ok(r) => Some(r.status()),
+            Err(ureq::Error::Status(code, _)) => Some(code),
+            Err(_) => None,
+        };
+        if let Some(r) = classify(status) {
+            return Some(r);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    false
+    None
+}
+
+/// Set when :8990 belongs to someone else; the window is never opened onto
+/// it (it would show their page, or a bare 401) and the tray says why.
+static PORT_TAKEN: OnceLock<()> = OnceLock::new();
+
+const PORT_TAKEN_MSG: &str = "Another program is already using 127.0.0.1:8990, so BearDrive could not start its local server. It may be an earlier BearDrive that did not shut down: quit it from Activity Monitor (or restart your Mac), then open BearDrive again.";
+
+fn alert_port_taken() {
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            &format!(
+                "display alert \"BearDrive can't start\" message \"{}\" as critical",
+                PORT_TAKEN_MSG
+            ),
+        ])
+        .spawn();
 }
 
 #[derive(serde::Deserialize)]
@@ -72,6 +167,7 @@ struct Status {
 
 fn fetch_status() -> Vec<MountStatus> {
     ureq::get(&api("/api/desktop/status"))
+        .set("Authorization", &bearer())
         .timeout(Duration::from_secs(3))
         .call()
         .ok()
@@ -82,6 +178,7 @@ fn fetch_status() -> Vec<MountStatus> {
 
 fn post(path: &str) {
     let _ = ureq::post(&api(path))
+        .set("Authorization", &bearer())
         .set("X-Bdrive-Desktop", "1")
         // Sync-now can take a while; login waits for the user to finish in
         // the browser (the sidecar bounds that at 5 minutes).
@@ -97,6 +194,7 @@ struct Session {
 
 fn fetch_session() -> Option<Session> {
     ureq::get(&api("/api/desktop/session"))
+        .set("Authorization", &bearer())
         .timeout(Duration::from_secs(3))
         .call()
         .ok()
@@ -112,6 +210,12 @@ fn refresh_menu<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) {
 /// The tray menu: one submenu per mount with its state in the title.
 fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
     let mut b = MenuBuilder::new(app).text("open", "Open BearDrive").separator();
+    if PORT_TAKEN.get().is_some() {
+        let why = MenuItemBuilder::with_id("port-taken", "Port 8990 is in use by another program")
+            .enabled(false)
+            .build(app)?;
+        return b.item(&why).separator().text("quit", "Quit BearDrive").build();
+    }
     let mounts = fetch_status();
     if mounts.is_empty() {
         b = b.text("none", "No synced folders yet");
@@ -271,6 +375,10 @@ fn navigate<R: tauri::Runtime>(app: &tauri::AppHandle<R>, js: &str) {
 }
 
 fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
+    if PORT_TAKEN.get().is_some() {
+        alert_port_taken();
+        return Ok(());
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
@@ -279,7 +387,9 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()
     WebviewWindowBuilder::new(
         app,
         "main",
-        WebviewUrl::External(api("/").parse().expect("static url")),
+        // A fresh code per window: closing to the tray drops the webview,
+        // and its successor needs its own cookie.
+        WebviewUrl::External(window_url().parse().expect("sidecar url")),
     )
     .title("BearDrive")
     .inner_size(1280.0, 850.0)
@@ -342,12 +452,60 @@ fn main() {
         .invoke_handler(tauri::generate_handler![prime_folder_access])
         .setup(|app| {
             app.set_menu(app_menu(app.handle())?)?;
+            let (bound_tx, bound_rx) = std::sync::mpsc::channel::<()>();
             let child = Command::new(bdrive_path())
-                .args(["desktop", "--addr", ADDR])
+                .args(["desktop", "--addr", ADDR, "--token-stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()
-                .ok();
+                .ok()
+                .map(|mut c| {
+                    // One line, and the pipe then stays OPEN for as long as
+                    // this process lives (the Child, which owns it, is kept
+                    // in Sidecar). When the app dies by any route — Quit,
+                    // crash, Force Quit, SIGKILL — the kernel closes it, and
+                    // the sidecar exits on the EOF instead of orphaning :8990.
+                    if let Some(stdin) = c.stdin.as_mut() {
+                        let _ = writeln!(stdin, "{}", token());
+                        let _ = stdin.flush();
+                    }
+                    // The sidecar prints "BearDrive Desktop on …" only after
+                    // its listen succeeded, so that line is proof the port is
+                    // OURS. Keep draining (and echoing) its stdout after, so
+                    // a full pipe never blocks it.
+                    if let Some(out) = c.stdout.take() {
+                        std::thread::spawn(move || {
+                            use std::io::BufRead;
+                            let mut tx = Some(bound_tx);
+                            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                                if line.starts_with("BearDrive Desktop on ") {
+                                    if let Some(tx) = tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                                println!("{line}");
+                            }
+                        });
+                    }
+                    c
+                });
             app.manage(Sidecar(Mutex::new(child)));
-            wait_ready();
+            let bound = bound_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            let ready = wait_ready();
+            // A squatter that answers 200 to everything looks ready; what it
+            // cannot fake is OUR child having bound the port and still being
+            // alive.
+            let alive = app
+                .state::<Sidecar>()
+                .0
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if port_taken(bound && alive, ready) {
+                let _ = PORT_TAKEN.set(());
+            }
 
             let menu = build_menu(app.handle())?;
             // The menu-bar glyph is its own asset: template mode renders only
@@ -433,4 +591,34 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_on_8990_is_a_squatter_not_ready() {
+        assert_eq!(classify(Some(200)), Some(Readiness::Ours));
+        assert_eq!(classify(Some(401)), Some(Readiness::Squatter));
+        assert_eq!(classify(Some(404)), Some(Readiness::Squatter));
+        assert_eq!(classify(None), None);
+    }
+
+    #[test]
+    fn a_200_from_a_port_our_child_never_bound_is_taken() {
+        assert!(!port_taken(true, Some(Readiness::Ours)));
+        assert!(port_taken(false, Some(Readiness::Ours)));
+        assert!(port_taken(true, Some(Readiness::Squatter)));
+        assert!(port_taken(false, Some(Readiness::Squatter)));
+        assert!(!port_taken(false, None));
+    }
+
+    #[test]
+    fn token_is_32_random_bytes_hex() {
+        let t = token();
+        assert_eq!(t.len(), 64);
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t, "0".repeat(64));
+    }
 }
