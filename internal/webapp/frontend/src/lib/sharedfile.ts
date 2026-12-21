@@ -1,6 +1,6 @@
 import { CollabDoc, type CollabStatus } from "./collab";
 import { hasRoom, localWrites, writeRoute } from "./collabroute";
-import { diffSplices, merge3ForPath, retainsChanges } from "./merge3";
+import { diffSplices, merge3, merge3ForPath, retainsChanges } from "./merge3";
 import { HttpError, putText, syncCollab } from "../api/http";
 import type { RenderDoc } from "../api/types";
 import { conflictName } from "./conflict";
@@ -113,24 +113,50 @@ export function leaveBase(known: string[], disk: string): string {
    of the same words; newer — a save the room never got — and the room reads
    as having deleted it, or as putting back what the save deleted.
 
-   Each save is judged by its OWN edit, against the save before it: the room
-   carries that edit exactly (retainsChanges, line by line), or it is clearly
-   closer to this save than to the one before (half the edit distance or
-   less) — a teammate who reworded the pushed line is still building on it.
-   A save that only deleted is accepted only if the room deleted it too, so a
-   later unpushed deletion never hides the pushed save before it.
-   ponytail: "clearly closer" is a character-distance heuristic; a teammate
-   typing a near-copy of the Mac's line at the same spot can fool it. Ask the
-   hub which versions it received if that ever matters. */
-export function rejoinBase(drop: string, saves: string[], room: string): string {
+   Each save is judged by its own edit, against the save before it AND the
+   drop: the room carries that edit exactly (retainsChanges, line by line),
+   or it is clearly closer to this save than to either (half the edit
+   distance or less) — a teammate who reworded the pushed line is still
+   building on it. Against the save before it alone, a save that only
+   deleted passes for any room that never had the deleted text, and its own
+   text then reads as the room's deletion.
+
+   Last, a safety net: a base other than the drop is used only if its merge
+   loses nothing the drop's merge (v2's) would keep. The drop's merge
+   conflicting means v2 parks the buffer; a line of the buffer's own (not in
+   the base) that the drop's merge keeps must survive this one too.
+   ponytail: a teammate typing a near-copy of an UNPUSHED Mac line spells
+   exactly what a teammate rewording a pushed one does, so the Mac's version
+   is taken as reworded. Telling them apart needs the hub to say which
+   versions it received. */
+export function rejoinBase(drop: string, saves: string[], room: string, mine: string): string {
   const chain = [drop, ...saves];
   for (let i = chain.length - 1; i >= 1; i--) {
     const prev = chain[i - 1];
     const save = chain[i];
     if (save === prev) continue;
-    if (retainsChanges(prev, save, room) || 2 * editCost(save, room) < editCost(prev, room)) return save;
+    const c = 2 * editCost(save, room);
+    const builtOn =
+      (retainsChanges(prev, save, room) && retainsChanges(drop, save, room)) ||
+      (c < editCost(prev, room) && c < editCost(drop, room));
+    if (builtOn) return losesNothing(drop, save, room, mine) ? save : drop;
   }
   return drop;
+}
+
+function losesNothing(drop: string, base: string, room: string, mine: string): boolean {
+  const v2 = merge3(drop, room, mine);
+  if (!v2.ok) return false; // v2 parks the buffer: keep that
+  const now = merge3(base, room, mine);
+  if (!now.ok) return true; // parks too
+  const inBase = new Set(base.split("\n"));
+  const kept = new Set(now.text.split("\n"));
+  const v2kept = new Set(v2.text.split("\n"));
+  for (const line of mine.split("\n")) {
+    if (!line.trim() || inBase.has(line)) continue;
+    if (v2kept.has(line) && !kept.has(line)) return false;
+  }
+  return true;
 }
 
 // Characters inserted plus deleted to turn one text into the other.
@@ -1515,7 +1541,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const mergeRejoin = async (p: CollabDoc) => {
     const room = p.text.toString();
     const mine = collab.text.toString();
-    const res = mergeForPath(rejoinBase(dropText ?? saved, diskSinceDrop, room), room, mine);
+    const res = mergeForPath(rejoinBase(dropText ?? saved, diskSinceDrop, room, mine), room, mine);
     if (!res.ok) {
       // The same words changed two ways: the buffer is kept beside the file
       // before the editor moves onto the room's text.
@@ -1871,6 +1897,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       exitSent = key;
       // Conditional on what the disk is known to hold: a write that landed
       // there since is parked beside (the sidecar answers with the copy).
+      // ponytail: the sidecar parks on any mismatch, never merges, so a disk
+      // that took the room's own newer snapshot before its read reached
+      // merge() parks the whole buffer too — a needless copy, never a loss.
+      // Merge on 409 here (rebaseOnHead) if that clutter ever shows up.
       putText(contentURL(opts.path), text, diskSha, false, true, true).then(() => opts.onSaved?.(text), exitFailed(key));
       return;
     }

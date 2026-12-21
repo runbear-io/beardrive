@@ -515,3 +515,39 @@ test("closed inside the grace after the disk moved: the write is parked, not ove
   // Parked beside the file, so the teammate's version stays the file.
   expect(((await res.json()) as { parked?: string }).parked ?? "").toMatch(/conflict/i);
 });
+
+const DELETED = "notes/deleted.md";
+
+test("the Mac deletes part of its offline typing, a teammate edits: the rest survives", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${DELETED}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, DELETED);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const first = landed(page, /Alpha line\.\nBravo is a much longer line here\.$/);
+  await typeAtEnd(page, "\nAlpha line.\nBravo is a much longer line here.");
+  await first;
+  // A second save that only deletes: the Bravo line goes.
+  const second = landed(page, /Alpha line\.$/);
+  await page.keyboard.press("Shift+Home");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await second;
+  await typeAtEnd(wp, "\nWeb line.");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Alpha line.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "Alpha line."), t).toBe(1);
+    expect(count(t, "Web line."), t).toBe(1);
+    expect(t).not.toContain("Bravo");
+  }
+  await web.close();
+});

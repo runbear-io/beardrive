@@ -3541,7 +3541,7 @@ test("rejoinBase: a rejoin measures from the save the room already holds", () =>
   const pushed = drop + "Mac offline.\n";
   const room = pushed + "Web line.\n";
   const mine = pushed + "Mac more.\n";
-  const base = rejoinBase(drop, [pushed], room);
+  const base = rejoinBase(drop, [pushed], room, mine);
   assert.equal(base, pushed);
   const m = merge3(base, room, mine);
   assert.ok(m.ok);
@@ -3550,9 +3550,9 @@ test("rejoinBase: a rejoin measures from the save the room already holds", () =>
   // From the drop (the old base) the pushed line lands twice.
   assert.equal(merge3(drop, room, mine).text.split("Mac offline.").length - 1, 2);
   // A room that has not seen any save keeps measuring from the drop.
-  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop);
+  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n", mine), drop);
   // ...and keeps the offline line: it is the buffer's edit, not a deletion.
-  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop + "Web line.\n", mine);
+  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n", mine), drop + "Web line.\n", mine);
   assert.ok(unseen.ok && unseen.text.includes("Mac offline.") && unseen.text.includes("Web line."), unseen.text);
 });
 
@@ -3565,7 +3565,7 @@ test("rejoinBase: a room that edited the pushed line still builds on that save",
   const s1 = drop + "\nMac offline.";
   const mine = s1 + "\nMac more.";
   for (const room of [drop + "\nMac offline!", drop + "\nMac offline. (ok)"]) {
-    const base = rejoinBase(drop, [s1], room);
+    const base = rejoinBase(drop, [s1], room, mine);
     assert.equal(base, s1, room);
     const m = merge3(base, room, mine);
     assert.ok(m.ok, room);
@@ -3574,10 +3574,10 @@ test("rejoinBase: a room that edited the pushed line still builds on that save",
   }
   // A room that never got the save still measures from the drop, even when a
   // teammate's line there looks a little like it.
-  assert.equal(rejoinBase(drop, [s1], drop + "\nWeb line."), drop);
+  assert.equal(rejoinBase(drop, [s1], drop + "\nWeb line.", mine), drop);
   // A teammate who typed far more elsewhere does not hide the pushed save.
   const big = "Lorem ipsum dolor sit amet, a long paragraph a teammate pasted.\n".repeat(5);
-  assert.equal(rejoinBase(drop, [s1], big + s1), s1);
+  assert.equal(rejoinBase(drop, [s1], big + s1, mine), s1);
 });
 
 /* S1 is pushed, then a later save S2 deletes a line and is not. S2's own
@@ -3588,10 +3588,39 @@ test("rejoinBase: a deletion after the pushed save stays deleted", () => {
   const s1 = drop + "A\nB\n";
   for (const s2 of [drop + "A\n", drop]) {
     const room = s1; // S1 pushed and spliced in; S2 never left the Mac
-    const base = rejoinBase(drop, [s1, s2], room);
+    const base = rejoinBase(drop, [s1, s2], room, s2);
     assert.equal(base, s1, JSON.stringify(s2));
     const m = merge3(base, room, s2);
     assert.ok(m.ok);
     assert.equal(m.text, s2);
   }
+});
+
+/* Review of #461. The last save only deleted (B), nothing was pushed, and a
+   teammate edited the file: judged against the save before it alone, that
+   save passed, and the merge read its text as the room's deletion. */
+test("rejoinBase: a save that only deleted, nothing pushed, a teammate edit: the offline text stays", () => {
+  const drop = "# Notes\n\nIntro line.\n";
+  const s1 = drop + "A line\nB line\n";
+  const s2 = drop + "A line\n";
+  const room = "# Notes!\n\nIntro line.\n";
+  const base = rejoinBase(drop, [s1, s2], room, s2);
+  const m = merge3(base, room, s2);
+  assert.ok(m.ok);
+  assert.ok(m.text.includes("A line"), m.text);
+  assert.ok(m.text.startsWith("# Notes!"), m.text);
+});
+
+/* The Mac replaced a long paragraph with a short line (not pushed); a
+   teammate deleted the same paragraph. The room is far closer to the save
+   than to the drop, but merging from the save drops the short line. The
+   drop's merge conflicts instead, which parks it: that is what is kept. */
+test("rejoinBase: never a base whose merge drops Mac text the drop's merge keeps or parks", () => {
+  const para = "This long paragraph goes on and on about something nobody needs any more.\n";
+  const drop = "# Doc\n\n" + para + "End.\n";
+  const s1 = "# Doc\n\nx\nEnd.\n";
+  const room = "# Doc\n\nEnd.\n";
+  const base = rejoinBase(drop, [s1], room, s1);
+  const m = merge3(base, room, s1);
+  assert.ok(!m.ok || m.text.includes("x\n"), JSON.stringify(m));
 });
