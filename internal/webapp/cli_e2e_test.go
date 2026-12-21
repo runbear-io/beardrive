@@ -1255,3 +1255,94 @@ func TestCLIResumeReplacesOutdatedGlobalSupervisor(t *testing.T) {
 		t.Fatalf("resume should leave the current replacement running: %v\n%s", err, out)
 	}
 }
+
+// A joiner on an empty folder, when the project already has its rules, must
+// neither upload nor "adopt" anything: init used to seed the starter
+// .bdriveignore, which the first cycle journaled and then lost to the team's.
+func TestCLIJoinEmptyFolderUploadsNothing(t *testing.T) {
+	hub := startTestHub(t)
+	first := newCLIEnvOn(t, hub)
+	owner := filepath.Join(t.TempDir(), "team")
+	if err := os.MkdirAll(owner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := first.run(owner, "init", "--name", "join-empty", "--yes"); err != nil {
+		t.Fatalf("init owner: %v\n%s", err, out)
+	}
+	defer first.run(owner, "stop", owner)
+	teamIgnore := append([]byte(readFile(t, filepath.Join(owner, ".bdriveignore"))), "\nscratch/\n"...)
+	if err := os.WriteFile(filepath.Join(owner, ".bdriveignore"), teamIgnore, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := first.run(owner, "sync"); err != nil {
+		t.Fatalf("owner sync: %v\n%s", err, out)
+	}
+
+	second := newCLIEnvOn(t, hub)
+	joiner := filepath.Join(t.TempDir(), "joined")
+	if err := os.MkdirAll(joiner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := projectIDByName(t, first.browser, hub.URL, "join-empty")
+	out, err := second.run(joiner, "init", "--project", id, "--lazy", "--yes")
+	if err != nil {
+		t.Fatalf("init joiner: %v\n%s", err, out)
+	}
+	defer second.run(joiner, "stop", joiner)
+	for _, bad := range []string{"uploading", "adopted:"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("empty-folder join printed %q:\n%s", bad, out)
+		}
+	}
+	if got := readFile(t, filepath.Join(joiner, ".bdriveignore")); got != string(teamIgnore) {
+		t.Errorf("joiner .bdriveignore = %q, want the team's", got)
+	}
+}
+
+// A joiner whose folder already holds files keeps the starter rules for its
+// first scan, even when the project has its own .bdriveignore: skipping the
+// seed there uploaded .env and node_modules/ before the team's rules arrived.
+func TestCLIJoinNonEmptyFolderKeepsIgnoreFloor(t *testing.T) {
+	hub := startTestHub(t)
+	first := newCLIEnvOn(t, hub)
+	owner := filepath.Join(t.TempDir(), "team")
+	if err := os.MkdirAll(owner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := first.run(owner, "init", "--name", "join-full", "--yes"); err != nil {
+		t.Fatalf("init owner: %v\n%s", err, out)
+	}
+	defer first.run(owner, "stop", owner)
+
+	second := newCLIEnvOn(t, hub)
+	joiner := filepath.Join(t.TempDir(), "joined")
+	if err := os.MkdirAll(filepath.Join(joiner, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(joiner, ".env"), []byte("TOKEN=not-a-real-one\n"), 0o644)
+	os.WriteFile(filepath.Join(joiner, "node_modules", "a.js"), []byte("x\n"), 0o644)
+	os.WriteFile(filepath.Join(joiner, "notes.md"), []byte("mine\n"), 0o644)
+	id := projectIDByName(t, first.browser, hub.URL, "join-full")
+	if out, err := second.run(joiner, "init", "--project", id, "--yes"); err != nil {
+		t.Fatalf("init joiner: %v\n%s", err, out)
+	}
+	defer second.run(joiner, "stop", joiner)
+	if out, err := second.run(joiner, "sync"); err != nil {
+		t.Fatalf("joiner sync: %v\n%s", err, out)
+	}
+	if out, err := first.run(owner, "sync"); err != nil {
+		t.Fatalf("owner sync: %v\n%s", err, out)
+	}
+	log, err := first.run(owner, "log", "-n", "0")
+	if err != nil {
+		t.Fatalf("owner log: %v\n%s", err, log)
+	}
+	if !strings.Contains(log, "notes.md") {
+		t.Fatalf("joiner's notes.md never reached the owner:\n%s", log)
+	}
+	for _, leaked := range []string{".env", "node_modules/"} {
+		if strings.Contains(log, leaked) {
+			t.Errorf("owner log shows %s from the joiner:\n%s", leaked, log)
+		}
+	}
+}

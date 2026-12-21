@@ -301,6 +301,7 @@ any pin that matches no file in the project.`,
 			for _, p := range proj.Lazy.Pinned {
 				pins[p] = true
 			}
+			var named []string
 			for _, a := range args {
 				rel, err := v.rel(a)
 				if err != nil {
@@ -309,10 +310,11 @@ any pin that matches no file in the project.`,
 				if rel == "" {
 					rel = "."
 				}
+				named = append(named, rel)
 				if pin {
 					pins[rel] = true
 				} else if !pins[rel] {
-					return fmt.Errorf("%s is not pinned (pinned: %s)", rel, strings.Join(proj.Lazy.Pinned, ", "))
+					return fmt.Errorf("%s is not pinned (pinned: %s)", rel, pinList(proj.Lazy.Pinned))
 				} else {
 					delete(pins, rel)
 				}
@@ -327,13 +329,24 @@ any pin that matches no file in the project.`,
 			}
 			daemon.WakeSupervisor()
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "pinned: %s\n", strings.Join(proj.Lazy.Pinned, ", "))
+			if !pin {
+				fmt.Fprintf(out, "unpinned: %s\n", strings.Join(named, ", "))
+			}
+			fmt.Fprintf(out, "pinned: %s\n", pinList(proj.Lazy.Pinned))
 			if !proj.Lazy.Enabled {
 				fmt.Fprintln(out, "lazy mode is off, so every file downloads anyway (bdrive lazy on)")
 			}
 			return nil
 		},
 	}
+}
+
+// pinList names the pins, or says there are none.
+func pinList(pins []string) string {
+	if len(pins) == 0 {
+		return "nothing"
+	}
+	return strings.Join(pins, ", ")
 }
 
 // largeHint adds the CLI's override to a too-large error. The syncer's

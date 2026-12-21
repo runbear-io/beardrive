@@ -84,7 +84,7 @@ func (m *localMCP) comments(_ context.Context, in lComments) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +106,7 @@ func (m *localMCP) comments(_ context.Context, in lComments) (string, error) {
 }
 
 func (m *localMCP) comment(_ context.Context, in lComment) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
 	if err != nil {
 		return "", err
 	}
