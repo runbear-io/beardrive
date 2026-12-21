@@ -127,6 +127,13 @@ func TestOpenAndPinPapercuts(t *testing.T) {
 	if out, _ := runCmd(t, pinCmd(true)); !strings.Contains(out, "gone/x.bin  (matches no file in the project") || strings.Contains(out, "docs/a.md  (") {
 		t.Fatalf("bare pin with a dangling pin: %q", out)
 	}
+	// Unpinning the last pins says so rather than printing "pinned: ".
+	if out, err := runCmd(t, pinCmd(false), "docs", "docs/a.md", "gone/x.bin"); err != nil || !strings.HasPrefix(out, "unpinned: docs, docs/a.md, gone/x.bin\npinned: nothing\n") {
+		t.Fatalf("unpin all: %q, %v", out, err)
+	}
+	if _, err := runCmd(t, pinCmd(false), "docs"); err == nil || !strings.Contains(err.Error(), "(pinned: nothing)") {
+		t.Fatalf("unpin of nothing pinned: %v", err)
+	}
 }
 
 // The CLI adds --allow-large to a too-large error, except when it is

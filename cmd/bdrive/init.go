@@ -397,7 +397,10 @@ the folder was renamed or moved.`,
 			if err != nil {
 				return err
 			}
-			if !config.SharedVolumeHasIgnoreState(remoteURL, proj.ID) {
+			// A joiner whose project already has rules gets them on the first
+			// pull; seeding the starter too would journal a second version of
+			// the file and report it as an upload and an adoption.
+			if !config.SharedVolumeHasIgnoreState(remoteURL, proj.ID) && (created || !hubHasIgnore(server, settings.Token, p.ID)) {
 				ignorePath := filepath.Join(folder, ".bdriveignore")
 				if _, err := os.Stat(ignorePath); os.IsNotExist(err) {
 					if err := os.WriteFile(ignorePath, []byte(starterIgnore), 0o644); err != nil {
@@ -888,6 +891,29 @@ func serverDo(method, url, token string, body []byte) (*http.Response, error) {
 func httpBodyError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 	return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+}
+
+// hubHasIgnore reports whether the project's latest op on .bdriveignore is a
+// live file. Read from history rather than the file route so the probe is not
+// counted as somebody reading the file. Any failure answers false, which keeps
+// the old behavior: seed the starter.
+func hubHasIgnore(server, token, id string) bool {
+	resp, err := serverDo(http.MethodGet, server+"/api/p/"+url.PathEscape(id)+"/history?exact=1&n=1&path=.bdriveignore", token, nil)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var body struct {
+		Entries []struct{ Kind, Path string } `json:"entries"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&body) != nil || len(body.Entries) == 0 {
+		return false
+	}
+	e := body.Entries[0]
+	return e.Path == ".bdriveignore" && e.Kind != "delete"
 }
 
 func getProject(server, token, id string) (serverProject, error) {

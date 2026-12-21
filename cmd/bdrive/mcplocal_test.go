@@ -931,3 +931,41 @@ func TestLocalMCPRefusedMoveLeavesTheOnHubSourceOnTheHub(t *testing.T) {
 		}
 	}
 }
+
+// A binary file is summarized, never dumped into the agent's context — raw
+// or numbered — like the hub's read.
+func TestLocalMCPReadRefusesBinary(t *testing.T) {
+	m := testLocalMCP(t)
+	os.WriteFile(filepath.Join(m.v.root, "big.bin"), append([]byte("PK\x03\x04\x00"), strings.Repeat("\x01\n", 5000)...), 0o644)
+	for _, raw := range []bool{false, true} {
+		out, err := m.read(context.Background(), lRead{Path: "big.bin", Raw: raw})
+		if err == nil || !strings.Contains(err.Error(), "binary file") || !strings.Contains(err.Error(), "bdrive open big.bin") {
+			t.Fatalf("raw=%v: got %q, %v", raw, out, err)
+		}
+	}
+}
+
+// The project's own name as a leading folder is forgiven while no real
+// top-level entry has that name, and a miss names the path as typed.
+func TestLocalMCPPathForgivesProjectName(t *testing.T) {
+	m := testLocalMCP(t)
+	m.v.proj.Volume = "ux2proj"
+	ctx := context.Background()
+	os.MkdirAll(filepath.Join(m.v.root, "media"), 0o755)
+	os.WriteFile(filepath.Join(m.v.root, "media", "a.md"), []byte("hi\n"), 0o644)
+	if out, err := m.list(ctx, lList{Path: "/ux2proj/media"}); err != nil || !strings.Contains(out, "a.md") {
+		t.Fatalf("list /ux2proj/media: %q, %v", out, err)
+	}
+	if out, err := m.read(ctx, lRead{Path: "ux2proj/media/a.md"}); err != nil || !strings.Contains(out, "hi") {
+		t.Fatalf("read: %q, %v", out, err)
+	}
+	if _, err := m.list(ctx, lList{Path: "Docs"}); err == nil || err.Error() != "no such folder: Docs" {
+		t.Fatalf("list Docs: %v", err)
+	}
+	// A real folder of that name is never skipped over.
+	os.MkdirAll(filepath.Join(m.v.root, "ux2proj"), 0o755)
+	os.WriteFile(filepath.Join(m.v.root, "ux2proj", "b.md"), []byte("b\n"), 0o644)
+	if _, err := m.read(ctx, lRead{Path: "ux2proj/media/a.md"}); err == nil {
+		t.Fatal("read through a real ux2proj/ folder must not be redirected")
+	}
+}

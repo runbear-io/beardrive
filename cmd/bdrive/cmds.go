@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -436,13 +437,27 @@ func logCmd() *cobra.Command {
 	var limit int
 	var pathFilter string
 	c := &cobra.Command{
-		Use:   "log [folder]",
+		Use:   "log [folder|file]",
 		Short: "Show change history: who changed which file, when, on which device",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			folder, err := absFolder(args)
 			if err != nil {
 				return err
+			}
+			// A file or subfolder inside a mount is a path filter on that
+			// mount (a file kept on the hub need not exist on disk).
+			if !config.IsMount(folder) {
+				if root, ok := findMountRoot(filepath.Dir(folder)); ok {
+					if pathFilter == "" {
+						rel, _ := filepath.Rel(root, folder)
+						pathFilter = filepath.ToSlash(rel)
+						if dirExists(folder) {
+							pathFilter += "/"
+						}
+					}
+					folder = root
+				}
 			}
 			sess, _, err := openSession(cmd.Context(), folder, true)
 			if err != nil {

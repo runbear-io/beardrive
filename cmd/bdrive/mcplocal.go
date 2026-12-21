@@ -219,14 +219,33 @@ func cleanToolPath(p string) (string, error) {
 	return p, nil
 }
 
+// toolPath is cleanToolPath that also forgives the project's own name as a
+// leading folder ("/ux2proj/media" for "media"), which agents copy from the
+// way the project is named to them — but only while the project has no
+// top-level entry of that name, so it can never redirect a real path.
+func (m *localMCP) toolPath(p string) (string, error) {
+	rel, err := cleanToolPath(p)
+	name := m.v.proj.Volume
+	first, rest, _ := strings.Cut(rel, "/")
+	if err != nil || name == "" || first != name {
+		return rel, err
+	}
+	for f := range m.v.files() {
+		if f == first || strings.HasPrefix(f, first+"/") {
+			return rel, nil
+		}
+	}
+	return rest, nil
+}
+
 func (m *localMCP) list(_ context.Context, in lList) (string, error) {
-	dir, err := cleanToolPath(in.Path)
+	dir, err := m.toolPath(in.Path)
 	if err != nil {
 		return "", err
 	}
 	rows := listDir(m.v.files(), dir, in.Depth > 1)
 	if len(rows) == 0 {
-		return "", fmt.Errorf("no such folder: /%s", dir)
+		return "", fmt.Errorf("no such folder: %s", in.Path)
 	}
 	if len(rows) > localGlobEntries {
 		rows = append(rows[:localGlobEntries], fmt.Sprintf("[%d more — list a subfolder]", len(rows)-localGlobEntries))
@@ -235,13 +254,18 @@ func (m *localMCP) list(_ context.Context, in lList) (string, error) {
 }
 
 func (m *localMCP) read(ctx context.Context, in lRead) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to read")
 	}
 	b, sha, src, err := m.v.readAll(ctx, rel, localReadMax)
 	if err != nil {
 		return "", err
+	}
+	// The hub's rule (webapp isBinary): a NUL in the first 8 KB is not text.
+	// Numbered or raw, those bytes would only flood the agent's context.
+	if bytes.IndexByte(b[:min(len(b), 8<<10)], 0) >= 0 {
+		return "", fmt.Errorf("%s is a binary file (%s, sha %s), not shown as text; open it with `bdrive open %s`", rel, humanBytes(int64(len(b))), sha, rel)
 	}
 	if in.Raw {
 		// The same reply bound as a numbered read (and the hub's raw read).
@@ -293,7 +317,7 @@ func (m *localMCP) read(ctx context.Context, in lRead) (string, error) {
 }
 
 func (m *localMCP) glob(_ context.Context, in lGlob) (string, error) {
-	dir, err := cleanToolPath(in.Path)
+	dir, err := m.toolPath(in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -336,7 +360,7 @@ func (m *localMCP) grep(ctx context.Context, in lGrep) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bad pattern: %v", err)
 	}
-	dir, err := cleanToolPath(in.Path)
+	dir, err := m.toolPath(in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -816,7 +840,7 @@ func (m *localMCP) put(rel string, content []byte, base string) (out string, err
 }
 
 func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" || strings.HasSuffix(in.Path, "/") {
 		return "", fmt.Errorf("name a file to write")
 	}
@@ -839,7 +863,7 @@ func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
 }
 
 func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to edit")
 	}
@@ -882,7 +906,7 @@ func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
 }
 
 func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to delete")
 	}
@@ -958,11 +982,11 @@ func (m *localMCP) hydrate(ctx context.Context, rel string) (os.FileInfo, error)
 // delete(from) with one blob, which the large-delete hold counts as a move,
 // not a loss — the same two ops the hub's move journals.
 func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
-	from, err := cleanToolPath(in.From)
+	from, err := m.toolPath(in.From)
 	if err != nil || from == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
-	to, err := cleanToolPath(in.To)
+	to, err := m.toolPath(in.To)
 	if err != nil || to == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
@@ -1115,7 +1139,7 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 }
 
 func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file")
 	}
@@ -1158,7 +1182,7 @@ func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
 }
 
 func (m *localMCP) restore(ctx context.Context, in lRestore) (string, error) {
-	rel, err := cleanToolPath(in.Path)
+	rel, err := m.toolPath(in.Path)
 	if err != nil || rel == "" || len(in.SHA) < 8 {
 		return "", fmt.Errorf("name a file and a sha from history")
 	}

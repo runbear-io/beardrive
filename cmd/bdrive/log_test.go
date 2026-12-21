@@ -98,6 +98,13 @@ func TestLogPrintsNewestFirstByEditTime(t *testing.T) {
 	if want := []string{"c-middle.md"}; !equal(paths(only), want) {
 		t.Fatalf("-p = %v, want %v", paths(only), want)
 	}
+
+	// So does naming the file itself, from anywhere (it used to fail with
+	// ".../c-middle.md/.bdrive/config.json: not a directory").
+	byFile := runLog(t, filepath.Join(folder, "c-middle.md"))
+	if want := []string{"c-middle.md"}; !equal(paths(byFile), want) {
+		t.Fatalf("log <file> = %v, want %v", paths(byFile), want)
+	}
 }
 
 // A rename is one change, and `mv` preserves mtime — so before this, the put
