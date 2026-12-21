@@ -53,7 +53,7 @@ import type { Run } from "../lib/runs";
 import { anchorFromHash, armGoal, applyGoal, noteScroll, retarget, type Goal } from "../lib/scroll";
 import { VersionBanner } from "../components/VersionBanner";
 import { ConflictBanner } from "../components/ConflictBanner";
-import { parseConflict } from "../lib/conflict";
+import { conflictCopyLine, parseConflict } from "../lib/conflict";
 
 // Files the browser editor can only refuse: images (not SVG — that is XML
 // text, and its source edits fine), PDFs, archives, media and fonts. Edit
@@ -209,7 +209,6 @@ export default function Browser(props: {
   const ambiguousNfcTwins = content.kind === "nfc-ambiguous" ? content.twins : undefined;
   const isMissing = content.kind === "missing";
   const conflictCopies = content.kind === "file" ? content.conflictCopies : [];
-  const mySlug = (config.me?.name || config.me?.email || "").replace(/[^A-Za-z0-9]/g, "-");
   const originalExists = content.kind === "file" ? content.originalExists : undefined;
   const fileSymlink = content.kind === "file" ? content.symlink : undefined;
   const fileSize =
@@ -531,10 +530,18 @@ export default function Browser(props: {
      Not on a pinned ?v=: a comment there would quote bytes the file no
      longer has. Not while editing: the editor owns selection then. */
   const commentsOn = !panel && hub && !!project && !!config.comments && (isLiveFile || speculativeFile) && !version && !route.editing;
-  const { data: threads, error: threadsError } = useComments(apiBase, path, commentsOn);
+  // A project syncing through another hub than the signed-in one: the
+  // sidecar has no token for it (tokenGoesTo), so asking would only 401.
+  const commentsElsewhere = !!config.desktop && !!project?.other_hub;
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const { data: threads, error: threadsError } = useComments(
+    apiBase,
+    path,
+    commentsOn && !commentsElsewhere,
+    config.desktop && commentsOpen ? 15_000 : false,
+  );
   const fileThreads = useMemo(() => threads || [], [threads]);
   const openThreads = fileThreads.filter((t) => !t.resolved).length;
-  const [commentsOpen, setCommentsOpen] = useState(false);
   const [commentFocus, setCommentFocus] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const openComments = useCallback(() => setCommentsOpen(true), []);
@@ -1343,12 +1350,10 @@ export default function Browser(props: {
           )}
           {!version && !conflict && conflictCopies.length > 0 && (
             <div className="banner" role="status">
-              {/* A copy holds the edits that LOST, so say whose: the Mac
-                  app parks your own typing under your name (hub
-                  conflictPath: Name, else Email, non-alphanumerics as '-'). */}
-              {!!mySlug && conflictCopies.some((c) => parseConflict(c)?.device === mySlug)
-                ? "Your edits were saved as a copy because someone else changed this file at the same time."
-                : "Someone's edits were saved as a copy because this file changed at the same time."}{" "}
+              {conflictCopyLine(conflictCopies, {
+                account: config.me?.name || config.me?.email,
+                device: config.device_name,
+              })}{" "}
               {conflictCopies.map((copyPath) => (
                 <Button key={copyPath} variant="link" onClick={() => openPath(copyPath)}>
                   Resolve conflict copy
@@ -1388,7 +1393,7 @@ export default function Browser(props: {
                 statLoaded={statLoaded}
               />
             );
-            if (!commentsOn) return file;
+            if (!commentsOn || commentsElsewhere) return file;
             return (
               <CommentSurface
                 apiBase={apiBase}
@@ -1842,7 +1847,14 @@ export default function Browser(props: {
           apiBase={apiBase}
           path={path}
           threads={fileThreads}
-          loadError={threadsError && !threads ? threadsError.message : undefined}
+          loadError={
+            commentsElsewhere
+              ? `This project syncs through ${webBase ? new URL(webBase).host : "another hub"}, not the hub this app is signed in to, so its comments can't be shown here. Open it on the web to comment.`
+              : threadsError && !threads
+                ? threadsError.message
+                : undefined
+          }
+          staleError={!commentsElsewhere && threadsError && threads ? threadsError.message : undefined}
           focus={commentFocus}
           onFocus={setCommentFocus}
           onClose={() => {

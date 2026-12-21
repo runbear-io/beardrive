@@ -148,7 +148,7 @@ func TestSec_SyncPeer_OneUnwritablePathCannotWedgeTheCycle(t *testing.T) {
 // ---- conflict copies: the peer names the file ----
 
 // conflictName builds a filename out of the LOSER's DeviceName, and the loser
-// is often the peer. sanitize() replaces the characters that would traverse,
+// is often the peer. journal.ConflictSlug replaces the characters that would traverse,
 // but nothing bounds the length: DeviceName is an unvalidated string off a
 // peer's journal, and a few hundred characters push the conflict copy's name
 // past NAME_MAX.

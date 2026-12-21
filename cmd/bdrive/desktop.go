@@ -220,6 +220,15 @@ func newDesktopHandler() (http.Handler, func() error) {
 			}
 			return s.Email, s.Name
 		},
+		DesktopDevice: func() string {
+			// Signed in means login already loaded (minted) the identity;
+			// signed out, don't mint one just to answer config.
+			if s, _ := config.LoadSettings(); s.Token == "" {
+				return ""
+			}
+			d, _ := config.LoadDevice()
+			return d.Name
+		},
 	}
 	mux := http.NewServeMux()
 	localHandler := srv.Handler()

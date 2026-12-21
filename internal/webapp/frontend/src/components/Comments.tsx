@@ -401,8 +401,12 @@ export function CommentPanel(props: {
   // Why the list could not be loaded (offline, hub error), shown in place
   // of "No open comments", which would claim there are none.
   loadError?: string;
+  // Why the last re-ask failed while threads ARE on screen (the hub dropped
+  // after they loaded): they stay, under a banner saying they may be stale.
+  staleError?: string;
 }) {
-  const { apiBase, path, threads, focus, onFocus, onClose, framed, picking, onPicking, me, admin, loadError } = props;
+  const { apiBase, path, threads, focus, onFocus, onClose, framed, picking, onPicking, me, admin, loadError, staleError } =
+    props;
   const actions = useCommentActions(apiBase);
   const numbered = useMemo(() => numberThreads(threads), [threads]);
   const open = numbered.filter((t) => !t.resolved);
@@ -466,6 +470,11 @@ export function CommentPanel(props: {
         </div>
       )}
       <div className="cm-list">
+        {staleError && (
+          <p className="cm-empty" role="alert">
+            Showing comments from the last time they loaded. {staleError}
+          </p>
+        )}
         {loadError && (
           <p className="cm-empty" role="alert">
             Comments couldn't load. {loadError}
@@ -496,24 +505,27 @@ export function CommentPanel(props: {
           />
         ))}
       </div>
-      <footer className="cm-foot">
-        <textarea
-          value={general}
-          placeholder="Comment on the whole file…"
-          onChange={(e) => setGeneral(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void postGeneral();
-          }}
-        />
-        <div className="cm-row">
-          <span className="cm-hint">
-            Agents sweep these with <code>bdrive comments</code>
-          </span>
-          <Button variant="primary" disabled={!general.trim() || busy} onClick={() => void postGeneral()}>
-            Comment
-          </Button>
-        </div>
-      </footer>
+      {/* Nothing to post into while the list cannot load. */}
+      {!loadError && (
+        <footer className="cm-foot">
+          <textarea
+            value={general}
+            placeholder="Comment on the whole file…"
+            onChange={(e) => setGeneral(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void postGeneral();
+            }}
+          />
+          <div className="cm-row">
+            <span className="cm-hint">
+              Agents sweep these with <code>bdrive comments</code>
+            </span>
+            <Button variant="primary" disabled={!general.trim() || busy} onClick={() => void postGeneral()}>
+              Comment
+            </Button>
+          </div>
+        </footer>
+      )}
     </aside>
   );
 }

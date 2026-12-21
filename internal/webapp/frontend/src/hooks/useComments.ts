@@ -14,8 +14,12 @@ export function commentOpenKey(apiBase: string) {
 // count on the toolbar button is the open ones. The change stream refetches
 // it when anyone comments (useProjectEvents); the poll is the floor under
 // that, as it is for the tree.
-export function useComments(apiBase: string, path: string, enabled: boolean) {
+// pollMs: re-ask on a timer. The Mac app's panel sets it while open, since
+// nothing else would notice its hub dropping (or coming back) after the
+// list loaded; a failed re-ask keeps the cached threads and sets `error`.
+export function useComments(apiBase: string, path: string, enabled: boolean, pollMs: number | false = false) {
   return useQuery({
+    refetchInterval: pollMs,
     queryKey: commentFileKey(apiBase, path),
     queryFn: () =>
       getJSON<{ comments: CommentThread[] }>(

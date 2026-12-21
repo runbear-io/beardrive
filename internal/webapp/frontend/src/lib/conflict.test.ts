@@ -3,7 +3,25 @@
 // app's DOM-only lib set does not know about.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseConflict, conflictName } from "./conflict.ts";
+import { readFileSync } from "node:fs";
+import { parseConflict, conflictName, conflictSlug, conflictCopyLine } from "./conflict.ts";
+
+// The slug fixture Go pins too (internal/journal ConflictSlug, webapp
+// conflictPath): one rule for every conflict copy's <who>.
+test("conflictSlug matches the Go slug on the shared fixture", () => {
+  const f = JSON.parse(
+    readFileSync(new URL("../../../../journal/testdata/conflict_slugs.json", import.meta.url), "utf8"),
+  ) as { cases: { name: string; slug: string }[] };
+  assert.ok(f.cases.length > 5);
+  for (const c of f.cases) {
+    assert.equal(conflictSlug(c.name), c.slug, JSON.stringify(c.name));
+    if (c.slug) {
+      const name = conflictName("plan.md", c.name, new Date(Date.UTC(2026, 11, 20, 1, 2, 3)));
+      assert.equal(name, `plan.md.bdrive-conflict-${c.slug}-20261220T010203Z`);
+      assert.equal(parseConflict(name)?.device, c.slug);
+    }
+  }
+});
 
 test("parses the original, the device and the moment out of the name", () => {
   const c = parseConflict("notes/plan.md.bdrive-conflict-laptop-20260814T060945Z");
@@ -85,4 +103,21 @@ test("conflictName sanitizes and clips the device, like the Go does", () => {
   assert.match(messy, /\.bdrive-conflict-Snow-s-MacBook-Pro--work--20260102T030405Z$/);
   const long = conflictName("a.md", "x".repeat(80), when);
   assert.ok(parseConflict(long), "a 32-char clip keeps the name parseable");
+});
+
+test("conflictCopyLine: 'Your edits' only for this account or this device", () => {
+  const at = new Date(Date.UTC(2026, 11, 20, 1, 2, 3));
+  const parked = conflictName("plan.md", "Snow Lee 🐻", at); // hub-parked under the account
+  const thisMac = conflictName("plan.md", "Snow’s MacBook Pro", at); // this device's sync copy
+  const other = conflictName("plan.md", "mira-laptop", at); // another device's sync copy
+  const me = { account: "Snow Lee 🐻", device: "Snow’s MacBook Pro" };
+  assert.match(conflictCopyLine([parked], me), /^Your edits/);
+  assert.match(conflictCopyLine([thisMac], me), /^Your edits/);
+  assert.equal(
+    conflictCopyLine([other], me),
+    "Edits from mira-laptop were saved as a copy because this file changed at the same time.",
+  );
+  // Signed out of everything: never "Your".
+  assert.match(conflictCopyLine([parked], {}), /^Edits from Snow-Lee--/);
+  assert.match(conflictCopyLine(["plan.md.weird"], me), /^Someone's edits/);
 });
