@@ -248,7 +248,13 @@ func (m *localMCP) didYouMean(rel string) string {
 	if !ok || first != m.v.proj.Volume {
 		return ""
 	}
-	if _, ok := m.v.files()[guess]; !ok {
+	// Only for a literal path that is really missing: restore with a bad sha
+	// or a comment refused for another reason must not point at another file.
+	files := m.v.files()
+	if _, exists := files[rel]; exists {
+		return ""
+	}
+	if _, ok := files[guess]; !ok {
 		return ""
 	}
 	return fmt.Sprintf(" (paths are relative to the project root; did you mean %s?)", guess)
@@ -865,7 +871,7 @@ func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
 		return "", err
 	}
 	if in.SHA != "" && !exists {
-		return "", fmt.Errorf("%s does not exist; omit sha to create it", rel)
+		return "", fmt.Errorf("%s does not exist; omit sha to create it%s", rel, m.didYouMean(rel))
 	}
 	if exists {
 		if err := staleSHA(rel, in.SHA, sha); err != nil {

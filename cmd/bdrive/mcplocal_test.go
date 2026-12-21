@@ -979,16 +979,9 @@ func TestLocalMCPWritesNeverForgiveProjectName(t *testing.T) {
 	ctx := context.Background()
 	notes := filepath.Join(m.v.root, "notes.md")
 	os.WriteFile(notes, []byte("keep\n"), 0o644)
-	if _, err := m.write(ctx, lWrite{Path: "wiki/plan.md", Content: "x"}); err != nil {
-		t.Fatalf("write wiki/plan.md: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(m.v.root, "plan.md")); err == nil {
-		t.Fatal("write was redirected to the root plan.md")
-	}
-	if b, err := os.ReadFile(filepath.Join(m.v.root, "wiki", "plan.md")); err != nil || string(b) != "x" {
-		t.Fatalf("wiki/plan.md: %q, %v", b, err)
-	}
 	m.v.refresh()
+	// First, while no wiki/ exists — exactly when the read tools' toolPath
+	// WOULD rewrite wiki/notes.md to notes.md. The change tools must not.
 	if _, err := m.delete(ctx, lPath{Path: "wiki/notes.md"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
 		t.Fatalf("delete wiki/notes.md: %v", err)
 	}
@@ -998,8 +991,39 @@ func TestLocalMCPWritesNeverForgiveProjectName(t *testing.T) {
 	if _, err := m.edit(ctx, lEdit{Path: "wiki/notes.md", OldString: "keep", NewString: "gone"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
 		t.Fatalf("edit wiki/notes.md: %v", err)
 	}
+	// A write back with the sha read through the forgiving read names the
+	// file it came from, rather than inviting a duplicate.
+	read, err := m.read(ctx, lRead{Path: "wiki/notes.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Fields(strings.SplitN(read, "sha:", 2)[1])[0]
+	if _, err := m.write(ctx, lWrite{Path: "wiki/notes.md", Content: "new", SHA: sha}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
+		t.Fatalf("write wiki/notes.md with sha: %v", err)
+	}
 	if b, err := os.ReadFile(notes); err != nil || string(b) != "keep\n" {
 		t.Fatalf("root notes.md changed: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "n2.md")); err == nil {
+		t.Fatal("move landed")
+	}
+
+	// A plain write creates the literal path, never the root one.
+	if _, err := m.write(ctx, lWrite{Path: "wiki/plan.md", Content: "x"}); err != nil {
+		t.Fatalf("write wiki/plan.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "plan.md")); err == nil {
+		t.Fatal("write was redirected to the root plan.md")
+	}
+	if b, err := os.ReadFile(filepath.Join(m.v.root, "wiki", "plan.md")); err != nil || string(b) != "x" {
+		t.Fatalf("wiki/plan.md: %q, %v", b, err)
+	}
+	// When the literal file exists, no hint points elsewhere (restore with a
+	// bad sha is about wiki/plan.md, not about a root plan.md).
+	os.WriteFile(filepath.Join(m.v.root, "plan.md"), []byte("root\n"), 0o644)
+	m.v.refresh()
+	if _, err := m.restore(ctx, lRestore{Path: "wiki/plan.md", SHA: "deadbeef"}); err == nil || strings.Contains(err.Error(), "did you mean") {
+		t.Fatalf("restore with a bad sha on an existing path: %v", err)
 	}
 }
 
