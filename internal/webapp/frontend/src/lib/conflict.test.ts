@@ -17,7 +17,7 @@ test("conflictSlug matches the Go slug on the shared fixture", () => {
     assert.equal(conflictSlug(c.name), c.slug, JSON.stringify(c.name));
     if (c.slug) {
       const name = conflictName("plan.md", c.name, new Date(Date.UTC(2026, 11, 20, 1, 2, 3)));
-      assert.equal(name, `plan.md.bdrive-conflict-${c.slug}-20261220T010203Z`);
+      assert.equal(name, `plan.bdrive-conflict-${c.slug}-20261220T010203Z.md`);
       assert.equal(parseConflict(name)?.device, c.slug);
     }
   }
@@ -41,7 +41,8 @@ test("a device name with dashes still splits on the anchored timestamp", () => {
 test("the match is an anchored suffix, not a substring", () => {
   // a folder named after a conflict copy holds ordinary files
   assert.equal(parseConflict("a.md.bdrive-conflict-x-20260814T060945Z/b.md"), null);
-  assert.equal(parseConflict("plan.md.bdrive-conflict-x-20260814T060945Z.bak"), null);
+  // an ending after the stamp is the new shape's: plan.md.bak's copy
+  assert.equal(parseConflict("plan.md.bdrive-conflict-x-20260814T060945Z.bak")?.original, "plan.md.bak");
 });
 
 test("a malformed or truncated suffix is not a conflict copy", () => {
@@ -88,7 +89,7 @@ test("conflictName round-trips through parseConflict", () => {
   const name = conflictName("areas/team/notes.md", "browser", when);
   assert.equal(
     name,
-    "areas/team/notes.md.bdrive-conflict-browser-20260918T121104Z",
+    "areas/team/notes.bdrive-conflict-browser-20260918T121104Z.md",
   );
   const back = parseConflict(name);
   assert.ok(back, "the name this builds must be one the parser recognises");
@@ -100,7 +101,7 @@ test("conflictName round-trips through parseConflict", () => {
 test("conflictName sanitizes and clips the device, like the Go does", () => {
   const when = new Date(Date.UTC(2026, 0, 2, 3, 4, 5));
   const messy = conflictName("a.md", "Snow's MacBook Pro <work>", when);
-  assert.match(messy, /\.bdrive-conflict-Snow-s-MacBook-Pro--work--20260102T030405Z$/);
+  assert.match(messy, /\.bdrive-conflict-Snow-s-MacBook-Pro--work--20260102T030405Z\.md$/);
   const long = conflictName("a.md", "x".repeat(80), when);
   assert.ok(parseConflict(long), "a 32-char clip keeps the name parseable");
 });
@@ -120,4 +121,25 @@ test("conflictCopyLine: 'Your edits' only for this account or this device", () =
   // Signed out of everything: never "Your".
   assert.match(conflictCopyLine([parked], {}), /^Edits from Snow-Lee--/);
   assert.match(conflictCopyLine(["plan.md.weird"], me), /^Someone's edits/);
+});
+
+// #451: the ending stays last, and both shapes parse — the same fixture the
+// Go rule (journal.ConflictName) is pinned to.
+test("conflict names match the Go rule on the shared fixture", () => {
+  const f = JSON.parse(
+    readFileSync(new URL("../../../../journal/testdata/conflict_names.json", import.meta.url), "utf8"),
+  ) as {
+    build: { path: string; who: string; name: string }[];
+    parse: { name: string; original: string; who?: string }[];
+  };
+  const at = new Date(Date.UTC(2026, 11, 20, 1, 2, 3));
+  for (const c of f.build) {
+    assert.equal(conflictName(c.path, c.who, at), c.name, c.path);
+    assert.equal(parseConflict(c.name)?.original, c.path, c.name);
+  }
+  for (const c of f.parse) {
+    const got = parseConflict(c.name);
+    assert.equal(got?.original ?? "", c.original, c.name);
+    if (got) assert.equal(got.device, c.who);
+  }
 });

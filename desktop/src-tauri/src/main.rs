@@ -22,6 +22,15 @@ const ADDR: &str = "127.0.0.1:8990";
 
 struct Sidecar(Mutex<Option<Child>>);
 
+/// Whether our sidecar child is still running. Once it has exited, whatever
+/// answers on :8990 is not ours, however friendly it looks.
+fn sidecar_alive(child: &Mutex<Option<Child>>) -> bool {
+    child
+        .lock()
+        .map(|mut c| c.as_mut().map(|c| matches!(c.try_wait(), Ok(None))).unwrap_or(false))
+        .unwrap_or(false)
+}
+
 /// The sidecar binary: the bundled `bdrive` next to the app executable
 /// (tauri externalBin lands in Contents/MacOS/), or PATH in dev.
 fn bdrive_path() -> std::path::PathBuf {
@@ -375,7 +384,10 @@ fn navigate<R: tauri::Runtime>(app: &tauri::AppHandle<R>, js: &str) {
 }
 
 fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
-    if PORT_TAKEN.get().is_some() {
+    // Checked again here, not only at launch: a sidecar that died since
+    // leaves :8990 to whoever binds it next, and a new window would load
+    // their page (or a bare 401) with this launch's code in its URL.
+    if PORT_TAKEN.get().is_some() || !sidecar_alive(&app.state::<Sidecar>().0) {
         alert_port_taken();
         return Ok(());
     }
@@ -495,14 +507,7 @@ fn main() {
             // A squatter that answers 200 to everything looks ready; what it
             // cannot fake is OUR child having bound the port and still being
             // alive.
-            let alive = app
-                .state::<Sidecar>()
-                .0
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|c| matches!(c.try_wait(), Ok(None)))
-                .unwrap_or(false);
+            let alive = sidecar_alive(&app.state::<Sidecar>().0);
             if port_taken(bound && alive, ready) {
                 let _ = PORT_TAKEN.set(());
             }
@@ -596,6 +601,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sidecar_that_exited_is_not_alive() {
+        assert!(!sidecar_alive(&Mutex::new(None)));
+        let mut done = Command::new("true").spawn().unwrap();
+        done.wait().unwrap();
+        assert!(!sidecar_alive(&Mutex::new(Some(done))));
+        let running = Mutex::new(Some(Command::new("sleep").arg("5").spawn().unwrap()));
+        assert!(sidecar_alive(&running));
+        let _ = running.lock().unwrap().as_mut().unwrap().kill();
+    }
 
     #[test]
     fn a_refusal_on_8990_is_a_squatter_not_ready() {

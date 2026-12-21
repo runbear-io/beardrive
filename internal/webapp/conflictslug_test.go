@@ -25,14 +25,14 @@ func TestConflictPathSlugFixture(t *testing.T) {
 			continue // conflictPath falls back to the email, then "hub"
 		}
 		got := conflictPath("plan.md", User{Name: c.Name}, at)
-		want := "plan.md.bdrive-conflict-" + c.Slug + "-20261220T010203Z"
+		want := "plan.bdrive-conflict-" + c.Slug + "-20261220T010203Z.md"
 		if got != want {
 			t.Errorf("conflictPath(name %q) = %q, want %q", c.Name, got, want)
 		}
-		if _, ok := shiftConflictName(got, 1); !ok || !strings.HasPrefix(got, "plan.md.bdrive-conflict-") {
+		if _, ok := shiftConflictName(got, 1); !ok || !strings.HasPrefix(got, "plan.bdrive-conflict-") {
 			t.Errorf("%q is not recognized as a conflict copy", got)
 		}
-		if conflictPathRe.FindStringSubmatch(got) == nil {
+		if orig, _, _, ok := parseConflictPath(got); !ok || orig != "plan.md" {
 			t.Errorf("%q does not match the search index's conflict pattern", got)
 		}
 	}

@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/runbear-io/beardrive/internal/journal"
 )
 
 const (
@@ -675,26 +677,10 @@ func fzySearch(query string, labels []string, limit int, nameOnly bool) ([]fzyHi
 	return hits, found + len(typoRows)
 }
 
-// ---- conflict path parsing (matches frontend/src/lib/conflict.ts) ----
-
-var conflictPathRe = regexp.MustCompile(`\.bdrive-conflict-([A-Za-z0-9_-]{0,32})-(\d{8}T\d{6}Z)$`)
+// ---- conflict path parsing (journal.ParseConflictName; frontend/src/lib/conflict.ts mirrors it) ----
 
 func parseConflictPath(p string) (original, device string, when time.Time, ok bool) {
-	loc := conflictPathRe.FindStringSubmatchIndex(p)
-	if loc == nil || loc[0] == 0 {
-		return "", "", time.Time{}, false
-	}
-	original = p[:loc[0]]
-	if strings.HasSuffix(original, "/") {
-		return "", "", time.Time{}, false
-	}
-	device = p[loc[2]:loc[3]]
-	stamp := p[loc[4]:loc[5]]
-	parsed, err := time.Parse("20060102T150405Z", stamp)
-	if err != nil {
-		return "", "", time.Time{}, false
-	}
-	return original, device, parsed.UTC(), true
+	return journal.ParseConflictName(p)
 }
 
 // isSystemName matches frontend/src/lib/treeview.ts:SYSTEM_FILE_PATTERNS.

@@ -73,7 +73,7 @@ func conflictTexts(t *testing.T, s *Server, id, path string) map[string]string {
 		t.Fatal(err)
 	}
 	for p := range snap.files {
-		if strings.HasPrefix(p, path+".bdrive-conflict-") {
+		if isConflictCopyOf(p, path) {
 			out[p] = get(t, s.Handler(), "/api/p/"+id+"/file?path="+p).Body.String()
 		}
 	}
@@ -856,7 +856,7 @@ func TestYCollabSyncParkOnConflictWritesCopyInOneRequest(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.OK || !strings.HasPrefix(out.Parked, path+".bdrive-conflict-") {
+	if !out.OK || !isConflictCopyOf(out.Parked, path) {
 		t.Fatalf("answer %s: want ok naming the conflict copy", rec.Body)
 	}
 	if out.Text != live {

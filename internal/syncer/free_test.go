@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // freePair is lazyPair with B holding docs/big.html on disk (opened), synced.
@@ -347,5 +348,65 @@ func TestFree_RefusesConflictCopy(t *testing.T) {
 	}
 	if !onDisk(b, cp) || !tracked(t, b, cp) {
 		t.Fatal("refused free took the conflict copy off disk")
+	}
+}
+
+// #449: Free reads a big file before it takes the volume flock, so a cycle
+// (here: pulling a peer's edit) runs while the hash is in flight instead of
+// waiting behind it; the free still lands and journals nothing.
+func TestFree_HashesBeforeTheFlock(t *testing.T) {
+	a, b := freePair(t)
+	write(t, a.Folder, "notes.md", "from a")
+	cycle(t, a)
+	before := opCounts(t, a, b)
+	ran := false
+	withFreeHook(t, func(step, _, _ string) error {
+		if step != freeStepPrehash {
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() { _, err := b.Cycle(context.Background()); done <- err }()
+		select {
+		case err := <-done:
+			ran = err == nil
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatal("a cycle waited behind Free's hash: the flock is held")
+		}
+		return nil
+	})
+	r := free1(t, b, "docs/big.html")
+	if !ran {
+		t.Fatal("Free never hashed outside the flock")
+	}
+	if !r.Freed || onDisk(b, "docs/big.html") {
+		t.Fatalf("not freed: %+v", r)
+	}
+	if read(t, b.Folder, "notes.md") != "from a" {
+		t.Fatal("the cycle during the hash did not pull the peer's edit")
+	}
+	if after := opCounts(t, a, b); !sameCounts(before, after) {
+		t.Fatalf("free journaled ops: %v -> %v", before, after)
+	}
+}
+
+// A save between the unlocked hash and the flock is never freed: the stat
+// moved, so Free hashes the aside again and finds new bytes.
+func TestFree_WriteAfterPrehashSurvives(t *testing.T) {
+	a, b := freePair(t)
+	withFreeHook(t, func(step, abs, _ string) error {
+		if step != freeStepPrehash {
+			return nil
+		}
+		return os.WriteFile(abs, []byte(big("edit")), 0o644)
+	})
+	if r := free1(t, b, "docs/big.html"); r.Freed {
+		t.Fatal("Free freed a file saved after its hash")
+	}
+	freeHook = nil
+	cycle(t, b)
+	cycle(t, a)
+	if read(t, a.Folder, "docs/big.html") != big("edit") {
+		t.Fatal("the save did not reach the peer")
 	}
 }

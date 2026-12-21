@@ -158,7 +158,9 @@ func TestE2EDesktop(t *testing.T) {
 	indexV1 := blob("# Wiki-local\n\nfirst draft\n")
 	indexV2 := blob("# Wiki-local\n\nStart at [the plan](notes/plan.md).\n")
 	plan := blob("# Plan\n\nShip the desktop app.\n")
-	todo := blob("# Todo\n\nfirst item\n") // desktop-open.spec.ts edits it
+	todo := blob("# Todo\n\nfirst item\n")      // desktop-open.spec.ts edits it
+	pageBody := "<h1>Page</h1>\n<p>first</p>\n" // desktop-open.spec.ts edits its markup
+	page := blob(pageBody)
 	// desktop-csp.spec.ts: a synced page whose image points at ANOTHER
 	// loopback port. Cookies ignore ports, so without the desktop CSP the
 	// web view would send the session cookie to whatever listens on :8979.
@@ -179,6 +181,7 @@ func TestE2EDesktop(t *testing.T) {
 		op(5, 5, base.Add(3*time.Hour), "drafts/todo.md", todo, 22),
 		op(6, 6, base.Add(4*time.Hour), "notes/probe.md", probe, int64(len(probeBody))),
 		op(7, 7, base.Add(5*time.Hour), "archive/keep.txt", keepSha, int64(len(keepBody))),
+		op(8, 8, base.Add(6*time.Hour), "drafts/page.html", page, int64(len(pageBody))),
 	})
 	if err != nil {
 		t.Fatal(err)

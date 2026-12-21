@@ -117,7 +117,8 @@ actually read (and which hot ones nobody maintains).
   else changes.
 - **Conflict-safe** — concurrent edits resolve deterministically
   (last-writer-wins), and the losing version is preserved as a
-  `name.bdrive-conflict-<device>-<time>` file. Nothing is silently dropped.
+  `name.bdrive-conflict-<device>-<time>.ext` file (the ending stays last, so
+  `plan.md`'s copy still opens as markdown). Nothing is silently dropped.
   Connecting a folder is not a concurrent edit: on the first sync, files the
   project already has (its `.bdriveignore`, `AGENTS.md`, anything a checkout
   brought along) keep the project's version — no conflict copies. Your copy is

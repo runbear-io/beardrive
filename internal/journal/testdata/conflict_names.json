@@ -1,0 +1,24 @@
+{
+ "_comment": "Conflict-copy names: the ending stays last. 'build' cases are ConflictName(path, who, 2026-12-20T01:02:03Z); 'parse' cases are both shapes, old ones included. Pinned by journal (ConflictName/ParseConflictName) and frontend (lib/conflict.ts) tests: change both together.",
+ "build": [
+  {"path": "plan.md", "who": "Snow Lee", "name": "plan.bdrive-conflict-Snow-Lee-20261220T010203Z.md"},
+  {"path": "notes/plan.md", "who": "laptop", "name": "notes/plan.bdrive-conflict-laptop-20261220T010203Z.md"},
+  {"path": "archive.tar.gz", "who": "a", "name": "archive.tar.bdrive-conflict-a-20261220T010203Z.gz"},
+  {"path": "Makefile", "who": "a", "name": "Makefile.bdrive-conflict-a-20261220T010203Z"},
+  {"path": "dir/.env", "who": "a", "name": "dir/.env.bdrive-conflict-a-20261220T010203Z"},
+  {"path": "v1.0/notes", "who": "a", "name": "v1.0/notes.bdrive-conflict-a-20261220T010203Z"},
+  {"path": "page.html", "who": "", "name": "page.bdrive-conflict--20261220T010203Z.html"}
+ ],
+ "parse": [
+  {"name": "notes/plan.bdrive-conflict-laptop-20260814T060945Z.md", "original": "notes/plan.md", "who": "laptop"},
+  {"name": "notes/plan.md.bdrive-conflict-laptop-20260814T060945Z", "original": "notes/plan.md", "who": "laptop"},
+  {"name": "Makefile.bdrive-conflict-a-20260814T060945Z", "original": "Makefile", "who": "a"},
+  {"name": "plan.md.bdrive-conflict-a-20260101T000000Z.bdrive-conflict-b-20260102T000000Z", "original": "plan.md.bdrive-conflict-a-20260101T000000Z", "who": "b"},
+  {"name": "plan.bdrive-conflict-a-20260101T000000Z.bdrive-conflict-b-20260102T000000Z.md", "original": "plan.bdrive-conflict-a-20260101T000000Z.md", "who": "b"},
+  {"name": "plan.md", "original": ""},
+  {"name": ".bdrive-conflict-a-20260814T060945Z.md", "original": ""},
+  {"name": "dir/.bdrive-conflict-a-20260814T060945Z", "original": ""},
+  {"name": "plan.bdrive-conflict-a-20261340T060945Z.md", "original": ""},
+  {"name": "plan.bdrive-conflict-a-20260814T060945Z.md/inside.txt", "original": ""}
+ ]
+}

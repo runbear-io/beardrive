@@ -414,3 +414,40 @@ func TestTemplateSeedConverges(t *testing.T) {
 		t.Fatalf("devb journaled %d ops for files it only pulled (err %v)", len(ops), err)
 	}
 }
+
+// #451: a conflict copy keeps the file's ending last, so it opens in the app
+// the original does, and it reaches the peer under that name; a copy made in
+// the old shape (an ending before the marker) still counts as one.
+func TestConflictCopyKeepsItsEnding(t *testing.T) {
+	be := sharedRemote(t)
+	a := newDevice(t, "deva", be)
+	b := newDevice(t, "devb", be)
+	write(t, a.Folder, "notes/plan.md", "base")
+	write(t, a.Folder, "notes/plan.md.bdrive-conflict-old-20260101T000000Z", "old shape")
+	cycle(t, a)
+	cycle(t, b)
+	time.Sleep(10 * time.Millisecond)
+	write(t, a.Folder, "notes/plan.md", "edit from a")
+	write(t, b.Folder, "notes/plan.md", "edit from b")
+	for _, d := range []*Session{a, b, a, b} {
+		cycle(t, d)
+	}
+	for _, d := range []*Session{a, b} {
+		var fresh []string
+		for _, p := range conflictFiles(t, d.Folder) {
+			base := filepath.Base(p)
+			if !strings.HasPrefix(base, "plan.bdrive-conflict-") && base != "plan.md.bdrive-conflict-old-20260101T000000Z" {
+				t.Fatalf("%s: conflict copy %q does not keep the ending last", d.Device.ID, base)
+			}
+			if orig, _, _, ok := journal.ParseConflictName("notes/" + base); !ok || orig != "notes/plan.md" {
+				t.Fatalf("%q is not recognized as a copy of notes/plan.md", base)
+			}
+			if strings.HasSuffix(base, ".md") {
+				fresh = append(fresh, base)
+			}
+		}
+		if len(fresh) != 1 {
+			t.Fatalf("%s: want one new-shape copy, got %v", d.Device.ID, fresh)
+		}
+	}
+}

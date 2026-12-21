@@ -15,7 +15,7 @@
 // renumber them before appending to the local journal, then commits before
 // conflict checks and materialize run. Concurrent edits resolve
 // deterministically last-writer-wins; the losing local version is preserved
-// as a "<name>.bdrive-conflict-<device>-<time>" file that syncs like any other.
+// as a "<stem>.bdrive-conflict-<device>-<time><ext>" file that syncs like any other.
 //
 // The exception is a device's FIRST cycle on a volume, which is a join rather
 // than an edit: a local file at a path the project already holds is adopted —
@@ -443,7 +443,7 @@ func (s *Session) ensureBlobStaged(ctx context.Context, op journal.Op) bool {
 }
 
 // conflictMarker is in the name of every conflict copy (conflictName).
-const conflictMarker = ".bdrive-conflict-"
+const conflictMarker = journal.ConflictMarker
 
 // lazyUnmaterialized reports whether rel is a lazy file this mount does not
 // hold: lazy mode is on, the file is over the size limit and outside every
@@ -3326,6 +3326,11 @@ func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int6
 		if ok && sameValue(kept.Blob, kept.Link, loser.Blob, loser.Link) {
 			continue
 		}
+		// Kept before the ending moved last (an upgrade between the
+		// preserve and the push): that copy holds these bytes already.
+		if old, had := state[journal.LegacyConflictName(p, loser.DeviceName, loser.Time)]; had && sameValue(old.Blob, old.Link, loser.Blob, loser.Link) {
+			continue
+		}
 		// Two people editing DIFFERENT parts of one text file is the common
 		// case, and forking it into a conflict copy makes both of them do a
 		// merge by hand that the machine could have done. Try the merge; if
@@ -3550,9 +3555,7 @@ func (s *Session) preserveLocalEntry(abs, rel string, fi os.FileInfo) error {
 // it would replay and fail on every cycle from then on, triggered by one
 // ordinary concurrent edit.
 func conflictName(p, deviceName string, t time.Time) string {
-	suffix := conflictMarker + journal.ConflictSlug(deviceName) + "-" + t.UTC().Format("20060102T150405Z")
-	dir, base := path.Split(p)
-	return dir + clip(base, 255-len(suffix)) + suffix
+	return journal.ConflictName(p, deviceName, t)
 }
 
 func clip(s string, n int) string {

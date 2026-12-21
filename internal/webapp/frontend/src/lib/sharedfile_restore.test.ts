@@ -474,7 +474,7 @@ test("late join conflict: staging is kept until the conflict copy durably lands"
     // merge3 cannot reconcile; the park was refused 503.
     assert.equal(h.puts.length, 1);
     assert.ok(h.puts[0].url.includes("upload/content?path="));
-    assert.ok((decodeURIComponent(h.puts[0].url)).includes("notes.md.bdrive-conflict-tester-"));
+    assert.ok((decodeURIComponent(h.puts[0].url)).includes("notes.bdrive-conflict-tester-"));
     assert.equal(h.puts[0].body, "the dog sat\n");
     // Still on the staging buffer: nothing swapped, nothing lost.
     same(h.ready, []);
@@ -744,7 +744,7 @@ test("staging 409 parks the NEWER buffer typed while the checkpoint was out, nev
     await advance(0);
     assert.equal(h.puts.length, 1);
     assert.equal(h.puts[0].body, "v1 conflict + more important notes\n");
-    assert.ok(h.puts[0].url.includes("notes.md.bdrive-conflict-tester-"));
+    assert.ok(h.puts[0].url.includes("notes.bdrive-conflict-tester-"));
 
     // Even more typing lands while the copy is on the wire.
     h.state.buffer = "v1 conflict + more important notes + p.s.\n";
@@ -784,7 +784,7 @@ test("staging 409 on a .json file parks an invalid JSON merge instead of sending
     );
     await advance(0);
     assert.equal(h.puts.length, 1);
-    assert.ok(h.puts[0].url.includes("data.json.bdrive-conflict-tester-"));
+    assert.ok(h.puts[0].url.includes("data.bdrive-conflict-tester-"));
     assert.equal(h.puts[0].body, "[\n2\n]\n");
     assert.equal(h.state.buffer, "[\n2\n]\n"); // never rebased into "[1 2]"
     h.putAnswers[0].resolve(h.ok({ sha: "sha-copy" }));
@@ -839,7 +839,7 @@ test("solo 409 on a .json file parks an invalid JSON merge instead of writing it
     assert.equal(puts.length, 2);
     assert.ok(puts[0].url.includes("upload/content?path=data.json"));
     assert.equal(puts[0].body, "[\n2\n]\n");
-    assert.ok(puts[1].url.includes("data.json.bdrive-conflict-"));
+    assert.ok(puts[1].url.includes("data.bdrive-conflict-"));
     assert.equal(puts[1].body, "[\n2\n]\n");
     assert.equal(buffer, "[\n2\n]\n");
     assert.equal(copies.length, 1);
@@ -865,7 +865,7 @@ test("late join on a .json file parks an invalid JSON merge and takes the room's
     c.onReady();
     await advance(0);
     assert.equal(h.puts.length, 1);
-    assert.ok(h.puts[0].url.includes("data.json.bdrive-conflict-tester-"));
+    assert.ok(h.puts[0].url.includes("data.bdrive-conflict-tester-"));
     assert.equal(h.puts[0].body, "[\n2\n]\n");
     assert.equal(h.file.collab.text.toString(), "[\n1\n]\n"); // nothing spliced in
     h.putAnswers[0].resolve(h.ok({ sha: "sha-copy" }));
@@ -924,7 +924,7 @@ test("staging 409: closing the tab before the conflict copy lands parks the newe
     assert.equal(h.puts.length, 2);
     assert.equal(h.puts[1].body, "v1 conflict + more important notes + last word\n");
     assert.equal(h.puts[1].keepalive, true);
-    assert.ok(h.puts[1].url.includes("notes.md.bdrive-conflict-tester-"));
+    assert.ok(h.puts[1].url.includes("notes.bdrive-conflict-tester-"));
     assert.notEqual(h.puts[1].url, h.puts[0].url);
 
     h.putAnswers[0].resolve(h.ok({ sha: "sha-copy" }));
@@ -1066,7 +1066,7 @@ for (const closeBeforeRetry of [false, true]) {
       // The file refused it, the head clashes, and the park was refused.
       assert.equal(puts.length, 2);
       assert.ok(!puts[0].url.includes("bdrive-conflict"));
-      assert.ok(puts[1].url.includes("notes.md.bdrive-conflict-"));
+      assert.ok(puts[1].url.includes("notes.bdrive-conflict-"));
       assert.equal(puts[1].body, "B\n");
       assert.equal(states.at(-1), "error");
       same(copies, []);
@@ -1145,7 +1145,7 @@ test("staging pagehide refused 409 by an older hub parks the buffer keepalive at
     h.roomAnswers[0].resolve(h.clash());
     await advance(0);
     assert.equal(h.puts.length, 1);
-    assert.ok(h.puts[0].url.includes("notes.md.bdrive-conflict-tester-"));
+    assert.ok(h.puts[0].url.includes("notes.bdrive-conflict-tester-"));
     assert.equal(h.puts[0].body, "v1 conflict\n");
     assert.equal(h.puts[0].keepalive, true);
     h.putAnswers[0].resolve(h.ok({ sha: "sha-copy" }));
@@ -1233,7 +1233,7 @@ for (const hubParks of [true, false]) {
         same(copies, [parked]);
       } else {
         assert.equal(puts.length, 2);
-        assert.ok(puts[1].url.includes("notes.md.bdrive-conflict-"));
+        assert.ok(puts[1].url.includes("notes.bdrive-conflict-"));
         assert.equal(puts[1].body, "B\n");
         assert.equal(puts[1].keepalive, true);
         assert.equal(puts[1].park, "1"); // create-only, stepped by the hub if taken
@@ -1321,7 +1321,7 @@ for (const scenario of ["taken", "lost"] as const) {
         same(server.log.map((l) => [l.ifNoneMatch, l.status]), [["*", 409], ["*", 200]]);
         const [taken, mine] = server.log.map((l) => l.path);
         assert.notEqual(taken, mine);
-        assert.ok(mine.includes("notes.md.bdrive-conflict-"));
+        assert.ok(mine.includes("notes.bdrive-conflict-"));
         assert.equal(server.store.get(taken), "another tab's words\n"); // never overwritten
         assert.equal(server.store.get(mine), "B\n");
         same(copies, [mine]);
@@ -2801,7 +2801,7 @@ for (const room of ["merges", "clashes"] as const) {
       } else {
         // The same line two ways: the patched buffer is the conflict copy.
         assert.equal(puts.length, 1);
-        assert.ok(puts[0].url.includes("page.html.bdrive-conflict-tester-"));
+        assert.ok(puts[0].url.includes("page.bdrive-conflict-tester-"));
         assert.equal(puts[0].body, "a\nMINE\nc\n");
         assert.equal(file.collab.text.toString(), "a\nPEER\nc\n");
       }
@@ -2988,7 +2988,7 @@ test("buildExitSaveRequest: hub checkpoint, plain-folder save after an autosave,
   const now = Date.parse("2026-08-18T12:34:56Z");
   const clash = buildExitSaveRequest({ ...state, savedText: outside, docText: outside }, [mine], now);
   assert.ok(clash);
-  assert.equal(clash.url, "/api/upload/content?path=page.html.bdrive-conflict-tester-20260818T123456Z");
+  assert.equal(clash.url, "/api/upload/content?path=page.bdrive-conflict-tester-20260818T123456Z.html");
   assert.equal(clash.headers["If-None-Match"], "*");
   assert.equal(clash.body, v0.replace("Title", "Mine"));
 

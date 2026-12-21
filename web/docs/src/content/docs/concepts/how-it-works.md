@@ -48,8 +48,10 @@ The folder's state is a deterministic **replay** of all journals ordered by
 order and converges to the same view, last-writer-wins per path.
 
 Concurrent edits keep the last writer at the path. The loser is preserved as a
-`name.bdrive-conflict-<device>-<time>` file by the device that detects the
-overlap. Nothing is silently dropped.
+`name.bdrive-conflict-<device>-<time>.ext` file by the device that detects the
+overlap: `plan.md` loses to `plan.bdrive-conflict-laptop-20261220T010203Z.md`,
+ending last, so the copy opens in the same app. (Copies made by older versions,
+`plan.md.bdrive-conflict-…`, are still recognized.) Nothing is silently dropped.
 
 **Joining is an adoption, not a merge.** On a device's first sync of a project,
 a local file at a path the project already holds is not a concurrent edit — it

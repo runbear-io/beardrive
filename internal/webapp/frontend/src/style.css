@@ -2196,6 +2196,7 @@ body.full-view .cm-panel { top: 0; }
 #tree .tmeta { flex: none; font-size: 11px; color: var(--text-faint); padding-right: 2px; }
 #tree .tnew { color: var(--accent-ink); }
 #tree .tconflicts { flex: none; font-size: 11px; color: var(--danger-ink); white-space: nowrap; }
+#tree .dl-onhub { margin-left: 6px; font-size: 9.5px; padding: 2px 5px; }
 #tree .tmore .label { font-size: 12px; color: var(--text-faint); padding-left: 21px; }
 #tree .tmore:hover .label { color: var(--text); }
 .thover {

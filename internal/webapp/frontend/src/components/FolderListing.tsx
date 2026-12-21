@@ -6,7 +6,7 @@ import { HEAT_DISCLOSURE, staleNote } from "../lib/heat";
 import { humanSize } from "../util";
 import { Icon } from "./shell";
 import { HistoryRow } from "./HistoryRow";
-import { useHoverPrefetch } from "./FileTree";
+import { OnHubBadge, useHoverPrefetch } from "./FileTree";
 
 type ListingItem =
   | (DirListDir & { dir: true })
@@ -134,11 +134,7 @@ export function FolderListing(props: {
                     {rule.default === "none" ? "restricted" : rule.default || "shared"}
                   </span>
                 )}
-                {!c.dir && props.absent?.has(c.path) && (
-                  <span className="dl-onhub" aria-label="On hub: kept on the hub, not on this Mac" title="Kept on the hub, not on this Mac. Open downloads it.">
-                    on hub
-                  </span>
-                )}
+                {!c.dir && props.absent?.has(c.path) && <OnHubBadge />}
                 {conflict && (
                   /* The one thing a strangely-named file needs at a glance:
                      that beardrive put it there on purpose. The page itself
