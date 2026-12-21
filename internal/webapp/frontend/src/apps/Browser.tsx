@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { atLeast } from "../api/types";
 import { desktopPost, getJSON, postJSON, putText } from "../api/http";
+import { pinnedBy } from "../lib/keep";
 import type { DirListDir, DirPage, Project, ResolveStatResult, ServerConfig, UndoPlan } from "../api/types";
 import {
   resolveStatQueryKey,
@@ -487,11 +488,13 @@ export default function Browser(props: {
       (!!project &&
         atLeast(folderPerm(path) ?? project.perm, "write")));
   // The desktop sidecar edits the working folder (solo, no co-editing room —
-  // collabroute.ts), with the same editor. Not HTML there: its visual editor
+  // collabroute.ts), with the same editor. HTML edits there as its markup
+  // only, through the text editor's save like markdown: the visual editor
   // saves on exit from a worker that only speaks the hub's routes. On desktop
   // project.perm is the account's HUB level; the sidecar also refuses
   // read-only folders itself.
-  const canEdit = mayWrite && !(config.desktop && HTML_EXT.test(path));
+  const canEdit = mayWrite;
+  const sourceOnly = !!config.desktop && HTML_EXT.test(path);
   const editing = !!route.editing && canEdit;
   useEffect(() => {
     if (!canEdit || !isLiveFile) return;
@@ -672,13 +675,27 @@ export default function Browser(props: {
     enabled: !!config.desktop && !!project && (isDir || isLiveFile),
   });
   const absent = useMemo(() => new Set(absentData?.absent ?? []), [absentData]);
+  // The tree's "on hub" badges: the same per-folder answer, for the root and
+  // every expanded folder (one cache entry each, shared with the listing).
+  const treeAbsent = useQueries({
+    queries: (config.desktop && project ? ["", ...[...expanded].filter((k) => !k.startsWith("\u0000sys:"))] : []).map(
+      (dir) => ({
+        queryKey: ["desktop-absent", project!.id, dir],
+        queryFn: () =>
+          getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[] }>(
+            `/api/desktop/p/${encodeURIComponent(project!.id)}/absent?prefix=${encodeURIComponent(dir)}`,
+          ),
+      }),
+    ),
+    combine: combineAbsent,
+  });
   // Keep on this Mac / Free up space (desktop_keep.go). Only with lazy mode
   // on: off, every file downloads anyway. A file is kept by its own pin or a
   // pinned folder above it; only its own pin can be turned off here.
   const keepPins = absentData?.pinned ?? [];
   const keepFree = !!config.keepFree && !!absentData?.lazy && isLiveFile && !version;
   const keptOwn = keepPins.includes(path);
-  const keptByFolder = !keptOwn && keepPins.some((p) => p === "." || path.startsWith(p.replace(/\/+$/, "") + "/"));
+  const keptByFolder = !keptOwn && pinnedBy(keepPins, path);
   const kept = keptOwn || keptByFolder;
   const keepAction = useCallback(
     async (act: "keep" | "unkeep" | "free") => {
@@ -1410,7 +1427,7 @@ export default function Browser(props: {
                 onMeta={setMeta}
                 onRendered={onRendered}
                 editing={editing}
-                editSource={editSource}
+                editSource={editSource || sourceOnly}
                 me={editorIdentity}
                 commentable={commentsOn}
                 flushRef={editFlushRef}
@@ -1640,7 +1657,7 @@ export default function Browser(props: {
               file. Click-to-edit cannot add a section or repair a tag, and
               without a way down to the markup the answer to either would be
               "go and find a synced device". */}
-          {editing && HTML_EXT.test(path) && (
+          {editing && HTML_EXT.test(path) && !sourceOnly && (
             <Button
               id="edit-source-btn"
               variant="toolbar"
@@ -1834,6 +1851,7 @@ export default function Browser(props: {
                   currentPath={treePath}
                   listingShowing={listingShowing}
                   restricted={restrictedDirs}
+                  absent={treeAbsent}
                   order={treeOrder}
                   keepPath={tree.keep}
                   keepEntry={tree.keepEntry}
@@ -1965,6 +1983,10 @@ export default function Browser(props: {
    document first (an app control's id must not win over a heading's), then
    the pane. An exact id, else the hub's slug of it — `#Target Heading` and
    `#target-heading` reach the same heading. */
+function combineAbsent(rs: { data?: { absent: string[] } }[]): ReadonlySet<string> {
+  return new Set(rs.flatMap((r) => r.data?.absent ?? []));
+}
+
 function findAnchor(c: HTMLElement, id: string): HTMLElement | null {
   const ids = [id];
   const slug = headingSlug(id);

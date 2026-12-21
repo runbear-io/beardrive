@@ -184,6 +184,27 @@ func TestDesktopKeepAndFree(t *testing.T) {
 		t.Fatalf("keep after free: %d %s, file %q; want it back on disk", code, out, readRel(folder, "docs/big.md"))
 	}
 
+	// Kept by its folder (a hand-edited pin, slashes and all): unkeeping the
+	// file is a 409 in words, never a 500 in CLI wording, and pins nothing.
+	proj, _, err = config.LoadProject(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.Lazy.Pinned = []string{"/docs/"}
+	if _, err := config.SaveProject(folder, proj); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := keep("docs/big.md", false); code != http.StatusConflict || !strings.Contains(out, "its folder is") {
+		t.Errorf("unkeep under a kept folder: %d %q; want 409 naming the folder", code, out)
+	}
+	if p, _, _ := config.LoadProject(folder); !slices.Equal(p.Lazy.Pinned, []string{"/docs/"}) {
+		t.Errorf("a refused unkeep changed the pins: %v", p.Lazy.Pinned)
+	}
+	proj.Lazy.Pinned = []string{"docs/big.md"}
+	if _, err := config.SaveProject(folder, proj); err != nil {
+		t.Fatal(err)
+	}
+
 	// docs/ swapped for a symlink to the same files moved out of the mount
 	// (mtimes kept, so the fingerprint still matches): Free must not take
 	// the file outside the project off disk.

@@ -180,6 +180,9 @@ export function FileTree(props: {
      text pill: these rows are 28px and already carry chevron, guides, icon and
      label. */
   restricted: Set<string>;
+  /* Desktop: files the hub keeps and this Mac does not, badged like the
+     folder listing badges them. */
+  absent?: ReadonlySet<string>;
   order?: TreeOrder;
   keepPath?: string;
   keepEntry?: DirListFile | DirListDir;
@@ -199,6 +202,7 @@ export function FileTree(props: {
     currentPath,
     listingShowing,
     restricted,
+    absent,
     order,
     keepPath,
     keepEntry,
@@ -436,6 +440,7 @@ export function FileTree(props: {
                   <span className="label" title={n.link ? `${n.name} → ${n.link}` : undefined}>
                     {n.name}
                   </span>
+                  {!n.dir && absent?.has(n.path) && <OnHubBadge />}
                   {conflicts > 0 && (
                     <span className="tconflicts">
                       · {conflicts} conflict{conflicts === 1 ? "" : "s"}
@@ -653,4 +658,14 @@ export function ancestorsOf(filePath: string): string[] {
     out.push(acc);
   }
   return out;
+}
+
+/* Desktop: a file the hub keeps and this Mac does not (lazy mode). The same
+   pill in the folder listing and the tree. */
+export function OnHubBadge() {
+  return (
+    <span className="dl-onhub" aria-label="On hub: kept on the hub, not on this Mac" title="Kept on the hub, not on this Mac. Open downloads it.">
+      on hub
+    </span>
+  );
 }

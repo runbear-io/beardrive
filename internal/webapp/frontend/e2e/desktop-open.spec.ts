@@ -62,6 +62,34 @@ test("Edit is back on desktop for a writable file, and saves into the working fo
   // a cycle in this harness drops its fake peer journal, see e2e_desktop_test.)
 });
 
+// #441: the tree badges an on-hub file the way the folder listing does.
+test("the tree badges an on-hub file too", async ({ page }) => {
+  await page.goto(`/${HUB_ID}/index.md`);
+  const folder = page.locator('#tree .row[data-path="media"]');
+  await folder.locator(".chev").click();
+  await expect(page.locator(`#tree .row[data-path="${ON_HUB}"] .dl-onhub`)).toHaveText(/on hub/i);
+  await expect(folder.locator(".dl-onhub")).toHaveCount(0); // folders are never badged
+});
+
+// #447: HTML edits on the Mac too — as its markup, in the text editor, with
+// the same solo save as markdown. The visual editor (and its toggle) stays
+// hub-only: it saves through a worker that speaks only the hub's routes.
+test("an HTML file edits as source on desktop and saves like markdown", async ({ page }) => {
+  await page.goto(`/${HUB_ID}/drafts/page.html`);
+  await page.locator("#edit-btn").click();
+  await expect(page).toHaveURL(new RegExp(`/${HUB_ID}/edit/drafts/page\\.html$`));
+  const content = page.locator(".cm-host .cm-content");
+  await expect(content).toContainText("<h1>Page</h1>");
+  await expect(page.locator("#edit-source-btn")).toHaveCount(0);
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().includes(`/api/p/${HUB_ID}/file?path=drafts%2Fpage.html`),
+  );
+  await content.click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type("<p>Edited on the Mac.</p>\n");
+  expect((await saved).status()).toBe(200);
+});
+
 test("an absent file is badged on hub, and Open puts it on disk", async ({ page, request }) => {
   await page.goto(`/${HUB_ID}/media`);
   const row = page.locator(".dl-row", { hasText: "report.txt" });
