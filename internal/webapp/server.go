@@ -210,6 +210,10 @@ type Server struct {
 	// is the device's saved sign-in (settings.json), which the tray can
 	// change at runtime, hence a func rather than a field.
 	DesktopMe func() (email, name string)
+	// DesktopDevice, alongside Desktop, is this machine's device name — the
+	// <who> its sync engine writes into conflict copies — so the app can tell
+	// a copy this Mac made from one another device made.
+	DesktopDevice func() string
 
 	// TrustProxy honors X-Forwarded-For from ANY peer. Only needed for a
 	// proxy on a public address: a proxy on loopback or a private network is
@@ -2530,6 +2534,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				// they are on whenever there is a hub to proxy to. Offline,
 				// the panel says the hub can't be reached.
 				out["comments"] = true
+			}
+		}
+		if s.DesktopDevice != nil {
+			if dn := s.DesktopDevice(); dn != "" {
+				out["device_name"] = dn
 			}
 		}
 	}

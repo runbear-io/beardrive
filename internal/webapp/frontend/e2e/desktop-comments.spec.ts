@@ -67,3 +67,47 @@ test("offline: the panel says the hub can't be reached instead of 'no comments'"
   await expect(panel.getByText("No open comments")).toHaveCount(0);
   await page.screenshot({ path: "test-results/desktop-comments-offline.png" });
 });
+
+test("hub drops after the list loaded: threads stay, under an offline banner", async ({ page, request }) => {
+  test.setTimeout(60_000); // the panel re-asks every 15s
+  const pid = await projectId(request);
+  await page.goto(`/${pid}/${FILE}`);
+  await page.getByRole("button", { name: "Comments" }).click();
+  const panel = page.getByRole("complementary", { name: "Comments" });
+  await panel.getByRole("tab", { name: /Resolved/ }).click();
+  // The thread the first test left (or any): the list did load.
+  await expect(panel.getByText(/From the Mac/).first()).toBeVisible();
+  await page.route("**/comments?*", (r) =>
+    r.fulfill({ status: 502, contentType: "text/plain", body: "hub unreachable: dial tcp: connection refused" }),
+  );
+  await expect(panel.getByRole("alert")).toContainText("Showing comments from the last time they loaded", {
+    timeout: 25_000,
+  });
+  await expect(panel.getByText(/From the Mac/).first()).toBeVisible();
+  await expect(panel.getByPlaceholder("Comment on the whole file…")).toBeVisible();
+  // Back online: the banner clears on the next re-ask.
+  await page.unroute("**/comments?*");
+  await expect(panel.getByRole("alert")).toHaveCount(0, { timeout: 25_000 });
+});
+
+test("a project on another hub says so and never bounces to sign-in", async ({ page, request }) => {
+  const pid = await projectId(request);
+  // The sidecar marks a mount whose hub is not the signed-in one other_hub.
+  await page.route("**/api/projects", async (r) => {
+    const res = await r.fetch();
+    const out = await res.json();
+    for (const p of out.projects) p.other_hub = true;
+    await r.fulfill({ response: res, json: out });
+  });
+  // Tokenless, the other hub answers 401. Only the boot prefetch may ask
+  // (quietly); nothing may bounce the Mac app to a sign-in page.
+  await page.route("**/comments?*", (r) => r.fulfill({ status: 401, body: "unauthorized" }));
+  await page.goto(`/${pid}/${FILE}`);
+  await page.getByRole("button", { name: "Comments" }).click();
+  const panel = page.getByRole("complementary", { name: "Comments" });
+  await expect(panel.getByRole("alert")).toContainText("not the hub this app is signed in to");
+  await expect(panel.getByPlaceholder("Comment on the whole file…")).toHaveCount(0);
+  await page.waitForTimeout(1000);
+  expect(new URL(page.url()).pathname).toBe(`/${pid}/${FILE}`);
+  await page.screenshot({ path: "test-results/desktop-comments-otherhub.png" });
+});

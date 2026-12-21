@@ -3550,7 +3550,7 @@ func (s *Session) preserveLocalEntry(abs, rel string, fi os.FileInfo) error {
 // it would replay and fail on every cycle from then on, triggered by one
 // ordinary concurrent edit.
 func conflictName(p, deviceName string, t time.Time) string {
-	suffix := conflictMarker + clip(sanitize(deviceName), 32) + "-" + t.UTC().Format("20060102T150405Z")
+	suffix := conflictMarker + journal.ConflictSlug(deviceName) + "-" + t.UTC().Format("20060102T150405Z")
 	dir, base := path.Split(p)
 	return dir + clip(base, 255-len(suffix)) + suffix
 }
@@ -3560,17 +3560,6 @@ func clip(s string, n int) string {
 		return s[:n]
 	}
 	return s
-}
-
-func sanitize(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
-			return r
-		default:
-			return '-'
-		}
-	}, s)
 }
 
 // materialize applies the merged state to the working folder, never

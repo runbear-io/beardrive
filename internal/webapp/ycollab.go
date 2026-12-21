@@ -23,6 +23,7 @@ import (
 	"github.com/reearth/ygo/cluster"
 	"github.com/reearth/ygo/crdt"
 	ygows "github.com/reearth/ygo/provider/websocket"
+	"github.com/runbear-io/beardrive/internal/journal"
 	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/textmerge"
 )
@@ -3000,13 +3001,9 @@ func conflictPath(path string, who User, at time.Time) string {
 	if name == "" {
 		name = "hub"
 	}
-	safe := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '-'
-	}, name)
-	return path + ".bdrive-conflict-" + safe + "-" + at.UTC().Format(conflictStampLayout)
+	// The sync engine's slug, so every copy's <who> parses the same way
+	// (and fits the 32 the parsers allow).
+	return path + ".bdrive-conflict-" + journal.ConflictSlug(name) + "-" + at.UTC().Format(conflictStampLayout)
 }
 
 // conflictStampLayout is the second a conflict copy's name ends in. The sync

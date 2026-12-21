@@ -685,6 +685,9 @@ func TestDesktopConfigComments(t *testing.T) {
 	if _, present := comments(); present {
 		t.Fatal("signed out: config offers comments with no hub to keep them")
 	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("BDRIVE_HOME"), "device.json")); err == nil {
+		t.Fatal("signed out: answering config minted a device identity")
+	}
 
 	hub := httptest.NewServer(http.NotFoundHandler())
 	hubURL := hub.URL
@@ -694,6 +697,24 @@ func TestDesktopConfigComments(t *testing.T) {
 	}
 	if on, _ := comments(); !on {
 		t.Fatal("signed in: config does not offer comments")
+	}
+	// This Mac's device name, so the app can tell its own sync conflict
+	// copies from another device's (frontend lib/conflict.ts).
+	dev, err := config.LoadDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp0, err := http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		DeviceName string `json:"device_name"`
+	}
+	json.NewDecoder(resp0.Body).Decode(&cfg)
+	resp0.Body.Close()
+	if dev.Name == "" || cfg.DeviceName != dev.Name {
+		t.Fatalf("device_name = %q, want this device's %q", cfg.DeviceName, dev.Name)
 	}
 
 	resp, err := http.Get(ts.URL + "/api/p/nosuch/comments?status=all&path=a.md")

@@ -1,0 +1,53 @@
+{
+ "_comment": "The conflict-copy <who> slug. Pinned by syncer (ConflictSlug), webapp (conflictPath) and frontend (lib/conflict.ts conflictSlug) tests: change all three together.",
+ "cases": [
+  {
+   "name": "Snow",
+   "slug": "Snow"
+  },
+  {
+   "name": "Snow Lee",
+   "slug": "Snow-Lee"
+  },
+  {
+   "name": "snow@runbear.io",
+   "slug": "snow-runbear-io"
+  },
+  {
+   "name": "under_score-dash",
+   "slug": "under_score-dash"
+  },
+  {
+   "name": "🐻 Bear",
+   "slug": "--Bear"
+  },
+  {
+   "name": "🐻🐻",
+   "slug": "--"
+  },
+  {
+   "name": "Ünïcödé",
+   "slug": "-n-c-d-"
+  },
+  {
+   "name": "한국어",
+   "slug": "---"
+  },
+  {
+   "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "name": "🐻xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "slug": "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "name": "Snow’s MacBook Pro",
+   "slug": "Snow-s-MacBook-Pro"
+  },
+  {
+   "name": "",
+   "slug": ""
+  }
+ ]
+}

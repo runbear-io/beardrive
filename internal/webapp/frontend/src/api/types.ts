@@ -25,6 +25,9 @@ export interface ServerConfig {
   // share links — are proxied to the hub, which enforces the real
   // permission, so desktop-aware gates key off this instead of perm.
   desktop?: boolean;
+  // Desktop only: this machine's device name, the <who> its sync engine
+  // writes into conflict copies (lib/conflict.ts conflictCopyLine).
+  device_name?: string;
   // Starting structures a new project can be created from (internal/templates,
   // go:embed'ed into the server). Served rather than hardcoded here so a hub
   // shipping another one needs no frontend change.

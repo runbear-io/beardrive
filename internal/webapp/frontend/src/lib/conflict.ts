@@ -42,6 +42,16 @@ export function parseConflict(path: string): Conflict | null {
   return { original: path.slice(0, m.index), device, when };
 }
 
+/* The <who> in a conflict copy's name — journal.ConflictSlug in Go, which
+   the sync engine and the hub's parked copies both use. Per CODE POINT, as Go
+   maps per rune: a regex over UTF-16 units would turn one emoji into "--".
+   Pinned to internal/journal/testdata/conflict_slugs.json on both sides. */
+export function conflictSlug(name: string): string {
+  return Array.from(name, (ch) => (/^[A-Za-z0-9_-]$/.test(ch) ? ch : "-"))
+    .join("")
+    .slice(0, 32);
+}
+
 /* The inverse: the name a losing version is preserved under.
 
    Must agree with conflictName in internal/syncer/syncer.go character for
@@ -64,13 +74,25 @@ export function conflictName(path: string, device: string, when: Date): string {
     p2(when.getUTCMinutes()) +
     p2(when.getUTCSeconds()) +
     "Z";
-  const suffix =
-    ".bdrive-conflict-" +
-    device.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 32) +
-    "-" +
-    stamp;
+  const suffix = ".bdrive-conflict-" + conflictSlug(device) + "-" + stamp;
   const cut = path.lastIndexOf("/");
   const dir = cut < 0 ? "" : path.slice(0, cut + 1);
   const base = cut < 0 ? path : path.slice(cut + 1);
   return dir + base.slice(0, Math.max(0, 255 - suffix.length)) + suffix;
+}
+
+/* The banner over a file with conflict copies says whose edits each copy
+   holds. A copy carries a slug and nothing else: the account name for one
+   the hub parked (Mac or browser editor), the DEVICE name for one the sync
+   engine made. So "Your edits" only when the slug is this account's or this
+   device's; any other copy is named after whoever its slug says. */
+export function conflictCopyLine(copies: string[], me: { account?: string; device?: string }): string {
+  const mine = [me.account, me.device].filter(Boolean).map((n) => conflictSlug(n!));
+  const who = copies.map((c) => parseConflict(c)?.device).filter((d): d is string => !!d);
+  if (who.some((d) => mine.includes(d)))
+    return "Your edits were saved as a copy because someone else changed this file at the same time.";
+  const names = [...new Set(who)];
+  return names.length
+    ? `Edits from ${names.join(", ")} were saved as a copy because this file changed at the same time.`
+    : "Someone's edits were saved as a copy because this file changed at the same time.";
 }
