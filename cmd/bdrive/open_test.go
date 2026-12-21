@@ -118,4 +118,12 @@ func TestOpenAndPinPapercuts(t *testing.T) {
 	if _, err := runCmd(t, pinCmd(false)); err == nil {
 		t.Fatal("bare unpin must still require an argument")
 	}
+	// A pin that matches nothing (renamed in a way it could not follow, or
+	// deleted) says so in the listing.
+	if _, err := runCmd(t, pinCmd(true), "gone/x.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := runCmd(t, pinCmd(true)); !strings.Contains(out, "gone/x.bin  (matches no file in the project") || strings.Contains(out, "docs/a.md  (") {
+		t.Fatalf("bare pin with a dangling pin: %q", out)
+	}
 }

@@ -206,7 +206,9 @@ func (s *Session) fetchChunked(ctx context.Context, op journal.Op, basis string)
 		total += c.N
 	}
 	if total > maxPullBytes && !(s.AllowLarge && total <= op.Size) {
-		return errNoManifest // too big to assemble; the whole-blob path owns the ceiling
+		// Too big to assemble; the whole-blob path owns the ceiling. Where
+		// there is no whole blob, the manifest's chunk sizes are the bytes.
+		return fmt.Errorf("%w: %w", errNoManifest, &TooLargeError{Path: op.Path, Size: total})
 	}
 
 	local := map[string]span{}

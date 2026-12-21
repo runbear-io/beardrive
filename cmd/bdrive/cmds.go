@@ -350,8 +350,16 @@ func statusCmd() *cobra.Command {
 					// ceiling, so say which and how to get it.
 					if ix, err := sess.LoadIndex(); err == nil {
 						if big, n := ix.TooLarge(); len(big) > 0 {
-							fmt.Printf("  too large: %s (%s) over the %s download limit, not on this device — bdrive open --allow-large %s\n",
-								plural(len(big), "file"), humanBytes(n), humanBytes(syncer.MaxDownloadBytes), safeField(big[0], 200))
+							more := ""
+							if len(big) > 1 {
+								more = fmt.Sprintf(" and %d more (bdrive ls -R marks them >100 MiB)", len(big)-1)
+							}
+							fmt.Printf("  too large: %s (%s) over the %s download limit, not on this device: %q%s — bdrive open --allow-large <path>\n",
+								plural(len(big), "file"), humanBytes(n), humanBytes(syncer.MaxDownloadBytes), safeField(big[0], 200), more)
+						}
+						if d := ix.DanglingPins(folder); len(d) > 0 {
+							fmt.Printf("  pins:     %s matching no file in the project (renamed or deleted): %q — bdrive pin lists them\n",
+								plural(len(d), "pin"), safeField(d[0], 200))
 						}
 					}
 					// Read, never scanned: `status` runs no cycle, so what it

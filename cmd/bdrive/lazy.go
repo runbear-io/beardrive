@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -248,11 +249,14 @@ func pinCmd(pin bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   use,
 		Short: short,
-		Long: `pin keeps every file under a folder (or one file) on this device, whatever
-its size, when lazy mode is on — use it for anything a tool must open
-directly (a build, an editor, git) or that you need offline. unpin undoes it:
-files already on disk stay, and later versions are fetched on demand.
-With no argument, pin lists what is pinned.`,
+		Long: `pin keeps every file under a folder (or one file) on this device when lazy
+mode is on, above the lazy size threshold too — use it for anything a tool
+must open directly (a build, an editor, git) or that you need offline. A pin
+does not lift the 100 MiB download limit: a pinned file over it stays on the
+hub until bdrive open --allow-large. unpin undoes it: files already on disk
+stay, and later versions are fetched on demand. A pin follows a rename of its
+file or whole folder. With no argument, pin lists what is pinned, and names
+any pin that matches no file in the project.`,
 		Args: cobra.MinimumNArgs(minArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := os.Getwd()
@@ -267,8 +271,19 @@ With no argument, pin lists what is pinned.`,
 				if len(proj.Lazy.Pinned) == 0 {
 					fmt.Fprintln(cmd.OutOrStdout(), "nothing is pinned (bdrive pin <folder|file> keeps it downloaded)")
 				}
+				dangling := map[string]bool{}
+				if v, err := openView(cmd.Context(), root, false); err == nil {
+					for _, p := range v.ix.DanglingPins(root) {
+						dangling[p] = true
+					}
+					v.close()
+				}
 				for _, p := range proj.Lazy.Pinned {
-					fmt.Fprintln(cmd.OutOrStdout(), safeField(p, 400))
+					note := ""
+					if dangling[p] {
+						note = "  (matches no file in the project: renamed or deleted — bdrive unpin it, then pin the new path)"
+					}
+					fmt.Fprintln(cmd.OutOrStdout(), safeField(p, 400)+note)
 				}
 				return nil
 			}
@@ -312,6 +327,16 @@ With no argument, pin lists what is pinned.`,
 	}
 }
 
+// largeHint adds the CLI's override to a too-large error. The syncer's
+// message names no command, since the Mac app shows it too.
+func largeHint(err error) error {
+	var tl *syncer.TooLargeError
+	if errors.As(err, &tl) {
+		return fmt.Errorf("%s; `bdrive open --allow-large %s` downloads it anyway", safeField(err.Error(), 600), safeField(tl.Path, 400))
+	}
+	return err
+}
+
 // openFile hands a file to the OS's default app. A var so tests never launch
 // one.
 var openFile = func(path string) error { return openBrowser(path) }
@@ -331,8 +356,11 @@ one since, the next sync brings it in (run bdrive sync first to start from
 it). A file already on disk is just opened. --no-launch only puts the files
 on disk (what an agent wants).
 
-A file over 100 MiB is never downloaded by sync; open says so and
---allow-large downloads it anyway. For a whole folder, use bdrive pin.`,
+open takes files, not folders: to keep a folder on this device, bdrive pin
+it.
+
+No device downloads a file over 100 MiB on its own, pinned or not; open says
+so, and --allow-large downloads it anyway.`,
 		Example: `  bdrive open designs/hero.psd
   bdrive open --no-launch data/big.csv   # on disk, no app
   bdrive open --allow-large media/talk.mp4   # over the 100 MiB limit`,
@@ -385,7 +413,7 @@ A file over 100 MiB is never downloaded by sync; open says so and
 				}
 			}
 			if err != nil {
-				return err
+				return largeHint(err)
 			}
 			if noLaunch {
 				return nil
@@ -432,7 +460,7 @@ hub and cached.`,
 				}
 				rc, _, err := v.open(cmd.Context(), rel)
 				if err != nil {
-					return err
+					return largeHint(err)
 				}
 				_, err = io.Copy(cmd.OutOrStdout(), rc)
 				rc.Close()
@@ -504,7 +532,7 @@ func listDir(files map[string]entry, dir string, recursive bool) []string {
 		if !e.onDisk {
 			where = "  (on hub)"
 			if e.size > syncer.MaxDownloadBytes {
-				where = "  (on hub, over the 100 MiB download limit: bdrive open --allow-large)"
+				where = "  (on hub, >100 MiB)"
 			}
 		}
 		rows = append(rows, fmt.Sprintf("%-40s %10s%s", name, humanBytes(e.size), where))

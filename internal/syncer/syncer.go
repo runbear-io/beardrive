@@ -1093,6 +1093,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		(filter.RawIgnoreText() == st.IgnoreAccepted || !filter.HasUpGuard()) &&
 		s.Store.IgnoreFingerprintMatches(s.mountID(), preScanIgnoreFP)
 	res.ScanFull = hint.Full
+	pinnedBefore := s.pinnedBlobs(overlay) // before the scan drops a local rename
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
 	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan)
@@ -1125,6 +1126,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 		seqBase = afterPullBase
 	}
+	var committedLocal []journal.Op // this cycle's scan ops, for followPinnedRenames
 	commitLocal := func() error {
 		renumberLocalOps()
 		if len(localOps) == 0 {
@@ -1147,6 +1149,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 		seqBase = max(seqBase, s.ownMaxSeq, ownMaxLocalSeq, pushedSeq, int64(myOpCount))
 		res.LocalOps = len(localOps)
+		committedLocal = append(committedLocal, localOps...)
 		localOps = nil
 		return nil
 	}
@@ -1439,8 +1442,12 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 		}
 	}
 
-	// A pin follows a teammate's rename, before backfill fetches for it.
-	s.followPinnedRenames(pulled, overlay, target)
+	// A pin follows a rename (a teammate's or this device's), before
+	// backfill fetches for it.
+	if len(pinnedBefore) > 0 {
+		renames := make([]journal.Op, 0, len(pulled)+len(committedLocal))
+		s.followPinnedRenames(pinnedBefore, append(append(renames, pulled...), committedLocal...), target)
+	}
 
 	// 4. Materialize the merged state into the working folder.
 	// 4a. Backfill content the merged state names but this store lacks. pull
@@ -2202,8 +2209,9 @@ func pullBound(size int64) int64 { return min(sizeBound(size), maxPullBytes) }
 const MaxDownloadBytes = maxPullBytes
 
 // pullCeiling is this session's absolute read ceiling. AllowLarge lifts it
-// to the declared size (sizeBound): the bytes stay bounded by the number the
-// user saw and chose to download, never by what the server streams.
+// to the declared size (sizeBound): the user saw that number and chose to
+// download it, so a hub may stream up to it (plus sizeGrowth) — consented,
+// and never more than what the journal declared.
 func (s *Session) pullCeiling(size int64) int64 {
 	if s.AllowLarge {
 		return sizeBound(size)
@@ -3019,6 +3027,9 @@ func (s *Session) fetchBlobsOverlay(ctx context.Context, ops []journal.Op, ov *c
 			if ok {
 				landed.Add(1)
 			}
+			if tl := (*TooLargeError)(nil); errors.As(cerr, &tl) {
+				cerr = nil // sync skips it quietly; status and open report it
+			}
 			if cerr != nil {
 				mu.Lock()
 				if bad == nil {
@@ -3057,6 +3068,9 @@ func (s *Session) fetchOneBlobOverlay(ctx context.Context, op journal.Op, ov *ca
 			if errors.Is(cerr2, errBlobContent) {
 				return false, cerr2, nil
 			}
+			if tl := (*TooLargeError)(nil); errors.As(cerr2, &tl) {
+				return false, tl, nil // for EnsureContent; a cycle skips it as before
+			}
 			return false, nil, nil
 		}
 	}
@@ -3064,10 +3078,16 @@ func (s *Session) fetchOneBlobOverlay(ctx context.Context, op journal.Op, ov *ca
 	if err != nil {
 		return false, nil, nil
 	}
-	sum, _, err := s.Store.PutBlobReader(io.LimitReader(rc, s.pullCeiling(op.Size)))
+	bound := s.pullCeiling(op.Size)
+	sum, n, err := s.Store.PutBlobReader(io.LimitReader(rc, bound))
 	rc.Close()
 	if err != nil {
 		return false, nil, err
+	}
+	if sum != op.Blob && bound == maxPullBytes && n == bound {
+		// The real bytes ran into the absolute ceiling: too large, not
+		// corrupt. Still errBlobContent for the cycle, which logs it.
+		return false, fmt.Errorf("%w: %w", errBlobContent, &TooLargeError{Path: op.Path, Size: op.Size}), nil
 	}
 	if sum != op.Blob {
 		return false, fmt.Errorf("%w: blob %s corrupt on remote (got %s)", errBlobContent, shortSha(op.Blob), shortSha(sum)), nil

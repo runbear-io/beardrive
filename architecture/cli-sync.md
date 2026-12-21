@@ -42,7 +42,8 @@ classDiagram
         +OpenVersionBytes(ctx, rel, sha, maxBytes) []byte, error
         -lazy config.Lazy
         -lazyUnmaterialized(rel, want, cache) bool
-        -followPinnedRenames(pulled, ov, target)
+        -pinnedBlobs(ov) map
+        -followPinnedRenames(before, ops, target)
         -pullCeiling(size) int64
         -pushChunked(ctx, blob) bytes
         -fetchChunked(ctx, op, basis) error
@@ -68,6 +69,7 @@ classDiagram
         +LazyCount() n, bytes
         +TooLarge() paths, bytes
         +HasFolder(rel) bool
+        +DanglingPins(root) []string
     }
     Session ..> Index : read side of lazy mode
     class TooLargeError {
@@ -76,7 +78,7 @@ classDiagram
         +Size int64
     }
     Session ..> TooLargeError : EnsureContent over MaxDownloadBytes
-    note for TooLargeError "A file over the 100 MiB download ceiling (MaxDownloadBytes = maxPullBytes) that this device does not hold. Sync skips it; EnsureContent refuses it up front by declared size unless Session.AllowLarge (bdrive open --allow-large), which lifts pullCeiling to the declared size. Index.TooLarge lists them for bdrive status. followPinnedRenames runs after the fold, before backfill: a pin whose tracked file (or every file of a pinned folder) left the fold and whose blob(s) a pulled put landed at exactly one new place is rewritten in .bdrive/config.json, so the same cycle downloads it there"
+    note for TooLargeError "A file whose real bytes run past the 100 MiB download ceiling (MaxDownloadBytes = maxPullBytes; the chunked path judges by the manifest when no whole blob exists). Never refused on a peer-declared op.Size. Sync skips it quietly; EnsureContent returns it (no command in the text: the CLI adds bdrive open --allow-large, the Mac app gets 409 + X-Bdrive-Error: too-large). Session.AllowLarge lifts pullCeiling to the declared size. Index.TooLarge lists them for bdrive status. Pins: pinnedBlobs snapshots pinned blobs before the scan; followPinnedRenames (after the fold, before backfill, never in a targeted cycle) rewrites a pin when everything it held left the fold and each old blob was put (pulled or by this scan) at one new place; DanglingPins reports a pin that could not follow"
     class HydrateResult {
         +Path string
         +State HydrateState
