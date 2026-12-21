@@ -116,6 +116,8 @@ func TestE2EDesktopComments(t *testing.T) {
 		{"notes/alone.md", []byte("# Alone\n\nNobody else is here.\n")},
 		{"notes/kept.md", []byte("# Kept\n\nTyping goes on.\n")},
 		{"notes/exitgrace.md", []byte("# Exit\n\nClosed while the socket is down.\n")},
+		{"notes/reworded.md", []byte("# Reworded\n\nA teammate edits the pushed line.\n")},
+		{"notes/exitmatch.md", []byte("# Exit match\n\nThe disk moves before the close.\n")},
 	}
 	var ops []journal.Op
 	for i, f := range files {

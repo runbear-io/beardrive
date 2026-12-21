@@ -3555,3 +3555,43 @@ test("rejoinBase: a rejoin measures from the save the room already holds", () =>
   const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop + "Web line.\n", mine);
   assert.ok(unseen.ok && unseen.text.includes("Mac offline.") && unseen.text.includes("Web line."), unseen.text);
 });
+
+/* Re-review 2 of #459. A teammate edits the Mac's pushed line while the Mac
+   is offline: the room no longer holds every edit of the save, but it is
+   plainly built on it. From the drop instead, both sides "inserted" a line
+   at one point and the merge keeps both. */
+test("rejoinBase: a room that edited the pushed line still builds on that save", () => {
+  const drop = "# Kept\n\nTyping goes on.\n";
+  const s1 = drop + "\nMac offline.";
+  const mine = s1 + "\nMac more.";
+  for (const room of [drop + "\nMac offline!", drop + "\nMac offline. (ok)"]) {
+    const base = rejoinBase(drop, [s1], room);
+    assert.equal(base, s1, room);
+    const m = merge3(base, room, mine);
+    assert.ok(m.ok, room);
+    assert.equal(m.text.split("Mac offline").length - 1, 1, m.text);
+    assert.ok(m.text.includes("Mac more."), m.text);
+  }
+  // A room that never got the save still measures from the drop, even when a
+  // teammate's line there looks a little like it.
+  assert.equal(rejoinBase(drop, [s1], drop + "\nWeb line."), drop);
+  // A teammate who typed far more elsewhere does not hide the pushed save.
+  const big = "Lorem ipsum dolor sit amet, a long paragraph a teammate pasted.\n".repeat(5);
+  assert.equal(rejoinBase(drop, [s1], big + s1), s1);
+});
+
+/* S1 is pushed, then a later save S2 deletes a line and is not. S2's own
+   edit relative to the drop is in the room, so it used to pass — and the
+   room's copy of the deleted line then read as a teammate's insert. */
+test("rejoinBase: a deletion after the pushed save stays deleted", () => {
+  const drop = "# Notes\n";
+  const s1 = drop + "A\nB\n";
+  for (const s2 of [drop + "A\n", drop]) {
+    const room = s1; // S1 pushed and spliced in; S2 never left the Mac
+    const base = rejoinBase(drop, [s1, s2], room);
+    assert.equal(base, s1, JSON.stringify(s2));
+    const m = merge3(base, room, s2);
+    assert.ok(m.ok);
+    assert.equal(m.text, s2);
+  }
+});

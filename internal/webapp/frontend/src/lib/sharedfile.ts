@@ -97,8 +97,7 @@ export function leaveBase(known: string[], disk: string): string {
   let best = known[0] ?? "";
   let cost = Infinity;
   for (const k of known) {
-    let c = 0;
-    for (const s of diffSplices(k, disk)) c += s.deleteCount + s.insertText.length;
+    const c = editCost(k, disk);
     if (c <= cost) {
       best = k;
       cost = c;
@@ -108,17 +107,37 @@ export function leaveBase(known: string[], disk: string): string {
 }
 
 /* The base a rejoin merges the buffer into the room from: the newest text
-   the working folder held since the drop that the room still carries every
-   edit of (the daemon pushed it, the hub spliced it in), else the text at
-   the drop. Older than that, the typing after a pushed save reads as a
-   second insert of the same words; newer — a save the room never got — and
-   the room reads as having deleted it. Line-based (retainsChanges), never
-   "closest": a room that merely looks like a save has not seen it. */
+   the working folder held since the drop that the room is built on (the
+   daemon pushed it and the hub spliced it in), else the text at the drop.
+   Older than that, the typing after a pushed save reads as a second insert
+   of the same words; newer — a save the room never got — and the room reads
+   as having deleted it, or as putting back what the save deleted.
+
+   Each save is judged by its OWN edit, against the save before it: the room
+   carries that edit exactly (retainsChanges, line by line), or it is clearly
+   closer to this save than to the one before (half the edit distance or
+   less) — a teammate who reworded the pushed line is still building on it.
+   A save that only deleted is accepted only if the room deleted it too, so a
+   later unpushed deletion never hides the pushed save before it.
+   ponytail: "clearly closer" is a character-distance heuristic; a teammate
+   typing a near-copy of the Mac's line at the same spot can fool it. Ask the
+   hub which versions it received if that ever matters. */
 export function rejoinBase(drop: string, saves: string[], room: string): string {
-  for (let i = saves.length - 1; i >= 0; i--) {
-    if (retainsChanges(drop, saves[i], room)) return saves[i];
+  const chain = [drop, ...saves];
+  for (let i = chain.length - 1; i >= 1; i--) {
+    const prev = chain[i - 1];
+    const save = chain[i];
+    if (save === prev) continue;
+    if (retainsChanges(prev, save, room) || 2 * editCost(save, room) < editCost(prev, room)) return save;
   }
   return drop;
+}
+
+// Characters inserted plus deleted to turn one text into the other.
+function editCost(from: string, to: string): number {
+  let c = 0;
+  for (const s of diffSplices(from, to)) c += s.deleteCount + s.insertText.length;
+  return c;
 }
 
 /* A hash of the document, when the browser will give us one.
@@ -365,6 +384,12 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      merge base is the newest one the room still carries (rejoinBase), or
      the typing after it reads as a second insert of the same words. */
   const diskSinceDrop: string[] = [];
+  /* The sha of the newest working-folder text this buffer is known to carry:
+     the file it opened on, a save of its own, a read it recognised. A way out
+     on the Mac (flushExit, inside the leave grace) is conditional on it, so a
+     teammate's write the daemon pulled in meanwhile is parked beside, never
+     overwritten. A read it did not recognise leaves it where it was. */
+  let diskSha: string | undefined = opts.baseSha;
   /* Text that did not come from this keyboard entered the buffer after it
      left the room (an outside write merged in, a rebase): those characters
      are new items in this Y.Doc, and reconnecting it would put them into the
@@ -663,6 +688,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     // A write merged in while ours was out landed AFTER ours (ours was not
     // refused), so it is the newer version and `saved` already names it.
     if (!disturbed) adopt(text, out.sha);
+    if (localWrites && out.sha) diskSha = out.sha;
     opts.onSaved?.(text);
     return "done";
   };
@@ -1383,7 +1409,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       try {
         const head = await fetchBlobText(fileURLFor(opts.apiBase, opts.path));
         if (gone || head.kind !== "text") return;
-        if (known(head.text)) adopt(head.text, head.sha);
+        if (known(head.text)) {
+          adopt(head.text, head.sha);
+          diskSha = head.sha;
+        }
         else {
           leaving = false;
           await rebaseOnHead(leaveBase([opts.seed, ...seenRoomTexts.map((e) => e.text), saved], head.text), false);
@@ -1609,7 +1638,14 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     opts.onBaseChange?.(saved, base);
   };
 
+  /* On the Mac every text here is a read of the working folder: one the
+     buffer is now built on (`saved`) is what the disk is known to hold. */
   const merge = (next: string, nextSha?: string, how?: { held?: boolean }): MergeResult => {
+    const r = mergeRead(next, nextSha, how);
+    if (localWrites && nextSha && saved === next) diskSha = nextSha;
+    return r;
+  };
+  const mergeRead = (next: string, nextSha?: string, how?: { held?: boolean }): MergeResult => {
     if (how?.held) {
       adopt(next, nextSha);
       return "same";
@@ -1827,14 +1863,15 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     /* The Mac app inside the leave grace: the room may already be gone, and
        a keepalive POST that fails after the page is gone has nobody left to
        fall back. The working folder is always there: typing since the drop
-       goes to the local file, unconditionally (the buffer carries everything
-       the room held), and the daemon carries it on. */
+       goes to the local file, and the daemon carries it on. */
     if (hubHoldsIt && localWrites && !live) {
       if (offlineAckedSeq >= offlineEditSeq) return;
       const key = "local\u0000" + text;
       if (exitSent === key) return;
       exitSent = key;
-      putText(contentURL(opts.path), text, undefined, false, true).then(() => opts.onSaved?.(text), exitFailed(key));
+      // Conditional on what the disk is known to hold: a write that landed
+      // there since is parked beside (the sidecar answers with the copy).
+      putText(contentURL(opts.path), text, diskSha, false, true, true).then(() => opts.onSaved?.(text), exitFailed(key));
       return;
     }
     if (hubHoldsIt) {
