@@ -157,6 +157,8 @@ func (s *Session) freeOne(rel string, lazy config.Lazy, pushedSeq int64) (FreeRe
 	switch {
 	case c.Link != "":
 		return refuse("links always stay on disk")
+	case strings.Contains(filepath.Base(abs), conflictMarker):
+		return refuse("conflict copies always stay on disk (delete it once you have merged it)")
 	case lazy.IsPinned(rel):
 		return refuse("pinned (bdrive unpin it first)")
 	case !lazy.Applies(rel, c.Size):
@@ -237,6 +239,16 @@ func (s *Session) freeOne(rel string, lazy config.Lazy, pushedSeq int64) (FreeRe
 	}
 	if err := freeAt(freeStepDropped, abs, aside); err != nil {
 		return r, err
+	}
+	// A writer holding an open fd may have written into the aside since the
+	// last stat (the cache write sat in between): put it back instead. The
+	// path is untracked now, so the next scan journals it as an edit.
+	if last, err := os.Lstat(aside); err == nil && (last.Size() != after.Size() || !last.ModTime().Equal(after.ModTime())) {
+		if err := s.putBackOrAside(aside, rel, false); err != nil {
+			return FreeResult{}, err
+		}
+		s.clearFreeing(rel)
+		return refuse("changed while freeing; kept the new version")
 	}
 	if err := os.Remove(aside); err != nil && !os.IsNotExist(err) {
 		return FreeResult{}, err // the record stays; the next cycle removes it

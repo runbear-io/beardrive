@@ -238,7 +238,7 @@ func withFreeHook(t *testing.T, fn func(step, abs, aside string) error) {
 // A write that lands anywhere between the size check and the unlink survives,
 // and Free refuses.
 func TestFree_InjectedWriteSurvives(t *testing.T) {
-	for _, step := range []string{freeStepChecked, freeStepAside, freeStepHashed} {
+	for _, step := range []string{freeStepChecked, freeStepAside, freeStepHashed, freeStepDropped} {
 		t.Run(step, func(t *testing.T) {
 			a, b := freePair(t)
 			withFreeHook(t, func(s, abs, aside string) error {
@@ -265,7 +265,7 @@ func TestFree_InjectedWriteSurvives(t *testing.T) {
 				t.Fatal("Free succeeded over a concurrent write")
 			}
 			want := big("edit")
-			if step == freeStepHashed {
+			if step == freeStepHashed || step == freeStepDropped {
 				want = big("v1") + "appended\n"
 			}
 			if got := read(t, b.Folder, "docs/big.html"); got != want {
@@ -327,5 +327,25 @@ func TestFree_CrashAfterEachStep(t *testing.T) {
 				t.Fatal("crashed free did not put the file back")
 			}
 		})
+	}
+}
+
+// A conflict copy is always kept on disk (lazyUnmaterialized), so freeing one
+// would only download it again.
+func TestFree_RefusesConflictCopy(t *testing.T) {
+	a, b := lazyPair(t)
+	cp := "docs/big.html" + conflictMarker + "deva-20261220T000000Z"
+	write(t, a.Folder, cp, big("lost"))
+	cycle(t, a)
+	cycle(t, b)
+	if !onDisk(b, cp) {
+		t.Fatal("conflict copy not materialized")
+	}
+	r := free1(t, b, cp)
+	if r.Freed || !strings.Contains(r.Reason, "conflict") {
+		t.Fatalf("Free of a conflict copy = %+v", r)
+	}
+	if !onDisk(b, cp) || !tracked(t, b, cp) {
+		t.Fatal("refused free took the conflict copy off disk")
 	}
 }
