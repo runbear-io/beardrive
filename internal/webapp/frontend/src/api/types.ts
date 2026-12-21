@@ -19,8 +19,9 @@ export interface ServerConfig {
   };
   reads: { enabled: boolean };
   // The BearDrive Desktop sidecar (`bdrive desktop`): a loopback server over
-  // this machine's own mounts. Projects report perm "read" (local state is
-  // never written through the viewer), but hub-backed surfaces — heat,
+  // this machine's own mounts. Projects report perm "read" (the volume store
+  // is never written through the viewer; the editor saves into the working
+  // folder through the sidecar's own route), but hub-backed surfaces — heat,
   // share links — are proxied to the hub, which enforces the real
   // permission, so desktop-aware gates key off this instead of perm.
   desktop?: boolean;

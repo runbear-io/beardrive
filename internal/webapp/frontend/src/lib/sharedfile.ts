@@ -1,5 +1,5 @@
 import { CollabDoc, type CollabStatus } from "./collab";
-import { hasCollabRoute } from "./collabroute";
+import { hasCollabRoute, writeRoute } from "./collabroute";
 import { diffSplices, merge3ForPath, retainsChanges } from "./merge3";
 import { HttpError, putText, syncCollab } from "../api/http";
 import type { RenderDoc } from "../api/types";
@@ -431,7 +431,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const setState = (s: SaveState) => opts.onState?.(s);
 
   const contentURL = (p: string) =>
-    opts.apiBase + "upload/content?path=" + encodeURIComponent(p);
+    opts.apiBase + writeRoute() + "?path=" + encodeURIComponent(p);
   const syncURL = opts.apiBase + "ycollab/sync?path=" + encodeURIComponent(opts.path);
   let wantRender = false;
   let lastRender: RenderDoc | undefined;

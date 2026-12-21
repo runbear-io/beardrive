@@ -915,6 +915,15 @@ const (
 	shrinkRatioFloor    = 256
 )
 
+// SharpShrink, ConflictPath and ShiftConflictName are the hub's rules for the
+// desktop sidecar's own write route (cmd/bdrive/desktop_write.go), so a save
+// from the Mac app is refused, and parked, exactly as one here would be.
+func SharpShrink(was, now int64) bool { return sharpShrink(was, now) }
+func ConflictPath(path string, who User, at time.Time) string {
+	return conflictPath(path, who, at)
+}
+func ShiftConflictName(name string, step int) (string, bool) { return shiftConflictName(name, step) }
+
 func sharpShrink(was, now int64) bool {
 	if was <= 0 || now >= was {
 		return false

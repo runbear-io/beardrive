@@ -169,6 +169,10 @@ func handleDesktopOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, rel+" is not a regular file in the project folder on this Mac", http.StatusConflict)
 		return
 	}
+	// ponytail: check-then-launch — a process already running as this user
+	// could swap the file for a symlink between the checks above and the
+	// launch. Closing it means launching by file descriptor (no `open` CLI
+	// takes one); not worth it against code that already runs as the user.
 	launch := openFile
 	if body.Reveal {
 		launch = revealFile

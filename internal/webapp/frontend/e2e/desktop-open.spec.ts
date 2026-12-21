@@ -22,12 +22,47 @@ test("no Edit on a read-only mount, and /edit/ falls back to the viewer", async 
   await expect(page.locator("#edit-btn")).toHaveCount(0);
 });
 
-test("no Edit on desktop even with hub write access: there is no room to save to", async ({ page }) => {
-  // The harness hub answers /permissions with me:"admin".
-  await page.goto(`/${HUB_ID}/index.md`);
-  await expect(page.locator("main h1")).toContainText("Wiki-local");
-  await expect(page.locator("#share-btn")).toBeVisible(); // the write level did arrive
-  await expect(page.locator("#edit-btn")).toHaveCount(0);
+test("Edit is back on desktop for a writable file, and saves into the working folder", async ({ page, request }) => {
+  // The harness hub answers /permissions with me:"admin". drafts/todo.md is
+  // this spec's own file, so no other spec sees the edit.
+  await page.goto(`/${HUB_ID}/drafts/todo.md`);
+  await expect(page.locator("main h1")).toContainText("Todo");
+  await page.locator("#edit-btn").click();
+  await expect(page).toHaveURL(new RegExp(`/${HUB_ID}/edit/drafts/todo\\.md$`));
+  const content = page.locator(".cm-host .cm-content");
+  await expect(content).toBeVisible();
+  // Solo against the sidecar: no co-editing room is ever asked for.
+  const rooms: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/ycollab")) rooms.push(r.url());
+  });
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().includes(`/api/p/${HUB_ID}/file?path=drafts%2Ftodo.md`),
+  );
+  await content.click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type("\nEdited on the Mac.\n");
+  const res = await saved;
+  expect(res.status()).toBe(200);
+  // A second burst saves on top of the first: its If-Match is the sha the
+  // first save answered, which is what the working file now holds.
+  const again = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().includes(`/api/p/${HUB_ID}/file?path=drafts%2Ftodo.md`),
+  );
+  await page.keyboard.type("Second line.\n");
+  const res2 = await again;
+  expect(res2.status()).toBe(200);
+  expect(res2.request().headers()["if-match"]).toBe((await res.json()).sha);
+  expect(rooms).toEqual([]);
+  // A base the file no longer holds is refused, in words.
+  const stale = await request.put(`/api/p/${HUB_ID}/file?path=drafts/todo.md&base=${"0".repeat(64)}`, {
+    headers: { "X-Bdrive-Desktop": "1" },
+    data: "clobber",
+  });
+  expect(stale.status()).toBe(409);
+  expect(await stale.text()).toContain("changed since you opened it");
+  // (Journaling after one cycle is TestDesktopWriteSavesThroughTheWorkingFolder:
+  // a cycle in this harness drops its fake peer journal, see e2e_desktop_test.)
 });
 
 test("an absent file is badged on hub, and Open puts it on disk", async ({ page, request }) => {
