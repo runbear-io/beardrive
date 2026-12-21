@@ -51,6 +51,11 @@ test("markdown file: rendered content, crumb, meta, download + share buttons", a
   await expect(page.locator("#download")).toHaveCount(1);
   await expect(page.locator("#more-btn")).toBeVisible();
   await expect(page.locator("#share-btn")).toBeVisible();
+  // Keep on this Mac / Free up space are the Mac app's: a hub has no disk of
+  // the reader's, says so in /api/config, and shows neither.
+  expect((await (await page.request.get("/api/config")).json()).keepFree).toBeUndefined();
+  await expect(page.locator("#keep-btn")).toHaveCount(0);
+  await expect(page.locator("#free-btn")).toHaveCount(0);
 });
 
 test("wikilink navigates to the target file", async ({ page }) => {

@@ -666,12 +666,36 @@ export default function Browser(props: {
   const { data: absentData } = useQuery({
     queryKey: ["desktop-absent", project?.id, absentDir],
     queryFn: () =>
-      getJSON<{ absent: string[] }>(
+      getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[] }>(
         `/api/desktop/p/${encodeURIComponent(project!.id)}/absent?prefix=${encodeURIComponent(absentDir)}`,
       ),
     enabled: !!config.desktop && !!project && (isDir || isLiveFile),
   });
   const absent = useMemo(() => new Set(absentData?.absent ?? []), [absentData]);
+  // Keep on this Mac / Free up space (desktop_keep.go). Only with lazy mode
+  // on: off, every file downloads anyway. A file is kept by its own pin or a
+  // pinned folder above it; only its own pin can be turned off here.
+  const keepPins = absentData?.pinned ?? [];
+  const keepFree = !!config.keepFree && !!absentData?.lazy && isLiveFile && !version;
+  const keptOwn = keepPins.includes(path);
+  const keptByFolder = !keptOwn && keepPins.some((p) => p === "." || path.startsWith(p.replace(/\/+$/, "") + "/"));
+  const kept = keptOwn || keptByFolder;
+  const keepAction = useCallback(
+    async (act: "keep" | "unkeep" | "free") => {
+      if (!project) return;
+      const r = await desktopPost(
+        `/api/desktop/p/${encodeURIComponent(project.id)}/${act === "free" ? "free" : "keep"}`,
+        act === "free" ? { path } : { path, keep: act === "keep" },
+      );
+      if (!r.ok) toast((await r.text()).trim() || "Could not update " + path, true);
+      else {
+        const j = (await r.json().catch(() => ({}))) as { warning?: string };
+        toast(j.warning || (act === "keep" ? "Kept on this Mac" : act === "unkeep" ? "No longer kept on this Mac" : "Freed up space; " + path + " stays on the hub"), !!j.warning);
+      }
+      void qc.invalidateQueries({ queryKey: ["desktop-absent", project.id] });
+    },
+    [project, path, qc],
+  );
   const openOnMac = useCallback(
     async (reveal: boolean) => {
       if (!project) return;
@@ -1471,6 +1495,13 @@ export default function Browser(props: {
         <span className="sync-pill on-hub" title="Kept on the hub, not on this Mac. Open downloads it.">
           On hub
         </span>
+      ) : keepFree ? (
+        <span
+          className="sync-pill"
+          title={kept ? "Always kept on this Mac, and synced" : "On this Mac and synced. Free up space takes it off this Mac; it stays on the hub."}
+        >
+          {kept ? "Kept on this Mac" : "On this Mac"}
+        </span>
       ) : (
         <span className="sync-pill" title="This file is on the hub and syncing to every device">
           Synced
@@ -1526,8 +1557,27 @@ export default function Browser(props: {
                 <Icon name="ext" /> <span className="lbl">Open</span>
               </Button>
               <Button id="reveal-btn" variant="toolbar" className="ghost" title="Reveal in Finder" aria-label="Reveal in Finder" onClick={() => void openOnMac(true)}>
-                <Icon name="folderopen" /> <span className="lbl">Reveal in Finder</span>
+                <Icon name="folderopen" />
               </Button>
+              {keepFree && (
+                <Button
+                  id="keep-btn"
+                  variant="toolbar"
+                  className="ghost"
+                  aria-label="Keep on this Mac"
+                  aria-pressed={kept}
+                  disabled={keptByFolder}
+                  title={keptByFolder ? "Kept on this Mac because its folder is kept" : kept ? "Kept on this Mac: click to stop keeping it" : "Keep on this Mac: always keep this file downloaded"}
+                  onClick={() => void keepAction(keptOwn ? "unkeep" : "keep")}
+                >
+                  <Icon name="laptop" />
+                </Button>
+              )}
+              {keepFree && !absent.has(path) && (
+                <Button id="free-btn" variant="toolbar" className="ghost" title="Free up space: take it off this Mac; it stays on the hub" aria-label="Free up space" onClick={() => void keepAction("free")}>
+                  <Icon name="upload" />
+                </Button>
+              )}
             </>
           )}
           {canHistory && (isLiveFile || (!path && !route.view)) && (
