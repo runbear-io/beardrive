@@ -1,5 +1,5 @@
 import { CollabDoc, type CollabStatus } from "./collab";
-import { hasCollabRoute, writeRoute } from "./collabroute";
+import { hasRoom, localWrites, writeRoute } from "./collabroute";
 import { diffSplices, merge3ForPath, retainsChanges } from "./merge3";
 import { HttpError, putText, syncCollab } from "../api/http";
 import type { RenderDoc } from "../api/types";
@@ -307,6 +307,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   // Staging then saves like solo, with If-Match.
   let noRoomHttp = false;
   let hubHoldsIt = false;
+  /* The Mac app left a room it held (leaveRoom): the editor stays bound to
+     the Y.Text, which is now this file's own buffer, saved solo. */
+  let leftRoom = false;
+  let leaving = false; // leaveRoom is reading the disk: no save goes out yet
   let live = false;
   let gone = false;
   let pending = 0;
@@ -518,7 +522,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     let rebases = 0;
     for (;;) {
       dirtyWhileSaving = false;
-      if (asking || hubHoldsIt || waitingToJoin) return;
+      if (asking || hubHoldsIt || waitingToJoin || leaving) return;
       const text = current();
       if (text === saved && !roomNeedsFlush) {
         // Nothing to write IS clean, and saying so matters: a merge that
@@ -1200,6 +1204,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     (s) => {
       live = s === "live";
       if (s === "solo") solo = true;
+      // The Mac app: a held room whose socket dropped means the hub is gone.
+      if (s === "offline" && localWrites && !joining && !pendingJoin) {
+        queueMicrotask(leaveRoom);
+      }
       if (live) {
         if (offlineTimer) clearTimeout(offlineTimer);
         offlineTimer = null;
@@ -1220,10 +1228,64 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       else readyWaiting = true;
     },
     () => {
-      if (!gone && !hubHoldsIt) opts.onStalled?.();
+      if (gone || hubHoldsIt) return;
+      // The Mac app has no staging: a room that will not answer means an
+      // unreachable hub, and only the local file can take a save.
+      if (localWrites) leaveRoom();
+      else opts.onStalled?.();
     },
     opts.me,
   );
+
+  /* The Mac app only (v2 e4): the hub stopped answering, so stop editing
+     through it. For good, for this open file — rejoining would merge this
+     buffer into the room a second time. Every byte stays: the queued edits are
+     in the buffer (the Y.Text once held, else the caller's own), and the solo
+     loop PUTs it to the working folder with If-Match; the daemon carries it to
+     the hub, which splices it into the room as one outside write. */
+  const leaveRoom = () => {
+    if (gone || solo || (live && hubHoldsIt)) return;
+    const held = hubHoldsIt;
+    hubHoldsIt = false;
+    leftRoom = held;
+    clearTimeout(offlineTimer ?? undefined);
+    offlineTimer = null;
+    offlineAckedSeq = offlineEditSeq;
+    if (pending) {
+      pending = 0;
+      opts.onPending?.(0);
+    }
+    collab.stop(); // reports "solo"
+    if (!held) {
+      opts.onSolo();
+      if (current() !== saved) scheduleSave();
+      return;
+    }
+    /* What the solo loop builds on must be what the DISK holds. `saved` may
+       be the hub's newer text, which the disk never got: a 409 rebased on
+       it would read the disk's older lines as deletions. A disk text this
+       file knows (opened on it, or the room held it) is simply overwritten
+       by the buffer, which carries all of it; one it does not know is merged
+       three ways from the text the file was opened on, or parked. */
+    leaving = true;
+    const known = (t: string) => t === saved || t === opts.seed || seenRoomTexts.some((e) => e.text === t);
+    void (async () => {
+      try {
+        const head = await fetchBlobText(fileURLFor(opts.apiBase, opts.path));
+        if (gone || head.kind !== "text") return;
+        if (known(head.text)) adopt(head.text, head.sha);
+        else {
+          leaving = false;
+          await rebaseOnHead(opts.seed, false);
+        }
+      } catch {
+        // Not readable now: the save's own 409 path takes it from here.
+      } finally {
+        leaving = false;
+        if (!gone && current() !== saved) scheduleSave();
+      }
+    })();
+  };
 
   /* MY changes restart the idle timer. A peer's do not — and in a held room
      nothing here writes at all: N clients saving one shared document is N
@@ -1268,7 +1330,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      is retried for as long as this file is open (CollabDoc.connect). The
      callback is deferred because the caller's own handle to this file is not
      assigned until this returns. */
-  if (hasCollabRoute(opts.apiBase)) collab.connect();
+  if (hasRoom(opts.apiBase)) collab.connect();
   else
     queueMicrotask(() => {
       if (gone) return;
@@ -1290,7 +1352,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      while staging or joining: the document then holds the ROOM's text (the
      socket's, or a checkpoint's answer, sendRoom) while the editor is still
      on the caller's own buffer, which is the only copy of the typing. */
-  const onShared = () => hubHoldsIt || (solo && collab.text.length > 0);
+  const onShared = () => hubHoldsIt || leftRoom || (solo && collab.text.length > 0);
 
   /* The file's current sha, learned from somewhere other than our own write.
      A co-editor's save moves the head; whoever learns the new sha tells us,
@@ -1345,6 +1407,13 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
         }
         return "same";
       }
+      /* The Mac app reads the file off its own disk, which trails the hub
+         by a sync cycle: a text the room has not seen is far more likely an
+         OLDER state than an outside write, and taking it would revert the
+         room for everyone in it. The hub splices a real outside write into
+         its room itself once the daemon carries it there, so here it is
+         nothing — neither the document nor a banner. */
+      if (localWrites) return "same";
       /* An outsider's write that never went through the room (an
          unconditional PUT): with unsaved typing or company it is the caller's
          banner; alone and clean it simply becomes the document. */

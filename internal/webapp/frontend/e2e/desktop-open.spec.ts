@@ -31,11 +31,9 @@ test("Edit is back on desktop for a writable file, and saves into the working fo
   await expect(page).toHaveURL(new RegExp(`/${HUB_ID}/edit/drafts/todo\\.md$`));
   const content = page.locator(".cm-host .cm-content");
   await expect(content).toBeVisible();
-  // Solo against the sidecar: no co-editing room is ever asked for.
-  const rooms: string[] = [];
-  page.on("request", (r) => {
-    if (r.url().includes("/ycollab")) rooms.push(r.url());
-  });
+  // This harness's hub has no co-editing room, so the editor leaves it and
+  // saves solo into the working folder (desktop-live.spec.ts has a real one).
+  await expect(page.locator("#editor-state")).toHaveAttribute("data-collab", "solo");
   const saved = page.waitForResponse(
     (r) => r.request().method() === "PUT" && r.url().includes(`/api/p/${HUB_ID}/file?path=drafts%2Ftodo.md`),
   );
@@ -53,7 +51,6 @@ test("Edit is back on desktop for a writable file, and saves into the working fo
   const res2 = await again;
   expect(res2.status()).toBe(200);
   expect(res2.request().headers()["if-match"]).toBe((await res.json()).sha);
-  expect(rooms).toEqual([]);
   // A base the file no longer holds is refused, in words.
   const stale = await request.put(`/api/p/${HUB_ID}/file?path=drafts/todo.md&base=${"0".repeat(64)}`, {
     headers: { "X-Bdrive-Desktop": "1" },
