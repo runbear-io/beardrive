@@ -355,6 +355,11 @@ func handleDesktopInit(w http.ResponseWriter, r *http.Request) {
 		Root  string `json:"root"`
 		Name  string `json:"name"`
 		Hooks *bool  `json:"hooks"` // default true: the Claude integration toggle
+		// Lazy: default true. Only this flow turns lazy mode on for a new
+		// mount; `bdrive init` stays eager (docs/v2-on-demand-and-mcp-fs.md
+		// task e5). The app lists every file, so a partial tree on disk is
+		// not a surprise here the way it is for an agent's grep.
+		Lazy *bool `json:"lazy"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
@@ -379,6 +384,7 @@ func handleDesktopInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hooks := req.Hooks == nil || *req.Hooks
+	lazy := req.Lazy == nil || *req.Lazy
 
 	onboarding.mu.Lock()
 	if onboarding.running {
@@ -395,7 +401,7 @@ func handleDesktopInit(w http.ResponseWriter, r *http.Request) {
 	onboarding.Err, onboarding.Project, onboarding.Org, onboarding.Joined, onboarding.Files = "", "", "", false, 0
 	onboarding.mu.Unlock()
 
-	go runDesktopInit(target, req.Name, settings, hooks)
+	go runDesktopInit(target, req.Name, settings, hooks, lazy)
 	writeDesktopJSON(w, map[string]any{"ok": true, "mount": target})
 }
 
@@ -404,7 +410,7 @@ func handleDesktopInit(w http.ResponseWriter, r *http.Request) {
 // and ignore seed, register agent hooks, then enroll + first cycle + daemon
 // through startSync. On failure it removes what it made (and only what it
 // made) so a retry starts clean.
-func runDesktopInit(target, name string, settings config.Settings, hooks bool) {
+func runDesktopInit(target, name string, settings config.Settings, hooks, lazy bool) {
 	createdFolder := false
 	// Whether THIS run turned the parent into a workspace root, so undo can
 	// hand it back: a connect that failed must not leave the user's folder
@@ -464,7 +470,14 @@ func runDesktopInit(target, name string, settings config.Settings, hooks bool) {
 	onboarding.Project, onboarding.Org, onboarding.Joined = p.ID, p.Org, !created
 	onboarding.mu.Unlock()
 
-	proj, err := config.SaveProject(target, config.Project{Volume: p.Name, Remote: remoteURL})
+	// Set before the first sync, so the join itself downloads only what lazy
+	// mode keeps local. A folder that already carries a project config keeps
+	// its own lazy block: connecting never flips an existing mount's mode.
+	lazyCfg := config.Lazy{Enabled: lazy}
+	if old, ok, _ := config.LoadProject(target); ok {
+		lazyCfg = old.Lazy
+	}
+	proj, err := config.SaveProject(target, config.Project{Volume: p.Name, Remote: remoteURL, Lazy: lazyCfg})
 	if err != nil {
 		undo(err)
 		return

@@ -367,7 +367,9 @@ volume's `.bdriveignore` instead of replacing it with the starter template.
 ### On-demand files (lazy mode)
 
 A project can be bigger than the disk you want to give it. With lazy mode on
-(`bdrive lazy on`, or `bdrive init --lazy` to start that way), this device
+(`bdrive lazy on`, or `bdrive init --lazy` to start that way; a folder
+connected from the Mac app starts this way unless you untick "Download files
+only when you open them"), this device
 downloads only the files at or under a size threshold (64 KiB by default) and
 everything in pinned folders (`bdrive pin docs`). Every other file stays on the
 hub. Its name, size and recent history stay available locally (and full history

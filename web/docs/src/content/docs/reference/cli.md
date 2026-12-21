@@ -196,7 +196,9 @@ actions.
 
 With lazy mode on, this device downloads only small files (64 KiB or less by
 default) and pinned folders. The other files stay on the hub until something
-reads them:
+reads them. `bdrive init` leaves it off unless you pass `--lazy`; a folder
+connected from the Mac app starts with it on, unless you untick "Download
+files only when you open them". Either way, `bdrive lazy off` turns it off:
 
 ```sh
 bdrive init --lazy            # join a project without downloading large files

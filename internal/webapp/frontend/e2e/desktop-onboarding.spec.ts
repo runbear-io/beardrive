@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
 
 // The onboarding wizard end to end (storyboard frames 2 and 5-9), against
 // TestE2EDesktopOnboarding (:8996): signed in, zero mounts, a fake hub and a
@@ -62,6 +63,9 @@ test("connecting reaches the success screen with the agent prompt", async ({ pag
   await page.goto("/setup/connect");
   await page.locator("#setup-root").fill(ROOT);
   await page.locator("#setup-name").fill("team");
+  // A new folder from the app keeps big files on the hub until opened; the
+  // user sees the choice and can untick it (the CLI's init stays eager).
+  await expect(page.getByLabel("Download files only when you open them")).toBeChecked();
   await expect(page.locator("#setup-go")).toBeEnabled();
   await page.locator("#setup-go").click();
 
@@ -95,6 +99,8 @@ test("connecting reaches the success screen with the agent prompt", async ({ pag
   const status = await (await page.request.get("/api/desktop/status")).json();
   expect(status.mounts.length).toBe(1);
   expect(status.mounts[0].path).toBe(ROOT + "/team");
+  const cfg = JSON.parse(readFileSync(ROOT + "/team/.bdrive/config.json", "utf8"));
+  expect(cfg.lazy?.enabled).toBe(true);
 });
 
 // The progress step, deterministically: it takes the folder name from the URL
