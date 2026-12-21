@@ -31,6 +31,7 @@ import { EditRail, type RestoreAnswer } from "./EditRail";
 import { Avatar } from "./PresenceBar";
 import { agoShort, byteLength, isMeetingNote, sectionAt, sections, wordCount } from "../lib/meeting";
 import type { CollabStatus } from "../lib/collab";
+import { localWrites } from "../lib/collabroute";
 
 /* The editors carry CodeMirror, TipTap/ProseMirror and the Yjs collaboration
    stack, none of which a reader needs, so they load when someone edits.
@@ -866,6 +867,9 @@ function EditView(props: Parameters<typeof FileView>[0]) {
   }, [path, visual]);
 
   const offline = collab === "offline";
+  // The Mac app left the room (hub unreachable): saves land on this Mac and
+  // sync when the hub is back. Reopen the file to edit live again.
+  const modeTag = collab === "live" ? "Live · " : collab === "solo" && localWrites ? "Offline · " : "";
   const label =
     offline && pending > 0
       ? `Offline · ${pending} ${pending === 1 ? "edit" : "edits"} pending`
@@ -874,12 +878,10 @@ function EditView(props: Parameters<typeof FileView>[0]) {
         : state === "saving"
           ? "Saving…"
           : state === "dirty"
-            ? collab === "live"
-              ? "Live · unsaved"
-              : "Unsaved"
+            ? (modeTag ? modeTag + "unsaved" : "Unsaved")
             : state === "error"
               ? "Not saved — still trying"
-              : (collab === "live" ? "Live · " : "") + "saved" + (savedAt ? " " + agoShort(savedAt) : "");
+              : modeTag + "saved" + (savedAt ? " " + agoShort(savedAt) : "");
   // The room lists this account too, and the presence bar beside it already
   // shows "you": drawn here as well, one person read as two ("AK AK").
   const myName = props.me?.name;

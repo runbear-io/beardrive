@@ -1,6 +1,6 @@
 package main
 
-// E2E harness for desktop-comments.spec.ts: the sidecar on :8998 in front of
+// E2E harness for desktop-comments.spec.ts and desktop-live.spec.ts: the sidecar on :8998 in front of
 // a REAL webapp.Server hub on :8999 (real BuiltinAuth, OrgDB, ProjectDB,
 // comment storage), because comments live only on the hub and a fake would
 // prove nothing about the wire. Gated like the other desktop harnesses
@@ -23,13 +23,15 @@ import (
 	"github.com/runbear-io/beardrive/internal/remote"
 	"github.com/runbear-io/beardrive/internal/store"
 	"github.com/runbear-io/beardrive/internal/webapp"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
 	e2eCommentsApp = "127.0.0.1:8998"
 	e2eCommentsHub = "127.0.0.1:8999"
 	// The spec reads comments straight off the hub with this token.
-	e2eCommentsToken = "tok-e2e-comments"
+	e2eCommentsToken    = "tok-e2e-comments"
+	e2eCommentsPassword = "e2e-comments-pass"
 )
 
 func TestE2EDesktopComments(t *testing.T) {
@@ -59,8 +61,15 @@ func TestE2EDesktopComments(t *testing.T) {
 	const member, filePath = "bob@x.io", "notes/plan.md"
 	sum := sha256.Sum256([]byte(e2eCommentsToken))
 	now := time.Now().UTC()
+	// desktop-live.spec.ts signs in on the hub as a browser: a socket carries
+	// the session cookie, never a header a test could add.
+	pass, err := bcrypt.GenerateFromPassword([]byte(e2eCommentsPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
 	authJSON, _ := json.Marshal(map[string]any{
-		"users":  []map[string]any{{"id": "u-bob", "email": member, "name": "Bob", "status": "active", "created": now}},
+		"users": []map[string]any{{"id": "u-bob", "email": member, "name": "Bob", "status": "active", "created": now,
+			"pass": string(pass)}},
 		"tokens": []map[string]any{{"hash": hex.EncodeToString(sum[:]), "user": "u-bob", "device": "bob-mac", "created": now}},
 	})
 	authPath := filepath.Join(hubHome, "auth.json")
@@ -88,17 +97,33 @@ func TestE2EDesktopComments(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// One file, journaled on the hub and in the Mac's volume store alike.
+	// The files, journaled on the hub and in the Mac's volume store alike:
+	// the comments file, and one per desktop-live.spec.ts test (no daemon
+	// runs here, so a file one test changed on the hub never reaches the
+	// Mac's disk, and the next test must not start from that split).
 	body := []byte("# Plan\n\nShip the comments panel.\n")
-	bs := sha256.Sum256(body)
-	blob := hex.EncodeToString(bs[:])
-	op := journal.Op{Seq: 1, Lamport: 1, Time: now, Device: "seed", Kind: journal.KindPut,
-		Path: filePath, Blob: blob, Size: int64(len(body)), User: member}
+	files := []struct {
+		path string
+		body []byte
+	}{
+		{filePath, body},
+		{"notes/live.md", []byte("# Live\n\nBoth editors type here.\n")},
+		{"notes/solo.md", []byte("# Solo\n\nThe hub is down.\n")},
+		{"notes/drop.md", []byte("# Drop\n\nThe hub goes away mid-edit.\n")},
+	}
+	var ops []journal.Op
+	for i, f := range files {
+		sum := sha256.Sum256(f.body)
+		ops = append(ops, journal.Op{Seq: int64(i + 1), Lamport: int64(i + 1), Time: now, Device: "seed",
+			Kind: journal.KindPut, Path: f.path, Blob: hex.EncodeToString(sum[:]), Size: int64(len(f.body)), User: member})
+	}
 	hubStore := filepath.Join(hubHome, "storage")
 	os.MkdirAll(filepath.Join(hubStore, p.ID, "journal"), 0o755)
 	os.MkdirAll(filepath.Join(hubStore, p.ID, "blobs"), 0o755)
-	os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", blob), body, 0o644)
-	line, err := journal.Marshal([]journal.Op{op})
+	for i, f := range files {
+		os.WriteFile(filepath.Join(hubStore, p.ID, "blobs", ops[i].Blob), f.body, 0o644)
+	}
+	line, err := journal.Marshal(ops)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +136,9 @@ func TestE2EDesktopComments(t *testing.T) {
 		Root: backend, Projects: projects, Auth: auth,
 		Dir:    webapp.LocalDirectory{OrgDB: orgs},
 		Device: webapp.Identity{ID: "hub", Name: "hub"},
+		// The co-editing room (desktop-live.spec.ts): its routes exist only
+		// on a hub that takes writes.
+		Upload: webapp.UploadConfig{Enabled: true},
 	}
 	go http.Serve(hubLn, hubSrv.Handler())
 
@@ -119,7 +147,9 @@ func TestE2EDesktopComments(t *testing.T) {
 	const mountID = "m-e2e-comments"
 	folder := filepath.Join(root, "folder")
 	os.MkdirAll(filepath.Join(folder, "notes"), 0o755)
-	os.WriteFile(filepath.Join(folder, filePath), body, 0o644)
+	for _, f := range files {
+		os.WriteFile(filepath.Join(folder, f.path), f.body, 0o644)
+	}
 	remoteURL := hubURL + "/p/" + p.ID
 	if _, err := config.SaveProject(folder, config.Project{ID: mountID, Remote: remoteURL}); err != nil {
 		t.Fatal(err)
@@ -138,10 +168,12 @@ func TestE2EDesktopComments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.PutBlobBytes(body); err != nil {
-		t.Fatal(err)
+	for _, f := range files {
+		if _, _, err := st.PutBlobBytes(f.body); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := st.AppendOps("seed", []journal.Op{op}); err != nil {
+	if err := st.AppendOps("seed", ops); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("desktop comments harness: app http://%s, hub %s, project %s", e2eCommentsApp, hubURL, p.ID)

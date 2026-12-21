@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1124,6 +1125,10 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 	if token == "" {
 		token = settings.Token
 	}
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		proxyHubSocket(w, r, server, token)
+		return
+	}
 	u := server + r.URL.Path
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
@@ -1172,6 +1177,47 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 		return
 	}
 	io.Copy(w, resp.Body)
+}
+
+// proxyHubSocket carries the co-editing socket (/ycollab) to the hub. The
+// request/response proxy above cannot: it drops the upgrade headers and has
+// no way to hand the connection over, so the room was never reachable from
+// the Mac app. ReverseProxy does both.
+//
+// A websocket is never preflighted, and loopback is reachable by every site
+// the user has open, so a page elsewhere could otherwise open this socket
+// with the device's token attached: the same Origin rule as originGuard.
+// The browser's Origin and cookies stay here — toward the hub this is a
+// native client presenting the device token, which is what the hub's
+// same-origin check (ygo checkOrigin) lets through.
+func proxyHubSocket(w http.ResponseWriter, r *http.Request, server, token string) {
+	if o := r.Header.Get("Origin"); o != "" {
+		if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+			http.Error(w, "cross-origin socket refused", http.StatusForbidden)
+			return
+		}
+	}
+	target, err := url.Parse(server)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Header.Del("Origin")
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("Authorization")
+			if token != "" && tokenGoesTo(server) {
+				pr.Out.Header.Set("Authorization", "Bearer "+token)
+			}
+			remote.ApplyClientVersionHeaders(pr.Out)
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			http.Error(w, "hub unreachable: "+err.Error(), http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(w, r)
 }
 
 // streaming reports whether this request is for a long-lived response, which
