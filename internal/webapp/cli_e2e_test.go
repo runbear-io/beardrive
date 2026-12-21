@@ -1346,3 +1346,48 @@ func TestCLIJoinNonEmptyFolderKeepsIgnoreFloor(t *testing.T) {
 		}
 	}
 }
+
+// A folder holding only a hidden file is not empty: the starter rules must
+// still cover the first scan, or the joiner's .env is journaled forever.
+func TestCLIJoinHiddenOnlyFolderKeepsIgnoreFloor(t *testing.T) {
+	hub := startTestHub(t)
+	first := newCLIEnvOn(t, hub)
+	owner := filepath.Join(t.TempDir(), "team")
+	if err := os.MkdirAll(owner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := first.run(owner, "init", "--name", "join-hidden", "--yes"); err != nil {
+		t.Fatalf("init owner: %v\n%s", err, out)
+	}
+	defer first.run(owner, "stop", owner)
+
+	second := newCLIEnvOn(t, hub)
+	joiner := filepath.Join(t.TempDir(), "joined")
+	if err := os.MkdirAll(joiner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(joiner, ".env"), []byte("TOKEN=not-a-real-one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := projectIDByName(t, first.browser, hub.URL, "join-hidden")
+	if out, err := second.run(joiner, "init", "--project", id, "--yes"); err != nil {
+		t.Fatalf("init joiner: %v\n%s", err, out)
+	}
+	defer second.run(joiner, "stop", joiner)
+	if out, err := second.run(joiner, "sync"); err != nil {
+		t.Fatalf("joiner sync: %v\n%s", err, out)
+	}
+	if out, err := first.run(owner, "sync"); err != nil {
+		t.Fatalf("owner sync: %v\n%s", err, out)
+	}
+	log, err := first.run(owner, "log", "-n", "0")
+	if err != nil {
+		t.Fatalf("owner log: %v\n%s", err, log)
+	}
+	if strings.Contains(log, ".env") {
+		t.Errorf("owner log shows the joiner's .env:\n%s", log)
+	}
+	if _, err := os.Stat(filepath.Join(owner, ".env")); err == nil {
+		t.Error("the joiner's .env reached the owner's folder")
+	}
+}

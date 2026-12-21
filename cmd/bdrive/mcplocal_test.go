@@ -970,28 +970,51 @@ func TestLocalMCPPathForgivesProjectName(t *testing.T) {
 	}
 }
 
-// Tools that change files never apply that forgiveness: project wiki with no
-// wiki/ folder, write wiki/plan.md must not create plan.md at the root, and
-// delete wiki/notes.md must not delete the root notes.md.
+// Tools that change files take the path literally: project wiki with no wiki/
+// folder, write wiki/plan.md creates wiki/plan.md (never the root plan.md),
+// and delete or move of wiki/notes.md touches nothing, hinting at notes.md.
 func TestLocalMCPWritesNeverForgiveProjectName(t *testing.T) {
 	m := testLocalMCP(t)
 	m.v.proj.Volume = "wiki"
 	ctx := context.Background()
 	notes := filepath.Join(m.v.root, "notes.md")
 	os.WriteFile(notes, []byte("keep\n"), 0o644)
-	if _, err := m.write(ctx, lWrite{Path: "wiki/plan.md", Content: "x"}); err == nil || !strings.Contains(err.Error(), "did you mean plan.md") {
+	if _, err := m.write(ctx, lWrite{Path: "wiki/plan.md", Content: "x"}); err != nil {
 		t.Fatalf("write wiki/plan.md: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(m.v.root, "plan.md")); err == nil {
 		t.Fatal("write was redirected to the root plan.md")
 	}
+	if b, err := os.ReadFile(filepath.Join(m.v.root, "wiki", "plan.md")); err != nil || string(b) != "x" {
+		t.Fatalf("wiki/plan.md: %q, %v", b, err)
+	}
+	m.v.refresh()
 	if _, err := m.delete(ctx, lPath{Path: "wiki/notes.md"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
 		t.Fatalf("delete wiki/notes.md: %v", err)
 	}
-	if _, err := m.move(ctx, lMove{From: "wiki/notes.md", To: "n2.md"}); err == nil {
-		t.Fatal("move wiki/notes.md must be refused")
+	if _, err := m.move(ctx, lMove{From: "wiki/notes.md", To: "n2.md"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
+		t.Fatalf("move wiki/notes.md: %v", err)
+	}
+	if _, err := m.edit(ctx, lEdit{Path: "wiki/notes.md", OldString: "keep", NewString: "gone"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
+		t.Fatalf("edit wiki/notes.md: %v", err)
 	}
 	if b, err := os.ReadFile(notes); err != nil || string(b) != "keep\n" {
 		t.Fatalf("root notes.md changed: %q, %v", b, err)
+	}
+}
+
+// v2 before #452 created docs/README.md in a project named docs; #452 refused
+// it with no override. The write tools take the path as given.
+func TestLocalMCPWriteIntoFolderNamedLikeProject(t *testing.T) {
+	m := testLocalMCP(t)
+	m.v.proj.Volume = "docs"
+	if _, err := m.write(context.Background(), lWrite{Path: "docs/README.md", Content: "# docs\n"}); err != nil {
+		t.Fatalf("write docs/README.md: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(m.v.root, "docs", "README.md")); err != nil || string(b) != "# docs\n" {
+		t.Fatalf("docs/README.md: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "README.md")); err == nil {
+		t.Fatal("write landed on the root README.md")
 	}
 }

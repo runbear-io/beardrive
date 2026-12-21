@@ -84,7 +84,7 @@ func (m *localMCP) comments(_ context.Context, in lComments) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, err := m.strictPath(in.Path)
+	rel, err := cleanToolPath(in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +106,7 @@ func (m *localMCP) comments(_ context.Context, in lComments) (string, error) {
 }
 
 func (m *localMCP) comment(_ context.Context, in lComment) (string, error) {
-	rel, err := m.strictPath(in.Path)
+	rel, err := cleanToolPath(in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -122,6 +122,11 @@ func (m *localMCP) comment(_ context.Context, in lComment) (string, error) {
 		if in.Thread == "" && errors.As(err, &he) && he.code == http.StatusNotFound && m.v.sess.Writable(rel) == nil {
 			if fi, serr := os.Lstat(filepath.Join(m.v.root, filepath.FromSlash(rel))); serr == nil && fi.Mode().IsRegular() {
 				return "", fmt.Errorf("%s is not on the hub yet — retry in a few seconds", rel)
+			}
+		}
+		if in.Thread == "" && errors.As(err, &he) && he.code == http.StatusNotFound {
+			if hint := m.didYouMean(rel); hint != "" {
+				return "", fmt.Errorf("%v%s", err, hint)
 			}
 		}
 		return "", err

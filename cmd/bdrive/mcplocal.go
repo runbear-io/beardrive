@@ -238,25 +238,20 @@ func (m *localMCP) toolPath(p string) (string, error) {
 	return rest, nil
 }
 
-// pathGuess is strictPath's refusal; callers pass it through as is rather
-// than folding it into their generic "name a file" error.
-type pathGuess string
-
-func (e pathGuess) Error() string { return string(e) }
-
-// strictPath is for every tool that changes something (or names a version):
-// a path the read tools would forgive is refused with the guess, never
-// redirected, since "wiki/notes.md" silently becoming "notes.md" deletes or
-// overwrites a file the agent never named.
-func (m *localMCP) strictPath(p string) (string, error) {
-	rel, err := cleanToolPath(p)
-	if err != nil {
-		return rel, err
+// didYouMean is the hint for a not-found error from a tool that takes its
+// path literally (every tool that changes something, or names a version):
+// when the literal path is missing but the same path without the project's
+// own name as a leading folder names a file that exists, say so. It never
+// redirects.
+func (m *localMCP) didYouMean(rel string) string {
+	first, guess, ok := strings.Cut(rel, "/")
+	if !ok || first != m.v.proj.Volume {
+		return ""
 	}
-	if guess, _ := m.toolPath(p); guess != rel {
-		return "", pathGuess(fmt.Sprintf("%s: this project has no %s/ folder (paths are relative to the project root); did you mean %s?", p, strings.SplitN(rel, "/", 2)[0], guess))
+	if _, ok := m.v.files()[guess]; !ok {
+		return ""
 	}
-	return rel, nil
+	return fmt.Sprintf(" (paths are relative to the project root; did you mean %s?)", guess)
 }
 
 func (m *localMCP) list(_ context.Context, in lList) (string, error) {
@@ -861,10 +856,7 @@ func (m *localMCP) put(rel string, content []byte, base string) (out string, err
 }
 
 func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
-	rel, err := m.strictPath(in.Path)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" || strings.HasSuffix(in.Path, "/") {
 		return "", fmt.Errorf("name a file to write")
 	}
@@ -887,10 +879,7 @@ func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
 }
 
 func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
-	rel, err := m.strictPath(in.Path)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to edit")
 	}
@@ -902,7 +891,7 @@ func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
 		return "", err
 	}
 	if !exists {
-		return "", fmt.Errorf("%s: no such file", rel)
+		return "", fmt.Errorf("%s: no such file%s", rel, m.didYouMean(rel))
 	}
 	if err := staleSHA(rel, in.SHA, sha); err != nil {
 		return "", err
@@ -933,10 +922,7 @@ func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
 }
 
 func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
-	rel, err := m.strictPath(in.Path)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to delete")
 	}
@@ -944,7 +930,7 @@ func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
 	fi, err := os.Lstat(abs)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, known := m.v.ix.Files[rel]; !known {
-			return "", fmt.Errorf("%s: no such file", rel)
+			return "", fmt.Errorf("%s: no such file%s", rel, m.didYouMean(rel))
 		}
 		// Lazy mode never reads an absent file as deleted: download it, then
 		// rm it like any synced file.
@@ -1012,17 +998,11 @@ func (m *localMCP) hydrate(ctx context.Context, rel string) (os.FileInfo, error)
 // delete(from) with one blob, which the large-delete hold counts as a move,
 // not a loss — the same two ops the hub's move journals.
 func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
-	from, err := m.strictPath(in.From)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	from, err := cleanToolPath(in.From)
 	if err != nil || from == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
-	to, err := m.strictPath(in.To)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	to, err := cleanToolPath(in.To)
 	if err != nil || to == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
@@ -1037,7 +1017,7 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 	fi, err := os.Lstat(absFrom)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, known := m.v.ix.Files[from]; !known {
-			return "", fmt.Errorf("no such file: %s", from)
+			return "", fmt.Errorf("no such file: %s%s", from, m.didYouMean(from))
 		}
 		// On the hub: hydrated (design §3.3) only once every check on `to`
 		// has passed, so a refused move downloads nothing.
@@ -1175,10 +1155,7 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 }
 
 func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
-	rel, err := m.strictPath(in.Path)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file")
 	}
@@ -1215,16 +1192,13 @@ func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
 		n++
 	}
 	if n == 0 {
-		return "", fmt.Errorf("%s has no history on this device", rel)
+		return "", fmt.Errorf("%s has no history on this device%s", rel, m.didYouMean(rel))
 	}
 	return sb.String(), nil
 }
 
 func (m *localMCP) restore(ctx context.Context, in lRestore) (string, error) {
-	rel, err := m.strictPath(in.Path)
-	if _, ok := err.(pathGuess); ok {
-		return "", err
-	}
+	rel, err := cleanToolPath(in.Path)
 	if err != nil || rel == "" || len(in.SHA) < 8 {
 		return "", fmt.Errorf("name a file and a sha from history")
 	}
@@ -1271,7 +1245,7 @@ func (m *localMCP) restore(ctx context.Context, in lRestore) (string, error) {
 			return msg, nil
 		}
 	}
-	return "", fmt.Errorf("no version of %s with sha %s (see history)", rel, in.SHA)
+	return "", fmt.Errorf("no version of %s with sha %s (see history)%s", rel, in.SHA, m.didYouMean(rel))
 }
 
 // mcpServeRun is `bdrive mcp` with no subcommand.
