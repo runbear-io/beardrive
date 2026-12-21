@@ -28,6 +28,7 @@ One binary, `bdrive` — the CLI, the sync daemon, and the web server.
 | `bdrive lazy [on\|off]` | On-demand files on this device: files over `--threshold` (default 64 KiB) outside pinned folders stay on the hub until read; `--cache-max` (default 2 GiB) caps what reads keep. No argument prints the setting. `bdrive init --lazy` turns it on before the first download |
 | `bdrive pin` / `bdrive unpin <folder\|file>...` | In lazy mode, keep a folder or one file fully downloaded (for builds, editors, `git`, offline work); bare `bdrive pin` lists the pins |
 | `bdrive open [--no-launch] [--allow-large] <file>...` | Put a file kept on the hub onto disk and open it (`--no-launch`: disk only; `--allow-large`: also files over 100 MiB) |
+| `bdrive free <file\|folder>...` | Take downloaded files off disk; they stay on the hub (lazy mode only) |
 | `bdrive cat <file>...` | Print a synced file — from disk, the local cache, or the hub |
 | `bdrive ls [-R] [folder]` | List a synced folder as the project holds it; files kept on the hub are marked `(on hub)` |
 | `bdrive sync [folder]` | Run one sync cycle now. Refuses folders this device never `init`ed and folders paused by `bdrive stop`. `--note <text>` stamps session context onto changes; `--note-ttl` (default 30m) bounds it, and a plain `bdrive sync` with no `--note` clears it. `--prune` also removes from the hub what `.bdriveignore` now excludes (files stay on disk everywhere). `--confirm-deletes` syncs deletes held because more than the mount's `delete_limit` (default 20) went missing within 10 minutes. `--hook <label>` is agent-hook plumbing: it also reports the files teammates changed since the agent's last turn |
@@ -203,6 +204,7 @@ bdrive lazy                   # setting, and how many files stay on the hub
 bdrive pin build-inputs       # keep a folder fully downloaded
 bdrive pin exports/deck.html  # ...or one file
 bdrive open exports/deck.html # put one on disk now and open it
+bdrive free exports/deck.html # take it off disk again; it stays on the hub
 bdrive ls exports             # list it, hub-only files marked (on hub)
 bdrive cat exports/deck.html  # read one: disk, then cache, then hub
 bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
@@ -227,6 +229,10 @@ bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
   it is kept and synced as your edit. It writes the version this device last
   synced; run `bdrive sync` first to start from a teammate's newest save.
   Agents use `bdrive open --no-launch`.
+- `bdrive free` takes a downloaded file off disk again, or every clean large
+  file under a folder. It records nothing in the project's history, so no
+  teammate sees a change. It keeps (and names) a file with local changes, one
+  not on the hub yet, a pinned one, and one at or under the threshold.
 - A pin follows a rename, a teammate's or yours: when its file (or its whole
   folder) moves, `.bdrive/config.json` is rewritten to the new path and the
   file is downloaded there. A rename and an edit made at once cannot be
@@ -238,7 +244,7 @@ bdrive grep 'Q3 revenue'      # local files + cache + a paged search on the hub
   `"<path>" is larger than this device downloads (100 MiB)`.
   `bdrive open --allow-large <path>` downloads one anyway.
 - Files already on disk stay on disk. Lazy mode controls downloads; it never
-  removes your files.
+  removes your files on its own (only `bdrive free` does, when you ask).
 
 ### `bdrive stale` — find the docs your code has outgrown
 
