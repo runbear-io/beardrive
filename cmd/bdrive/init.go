@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -397,10 +398,14 @@ the folder was renamed or moved.`,
 			if err != nil {
 				return err
 			}
-			// A joiner whose project already has rules gets them on the first
-			// pull; seeding the starter too would journal a second version of
-			// the file and report it as an upload and an adoption.
-			if !config.SharedVolumeHasIgnoreState(remoteURL, proj.ID) && (created || !hubHasIgnore(server, settings.Token, p.ID)) {
+			// The starter is the floor the first scan runs under, which comes
+			// before the pull that brings the project's own rules. So it is
+			// skipped only for a joiner with nothing to scan — an empty folder
+			// joining a project that has rules — where seeding it would only
+			// journal a second version of the file ("uploading 1 files",
+			// "adopted: 1"). Any file in the folder keeps it: without it a
+			// first scan journals .env and node_modules/ forever.
+			if !config.SharedVolumeHasIgnoreState(remoteURL, proj.ID) && (created || folderHasFiles(folder) || !hubHasIgnore(server, settings.Token, p.ID)) {
 				ignorePath := filepath.Join(folder, ".bdriveignore")
 				if _, err := os.Stat(ignorePath); os.IsNotExist(err) {
 					if err := os.WriteFile(ignorePath, []byte(starterIgnore), 0o644); err != nil {
@@ -891,6 +896,27 @@ func serverDo(method, url, token string, body []byte) (*http.Response, error) {
 func httpBodyError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 	return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+}
+
+// folderHasFiles reports whether anything but directories lives under folder,
+// outside its .bdrive/ settings. It stops at the first file; an unreadable
+// folder counts as having files, so the starter rules stay.
+func folderHasFiles(folder string) bool {
+	found := false
+	err := filepath.WalkDir(folder, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != folder && d.Name() == ".bdrive" && filepath.Dir(p) == folder {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		found = true
+		return fs.SkipAll
+	})
+	return found || err != nil
 }
 
 // hubHasIgnore reports whether the project's latest op on .bdriveignore is a

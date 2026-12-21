@@ -969,3 +969,29 @@ func TestLocalMCPPathForgivesProjectName(t *testing.T) {
 		t.Fatal("read through a real ux2proj/ folder must not be redirected")
 	}
 }
+
+// Tools that change files never apply that forgiveness: project wiki with no
+// wiki/ folder, write wiki/plan.md must not create plan.md at the root, and
+// delete wiki/notes.md must not delete the root notes.md.
+func TestLocalMCPWritesNeverForgiveProjectName(t *testing.T) {
+	m := testLocalMCP(t)
+	m.v.proj.Volume = "wiki"
+	ctx := context.Background()
+	notes := filepath.Join(m.v.root, "notes.md")
+	os.WriteFile(notes, []byte("keep\n"), 0o644)
+	if _, err := m.write(ctx, lWrite{Path: "wiki/plan.md", Content: "x"}); err == nil || !strings.Contains(err.Error(), "did you mean plan.md") {
+		t.Fatalf("write wiki/plan.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.v.root, "plan.md")); err == nil {
+		t.Fatal("write was redirected to the root plan.md")
+	}
+	if _, err := m.delete(ctx, lPath{Path: "wiki/notes.md"}); err == nil || !strings.Contains(err.Error(), "did you mean notes.md") {
+		t.Fatalf("delete wiki/notes.md: %v", err)
+	}
+	if _, err := m.move(ctx, lMove{From: "wiki/notes.md", To: "n2.md"}); err == nil {
+		t.Fatal("move wiki/notes.md must be refused")
+	}
+	if b, err := os.ReadFile(notes); err != nil || string(b) != "keep\n" {
+		t.Fatalf("root notes.md changed: %q, %v", b, err)
+	}
+}

@@ -449,12 +449,13 @@ func logCmd() *cobra.Command {
 			// mount (a file kept on the hub need not exist on disk).
 			if !config.IsMount(folder) {
 				if root, ok := findMountRoot(filepath.Dir(folder)); ok {
-					if pathFilter == "" {
-						rel, _ := filepath.Rel(root, folder)
-						pathFilter = filepath.ToSlash(rel)
-						if dirExists(folder) {
-							pathFilter += "/"
-						}
+					if pathFilter != "" {
+						return fmt.Errorf("%s is inside the project at %s: pass it or -p, not both", args[0], root)
+					}
+					rel, _ := filepath.Rel(root, folder)
+					pathFilter = filepath.ToSlash(rel)
+					if dirExists(folder) {
+						pathFilter += "/"
 					}
 					folder = root
 				}

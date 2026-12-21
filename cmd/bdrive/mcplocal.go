@@ -238,6 +238,27 @@ func (m *localMCP) toolPath(p string) (string, error) {
 	return rest, nil
 }
 
+// pathGuess is strictPath's refusal; callers pass it through as is rather
+// than folding it into their generic "name a file" error.
+type pathGuess string
+
+func (e pathGuess) Error() string { return string(e) }
+
+// strictPath is for every tool that changes something (or names a version):
+// a path the read tools would forgive is refused with the guess, never
+// redirected, since "wiki/notes.md" silently becoming "notes.md" deletes or
+// overwrites a file the agent never named.
+func (m *localMCP) strictPath(p string) (string, error) {
+	rel, err := cleanToolPath(p)
+	if err != nil {
+		return rel, err
+	}
+	if guess, _ := m.toolPath(p); guess != rel {
+		return "", pathGuess(fmt.Sprintf("%s: this project has no %s/ folder (paths are relative to the project root); did you mean %s?", p, strings.SplitN(rel, "/", 2)[0], guess))
+	}
+	return rel, nil
+}
+
 func (m *localMCP) list(_ context.Context, in lList) (string, error) {
 	dir, err := m.toolPath(in.Path)
 	if err != nil {
@@ -840,7 +861,10 @@ func (m *localMCP) put(rel string, content []byte, base string) (out string, err
 }
 
 func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
-	rel, err := m.toolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || rel == "" || strings.HasSuffix(in.Path, "/") {
 		return "", fmt.Errorf("name a file to write")
 	}
@@ -863,7 +887,10 @@ func (m *localMCP) write(ctx context.Context, in lWrite) (string, error) {
 }
 
 func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
-	rel, err := m.toolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to edit")
 	}
@@ -906,7 +933,10 @@ func (m *localMCP) edit(ctx context.Context, in lEdit) (string, error) {
 }
 
 func (m *localMCP) delete(ctx context.Context, in lPath) (string, error) {
-	rel, err := m.toolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file to delete")
 	}
@@ -982,11 +1012,17 @@ func (m *localMCP) hydrate(ctx context.Context, rel string) (os.FileInfo, error)
 // delete(from) with one blob, which the large-delete hold counts as a move,
 // not a loss — the same two ops the hub's move journals.
 func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
-	from, err := m.toolPath(in.From)
+	from, err := m.strictPath(in.From)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || from == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
-	to, err := m.toolPath(in.To)
+	to, err := m.strictPath(in.To)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || to == "" {
 		return "", fmt.Errorf("both from and to must name a file inside the project")
 	}
@@ -1139,7 +1175,10 @@ func (m *localMCP) move(ctx context.Context, in lMove) (string, error) {
 }
 
 func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
-	rel, err := m.toolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || rel == "" {
 		return "", fmt.Errorf("name a file")
 	}
@@ -1182,7 +1221,10 @@ func (m *localMCP) history(ctx context.Context, in lHistory) (string, error) {
 }
 
 func (m *localMCP) restore(ctx context.Context, in lRestore) (string, error) {
-	rel, err := m.toolPath(in.Path)
+	rel, err := m.strictPath(in.Path)
+	if _, ok := err.(pathGuess); ok {
+		return "", err
+	}
 	if err != nil || rel == "" || len(in.SHA) < 8 {
 		return "", fmt.Errorf("name a file and a sha from history")
 	}

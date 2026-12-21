@@ -105,6 +105,12 @@ func TestLogPrintsNewestFirstByEditTime(t *testing.T) {
 	if want := []string{"c-middle.md"}; !equal(paths(byFile), want) {
 		t.Fatalf("log <file> = %v, want %v", paths(byFile), want)
 	}
+	both := logCmd()
+	both.SetOut(&bytes.Buffer{})
+	both.SetArgs([]string{filepath.Join(folder, "c-middle.md"), "-p", "a-oldest.md"})
+	if err := both.Execute(); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("log <file> -p: %v, want a refusal", err)
+	}
 }
 
 // A rename is one change, and `mv` preserves mtime — so before this, the put

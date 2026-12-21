@@ -1298,3 +1298,51 @@ func TestCLIJoinEmptyFolderUploadsNothing(t *testing.T) {
 		t.Errorf("joiner .bdriveignore = %q, want the team's", got)
 	}
 }
+
+// A joiner whose folder already holds files keeps the starter rules for its
+// first scan, even when the project has its own .bdriveignore: skipping the
+// seed there uploaded .env and node_modules/ before the team's rules arrived.
+func TestCLIJoinNonEmptyFolderKeepsIgnoreFloor(t *testing.T) {
+	hub := startTestHub(t)
+	first := newCLIEnvOn(t, hub)
+	owner := filepath.Join(t.TempDir(), "team")
+	if err := os.MkdirAll(owner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := first.run(owner, "init", "--name", "join-full", "--yes"); err != nil {
+		t.Fatalf("init owner: %v\n%s", err, out)
+	}
+	defer first.run(owner, "stop", owner)
+
+	second := newCLIEnvOn(t, hub)
+	joiner := filepath.Join(t.TempDir(), "joined")
+	if err := os.MkdirAll(filepath.Join(joiner, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(joiner, ".env"), []byte("TOKEN=not-a-real-one\n"), 0o644)
+	os.WriteFile(filepath.Join(joiner, "node_modules", "a.js"), []byte("x\n"), 0o644)
+	os.WriteFile(filepath.Join(joiner, "notes.md"), []byte("mine\n"), 0o644)
+	id := projectIDByName(t, first.browser, hub.URL, "join-full")
+	if out, err := second.run(joiner, "init", "--project", id, "--yes"); err != nil {
+		t.Fatalf("init joiner: %v\n%s", err, out)
+	}
+	defer second.run(joiner, "stop", joiner)
+	if out, err := second.run(joiner, "sync"); err != nil {
+		t.Fatalf("joiner sync: %v\n%s", err, out)
+	}
+	if out, err := first.run(owner, "sync"); err != nil {
+		t.Fatalf("owner sync: %v\n%s", err, out)
+	}
+	log, err := first.run(owner, "log", "-n", "0")
+	if err != nil {
+		t.Fatalf("owner log: %v\n%s", err, log)
+	}
+	if !strings.Contains(log, "notes.md") {
+		t.Fatalf("joiner's notes.md never reached the owner:\n%s", log)
+	}
+	for _, leaked := range []string{".env", "node_modules/"} {
+		if strings.Contains(log, leaked) {
+			t.Errorf("owner log shows %s from the joiner:\n%s", leaked, log)
+		}
+	}
+}
