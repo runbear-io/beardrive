@@ -29,7 +29,10 @@ import (
 //  1. record the free (freeing-<mount>.json), then rename the file to
 //     .bdrive-tmp-free-<rel-hash> beside it — the scanner skips the prefix,
 //     and a save after this lands at the real path;
-//  2. re-hash the aside copy; if the real path came back, or the aside's
+//  2. re-hash the aside copy — or, when it is the very file Free hashed
+//     before taking the flock (same inode, size and mtime), take that hash,
+//     so freeing a multi-GB file never stalls the daemon for a read of it;
+//     if the real path came back, or the aside's
 //     bytes are not the cached blob, or it changed after the hash (a writer
 //     with an open fd), put the bytes back (a recreated real path wins; the
 //     aside becomes a conflict copy unless it is the pushed blob) and refuse;
@@ -44,6 +47,7 @@ const freeAsidePrefix = ".bdrive-tmp-free-"
 
 // Steps Free reports to freeHook (tests inject writes and crashes there).
 const (
+	freeStepPrehash = "prehash" // hashed before the flock (abs only)
 	freeStepChecked = "checked" // fingerprint checked, nothing moved yet
 	freeStepAside   = "aside"   // renamed aside
 	freeStepHashed  = "hashed"  // aside re-hashed
@@ -65,6 +69,7 @@ type FreeResult struct {
 // off disk. A refused file is a result with a Reason, not an error; an error
 // is a path the project does not hold, lazy mode being off, or I/O.
 func (s *Session) Free(paths []string) ([]FreeResult, error) {
+	pre := s.prehashFrees(paths)
 	unlock, err := s.Store.Lock()
 	if err != nil {
 		return nil, fmt.Errorf("lock volume: %w", err)
@@ -95,7 +100,7 @@ func (s *Session) Free(paths []string) ([]FreeResult, error) {
 		if _, ok, err := s.Store.CacheAt(mount, rel); err != nil {
 			return out, err
 		} else if ok {
-			r, err := s.freeOne(rel, proj.Lazy, pushedSeq)
+			r, err := s.freeOne(rel, proj.Lazy, pushedSeq, pre)
 			if err != nil {
 				return out, err
 			}
@@ -131,7 +136,7 @@ func (s *Session) Free(paths []string) ([]FreeResult, error) {
 		}
 		slices.Sort(files)
 		for _, p := range files {
-			r, err := s.freeOne(p, proj.Lazy, pushedSeq)
+			r, err := s.freeOne(p, proj.Lazy, pushedSeq, pre)
 			if err != nil {
 				return out, err
 			}
@@ -141,11 +146,68 @@ func (s *Session) Free(paths []string) ([]FreeResult, error) {
 	return out, nil
 }
 
+// prehashed is a file Free hashed before taking the flock, and its stat
+// after that hash.
+type prehashed struct {
+	sum string
+	fi  os.FileInfo
+}
+
+// prehashFrees hashes, without the volume flock, every file Free is about
+// to consider, so the read of a big file never holds up the daemon's cycles.
+// It is only a hint: anything it cannot read, or that moved while it read,
+// is left out and freeOne hashes it under the flock as before.
+func (s *Session) prehashFrees(paths []string) map[string]prehashed {
+	proj, _, err := config.LoadProject(s.Folder)
+	if err != nil || !proj.Lazy.Enabled {
+		return nil
+	}
+	mount := s.mountID()
+	out := map[string]prehashed{}
+	for _, rel := range paths {
+		rel = strings.Trim(rel, "/")
+		if rel != "" && (!journal.SafePath(rel) || neverSync(rel)) {
+			continue
+		}
+		var sub map[string]store.CachedFile
+		if c, ok, err := s.Store.CacheAt(mount, rel); err == nil && ok {
+			sub = map[string]store.CachedFile{rel: c}
+		} else if rel == "" {
+			sub, _ = s.Store.LoadCacheReadOnly(mount)
+		} else {
+			sub, _ = s.Store.Subtree(mount, rel)
+		}
+		for p, c := range sub {
+			if c.Link != "" || strings.Contains(filepath.Base(p), conflictMarker) || !proj.Lazy.Applies(p, c.Size) {
+				continue
+			}
+			abs := filepath.Join(s.Folder, filepath.FromSlash(p))
+			fi1, err := os.Lstat(abs)
+			if err != nil || !cachedPathMatches(abs, fi1, c) {
+				continue
+			}
+			sum, err := hashFileUnderRoot(s.Folder, abs)
+			if err != nil || sum != c.Blob {
+				continue
+			}
+			fi2, err := os.Lstat(abs)
+			if err != nil || !sameStat(fi1, fi2) {
+				continue
+			}
+			out[p] = prehashed{sum: sum, fi: fi2}
+			_ = freeAt(freeStepPrehash, abs, "")
+		}
+	}
+	return out
+}
+
+// sameStat: one file (inode), unchanged size and mtime.
+func sameStat(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 // freeOne runs the steps for one tracked file. The caller holds the flock.
-// ponytail: the re-hash runs under the flock, so freeing a multi-GB file
-// stalls the daemon's cycles for one read of it; hash unlocked first if that
-// shows.
-func (s *Session) freeOne(rel string, lazy config.Lazy, pushedSeq int64) (FreeResult, error) {
+func (s *Session) freeOne(rel string, lazy config.Lazy, pushedSeq int64, pre map[string]prehashed) (FreeResult, error) {
 	mount := s.mountID()
 	c, _, err := s.Store.CacheAt(mount, rel)
 	if err != nil {
@@ -201,7 +263,17 @@ func (s *Session) freeOne(rel string, lazy config.Lazy, pushedSeq int64) (FreeRe
 
 	// 2. Re-hash, and check nothing moved.
 	before, _ := os.Lstat(aside)
-	sum, herr := hashFileUnderRoot(s.Folder, aside)
+	var sum string
+	var herr error
+	if p, ok := pre[rel]; ok && before != nil && sameStat(p.fi, before) {
+		// The aside is the file prehashFrees read, untouched since: a rename
+		// keeps the inode, and any write moves the mtime.
+		// ponytail: trusts size+mtime+inode like the scanner does; a writer
+		// that restores the mtime after an equal-size write slips past.
+		sum = p.sum
+	} else {
+		sum, herr = hashFileUnderRoot(s.Folder, aside)
+	}
 	if err := freeAt(freeStepHashed, abs, aside); err != nil {
 		return r, err
 	}
