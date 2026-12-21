@@ -464,7 +464,7 @@ func (m *localMCP) nowSHA(rel string) (string, error) {
 		}
 		return hex.EncodeToString(h.Sum(nil)), nil
 	} else if _, lerr := os.Lstat(abs); lerr == nil {
-		return "", fmt.Errorf("%s is not a regular file", rel)
+		return "", kinded(errBadPath, "%s is not a regular file", rel)
 	}
 	if err := m.v.refresh(); err != nil {
 		return "", err
@@ -509,7 +509,7 @@ func (m *localMCP) swapIn(rel, abs, tmp, base, ours string) (err error, stuck bo
 		}
 		if err := os.Link(tmp, abs); err != nil {
 			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("%s appeared while you were changing it; nothing was written — read it again", rel), false
+				return kinded(errConflict, "%s appeared while you were changing it; nothing was written — read it again", rel), false
 			}
 			return err, false
 		}
@@ -533,11 +533,11 @@ func (m *localMCP) swapIn(rel, abs, tmp, base, ours string) (err error, stuck bo
 		// (a rename, an in-place copy) could destroy a save made since. Our
 		// refused bytes stay at abs, held back from sync by the quarantine
 		// put recorded before the swap; the other version is kept visibly.
-		return fmt.Errorf("%s changed while you were changing it, and putting the other version back failed (%v). Your refused change is still in %s but will NOT sync until the file changes; the other version is at %s — merge by hand", rel, err, rel, keepDisplaced(abs, tmp)), true
+		return kinded(errConflict, "%s changed while you were changing it, and putting the other version back failed (%v). Your refused change is still in %s but will NOT sync until the file changes; the other version is at %s — merge by hand", rel, err, rel, keepDisplaced(abs, tmp)), true
 	}
 	if back, _ := fileSHA(tmp); back != ours {
 		// abs was saved AGAIN between the two swaps: that save is now at tmp.
-		return fmt.Errorf("%s is being changed by something else right now; nothing was written, and a version saved during the check is at %s", rel, keepDisplaced(abs, tmp)), false
+		return kinded(errConflict, "%s is being changed by something else right now; nothing was written, and a version saved during the check is at %s", rel, keepDisplaced(abs, tmp)), false
 	}
 	return changedErr(rel, prev), false
 }
@@ -651,11 +651,33 @@ func keepDisplaced(abs, tmp string) string {
 	return kept
 }
 
+// Error kinds a caller (the desktop write route) maps to a status; the text
+// is unchanged, so MCP replies read exactly as before.
+var (
+	errConflict = errors.New("changed by another writer")
+	errBusy     = errors.New("project busy")
+	errBadPath  = errors.New("not a writable path")
+	// putLockWait is how long put waits out a sync cycle; a var for tests.
+	putLockWait = 30 * time.Second
+)
+
+type kindErr struct {
+	msg  string
+	kind error
+}
+
+func (e kindErr) Error() string        { return e.msg }
+func (e kindErr) Is(target error) bool { return target == e.kind }
+
+func kinded(kind error, format string, a ...any) error {
+	return kindErr{msg: fmt.Sprintf(format, a...), kind: kind}
+}
+
 func changedErr(rel, now string) error {
 	if now == "" {
-		return fmt.Errorf("%s was deleted while you were changing it; nothing was written", rel)
+		return kinded(errConflict, "%s was deleted while you were changing it; nothing was written", rel)
 	}
-	return fmt.Errorf("%s changed while you were changing it (now sha:%s); nothing was written — read it again and redo the change", rel, now)
+	return kinded(errConflict, "%s changed while you were changing it (now sha:%s); nothing was written — read it again and redo the change", rel, now)
 }
 
 func fileSHA(p string) (string, error) {
@@ -682,18 +704,18 @@ func (m *localMCP) put(rel string, content []byte, base string) (out string, err
 	// Containment BEFORE MkdirAll: MkdirAll follows symlinks, so checking
 	// after it would already have created folders outside the project.
 	if !store.UnderRoot(m.v.root, filepath.Dir(abs)) {
-		return "", fmt.Errorf("%s: not a path in this project", rel)
+		return "", kinded(errBadPath, "%s: not a path in this project", rel)
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
 	if !store.UnderRoot(m.v.root, filepath.Dir(abs)) {
-		return "", fmt.Errorf("%s: not a path in this project", rel)
+		return "", kinded(errBadPath, "%s: not a path in this project", rel)
 	}
 	mode := os.FileMode(0o644)
 	if fi, err := os.Lstat(abs); err == nil {
 		if !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("%s is not a regular file", rel)
+			return "", kinded(errBadPath, "%s is not a regular file", rel)
 		}
 		mode = fi.Mode().Perm()
 	}
@@ -758,9 +780,9 @@ func (m *localMCP) put(rel string, content []byte, base string) (out string, err
 	// swap verified, or our bytes are no longer at abs. If the swap back
 	// fails, or this process dies mid-way, the entry stays, and the refused
 	// bytes never sync, across restarts and whatever the file's permissions.
-	unlock, locked := m.v.sess.Store.LockWithin(30 * time.Second)
+	unlock, locked := m.v.sess.Store.LockWithin(putLockWait)
 	if !locked {
-		return "", fmt.Errorf("%s: a sync cycle kept this project busy; nothing was written — try again", rel)
+		return "", kinded(errBusy, "%s: a sync cycle kept this project busy; nothing was written — try again", rel)
 	}
 	// The same bytes already held back at this path belong to an earlier
 	// attempt that could not be undone: this attempt must not take over —

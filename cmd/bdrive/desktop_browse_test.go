@@ -426,7 +426,12 @@ func TestDesktopHistoryMergesUnpushedLocalOps(t *testing.T) {
 	const mountID = "m-hist-merge"
 	const hubID = "33334444-5555-4666-8777-888899990000"
 
-	now := time.Now().UTC().Truncate(time.Second)
+	// A fixed noon, not the wall clock: every op sits minutes to hours before
+	// `now`, and the summary buckets them by the dates the (fake) hub
+	// answers, so a real clock just past UTC midnight moved "-5 min" into
+	// yesterday's bar and failed the today check. Nothing here reads the
+	// clock any more.
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	today := now.Format("2006-01-02")
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
 	tHubNew := now.Add(-20 * time.Minute)
