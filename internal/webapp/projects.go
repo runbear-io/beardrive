@@ -79,6 +79,9 @@ func (p Project) level() string {
 // let the hub decide.
 var projectIDRe = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|p-[0-9a-f]{8})$`)
 
+// ValidProjectID reports whether id has the shape of a hub project id.
+func ValidProjectID(id string) bool { return projectIDRe.MatchString(id) }
+
 // iconRe validates the *shape* of an icon name only. The list of icons a
 // project may pick from lives in the frontend (shell.tsx's PROJECT_ICONS) —
 // the server stores whatever kebab-case name it's given and the UI falls back

@@ -97,6 +97,18 @@ fn classify(status: Option<u16>) -> Option<Readiness> {
     }
 }
 
+/// Whether :8990 belongs to someone else. `ours` = our child printed its
+/// listening line and has not exited.
+fn port_taken(ours: bool, ready: Option<Readiness>) -> bool {
+    match ready {
+        Some(Readiness::Squatter) => true,
+        // Something answered 200 but our sidecar never bound (or died):
+        // whatever answered is not ours, however friendly it looks.
+        Some(Readiness::Ours) => !ours,
+        None => false,
+    }
+}
+
 /// Wait for OUR sidecar to answer: the probe carries this launch's token, so
 /// a squatter on the port is told apart instead of counted as ready.
 fn wait_ready() -> Option<Readiness> {
@@ -440,9 +452,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![prime_folder_access])
         .setup(|app| {
             app.set_menu(app_menu(app.handle())?)?;
+            let (bound_tx, bound_rx) = std::sync::mpsc::channel::<()>();
             let child = Command::new(bdrive_path())
                 .args(["desktop", "--addr", ADDR, "--token-stdin"])
                 .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()
                 .ok()
                 .map(|mut c| {
@@ -455,10 +469,41 @@ fn main() {
                         let _ = writeln!(stdin, "{}", token());
                         let _ = stdin.flush();
                     }
+                    // The sidecar prints "BearDrive Desktop on …" only after
+                    // its listen succeeded, so that line is proof the port is
+                    // OURS. Keep draining (and echoing) its stdout after, so
+                    // a full pipe never blocks it.
+                    if let Some(out) = c.stdout.take() {
+                        std::thread::spawn(move || {
+                            use std::io::BufRead;
+                            let mut tx = Some(bound_tx);
+                            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                                if line.starts_with("BearDrive Desktop on ") {
+                                    if let Some(tx) = tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                                println!("{line}");
+                            }
+                        });
+                    }
                     c
                 });
             app.manage(Sidecar(Mutex::new(child)));
-            if wait_ready() == Some(Readiness::Squatter) {
+            let bound = bound_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            let ready = wait_ready();
+            // A squatter that answers 200 to everything looks ready; what it
+            // cannot fake is OUR child having bound the port and still being
+            // alive.
+            let alive = app
+                .state::<Sidecar>()
+                .0
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if port_taken(bound && alive, ready) {
                 let _ = PORT_TAKEN.set(());
             }
 
@@ -558,6 +603,15 @@ mod tests {
         assert_eq!(classify(Some(401)), Some(Readiness::Squatter));
         assert_eq!(classify(Some(404)), Some(Readiness::Squatter));
         assert_eq!(classify(None), None);
+    }
+
+    #[test]
+    fn a_200_from_a_port_our_child_never_bound_is_taken() {
+        assert!(!port_taken(true, Some(Readiness::Ours)));
+        assert!(port_taken(false, Some(Readiness::Ours)));
+        assert!(port_taken(true, Some(Readiness::Squatter)));
+        assert!(port_taken(false, Some(Readiness::Squatter)));
+        assert!(!port_taken(false, None));
     }
 
     #[test]

@@ -158,7 +158,10 @@ func (a *desktopAuth) gate(h http.Handler) http.Handler {
 		case r.Method == http.MethodGet && r.URL.Path == "/desktop/auth":
 			a.swap(w, r)
 			return
-		case r.Method == http.MethodGet && desktopRawRe.MatchString(r.URL.Path):
+		// The ESCAPED path, because that is what ServeMux routes on: judged
+		// on the decoded one, /api/p/X%2Fraw%2Fy/<proxied route> looked like
+		// a raw-frame URL here while the mux sent it to a hub proxy.
+		case r.Method == http.MethodGet && desktopRawRe.MatchString(r.URL.EscapedPath()):
 			h.ServeHTTP(w, r)
 			return
 		case !a.authorized(r):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -423,4 +425,119 @@ func (l *lockedBuf) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
+}
+
+// The raw-route exemption must judge the path the MUX routes on. ServeMux
+// matches the escaped path, so a %2F inside {project} once made the decoded
+// path look like /api/p/X/raw/<t>/… to the gate while the mux sent it to a
+// PROXIED route — and proxyHub forwarded the decoded `..` path to the hub
+// with the device token. Neither request may get past the gate, and the hub
+// must never hear of them.
+func TestDesktopEscapedRawPathDoesNotSkipTheGate(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	var hits atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		io.WriteString(w, "HUBSECRET "+r.URL.String())
+	}))
+	defer hub.Close()
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "DEVICE-TOKEN-xyz9", Email: "a@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	app := httptest.NewServer(gatedDesktopHandler(testDesktopToken))
+	defer app.Close()
+	for _, p := range []string{
+		"/api/p/REAL%2Fraw%2Fx/ycollab/..%2F..%2F..%2Ffile?path=secret.md",
+		"/api/p/REAL%2Fraw%2Fx%2F..%2F..%2Ffile%3Fpath%3Dsecret.md%23/heat",
+	} {
+		resp, err := http.Get(app.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || strings.Contains(string(body), "HUBSECRET") {
+			t.Errorf("%s without a token: %d %q, want 401", p, resp.StatusCode, body)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub received %d request(s) from an unauthenticated caller", n)
+	}
+}
+
+// Defense in depth below the gate: even an authorized caller cannot steer a
+// project route at an arbitrary hub path. A {project} that is not a project
+// id is refused before any proxying, and the hub URL keeps the escaped path.
+func TestDesktopProxyRefusesBadProjectIDs(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	var got []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.EscapedPath())
+		io.WriteString(w, "{}")
+	}))
+	defer hub.Close()
+	if err := config.SaveSettings(config.Settings{Server: hub.URL, Token: "DEVICE-TOKEN-xyz9", Email: "a@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	app := httptest.NewServer(desktopHandler()) // carries the bearer
+	defer app.Close()
+	for _, p := range []string{
+		"/api/p/REAL%2Fraw%2Fx/ycollab/..%2F..%2F..%2Ffile?path=secret.md",
+		"/api/p/REAL%2F..%2F..%2Fapi%2Fx/heat",
+		"/api/p/not-a-project/heat",
+	} {
+		resp, err := http.Get(app.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: %d, want 404", p, resp.StatusCode)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("bad project ids reached the hub: %q", got)
+	}
+	// A real id still goes through, on the escaped path.
+	resp, err := http.Get(app.URL + "/api/p/p-0000abcd/heat?prefix=a%2Fb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(got) != 1 || got[0] != "/api/p/p-0000abcd/heat" {
+		t.Fatalf("a valid id: %d, hub saw %q", resp.StatusCode, got)
+	}
+	// Under a valid id, an escaped segment stays ONE segment on the hub: a
+	// decoded forward would hand the hub a ../.. path of the caller's choosing.
+	resp, err = http.Get(app.URL + "/api/p/p-0000abcd/ycollab/a%2F..%2F..%2Ffile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(got) != 2 || got[1] != "/api/p/p-0000abcd/ycollab/a%2F..%2F..%2Ffile" {
+		t.Fatalf("hub saw %q, want the escaped room path unchanged", got)
+	}
+}
+
+// The shell treats "BearDrive Desktop on …" as proof our sidecar bound the
+// port, so it must never print when the bind failed (someone else has it).
+func TestDesktopAnnouncesOnlyAfterBinding(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	out := &lockedBuf{}
+	cmd := desktopCmd()
+	cmd.SetIn(strings.NewReader(testDesktopToken + "\n"))
+	cmd.SetOut(out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--addr", taken.Addr().String(), "--token-stdin"})
+	if err := cmd.ExecuteContext(context.Background()); err == nil {
+		t.Fatal("bound a port someone else holds")
+	}
+	if strings.Contains(out.String(), "BearDrive Desktop on") {
+		t.Fatalf("announced a server it never started: %q", out.String())
+	}
 }

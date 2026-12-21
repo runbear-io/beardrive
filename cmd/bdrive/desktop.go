@@ -1094,6 +1094,13 @@ func originGuard(h http.HandlerFunc) http.HandlerFunc {
 // desktop keys projects by hub id — so only host and Authorization change,
 // and the hub enforces the caller's real permission on its side.
 func proxyProject(w http.ResponseWriter, r *http.Request) {
+	// Only a real project id is ever forwarded. Anything else (a %2F-laden
+	// segment, a traversal) would otherwise fall through to the default hub
+	// with the device token attached.
+	if !webapp.ValidProjectID(r.PathValue("project")) {
+		http.Error(w, "invalid project id", http.StatusNotFound)
+		return
+	}
 	if m, ok := desktopMounts()[r.PathValue("project")]; ok {
 		proxyHub(w, r, m.server)
 		return
@@ -1151,7 +1158,9 @@ func proxyHub(w http.ResponseWriter, r *http.Request, server string) {
 		proxyHubSocket(w, r, server, token)
 		return
 	}
-	u := server + r.URL.Path
+	// The escaped path, byte for byte as it arrived: decoding here would turn
+	// a %2F or %3F inside one segment into new segments or a query on the hub.
+	u := server + r.URL.EscapedPath()
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
 	}
