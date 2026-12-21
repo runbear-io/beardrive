@@ -43,12 +43,18 @@ added (`rustup target add x86_64-apple-darwin`).
 
     osascript -e 'quit app "BearDrive"'; sleep 2
     open <bundle>/BearDrive.app; sleep 5
-    curl -s http://127.0.0.1:8990/api/config          # desktop:true, mode hub
-    curl -s http://127.0.0.1:8990/api/desktop/status  # real mounts, daemons running
+    ./desktop/smoke.sh                                # sidecar 401s without the app's token; menus; tray
     <bundle>/BearDrive.app/Contents/MacOS/bdrive version   # the stamp you just built
 
+The app's sidecar answers only the app (a per-launch bearer token handed over
+on stdin — `cmd/bdrive/desktop_auth.go`), so curl and Playwright cannot reach
+it. For API/UI checks run a sidecar by hand on another port instead:
+`<bundle>/BearDrive.app/Contents/MacOS/bdrive desktop --addr 127.0.0.1:8980`
+prints a one-time `/desktop/auth?code=…` URL; open it once (curl `-c jar`, or
+`page.goto`) and the cookie carries every later request.
+
 For UI checks, drive headless Chromium with the frontend's own Playwright
-(`internal/webapp/frontend/node_modules`) against `http://127.0.0.1:8990` —
+(`internal/webapp/frontend/node_modules`) against that hand-run sidecar —
 scripts must live IN that frontend dir for module resolution (copy in, run,
 delete). Tray/menu checks: `osascript` System Events clicks + `screencapture
 -R` region grabs (Screen Recording permission may prompt once; never click

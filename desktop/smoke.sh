@@ -9,9 +9,11 @@ set -e
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-curl -sf http://127.0.0.1:8990/api/config | grep -q '"desktop":true' \
-  || fail "sidecar not answering in desktop mode on :8990"
-echo "ok sidecar desktop mode"
+# The sidecar answers only the app that launched it (per-launch bearer token,
+# cmd/bdrive/desktop_auth.go): from here, a 401 is the healthy answer.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8990/api/config)
+[ "$CODE" = 401 ] || fail "sidecar on :8990 answered $CODE without the app's token, want 401"
+echo "ok sidecar up and refusing callers without the token"
 
 MENUS=$(osascript -e 'tell application "System Events" to tell process "BearDrive" to get name of menu bar items of menu bar 1')
 case "$MENUS" in

@@ -22,14 +22,22 @@ export default defineConfig({
     colorScheme: "dark",
   },
   projects: [
-    { name: "hub", testIgnore: "**/desktop*.spec.ts" },
+    { name: "hub", testIgnore: ["**/desktop*.spec.ts", "**/desktop-auth.setup.ts"] },
     // The same SPA served by the desktop sidecar over local state — see
     // desktop.spec.ts and .claude/desktop-goal.md. desktop-signedout.spec.ts
     // overrides baseURL to the :8995 virgin-home harness.
+    // The sidecar answers only its launch token; this logs the browser in the
+    // way the app's web view does (desktop-auth.setup.ts).
+    { name: "desktop-auth", testMatch: "**/desktop-auth.setup.ts" },
     {
       name: "desktop",
       testMatch: "**/desktop*.spec.ts",
-      use: { baseURL: "http://localhost:8994", permissions: ["clipboard-write", "clipboard-read"] },
+      dependencies: ["desktop-auth"],
+      use: {
+        baseURL: "http://localhost:8994",
+        permissions: ["clipboard-write", "clipboard-read"],
+        storageState: "e2e/.auth/desktop.json",
+      },
     },
   ],
   webServer: [

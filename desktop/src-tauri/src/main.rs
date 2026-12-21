@@ -8,9 +8,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process::{Child, Command};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -37,11 +38,52 @@ fn api(path: &str) -> String {
     format!("http://{ADDR}{path}")
 }
 
-/// Wait for the sidecar to answer. Also succeeds against a sidecar some other
-/// instance already runs on the port — then our spawn failed and that's fine.
+/// This launch's sidecar token: 32 bytes from the OS CSPRNG, hex. It goes to
+/// the sidecar on its stdin (never argv, which every local user can read with
+/// ps, and never the environment, which the sidecar's children would inherit)
+/// and rides every request we make as a bearer. The sidecar refuses anything
+/// without it — see cmd/bdrive/desktop_auth.go.
+static TOKEN: OnceLock<String> = OnceLock::new();
+
+fn token() -> &'static str {
+    TOKEN.get_or_init(|| {
+        let mut b = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut b))
+            .expect("no OS randomness for the sidecar token");
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    })
+}
+
+fn bearer() -> String {
+    format!("Bearer {}", token())
+}
+
+/// A one-time code for the web view: the sidecar swaps it at /desktop/auth for
+/// an HttpOnly cookie, so the token itself never appears in a URL or in JS.
+fn window_url() -> String {
+    #[derive(serde::Deserialize)]
+    struct Code {
+        code: String,
+    }
+    ureq::post(&api("/api/desktop/auth/code"))
+        .set("Authorization", &bearer())
+        .timeout(Duration::from_secs(3))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Code>().ok())
+        .map(|c| api(&format!("/desktop/auth?code={}", c.code)))
+        // No code (sidecar down, or the port is someone else's): the page
+        // says 401, which is the truth.
+        .unwrap_or_else(|| api("/"))
+}
+
+/// Wait for OUR sidecar to answer: the check carries this launch's token, so
+/// another program squatting the port never counts as ready.
 fn wait_ready() -> bool {
     for _ in 0..50 {
         if ureq::get(&api("/api/config"))
+            .set("Authorization", &bearer())
             .timeout(Duration::from_millis(500))
             .call()
             .is_ok()
@@ -72,6 +114,7 @@ struct Status {
 
 fn fetch_status() -> Vec<MountStatus> {
     ureq::get(&api("/api/desktop/status"))
+        .set("Authorization", &bearer())
         .timeout(Duration::from_secs(3))
         .call()
         .ok()
@@ -82,6 +125,7 @@ fn fetch_status() -> Vec<MountStatus> {
 
 fn post(path: &str) {
     let _ = ureq::post(&api(path))
+        .set("Authorization", &bearer())
         .set("X-Bdrive-Desktop", "1")
         // Sync-now can take a while; login waits for the user to finish in
         // the browser (the sidecar bounds that at 5 minutes).
@@ -97,6 +141,7 @@ struct Session {
 
 fn fetch_session() -> Option<Session> {
     ureq::get(&api("/api/desktop/session"))
+        .set("Authorization", &bearer())
         .timeout(Duration::from_secs(3))
         .call()
         .ok()
@@ -279,7 +324,9 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()
     WebviewWindowBuilder::new(
         app,
         "main",
-        WebviewUrl::External(api("/").parse().expect("static url")),
+        // A fresh code per window: closing to the tray drops the webview,
+        // and its successor needs its own cookie.
+        WebviewUrl::External(window_url().parse().expect("sidecar url")),
     )
     .title("BearDrive")
     .inner_size(1280.0, 850.0)
@@ -343,9 +390,18 @@ fn main() {
         .setup(|app| {
             app.set_menu(app_menu(app.handle())?)?;
             let child = Command::new(bdrive_path())
-                .args(["desktop", "--addr", ADDR])
+                .args(["desktop", "--addr", ADDR, "--token-stdin"])
+                .stdin(Stdio::piped())
                 .spawn()
-                .ok();
+                .ok()
+                .map(|mut c| {
+                    // One line, then close: the sidecar reads it before it
+                    // listens, and nothing else ever arrives on that pipe.
+                    if let Some(mut stdin) = c.stdin.take() {
+                        let _ = writeln!(stdin, "{}", token());
+                    }
+                    c
+                });
             app.manage(Sidecar(Mutex::new(child)));
             wait_ready();
 

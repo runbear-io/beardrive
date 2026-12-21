@@ -160,7 +160,7 @@ func TestE2EDesktop(t *testing.T) {
 
 	// Serve until Playwright kills the process (or the generous cap).
 	errc := make(chan error, 1)
-	go func() { errc <- http.Serve(ln, desktopHandler()) }()
+	go func() { errc <- http.Serve(ln, gatedDesktopHandler(e2eDesktopToken)) }()
 	select {
 	case err := <-errc:
 		t.Fatalf("serve: %v", err)

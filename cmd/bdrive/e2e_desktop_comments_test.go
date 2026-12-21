@@ -177,7 +177,7 @@ func TestE2EDesktopComments(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("desktop comments harness: app http://%s, hub %s, project %s", e2eCommentsApp, hubURL, p.ID)
-	if err := http.Serve(appLn, desktopHandler()); err != nil {
+	if err := http.Serve(appLn, gatedDesktopHandler(e2eDesktopToken)); err != nil {
 		t.Logf("serve: %v", err)
 	}
 }

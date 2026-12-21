@@ -33,7 +33,7 @@ func TestE2EDesktopSignedOut(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", home)
 
 	errc := make(chan error, 1)
-	go func() { errc <- http.Serve(ln, desktopHandler()) }()
+	go func() { errc <- http.Serve(ln, gatedDesktopHandler(e2eDesktopToken)) }()
 	select {
 	case err := <-errc:
 		t.Fatalf("serve: %v", err)

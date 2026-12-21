@@ -98,7 +98,7 @@ func TestE2EDesktopOnboarding(t *testing.T) {
 	}
 
 	errc := make(chan error, 1)
-	go func() { errc <- http.Serve(ln, desktopHandler()) }()
+	go func() { errc <- http.Serve(ln, gatedDesktopHandler(e2eDesktopToken)) }()
 	select {
 	case err := <-errc:
 		t.Fatalf("serve: %v", err)
