@@ -537,3 +537,67 @@ func TestDesktopInitFailureKeepsAPreExistingRoot(t *testing.T) {
 		t.Fatalf("undo removed a folder it did not create: %v", err)
 	}
 }
+
+// TestDesktopInitLazy pins task e5: the Mac connect flow turns lazy mode on
+// for a NEW mount unless the user unticks it, and a folder that already
+// carries a project config keeps its own mode. (`bdrive init` staying eager
+// is pinned in cli_lazy_e2e_test.)
+func TestDesktopInitLazy(t *testing.T) {
+	connect := func(t *testing.T, root, body string) config.Project {
+		t.Helper()
+		hub := onboardHub(t, map[string]string{}, nil)
+		ts, envRoot := onboardEnv(t, hub.URL)
+		if root == "" {
+			root = envRoot
+		}
+		body = strings.Replace(body, "ROOT", root, 1)
+		if code, out := postInit(t, ts, body); code != 200 {
+			t.Fatalf("init: %d %s", code, out)
+		}
+		if st := waitInit(t, ts); st["phase"] != "done" {
+			t.Fatalf("phase = %v (%v)", st["phase"], st["error"])
+		}
+		p, ok, err := config.LoadProject(filepath.Join(root, "team"))
+		if err != nil || !ok {
+			t.Fatalf("no project config: ok=%v %v", ok, err)
+		}
+		return p
+	}
+
+	t.Run("new mount defaults to lazy", func(t *testing.T) {
+		if p := connect(t, "", `{"root":"ROOT","name":"team","hooks":false}`); !p.Lazy.Enabled {
+			t.Fatalf("a new mount from the Mac app must be lazy: %+v", p.Lazy)
+		}
+	})
+	t.Run("unticked stays eager", func(t *testing.T) {
+		if p := connect(t, "", `{"root":"ROOT","name":"team","hooks":false,"lazy":false}`); p.Lazy.Enabled {
+			t.Fatalf("lazy:false must connect eager: %+v", p.Lazy)
+		}
+	})
+	t.Run("existing config keeps its mode", func(t *testing.T) {
+		// A folder that already has files and a project config (a mount
+		// forgotten on this Mac, or a reconnect): its eager mode and its
+		// lazy settings survive the connect, and its files stay.
+		root := t.TempDir()
+		target := filepath.Join(root, "team")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "notes.md"), []byte("mine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.SaveProject(target, config.Project{
+			ID: "m-old00001", Volume: "team", Remote: "https://old.example/p/x",
+			Lazy: config.Lazy{Threshold: 4096, Pinned: []string{"docs"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p := connect(t, root, `{"root":"ROOT","name":"team","hooks":false}`)
+		if p.Lazy.Enabled || p.Lazy.Threshold != 4096 || len(p.Lazy.Pinned) != 1 {
+			t.Fatalf("reconnecting flipped the existing mode: %+v", p.Lazy)
+		}
+		if b, err := os.ReadFile(filepath.Join(target, "notes.md")); err != nil || string(b) != "mine\n" {
+			t.Fatalf("the folder's own file changed: %q %v", b, err)
+		}
+	})
+}

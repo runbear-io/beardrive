@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/runbear-io/beardrive/internal/config"
 )
 
 // TestCLILazyE2E drives the real binary on two devices against a throwaway
@@ -54,6 +55,11 @@ func TestCLILazyE2E(t *testing.T) {
 		return out
 	}
 	mustRun(a, aDir, "init", "--name", "lazyproj", "--yes", "--no-autostart")
+	// `bdrive init` without --lazy stays eager: only the Mac app's connect
+	// flow defaults a new mount to lazy (v2 task e5).
+	if p, ok, err := config.LoadProject(aDir); err != nil || !ok || p.Lazy.Enabled {
+		t.Fatalf("plain init must stay eager: %+v (ok=%v, %v)", p.Lazy, ok, err)
+	}
 	defer a.run(aDir, "stop", aDir)
 	mustRun(a, aDir, "sync")
 	id := projectIDByName(t, a.browser, a.hub.URL, "lazyproj")

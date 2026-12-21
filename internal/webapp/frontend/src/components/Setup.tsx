@@ -97,6 +97,8 @@ function Connect({ onStarted }: { onStarted: (name: string) => void }) {
   const [root, setRoot] = useState("");
   const [name, setName] = useState("team");
   const [hooks, setHooks] = useState(true);
+  // On by default for a new folder (v2 task e5); the CLI's init stays eager.
+  const [lazy, setLazy] = useState(true);
   const [data, setData] = useState<Inspect | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -145,14 +147,14 @@ function Connect({ onStarted }: { onStarted: (name: string) => void }) {
   const start = useCallback(async () => {
     setBusy(true);
     setErr("");
-    const r = await desktopPost("/api/desktop/init", { root, name, hooks });
+    const r = await desktopPost("/api/desktop/init", { root, name, hooks, lazy });
     setBusy(false);
     if (!r.ok) {
       setErr((await r.text()).trim() || "could not connect that folder");
       return;
     }
     onStarted(name);
-  }, [root, name, hooks, onStarted]);
+  }, [root, name, hooks, lazy, onStarted]);
 
   const joining = !!data?.join;
   const blocked = !root || !!data?.error || !!data?.conflict || busy;
@@ -206,6 +208,11 @@ function Connect({ onStarted }: { onStarted: (name: string) => void }) {
           <label className="setup-toggle">
             <input type="checkbox" id="setup-hooks" checked={hooks} onChange={(e) => setHooks(e.target.checked)} />
             <span>Claude Code integration</span>
+          </label>
+
+          <label className="setup-toggle">
+            <input type="checkbox" id="setup-lazy" checked={lazy} onChange={(e) => setLazy(e.target.checked)} />
+            <span>Download files only when you open them</span>
           </label>
 
           {data?.is_claude_project && !data?.error && (
