@@ -78,17 +78,32 @@ export class CollabDoc {
   ) {
     this.text = this.doc.getText("body");
     this.awareness = new Awareness(this.doc);
-    // y-codemirror.next reads these two fields to label and colour a remote
-    // caret. Without a local state this client is invisible to everyone else
-    // and its own peer count never moves off zero.
-    if (this.me) {
-      this.awareness.setLocalStateField("user", {
-        name: this.me.name,
-        color: this.me.colour,
-        // The selection tint: the caret colour at a fifth of its strength.
-        colorLight: this.me.colour.replace(/\)$/, " / 0.2)"),
-      });
+    this.setMe(this.me);
+  }
+
+  // y-codemirror.next reads these two fields to label and colour a remote
+  // caret. Without a local state this client is invisible to everyone else
+  // and its own peer count never moves off zero.
+  setMe(me?: { name: string; colour: string }) {
+    if (!me) return;
+    this.awareness.setLocalStateField("user", {
+      name: me.name,
+      color: me.colour,
+      // The selection tint: the caret colour at a fifth of its strength.
+      colorLight: me.colour.replace(/\)$/, " / 0.2)"),
+    });
+  }
+
+  /* Whether this document already has every item `other` holds: then
+     uniting the two adds only what this one has beyond it. False when the
+     other has anything this one never saw — a peer's typing, or text the hub
+     spliced in from a file write. */
+  holdsAllOf(other: CollabDoc): boolean {
+    const mine = Y.decodeStateVector(Y.encodeStateVector(this.doc));
+    for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(other.doc))) {
+      if ((mine.get(client) ?? 0) < clock) return false;
     }
+    return true;
   }
 
   connect() {
@@ -173,6 +188,18 @@ export class CollabDoc {
     this.ws?.destroy();
     this.ws = null;
     this.onStatus("solo");
+  }
+
+  /* Join again after stop(), with the same document: the Mac app rejoining a
+     room it left (sharedfile.ts rejoin). The provider's state-vector
+     handshake hands the room exactly the items it lacks, so edits made
+     meanwhile land once. Never for a document that took text from anywhere
+     but this keyboard while it was out — that text would arrive twice. */
+  reconnect() {
+    if (!this.closed || this.doc.isDestroyed) return;
+    this.closed = false;
+    this.reached = false;
+    this.connect();
   }
 
   /* This document's whole state as one Yjs update, base64: what a client that

@@ -868,7 +868,7 @@ function EditView(props: Parameters<typeof FileView>[0]) {
 
   const offline = collab === "offline";
   // The Mac app left the room (hub unreachable): saves land on this Mac and
-  // sync when the hub is back. Reopen the file to edit live again.
+  // sync when the hub is back, and the editor goes live again by itself.
   const modeTag = collab === "live" ? "Live · " : collab === "solo" && localWrites ? "Offline · " : "";
   const label =
     offline && pending > 0

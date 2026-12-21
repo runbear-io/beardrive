@@ -430,9 +430,15 @@ export function Editor({
 
        CollabDoc calls this again on every reconnect: once bound, the binding
        is already carrying the document, and re-attaching would reset the
-       undo history and splice text that is already there. */
+       undo history and splice text that is already there. A rejoin that
+       replaced the document (the Mac app, sharedfile.ts mergeRejoin) is the
+       one re-attach: the old binding comes off first, so the splice below
+       never reaches the old document. */
+    let bound: CollabDoc | null = null;
     const attach = () => {
-      if (viaRoom || !view) return;
+      if (!view || bound === file.collab) return;
+      if (bound) view.dispatch({ effects: collabSlot.reconfigure([]) });
+      bound = file.collab;
       clearTimeout(timer.current ?? undefined);
       timer.current = null;
       const remote = file.collab.text.toString();

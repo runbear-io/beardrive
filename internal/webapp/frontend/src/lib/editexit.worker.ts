@@ -40,8 +40,9 @@ type Arm = {
   baseSha?: string;
   docText: string;
   interacted?: boolean;
+  room?: boolean;
 };
-type Sync = { type: "sync"; savedText?: string; baseSha?: string; hasBaseSha?: boolean; docText?: string };
+type Sync = { type: "sync"; savedText?: string; baseSha?: string; hasBaseSha?: boolean; docText?: string; room?: boolean };
 type Rearm = {
   type: "rearm";
   savedText: string;
@@ -105,7 +106,7 @@ const reconcileAfterRearm = () => {
   if (disarmed || exited || !state || !unackedExitPatches(editedSpans.values())) return;
   const curState = state;
   const amb = ambiguousAttempt;
-  if (amb && hasCollabRoute(curState.apiBase)) {
+  if (amb && (hasCollabRoute(curState.apiBase) || curState.room)) {
     void fetch(curState.apiBase + "ycollab/sync?path=" + encodeURIComponent(curState.path), {
       method: "POST",
       credentials: "same-origin",
@@ -297,6 +298,7 @@ self.onmessage = (ev: MessageEvent) => {
       savedText: msg.savedText,
       baseSha: msg.baseSha,
       docText: msg.docText,
+      room: msg.room,
     };
     if (msg.interacted) interacted = true;
     editedSpans.clear();
@@ -362,6 +364,7 @@ self.onmessage = (ev: MessageEvent) => {
   }
   if (msg.type === "sync") {
     if (!state) return;
+    if (typeof msg.room === "boolean") state.room = msg.room;
     if (typeof msg.savedText === "string") {
       if (!workerSaved || msg.savedText !== workerSaved.fromText) {
         workerSaved = null;

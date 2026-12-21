@@ -52,7 +52,7 @@ registerHooks({
 
 // Dynamic, not static: static imports are linked before the hooks above exist.
 const { CollabDoc } = await import("./collab.ts");
-const { openSharedFile, SAVE_RETRY_MS, sha256Hex } = await import("./sharedfile.ts");
+const { openSharedFile, SAVE_RETRY_MS, sha256Hex, leaveBase, rejoinBase } = await import("./sharedfile.ts");
 const { parseConflict } = await import("./conflict.ts");
 const { merge3, merge3PreferRight, merge3ForPath, validMergedText } = await import("./merge3.ts");
 const { frameChannel, saveLocked } = await import("./frameflush.ts");
@@ -3487,4 +3487,71 @@ test("isCurrentFileVersion trusts Lamport current_blob over skewed chronological
   // Deleted file or symlink (empty current_blob) or absent current_blob must never hide Restore.
   assert.equal(isCurrentFileVersion(winSha, ""), false);
   assert.equal(isCurrentFileVersion(winSha, undefined), false);
+});
+
+/* The Mac app in a live room: its page closes with typing the room holds.
+   The way out goes to the room (ycollab/sync, which the sidecar proxies to
+   the hub), never a local PUT built on the hub's sha that a lagging disk
+   would refuse and park as a stray conflict copy. */
+test("buildExitSaveRequest: a held room on the Mac app exits through the room", () => {
+  const v0 = "<p>Lead.</p>\n";
+  const lead = { start: v0.indexOf("Lead."), end: v0.indexOf("Lead.") + "Lead.".length };
+  const state = {
+    apiBase: "/api/", // no project room in the route: the Mac app's local apiBase shape
+    path: "page.html",
+    renderText: v0,
+    renderLen: v0.length,
+    allowedRanges: new Set([lead.start + "," + lead.end]),
+    savedText: v0,
+    baseSha: "hub-sha",
+    docText: v0,
+  };
+  const edit = { ...lead, html: "Lead. Typed live." };
+  const solo = buildExitSaveRequest(state, [edit]);
+  assert.ok(solo && solo.url.includes("upload/content"), "solo: the local file");
+  const held = buildExitSaveRequest({ ...state, room: true }, [edit]);
+  assert.ok(held && held.url.includes("ycollab/sync"), "held room: the room");
+  assert.equal(held.method, "POST");
+});
+
+/* After the Mac leaves a room, a disk text it does not recognise is merged
+   from the known text closest to it, not from the text the file opened on:
+   a line the room added and then deleted must stay deleted. */
+test("leaveBase: the newest room state the disk carries, not the opened text", () => {
+  const seed = "# Notes\n\nOne.\n";
+  const withX = seed + "X from a teammate.\n"; // the room, then the disk's snapshot
+  const deleted = seed + "Two.\n"; // the room since: X deleted, Two added
+  const disk = withX + "Agent line.\n"; // the snapshot, plus a local write on top
+  const buffer = deleted; // the Mac's buffer when it left
+  const base = leaveBase([seed, withX, deleted], disk);
+  assert.equal(base, withX);
+  const merged = merge3(base, disk, buffer);
+  assert.ok(merged.ok);
+  assert.ok(!merged.text.includes("X from a teammate."), merged.text);
+  assert.ok(merged.text.includes("Agent line.") && merged.text.includes("Two."), merged.text);
+  // The opened text as the base (the old choice) brings X back.
+  assert.ok(merge3(seed, disk, buffer).text.includes("X from a teammate."));
+});
+
+/* A rejoin merges the buffer into the room from the disk text closest to the
+   room: once the daemon has pushed a save, the room holds it, and measuring
+   from the drop instead reads the typing after it as a second insert. */
+test("rejoinBase: a rejoin measures from the save the room already holds", () => {
+  const drop = "# Kept\n\nTyping goes on.\n";
+  const pushed = drop + "Mac offline.\n";
+  const room = pushed + "Web line.\n";
+  const mine = pushed + "Mac more.\n";
+  const base = rejoinBase(drop, [pushed], room);
+  assert.equal(base, pushed);
+  const m = merge3(base, room, mine);
+  assert.ok(m.ok);
+  assert.equal(m.text.split("Mac offline.").length - 1, 1, m.text);
+  assert.ok(m.text.includes("Web line.") && m.text.includes("Mac more."), m.text);
+  // From the drop (the old base) the pushed line lands twice.
+  assert.equal(merge3(drop, room, mine).text.split("Mac offline.").length - 1, 2);
+  // A room that has not seen any save keeps measuring from the drop.
+  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop);
+  // ...and keeps the offline line: it is the buffer's edit, not a deletion.
+  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop + "Web line.\n", mine);
+  assert.ok(unseen.ok && unseen.text.includes("Mac offline.") && unseen.text.includes("Web line."), unseen.text);
 });

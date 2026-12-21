@@ -3,7 +3,7 @@ import * as Y from "yjs";
 import { openSharedFile, sha256Hex, type SaveState, type SharedFile } from "../lib/sharedfile";
 import { diffSplices, merge3PreferRight } from "../lib/merge3";
 import { frameChannel, saveLocked } from "../lib/frameflush";
-import { type CollabStatus } from "../lib/collab";
+import { type CollabDoc, type CollabStatus } from "../lib/collab";
 import { askShrink, withdrawShrink } from "./ShrinkDialog";
 import { withReceipt } from "../hooks/useBlob";
 
@@ -279,6 +279,7 @@ export function VisualEdit({
         baseSha: latestBaseSha,
         hasBaseSha: true,
         docText: activeDocText(),
+        room: fileRef.current?.inRoom() ?? false,
       });
     };
     const disarmExitWorker = () => {
@@ -331,6 +332,7 @@ export function VisualEdit({
           baseSha: latestBaseSha,
           docText: renderText,
           interacted: frameInteracted,
+          room: fileRef.current?.inRoom() ?? false,
         },
         [mc.port1],
       );
@@ -396,6 +398,8 @@ export function VisualEdit({
     };
 
     let disposed = false;
+    // The document `retry` listens to: file.collab, until a rejoin replaces it.
+    let observed: CollabDoc | null = null;
     let drained = false;
 
     const file = (fileRef.current = openSharedFile({
@@ -417,6 +421,17 @@ export function VisualEdit({
       onReady: () => {
         clearTimeout(stageTimer);
         stageTimer = undefined;
+        /* A rejoin moved the file onto a new document (the Mac app, merged
+           back into a room it left): the anchors point into the old one and
+           the text may have moved, so the frame renders again. */
+        if (observed && observed !== file.collab) {
+          observed.text.unobserve(retry);
+          observed = file.collab;
+          observed.text.observe(retry);
+          anchors.clear();
+          anchored = false;
+          mismatchReload();
+        }
         if (stageDoc) {
           const prev = stageDoc;
           stageDoc = null;
@@ -464,6 +479,7 @@ export function VisualEdit({
       },
       onCollab: (s) => {
         if (!disposed) cb.current.onCollab?.(s);
+        syncExitWorker(); // into or out of the room: where a way-out save goes
       },
       onPeers: (n) => {
         if (!disposed) cb.current.onPeers?.(n);
@@ -759,7 +775,8 @@ export function VisualEdit({
       syncExitWorker();
       void anchorRanges();
     };
-    file.collab.text.observe(retry);
+    observed = file.collab;
+    observed.text.observe(retry);
 
     helloTake.current = adoptPort;
     if (helloPort.current) adoptPort(helloPort.current);
@@ -781,7 +798,7 @@ export function VisualEdit({
       clearTimeout(stuckTimer);
       clearTimeout(mismatchTimer);
       clearTimeout(stageTimer);
-      file.collab.text.unobserve(retry);
+      observed?.text.unobserve(retry);
       const teardown = () => {
         appPort?.close();
         appPort = null;

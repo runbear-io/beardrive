@@ -110,6 +110,12 @@ func TestE2EDesktopComments(t *testing.T) {
 		{"notes/live.md", []byte("# Live\n\nBoth editors type here.\n")},
 		{"notes/solo.md", []byte("# Solo\n\nThe hub is down.\n")},
 		{"notes/drop.md", []byte("# Drop\n\nThe hub goes away mid-edit.\n")},
+		{"notes/rejoin.md", []byte("# Rejoin\n\nThe hub comes back.\n")},
+		{"notes/blip.md", []byte("# Blip\n\nThe socket blinks.\n")},
+		{"notes/raced.md", []byte("# Raced\n\nThe daemon gets there first.\n")},
+		{"notes/alone.md", []byte("# Alone\n\nNobody else is here.\n")},
+		{"notes/kept.md", []byte("# Kept\n\nTyping goes on.\n")},
+		{"notes/exitgrace.md", []byte("# Exit\n\nClosed while the socket is down.\n")},
 	}
 	var ops []journal.Op
 	for i, f := range files {
