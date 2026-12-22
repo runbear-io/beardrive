@@ -61,6 +61,7 @@ export function ShareDialog({
   onChanged,
   onOpenFolder,
   onClose,
+  webBase,
 }: {
   project: Project;
   path: string;
@@ -69,6 +70,9 @@ export function ShareDialog({
   onChanged: () => void;
   onOpenFolder: (path: string) => void;
   onClose: () => void;
+  /** Desktop: the project's hub origin. The window itself is served from
+   *  loopback, so its own URL opens only on this Mac. */
+  webBase?: string;
 }) {
   const qc = useQueryClient();
   const { data: folders } = useFolders(project.id);
@@ -487,7 +491,7 @@ export function ShareDialog({
             ref={copyRef}
             variant="primary"
             onClick={() =>
-              copyText(link ? link.url : window.location.href).then((ok) =>
+              copyText(link ? link.url : webBase ? webBase + window.location.pathname : window.location.href).then((ok) =>
                 toast(ok ? "Copied." : "Select and copy the link above."),
               )
             }
