@@ -476,6 +476,7 @@ func TestDesktopLoginBrowserFlow(t *testing.T) {
 	t.Setenv("BDRIVE_HOME", t.TempDir())
 
 	var exchanged struct{ code, verifier, device string }
+	var client string
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/config":
@@ -485,6 +486,7 @@ func TestDesktopLoginBrowserFlow(t *testing.T) {
 			// The hub's sign-in page: a real one authenticates (or signs up)
 			// the user first; this one approves instantly.
 			q := r.URL.Query()
+			client = q.Get("client")
 			http.Redirect(w, r, q.Get("redirect")+"?state="+q.Get("state")+"&code=c0de", http.StatusFound)
 		case r.Method == "POST" && r.URL.Path == "/api/auth/exchange":
 			var req struct {
@@ -505,10 +507,13 @@ func TestDesktopLoginBrowserFlow(t *testing.T) {
 	// Stand in for the user's browser: fetch the sign-in URL; http.Get
 	// follows the hub's redirect into the loopback callback.
 	prev := openBrowser
+	landed := make(chan string, 1)
 	openBrowser = func(u string) error {
 		go func() {
 			if resp, err := http.Get(u); err == nil {
+				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				landed <- string(b)
 			}
 		}()
 		return nil
@@ -531,6 +536,19 @@ func TestDesktopLoginBrowserFlow(t *testing.T) {
 	}
 	if exchanged.code != "c0de" || exchanged.verifier == "" {
 		t.Fatalf("exchange saw code=%q verifier=%q — PKCE verifier must travel", exchanged.code, exchanged.verifier)
+	}
+	// The hub's pages and the page the browser lands on speak to someone who
+	// clicked Sign in in the app, not someone who ran `bdrive login`.
+	if client != "app" {
+		t.Fatalf("sign-in URL client = %q, want app — the hub would tell the user a terminal asked", client)
+	}
+	select {
+	case page := <-landed:
+		if strings.Contains(page, "terminal") || !strings.Contains(page, "BearDrive app") {
+			t.Fatalf("callback page = %q, want it to send the user back to the BearDrive app", page)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("browser never landed on the callback page")
 	}
 	// The hub should record which app asked, not just which Mac.
 	if !strings.Contains(exchanged.device, "BearDrive Desktop") {

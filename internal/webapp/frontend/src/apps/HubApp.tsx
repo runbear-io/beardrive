@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { desktopPost, getJSON, postJSON } from "../api/http";
+import { desktopPost, postJSON } from "../api/http";
 import type { InviteAccepted, Project, ProjectCreated, ServerConfig } from "../api/types";
-import { useFetchProjects, useOrgs, usePending, usePermissions, useProjects, useHubRefresh } from "../hooks/useHub";
+import { desktopSessionQuery, useFetchProjects, useOrgs, usePending, usePermissions, useProjects, useHubRefresh } from "../hooks/useHub";
 import { decodePath, parseRoute, projectByName, titleForRoute, urlForPath, urlForView } from "../router";
 import { linkProps, navigate, Redirect, useLocationPath } from "../nav";
 import { AppShell, Mark, Page, Topbar, VaultHeader, closeSidebarOnMobile } from "../components/shell";
@@ -156,12 +156,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
 
   // Desktop: the Claude integration was turned off at connect, and Claude
   // Code is on this Mac without the sync hook — offer to connect it.
-  const { data: desktopSession } = useQuery({
-    queryKey: ["desktop-session"],
-    queryFn: () => getJSON<{ offer_claude?: boolean }>("/api/desktop/session"),
-    enabled: !!config.desktop,
-    staleTime: 60_000,
-  });
+  const { data: desktopSession } = useQuery({ ...desktopSessionQuery, enabled: !!config.desktop });
   const connectClaude = desktopSession?.offer_claude
     ? () =>
         void desktopPost("/api/desktop/hooks")

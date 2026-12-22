@@ -30,7 +30,7 @@ import {
 } from "../lib/home";
 import { agentPrompt } from "../lib/prompt";
 import { dismissInvite, inviteDismissed, inviteLink, orgOf, shouldPromptInvite, teammateCanSee } from "../lib/invite";
-import { useOrgs, usePermissions } from "../hooks/useHub";
+import { useHubOrigin, useOrgs, usePermissions } from "../hooks/useHub";
 import { agentSetups, type AgentClient } from "../lib/connectAgent";
 import { track } from "../analytics";
 import { toast } from "../toast";
@@ -75,6 +75,7 @@ export function Home(props: {
   const { project, summary: projectSummary, rootDir, homeInsights, heatMap, me } = props;
   const pid = project.id;
   const apiBase = base(pid);
+  const hubOrigin = useHubOrigin(pid);
   const since = useVisitBaseline(pid);
   const recents = useRecents(pid);
   const [actor, setActor] = useState<Actor>("");
@@ -326,7 +327,7 @@ export function Home(props: {
               Connect another device
             </h2>
             <p className="gd-desc">Paste this into your coding agent in the folder you want synced.</p>
-            <GuideCode code={agentPrompt(window.location.origin, { project })} />
+            <GuideCode code={agentPrompt(hubOrigin, { project })} />
             <a className="home-more" {...linkProps(urlForView("install", pid))}>
               Full setup guide →
             </a>
