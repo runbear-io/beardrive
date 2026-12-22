@@ -53,6 +53,15 @@ func TestConfigReportsDesktopAppSeen(t *testing.T) {
 	if !srv.deviceFromRequest(req, "b@x.io").App {
 		t.Fatal("the app's sign-in did not mark the app")
 	}
+	// Offboarding takes the flag with the devices.
+	devs.Observe(DeviceInfo{ID: "dev3", Name: "mac", App: true, User: "c@x.io"})
+	if !devs.HasApp("C@x.io") {
+		t.Fatal("HasApp is case-sensitive on the email")
+	}
+	devs.Release("c@x.io")
+	if devs.HasApp("c@x.io") {
+		t.Fatal("released account still has the app")
+	}
 	// And across a restart.
 	again, _ := OpenDeviceRegistry(devPath)
 	if !again.HasApp("a@x.io") {

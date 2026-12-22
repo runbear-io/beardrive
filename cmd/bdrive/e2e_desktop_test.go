@@ -166,6 +166,7 @@ func TestE2EDesktop(t *testing.T) {
 	// web view would send the session cookie to whatever listens on :8979.
 	probeBody := "# Probe\n\n![probe](http://127.0.0.1:8979/leak.png)\n"
 	probe := blob(probeBody)
+	linkNote := blob("# Link note\n\nfirst line\n") // desktop-deeplink.spec.ts edits it, then follows a link
 	tiny := blob("x") // desktop-keep.spec.ts: at the 1-byte threshold, a "small" file Free refuses
 	base := time.Date(2026, 8, 18, 10, 0, 0, 0, time.UTC)
 	op := func(seq, lamport int64, at time.Time, path, sha string, size int64) journal.Op {
@@ -184,6 +185,7 @@ func TestE2EDesktop(t *testing.T) {
 		op(7, 7, base.Add(5*time.Hour), "archive/keep.txt", keepSha, int64(len(keepBody))),
 		op(8, 8, base.Add(6*time.Hour), "drafts/page.html", page, int64(len(pageBody))),
 		op(9, 9, base.Add(7*time.Hour), "drafts/tiny.txt", tiny, 1),
+		op(10, 10, base.Add(8*time.Hour), "drafts/link-note.md", linkNote, 24),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -50,10 +50,15 @@ opens the same page in the BearDrive Mac app, as
 `beardrive://<project-id>/<path>` — the hub URL with the scheme and host
 swapped. If the project isn't connected on that Mac, the app says so and
 offers to open the page in your browser instead; a link never connects,
-syncs or changes anything by itself.
+syncs or changes anything by itself. An `/edit/` link opens the file with
+the editor up, as it does on the hub — still only a page until you type. A
+link that arrives while you are editing moves the window without reloading
+it, so nothing you typed is lost.
 
-To skip the button, turn on **Always open in the app** in the project menu
-(off by default, remembered per browser). Once the hub has seen you sign in
+To skip the button, turn on **Always open in the app** in the sidebar's
+account menu: click the project name at the top of the sidebar, and it is
+under your email, below Theme. It is off by default and remembered per
+browser. Once the hub has seen you sign in
 to the Mac app, a hub link you open in a new tab tries the app first; if
 nothing opens, the page just stays in the browser.
 

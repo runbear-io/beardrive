@@ -48,12 +48,7 @@ func (r *DeviceRegistry) HasApp(user string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refresh()
-	for k, d := range r.byKey {
-		if d.App && normEmail(k.User) == normEmail(user) {
-			return true
-		}
-	}
-	return false
+	return r.appUsers[normEmail(user)]
 }
 
 // deviceIDRe is the shape of a device identity. `bdrive` mints 12 hex chars,
@@ -177,6 +172,9 @@ type DeviceRegistry struct {
 	releaseGen atomic.Uint64
 	byKey      map[devKey]DeviceInfo
 	latest map[string]devKey // id → most recently observed row, for display joins
+	// appUsers: accounts with a device the Mac app signed in as (normEmail →
+	// true), so HasApp — asked on every /api/config — is a lookup, not a scan.
+	appUsers map[string]bool
 	// lastSav throttles disk writes per row.
 	lastSav map[devKey]time.Time
 	warned  bool // repo write failure logged once
@@ -187,9 +185,10 @@ type DeviceRegistry struct {
 func NewDeviceRegistry(repo DeviceRepo) (*DeviceRegistry, error) {
 	r := &DeviceRegistry{
 		repo:    repo,
-		byKey:   make(map[devKey]DeviceInfo),
-		latest:  make(map[string]devKey),
-		lastSav: make(map[devKey]time.Time),
+		byKey:    make(map[devKey]DeviceInfo),
+		latest:   make(map[string]devKey),
+		appUsers: make(map[string]bool),
+		lastSav:  make(map[devKey]time.Time),
 	}
 	initTok := versionBefore(repo)
 	list, err := repo.Load()
@@ -203,6 +202,9 @@ func NewDeviceRegistry(repo DeviceRepo) (*DeviceRegistry, error) {
 		k := devKey{d.User, d.ID}
 		r.byKey[k] = d
 		r.latest[d.ID] = k
+		if d.App {
+			r.appUsers[normEmail(d.User)] = true
+		}
 	}
 	r.ver.fresh(initTok)
 	return r, nil
@@ -241,15 +243,19 @@ func (r *DeviceRegistry) refresh() {
 		}
 		byKey := make(map[devKey]DeviceInfo, len(list))
 		latest := make(map[string]devKey, len(list))
+		appUsers := make(map[string]bool)
 		for _, d := range list {
 			d.ID = canonDeviceID(d.ID)
 			k := devKey{d.User, d.ID}
 			byKey[k] = d
 			latest[d.ID] = k
+			if d.App {
+				appUsers[normEmail(d.User)] = true
+			}
 		}
 		return func() bool {
 			r.warnedR = false
-			r.byKey, r.latest = byKey, latest
+			r.byKey, r.latest, r.appUsers = byKey, latest, appUsers
 			return true
 		}, nil
 	})
@@ -327,6 +333,9 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 	// before this comment replaced the clause that said otherwise.
 	changed := cur.ID == "" || cur.Name != d.Name || cur.OS != d.OS || cur.IP != d.IP || (d.App && !cur.App)
 	cur.App = cur.App || d.App
+	if cur.App {
+		r.appUsers[normEmail(cur.User)] = true
+	}
 	if cur.FirstSeen.IsZero() {
 		cur.FirstSeen = time.Now().UTC()
 	}
@@ -711,6 +720,13 @@ func (r *DeviceRegistry) Release(user string) {
 					r.latest[k.ID] = k2
 				}
 			}
+		}
+	}
+	// A row whose release failed keeps its claim, and with it the flag.
+	delete(r.appUsers, e)
+	for k, d := range r.byKey {
+		if d.App && normEmail(k.User) == e {
+			r.appUsers[e] = true
 		}
 	}
 }

@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -410,14 +410,33 @@ fn navigate<R: tauri::Runtime>(app: &tauri::AppHandle<R>, js: &str) {
     }
 }
 
-/// Opens a beardrive:// link: always through a fresh one-time code, so it
-/// works whether the window is open, closed, or still loading its first page
-/// (a script-driven navigation then would race the cookie swap).
+/// Whether the window's current page has finished loading (on_page_load).
+static PAGE_READY: AtomicBool = AtomicBool::new(false);
+
+/// The script a loaded page runs for a link: the SPA's in-app opener
+/// (frontend lib/desktopLink.ts), which moves without a reload so an editor
+/// keeps what it has not saved yet; a page without one (the sidecar's own
+/// not-connected page, a 401) takes `fallback`. Both values are pct()-safe,
+/// so neither can close the string.
+fn open_link_js(link: &str, fallback: &str) -> String {
+    format!(
+        "window.__bdriveOpenLink ? window.__bdriveOpenLink(decodeURIComponent('{}')) : location.replace('{}')",
+        pct(link),
+        fallback
+    )
+}
+
+/// Opens a beardrive:// link. A loaded page moves in-app (open_link_js). A
+/// window still loading, or none at all, goes through a fresh one-time code
+/// instead: a script then would race the cookie swap.
 fn open_link<R: tauri::Runtime>(app: &tauri::AppHandle<R>, link: &str) {
     let next = link_next(link);
     match app.get_webview_window("main") {
         Some(w) if PORT_TAKEN.get().is_none() && sidecar_alive(&app.state::<Sidecar>().0) => {
-            if let Ok(u) = window_url(Some(&next)).parse() {
+            let fresh = window_url(Some(&next));
+            if PAGE_READY.load(Ordering::Relaxed) {
+                let _ = w.eval(&open_link_js(link, &fresh));
+            } else if let Ok(u) = fresh.parse() {
                 let _ = w.navigate(u);
             }
             let _ = w.show();
@@ -442,6 +461,7 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, next: Option<&str>)
         let _ = w.set_focus();
         return Ok(());
     }
+    PAGE_READY.store(false, Ordering::Relaxed);
     WebviewWindowBuilder::new(
         app,
         "main",
@@ -451,6 +471,12 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, next: Option<&str>)
     )
     .title("BearDrive")
     .inner_size(1280.0, 850.0)
+    .on_page_load(|_w, p| {
+        PAGE_READY.store(
+            matches!(p.event(), tauri::webview::PageLoadEvent::Finished),
+            Ordering::Relaxed,
+        );
+    })
     // The window is OUR app's viewer; anything not served by the sidecar
     // (markdown links to the web, the hub's share pages) belongs in the
     // user's real browser. target=_blank links don't come through here —
@@ -708,6 +734,18 @@ mod tests {
         // Nothing that could end a JS string or start another query param.
         assert!(!n.contains('\'') && !n.contains('"') && !n[1..].contains('&'));
         assert_eq!(pct("/desktop/link?u=a"), "%2Fdesktop%2Flink%3Fu%3Da");
+    }
+
+    #[test]
+    fn a_loaded_page_opens_a_link_in_app_and_nothing_escapes() {
+        let js = open_link_js(
+            "beardrive://p-12345678/it's');alert(1)//.md",
+            "http://127.0.0.1:8990/desktop/auth?code=ab&next=%2Fdesktop%2Flink",
+        );
+        assert!(js.starts_with("window.__bdriveOpenLink ? window.__bdriveOpenLink(decodeURIComponent('beardrive%3A%2F%2F"));
+        // Exactly the four quotes the template writes: the link added none.
+        assert_eq!(js.matches('\'').count(), 4);
+        assert!(js.ends_with("location.replace('http://127.0.0.1:8990/desktop/auth?code=ab&next=%2Fdesktop%2Flink')"));
     }
 
     #[test]

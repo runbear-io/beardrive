@@ -113,3 +113,31 @@ func TestDesktopAuthSwapCarriesOnlyALink(t *testing.T) {
 		}
 	}
 }
+
+// The loaded app asks in JSON so it can move in-app; same answers, no redirect.
+func TestDesktopDeepLinkJSON(t *testing.T) {
+	grepMount(t)
+	app := httptest.NewServer(gatedDesktopHandler(testDesktopToken))
+	defer app.Close()
+	ask := func(link string) (int, string) {
+		req, _ := http.NewRequest("GET", app.URL+"/desktop/link?u="+url.QueryEscape(link), nil)
+		req.Header.Set("Authorization", "Bearer "+testDesktopToken)
+		req.Header.Set("Accept", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(b))
+	}
+	if code, body := ask("beardrive://p-12345678/docs/a.md"); code != 200 || body != `{"view":"/p-12345678/docs/a.md"}` {
+		t.Fatalf("connected: %d %s", code, body)
+	}
+	if code, body := ask("beardrive://p-87654321/docs/a.md"); code != 200 || body != `{"web":"https://beardrive.ai/p-87654321/docs/a.md"}` {
+		t.Fatalf("unknown: %d %s", code, body)
+	}
+	if code, _ := ask("beardrive://p-12345678/a?x=1"); code != http.StatusBadRequest {
+		t.Fatalf("bad: %d", code)
+	}
+}
