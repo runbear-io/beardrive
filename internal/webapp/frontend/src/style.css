@@ -2276,6 +2276,10 @@ body.full-view .cm-panel { top: 0; }
   font-size: 11.5px; font-weight: 500; vertical-align: 1px;
 }
 .sync-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+/* The breadcrumb ellipsizes, the pill never does: the crumb row lays the two
+   out side by side so a long path shrinks and the state stays whole. */
+#crumb:has(> .sync-pill) { display: flex; align-items: center; }
+#crumb > .sync-pill { flex: none; }
 .sync-pill.on-hub { background: color-mix(in srgb, var(--text-dim) 14%, transparent); color: var(--text-dim); }
 #topbar .btn.ghost { background: transparent; border-color: transparent; }
 #topbar .btn.ghost:hover { background: var(--hover); color: var(--text); }
@@ -2288,7 +2292,10 @@ body.full-view .cm-panel { top: 0; }
 .presence-count { margin: 0 6px 0 4px; font-size: 12.5px; color: var(--text-faint); white-space: nowrap; }
 @media (max-width: 900px) {
   #topbar .pbtn { min-width: 44px; min-height: 44px; padding: 0; justify-content: center; gap: 0; }
-  #topbar .pbtn .lbl, .presence-count, .sync-pill { display: none; }
+  #topbar .pbtn .lbl, .presence-count { display: none; }
+  /* The file's state stays: it is the only place the page says whether the
+     file is on this Mac. It gives up its margin, never its words. */
+  .sync-pill { margin-left: 6px; white-space: nowrap; }
 }
 
 /* Comment threads: avatar + name per message, the sweep note, and the
@@ -2327,7 +2334,7 @@ body.full-view .cm-panel { top: 0; }
    bar too little room for every label: the secondary actions drop to icons
    (their titles still name them) before Edit and Share give anything up. */
 @media (max-width: 1200px) {
-  #topbar #comments-btn .lbl, #topbar #history-btn .lbl, .presence-count, .sync-pill { display: none; }
+  #topbar #comments-btn .lbl, #topbar #history-btn .lbl, #topbar #open-btn .lbl, .presence-count { display: none; }
 }
 
 /* ---- project Home ---- */

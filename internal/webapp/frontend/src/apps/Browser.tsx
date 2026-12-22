@@ -1570,7 +1570,7 @@ export default function Browser(props: {
           )}
           {config.desktop && !!project && isLiveFile && !version && (
             <>
-              <Button id="open-btn" variant="toolbar" className="ghost" title="Open in its default app" onClick={() => void openOnMac(false)}>
+              <Button id="open-btn" variant="toolbar" className="ghost" title="Open in its default app" aria-label="Open" onClick={() => void openOnMac(false)}>
                 <Icon name="ext" /> <span className="lbl">Open</span>
               </Button>
               <Button id="reveal-btn" variant="toolbar" className="ghost" title="Reveal in Finder" aria-label="Reveal in Finder" onClick={() => void openOnMac(true)}>
@@ -1591,7 +1591,17 @@ export default function Browser(props: {
                 </Button>
               )}
               {keepFree && !absent.has(path) && (
-                <Button id="free-btn" variant="toolbar" className="ghost" title="Free up space: take it off this Mac; it stays on the hub" aria-label="Free up space" onClick={() => void keepAction("free")}>
+                <Button
+                  id="free-btn"
+                  variant="toolbar"
+                  className="ghost"
+                  aria-label="Free up space"
+                  // A kept file is never freed (the sidecar refuses it), so
+                  // say so here instead of answering a click with an error.
+                  disabled={kept}
+                  title={kept ? "Turn off Keep on this Mac first, then free up space" : "Free up space: take it off this Mac; it stays on the hub"}
+                  onClick={() => void keepAction("free")}
+                >
                   <Icon name="upload" />
                 </Button>
               )}
