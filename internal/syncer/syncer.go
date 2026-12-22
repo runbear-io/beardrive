@@ -3354,9 +3354,12 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 			if err != nil {
 				return nil, err
 			}
-			if !resolved {
-				out = append(out, mine)
+			// A re-pull re-delivers old siblings too: one whose copy was
+			// resolved must not end the walk before a newer one that forked.
+			if resolved {
+				continue
 			}
+			out = append(out, mine)
 			break
 		}
 	}
