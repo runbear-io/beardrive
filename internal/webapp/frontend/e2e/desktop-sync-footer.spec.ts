@@ -7,7 +7,7 @@ import { test, expect } from "@playwright/test";
 
 const HUB_ID = "11111111-2222-4333-8444-555555555555";
 
-async function withStatus(page: import("@playwright/test").Page, patch: { pending?: number; paused?: boolean }) {
+async function withStatus(page: import("@playwright/test").Page, patch: { pending?: number; paused?: boolean; hub_unreachable?: boolean }) {
   await page.route("**/api/desktop/status", async (route) => {
     const res = await route.fetch();
     const body = await res.json();
@@ -44,4 +44,20 @@ test("footer says syncing stopped when signed out", async ({ page }) => {
   });
   await page.goto(`/${HUB_ID}`);
   await expect(page.locator("#sync-line")).toContainText("Signed out · not syncing");
+});
+
+// UX round 3: a hung hub left the footer green "synced" — the sidecar now
+// reports a hub that stopped answering.
+test("footer says the hub can't be reached instead of synced", async ({ page }) => {
+  await withStatus(page, { hub_unreachable: true });
+  await page.goto(`/${HUB_ID}`);
+  await expect(page.locator("#sync-line")).toContainText("Can't reach the hub · changes sync when it's back");
+  await expect(page.locator("#sync-line")).not.toContainText("synced");
+  await expect(page.locator(".sb-sync .sync-dot")).toHaveClass(/warn/);
+});
+
+test("footer counts waiting changes while the hub can't be reached", async ({ page }) => {
+  await withStatus(page, { hub_unreachable: true, pending: 1 });
+  await page.goto(`/${HUB_ID}`);
+  await expect(page.locator("#sync-line")).toContainText("Can't reach the hub · 1 change waiting");
 });

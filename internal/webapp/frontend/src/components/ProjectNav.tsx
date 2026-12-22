@@ -394,9 +394,14 @@ export function SyncFooter({
   // ours is still waiting, so the Mac's own state outranks it.
   if (local.kind === "signedout") parts.push("Signed out · not syncing");
   else if (local.kind === "paused") parts.push("Paused");
+  else if (local.kind === "unreachable")
+    parts.push(
+      "Can't reach the hub · " +
+        (local.n ? local.n + (local.n === 1 ? " change" : " changes") + " waiting" : "changes sync when it's back"),
+    );
   else if (local.kind === "pending") parts.push(local.n + (local.n === 1 ? " change" : " changes") + " waiting to sync");
   else if (synced) parts.push("synced " + agoText(synced));
-  const dot = local.kind === "pending" ? " warn" : local.kind === "ok" ? "" : " off";
+  const dot = local.kind === "pending" || local.kind === "unreachable" ? " warn" : local.kind === "ok" ? "" : " off";
   const row = (
     <button id="nav-install" className={"row sb-sync" + (active ? " active" : "")} onClick={onOpen}>
       {parts.length ? <span className={"sync-dot" + dot} aria-hidden="true" /> : <Icon name="laptop" />}
