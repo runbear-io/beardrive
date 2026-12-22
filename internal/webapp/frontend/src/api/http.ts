@@ -74,7 +74,18 @@ const BOUNCE_WINDOW_MS = 30_000;
    redirecting, and the user reloads. The alternative cost is a page that
    reloads forever, which a user cannot even open devtools on. */
 
+/* The Mac app's window is the loopback sidecar, which serves no /auth/*
+   pages: a 401 there means the hub refused this Mac's token (signed out, or
+   revoked), and /auth/login would replace the whole app with a raw 404 and no
+   way back. Stay put instead; the sidebar's Sign in is the way back. Set once
+   from /api/config (useConfig); the hub never sets it. */
+let desktopApp = false;
+export function markDesktopApp() {
+  desktopApp = true;
+}
+
 function toLogin(): never {
+  if (desktopApp) throw new HttpError(401, "You're signed out. Sign in from the sidebar to reach your hub.");
   let bounced = 0;
   try {
     bounced = Number(sessionStorage.getItem(BOUNCE_KEY) || 0);
