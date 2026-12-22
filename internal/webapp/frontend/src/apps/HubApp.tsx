@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { desktopPost, postJSON } from "../api/http";
+import { desktopPost, getJSON, postJSON } from "../api/http";
 import type { InviteAccepted, Project, ProjectCreated, ServerConfig } from "../api/types";
 import { useFetchProjects, useOrgs, usePending, usePermissions, useProjects, useHubRefresh } from "../hooks/useHub";
 import { decodePath, parseRoute, projectByName, titleForRoute, urlForPath, urlForView } from "../router";
@@ -16,7 +16,7 @@ import {
   type AccountMenu,
   type ProjectMenu,
 } from "../components/ProjectNav";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SignedOutBar } from "../components/AccountBar";
 import { BillingView } from "../components/BillingView";
 import { ProjectSettings } from "../components/ProjectSettings";
@@ -154,6 +154,21 @@ export default function HubApp({ config }: { config: ServerConfig }) {
     if (current) rememberProject(current.id);
   }, [current]);
 
+  // Desktop: the Claude integration was turned off at connect, and Claude
+  // Code is on this Mac without the sync hook — offer to connect it.
+  const { data: desktopSession } = useQuery({
+    queryKey: ["desktop-session"],
+    queryFn: () => getJSON<{ offer_claude?: boolean }>("/api/desktop/session"),
+    enabled: !!config.desktop,
+    staleTime: 60_000,
+  });
+  const connectClaude = desktopSession?.offer_claude
+    ? () =>
+        void desktopPost("/api/desktop/hooks")
+          .then(async (r) => toast(r.ok ? "Claude connected" : (await r.text()).trim() || "Could not connect Claude", !r.ok))
+          .finally(() => qc.invalidateQueries({ queryKey: ["desktop-session"] }))
+    : undefined;
+
   if (joinToken) {
     return (
       <JoinInvite
@@ -215,6 +230,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
         billing: config.billing,
         mcp: config.mcp,
         signOut: config.desktop ? () => desktopAuth("/api/desktop/logout") : undefined,
+        connectClaude,
         admin: isAdmin
           ? {
               pending: pending?.length || 0,

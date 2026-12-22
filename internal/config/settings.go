@@ -63,3 +63,36 @@ func SaveSettings(s Settings) error {
 	}
 	return writeJSON(path, s)
 }
+
+// agentHooksOffFile marks that the user turned agent hooks off (the desktop
+// app's Claude integration toggle, or `bdrive hooks uninstall`). A file of its
+// own rather than a Settings field: several sign-in paths rewrite
+// settings.json from a fresh struct and would silently drop it.
+const agentHooksOffFile = "agent-hooks-off"
+
+// AgentHooksOff reports whether the user turned agent hooks off, so nothing
+// may register them behind the user's back.
+func AgentHooksOff() bool {
+	home, err := Home()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(home, agentHooksOffFile))
+	return err == nil
+}
+
+// SetAgentHooksOff records (or clears) the user's choice to keep hooks off.
+func SetAgentHooksOff(off bool) error {
+	home, err := ensureHome()
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(home, agentHooksOffFile)
+	if !off {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(p, nil, 0o644)
+}
