@@ -4,6 +4,22 @@ Branch `v2` against `main`. v2 is PRs #405 to #464 merged into `v2`
 (#432 brought in main at v0.23.0). Nothing here is released, tagged or
 published. Snow does those steps.
 
+## Step 1: unsigned test build (Snow chose this on 2026-12-21)
+
+- [x] Build the Mac app from `v2` with `desktop/dist.sh` (no target: build
+      and zip only, no Taildrop, no upload, no tag). Built from `cf811786`
+      on 2026-12-21.
+- [ ] Snow tests the build on a second Mac (not the one that built it, so
+      the first launch is what a real user sees). It is not signed, so
+      Gatekeeper blocks it: open it once, then System Settings > Privacy &
+      Security > "Open Anyway". If macOS says the app is damaged, run
+      `xattr -dr com.apple.quarantine /Applications/BearDrive.app`.
+      The first signed build will ask for folder access again.
+- [ ] This zip is not the RC build. The RC gets its own build under
+      "Test gates" below.
+- [ ] Apple enrollment (desktop/RELEASING.md, "What Snow must create or
+      decide", items 1 to 6) waits until Snow has tested this build.
+
 ## Before the RC
 
 - [x] #461 (Mac editor rejoin follow-up) is merged or moved out of this
@@ -14,7 +30,8 @@ published. Snow does those steps.
 - [ ] Merge `main` into `v2` again if main has moved since v0.23.0.
 - [ ] Decide the version: `v0.24.0-rc.1` for the CLI and hub. The Mac app is
       a separate decision (see desktop/RELEASING.md).
-- [ ] Decide on Apple signing (see #463, which adds this file).
+- [ ] Decide on Apple signing (see #463, which adds this file), after the
+      unsigned test build in step 1.
 - [ ] The release notes carry the mixed-version note below: while old and
       new clients share a project, one conflict can leave two copies.
 

@@ -8,6 +8,8 @@ the first signed build.
 ## What Snow must create or decide
 
 None of these can be done by an agent. Each one is a decision or an account.
+Start them after you have tested the unsigned test build (step 1 in
+docs/v2-release-checklist.md).
 
 1. **Enroll in the Apple Developer Program as an organization**: legal entity
    "Runbear, Inc.", 99 USD a year. You need a D-U-N-S number for the company.
