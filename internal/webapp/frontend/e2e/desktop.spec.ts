@@ -61,6 +61,19 @@ test("share mints through the hub proxy and lands on the clipboard", async ({ pa
   expect(copied).toContain("/s/e2e-share");
 });
 
+test("Share's Copy link on a restricted file copies the hub URL, not this Mac's", async ({ page, request }) => {
+  // The window is served by the sidecar on loopback, so window.location is a
+  // URL only this Mac can open. A teammate needs the hub's (UX round 5).
+  const status = await (await request.get("/api/desktop/status")).json();
+  const server = status.mounts.find((m: { project: string }) => m.project === HUB_ID).server;
+  await page.goto(`/${HUB_ID}/index.md`);
+  await page.locator("#share-btn").click();
+  await page.getByRole("button", { name: "Copy link" }).click();
+  await expect(page.getByText("Copied.")).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toBe(`${server}/${HUB_ID}/index.md`);
+});
+
 test("heat reaches the dashboard through the hub proxy", async ({ page }) => {
   await page.goto(`/${HUB_ID}/insights`);
   await expect(page.getByRole("heading", { name: "What the team and its agents actually read" })).toBeVisible();
