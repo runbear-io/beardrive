@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getJSON } from "../api/http";
+import { useConfig } from "./useConfig";
 import type { OrgList, PendingList, ProjectList, ProjectPerms, ShareInfo,
   ProjectFolders,
 } from "../api/types";
@@ -100,4 +101,28 @@ export function useHubRefresh() {
       qc.invalidateQueries({ queryKey: ["projects"] }),
       qc.invalidateQueries({ queryKey: ["orgs"] }),
     ]).then(() => {});
+}
+
+// Desktop sidecar state, one query each so every reader shares the cache.
+export const desktopStatusQuery = {
+  queryKey: ["desktop-status"],
+  queryFn: () => getJSON<{ mounts: { project: string; server: string }[] }>("/api/desktop/status"),
+  staleTime: 60_000,
+};
+export const desktopSessionQuery = {
+  queryKey: ["desktop-session"],
+  queryFn: () => getJSON<{ offer_claude?: boolean; server?: string }>("/api/desktop/session"),
+  staleTime: 60_000,
+};
+
+// hubOrigin is the base URL another machine reaches this project at — what
+// every agent paste-prompt names. On a hub that is the page's own origin; on
+// the Mac app the page is the loopback sidecar, which no other machine can
+// reach, so it is the mount's hub (else the signed-in one).
+export function useHubOrigin(projectId?: string): string {
+  const desktop = useConfig().data?.desktop;
+  const { data: status } = useQuery({ ...desktopStatusQuery, enabled: !!desktop && !!projectId });
+  const { data: session } = useQuery({ ...desktopSessionQuery, enabled: !!desktop });
+  if (!desktop) return window.location.origin;
+  return status?.mounts.find((m) => m.project === projectId)?.server || session?.server || window.location.origin;
 }

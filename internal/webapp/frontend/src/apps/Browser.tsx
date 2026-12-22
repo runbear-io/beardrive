@@ -20,7 +20,7 @@ import { useProjectEvents } from "../hooks/useProjectEvents";
 import { usePresence } from "../hooks/usePresence";
 import { PresenceBar } from "../components/PresenceBar";
 import { fileURLFor, textQueryOptions, type BlobText } from "../hooks/useBlob";
-import { useFolders, useShares } from "../hooks/useHub";
+import { desktopStatusQuery, useFolders, useShares } from "../hooks/useHub";
 import { ruleFor } from "../lib/folders";
 import { urlForPath, urlForView, withoutFull, type Route } from "../router";
 import { currentNavType, navigate, useLocationPath } from "../nav";
@@ -657,12 +657,7 @@ export default function Browser(props: {
   // Desktop only: each mount's hub base URL, for "Copy web link". Hub and
   // desktop use identical route paths (projects are keyed by hub id), so the
   // teammate-shareable URL is just the hub origin + the current pathname.
-  const { data: desktopStatus } = useQuery({
-    queryKey: ["desktop-status"],
-    queryFn: () => getJSON<{ mounts: { project: string; server: string }[] }>("/api/desktop/status"),
-    enabled: !!config.desktop,
-    staleTime: 60_000,
-  });
+  const { data: desktopStatus } = useQuery({ ...desktopStatusQuery, enabled: !!config.desktop });
   // Desktop only: which files of the folder on screen the hub keeps rather
   // than this Mac (lazy mode), for the "on hub" badge and Open.
   const absentDir = isDir ? path : parentOf(path);
