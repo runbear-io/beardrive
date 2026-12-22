@@ -3313,22 +3313,26 @@ func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int6
 		// cycle — and the copy's name is derived from the loser, so without
 		// this the same bytes are re-journaled under the same path forever.
 		// Only reachable now that a collision is no longer required.
+		// Under either name: a copy kept before the ending moved last (an
+		// upgrade between the preserve and the push) holds these bytes too.
 		copyPath := conflictName(p, loser.DeviceName, loser.Time)
-		kept, ok := state[copyPath]
-		if s.partial != nil && !s.partial[copyPath] {
-			winner, found, err := s.Store.LookupWinner(copyPath)
-			if err != nil {
-				return nil, err
+		held := false
+		for _, cp := range []string{copyPath, journal.LegacyConflictName(p, loser.DeviceName, loser.Time)} {
+			kept, ok := state[cp]
+			if s.partial != nil && !s.partial[cp] {
+				winner, found, err := s.Store.LookupWinner(cp)
+				if err != nil {
+					return nil, err
+				}
+				ok = found && winner.Kind == journal.KindPut
+				kept = journal.FileState{Blob: winner.Blob, Link: winner.Link}
 			}
-			ok = found && winner.Kind == journal.KindPut
-			kept = journal.FileState{Blob: winner.Blob, Link: winner.Link}
+			if ok && sameValue(kept.Blob, kept.Link, loser.Blob, loser.Link) {
+				held = true
+				break
+			}
 		}
-		if ok && sameValue(kept.Blob, kept.Link, loser.Blob, loser.Link) {
-			continue
-		}
-		// Kept before the ending moved last (an upgrade between the
-		// preserve and the push): that copy holds these bytes already.
-		if old, had := state[journal.LegacyConflictName(p, loser.DeviceName, loser.Time)]; had && sameValue(old.Blob, old.Link, loser.Blob, loser.Link) {
+		if held {
 			continue
 		}
 		// Two people editing DIFFERENT parts of one text file is the common

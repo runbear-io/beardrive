@@ -1,4 +1,7 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // The Mac app's honest file page (v2 e1), against the TestE2EDesktop harness
 // (:8994). media/report.txt is journaled locally but its bytes are only on the
@@ -74,7 +77,19 @@ test("the tree badges an on-hub file too", async ({ page }) => {
 // #447: HTML edits on the Mac too — as its markup, in the text editor, with
 // the same solo save as markdown. The visual editor (and its toggle) stays
 // hub-only: it saves through a worker that speaks only the hub's routes.
-test("an HTML file edits as source on desktop and saves like markdown", async ({ page }) => {
+// The harness's working folder (e2e_desktop_test.go: TMPDIR/bdrive-e2e-desktop,
+// "-<port>" when BDRIVE_E2E_DESKTOP_ADDR moves it off :8994).
+function onDisk(baseURL: string | undefined, rel: string): string {
+  const port = new URL(baseURL ?? "http://localhost:8994").port;
+  const home = join(tmpdir(), "bdrive-e2e-desktop" + (port === "8994" ? "" : "-" + port));
+  try {
+    return readFileSync(join(home, "wiki-local", rel), "utf8");
+  } catch {
+    return "";
+  }
+}
+
+test("an HTML file edits as source on desktop and saves like markdown", async ({ page, baseURL }) => {
   await page.goto(`/${HUB_ID}/drafts/page.html`);
   await page.locator("#edit-btn").click();
   await expect(page).toHaveURL(new RegExp(`/${HUB_ID}/edit/drafts/page\\.html$`));
@@ -86,8 +101,14 @@ test("an HTML file edits as source on desktop and saves like markdown", async ({
   );
   await content.click();
   await page.keyboard.press("ControlOrMeta+End");
-  await page.keyboard.type("<p>Edited on the Mac.</p>\n");
+  // Plain text: a typed tag would be auto-closed by the editor's HTML mode.
+  await page.keyboard.type("Edited on the Mac.");
   expect((await saved).status()).toBe(200);
+  // The bytes the working folder holds, not just the answer: exactly the
+  // seed plus what was typed.
+  await expect
+    .poll(() => onDisk(baseURL, "drafts/page.html"))
+    .toBe("<h1>Page</h1>\n<p>first</p>\nEdited on the Mac.");
 });
 
 test("an absent file is badged on hub, and Open puts it on disk", async ({ page, request }) => {

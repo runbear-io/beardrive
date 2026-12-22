@@ -451,3 +451,86 @@ func TestConflictCopyKeepsItsEnding(t *testing.T) {
 		}
 	}
 }
+
+// A copy kept under the old name (an upgrade between preserving a losing
+// edit and pushing it) holds the loser already: the next cycle must not
+// make a second copy of the same bytes under the new name.
+func TestConflictCopyLegacyNameIsNotCopiedAgain(t *testing.T) {
+	shared := sharedRemote(t)
+	fb := &failingBackend{Backend: shared, failPrefix: "journal/"}
+	a := newDevice(t, "deva", shared)
+	b := newDevice(t, "devb", fb)
+	write(t, a.Folder, "plan.md", "base")
+	cycle(t, a)
+	fb.allowed = true
+	cycle(t, b)
+	fb.allowed = false // b's journal never reaches the hub from here on
+
+	write(t, b.Folder, "plan.md", "edit from b")
+	_, _ = b.Cycle(context.Background()) // journaled locally, push refused
+	time.Sleep(10 * time.Millisecond)
+	write(t, a.Folder, "plan.md", "edit from a") // later: a wins
+	cycle(t, a)
+	_, _ = b.Cycle(context.Background()) // pulls a's win, keeps b's edit as a copy
+
+	copies := conflictFiles(t, b.Folder)
+	if len(copies) != 1 || read(t, b.Folder, filepath.Base(copies[0])) != "edit from b" {
+		t.Fatalf("want b's edit kept once, got %v", copies)
+	}
+	// As an older version would have named it.
+	orig, who, at, ok := journal.ParseConflictName(filepath.Base(copies[0]))
+	if !ok {
+		t.Fatalf("%q does not parse", copies[0])
+	}
+	legacy := journal.LegacyConflictName(orig, who, at)
+	if err := os.Rename(copies[0], filepath.Join(b.Folder, legacy)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, _ = b.Cycle(context.Background())
+	}
+	if got := conflictFiles(t, b.Folder); len(got) != 1 || filepath.Base(got[0]) != legacy {
+		t.Fatalf("the old-name copy was copied again: %v", got)
+	}
+
+	// A targeted cycle (a hub's op stream plus a watcher hint, which this
+	// file:// remote cannot drive) holds only the paths it touched. When the
+	// old-name copy is not this device's own unpushed op — an older peer
+	// kept it — it is outside that state, and must be found through the fold.
+	var myOps []journal.Op
+	own, err := b.Store.DeviceOps(b.Device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range own {
+		if op.Path != legacy {
+			myOps = append(myOps, op)
+		}
+	}
+	all, err := b.Store.AllOps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := b.Store.LoadSync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := journal.Replay(all)
+	b.partial = map[string]bool{"plan.md": true}
+	defer func() { b.partial = nil }()
+	held := map[string]journal.FileState{}
+	for _, op := range myOps {
+		if v, ok := full[op.Path]; ok {
+			held[op.Path] = v
+		}
+	}
+	ops, err := b.conflictCopiesWithState(myOps, int64(len(myOps)), nil, &st, all, held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range ops {
+		if strings.Contains(op.Path, conflictMarker) {
+			t.Fatalf("a targeted cycle copied the loser again as %s", op.Path)
+		}
+	}
+}
