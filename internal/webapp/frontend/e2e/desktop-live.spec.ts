@@ -427,3 +427,190 @@ test("page closed inside the leave grace: the typing reaches the local file", as
   await page.getByRole("button", { name: /^blip\.md/ }).first().click();
   await saved;
 });
+
+const REWORDED = "notes/reworded.md";
+const EXITMATCH = "notes/exitmatch.md";
+
+// Option A (a duplicate over a loss): a teammate's version of the Mac's line
+// is the same bytes whether the Mac's line was pushed (reworded) or not (a
+// near-copy), so both keep both versions, as v2 did.
+test("a teammate rewords the pushed line while the Mac is offline: both versions stay", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${REWORDED}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, REWORDED);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /Mac offline\.$/);
+  await typeAtEnd(page, "\nMac offline.");
+  const disk = (await saved).request().postData() ?? "";
+  const put = await page.request.put(`${HUB}/api/p/${pid}/upload/content?path=${encodeURIComponent(REWORDED)}`, {
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "text/plain; charset=utf-8" },
+    data: disk,
+  });
+  expect(put.ok(), await put.text()).toBe(true);
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac offline.");
+  await page.waitForTimeout(3_000); // past the separate hub race
+  // The teammate rewords the Mac's pushed line: "." becomes "!".
+  await typeAtEnd(wp, "");
+  await wp.keyboard.press("Backspace");
+  await wp.keyboard.type("!");
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac offline!");
+  await typeAtEnd(page, "\nMac more.");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Mac more.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "Mac offline."), t).toBe(1);
+    expect(count(t, "Mac offline!"), t).toBe(1);
+    expect(count(t, "Mac more."), t).toBe(1);
+  }
+  await expect
+    .poll(async () => {
+      const r = await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(REWORDED)}`);
+      return r.ok() ? await r.text() : "";
+    }, { timeout: 15_000 })
+    .toContain("Mac more.");
+  const file = await (await wp.request.get(`${HUB}/api/p/${pid}/file?path=${encodeURIComponent(REWORDED)}`)).text();
+  expect(count(file, "Mac offline."), file).toBe(1);
+  expect(count(file, "Mac offline!"), file).toBe(1);
+  await web.close();
+});
+
+test("closed inside the grace after the disk moved: the write is parked, not overwritten", async ({ page }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${EXITMATCH}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  await room.cut();
+  await page.route(/\/ycollab\/sync/, (r) => r.abort());
+  await typeAtEnd(page, "\nClosed in the grace.");
+  // The daemon pulls a teammate's write onto the disk in those seconds.
+  const moved = await page.evaluate(
+    async ([pid, path]) => {
+      const r = await fetch(`/api/p/${pid}/file?path=${encodeURIComponent(path)}`, {
+        method: "PUT",
+        headers: { "X-Bdrive-Desktop": "1", "Content-Type": "text/plain; charset=utf-8" },
+        body: "# Exit match\n\nA teammate's version, pulled in.\n",
+      });
+      return r.status;
+    },
+    [pid, EXITMATCH],
+  );
+  expect(moved).toBe(200);
+  await expect(state).toHaveAttribute("data-collab", "live"); // still inside the grace
+  const exit = page.context().waitForEvent("response", {
+    predicate: (r) =>
+      r.request().method() === "PUT" &&
+      r.url().includes("/file?path=") &&
+      /Closed in the grace\.$/.test(r.request().postData() ?? ""),
+    timeout: 10_000,
+  });
+  await page.getByRole("button", { name: /^blip\.md/ }).first().click();
+  const res = await exit;
+  expect(res.request().headers()["if-match"], "the exit is conditional").toBeTruthy();
+  expect(res.status()).toBe(200);
+  // Parked beside the file, so the teammate's version stays the file.
+  expect(((await res.json()) as { parked?: string }).parked ?? "").toMatch(/conflict/i);
+});
+
+const DELETED = "notes/deleted.md";
+
+test("the Mac deletes part of its offline typing, a teammate edits: the rest survives", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${DELETED}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, DELETED);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const first = landed(page, /Alpha line\.\nBravo is a much longer line here\.$/);
+  await typeAtEnd(page, "\nAlpha line.\nBravo is a much longer line here.");
+  await first;
+  // A second save that only deletes: the Bravo line goes.
+  const second = landed(page, /Alpha line\.$/);
+  await page.keyboard.press("Shift+Home");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await second;
+  await typeAtEnd(wp, "\nWeb line.");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Alpha line.");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "Alpha line."), t).toBe(1);
+    expect(count(t, "Web line."), t).toBe(1);
+    expect(t).not.toContain("Bravo");
+  }
+  await web.close();
+});
+
+const NEARCOPY = "notes/nearcopy.md";
+
+test("offline, the Mac and a teammate write near-copies of one line: both stay", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${NEARCOPY}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, NEARCOPY);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /ship Friday$/);
+  await typeAtEnd(page, "\n- Decision: ship Friday");
+  await saved; // never pushed: no daemon here
+  await typeAtEnd(wp, "\n- Decision: ship Monday");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("ship Friday");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(count(t, "ship Friday"), t).toBe(1);
+    expect(count(t, "ship Monday"), t).toBe(1);
+  }
+  await web.close();
+});
+
+const INTRALINE = "notes/intraline.md";
+
+test("offline, the Mac and a teammate both add to one existing line: both stay", async ({ page, browser }) => {
+  const pid = await projectId(page);
+  const room = await cuttableRoom(page);
+  await page.goto(`/${pid}/edit/${INTRALINE}`);
+  const state = page.locator("#editor-state");
+  await expect(state).toHaveAttribute("data-collab", "live");
+  const { web, wp } = await openWeb(browser, pid, INTRALINE);
+
+  await room.cut();
+  await expect(state).toHaveAttribute("data-collab", "solo", { timeout: 15_000 });
+  const saved = landed(page, /review Friday$/);
+  await typeAtEnd(page, ", ready for review Friday");
+  await saved;
+  await typeAtEnd(wp, ", ready for review Monday");
+
+  room.restore();
+  await expect(state).toHaveAttribute("data-collab", "live", { timeout: 20_000 });
+  await expect(wp.locator(".cm-host .cm-content")).toContainText("Friday");
+  await expect.poll(async () => (await editorText(page)) === (await editorText(wp))).toBe(true);
+  for (const p of [page, wp]) {
+    const t = await editorText(p);
+    expect(t).toContain("Friday");
+    expect(t).toContain("Monday");
+  }
+  await web.close();
+});

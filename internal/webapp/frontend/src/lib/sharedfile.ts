@@ -1,6 +1,6 @@
 import { CollabDoc, type CollabStatus } from "./collab";
 import { hasRoom, localWrites, writeRoute } from "./collabroute";
-import { diffSplices, merge3ForPath, retainsChanges } from "./merge3";
+import { diffSplices, merge3, merge3ForPath, retainsChanges } from "./merge3";
 import { HttpError, putText, syncCollab } from "../api/http";
 import type { RenderDoc } from "../api/types";
 import { conflictName } from "./conflict";
@@ -97,8 +97,7 @@ export function leaveBase(known: string[], disk: string): string {
   let best = known[0] ?? "";
   let cost = Infinity;
   for (const k of known) {
-    let c = 0;
-    for (const s of diffSplices(k, disk)) c += s.deleteCount + s.insertText.length;
+    const c = editCost(k, disk);
     if (c <= cost) {
       best = k;
       cost = c;
@@ -108,17 +107,75 @@ export function leaveBase(known: string[], disk: string): string {
 }
 
 /* The base a rejoin merges the buffer into the room from: the newest text
-   the working folder held since the drop that the room still carries every
-   edit of (the daemon pushed it, the hub spliced it in), else the text at
-   the drop. Older than that, the typing after a pushed save reads as a
-   second insert of the same words; newer — a save the room never got — and
-   the room reads as having deleted it. Line-based (retainsChanges), never
-   "closest": a room that merely looks like a save has not seen it. */
-export function rejoinBase(drop: string, saves: string[], room: string): string {
-  for (let i = saves.length - 1; i >= 0; i--) {
-    if (retainsChanges(drop, saves[i], room)) return saves[i];
+   the working folder held since the drop that the room is built on (the
+   daemon pushed it and the hub spliced it in), else the text at the drop.
+   Older than that, the typing after a pushed save reads as a second insert
+   of the same words; newer — a save the room never got — and the room reads
+   as having deleted it, or as putting back what the save deleted.
+
+   Each save is judged by its own edit, against the save before it AND the
+   drop: the room carries that edit exactly (retainsChanges, line by line),
+   or it is clearly closer to this save than to either (half the edit
+   distance or less) — a teammate who reworded the pushed line is still
+   building on it. Against the save before it alone, a save that only
+   deleted passes for any room that never had the deleted text, and its own
+   text then reads as the room's deletion.
+
+   Last, a safety net that prefers a duplicate to a loss: a base other than
+   the drop is used only if its merge keeps every line of the buffer (counted,
+   so a repeated `---` or `- [ ] todo` counts each time) as many times as the
+   drop's merge (v2's) does, and the drop's merge does not conflict (v2 parks
+   the buffer). That includes lines in the base: a teammate typing a near-copy
+   of an UNPUSHED Mac line spells exactly what one rewording a pushed line
+   does, and taking the save as the base would read the Mac's line as
+   reworded away. Both cases therefore keep both versions, as v2 did; the
+   reword dedupe comes back once the hub says which versions it received. */
+export function rejoinBase(drop: string, saves: string[], room: string, mine: string): string {
+  const chain = [drop, ...saves];
+  for (let i = chain.length - 1; i >= 1; i--) {
+    const prev = chain[i - 1];
+    const save = chain[i];
+    if (save === prev) continue;
+    const c = 2 * editCost(save, room);
+    const builtOn =
+      (retainsChanges(prev, save, room) && retainsChanges(drop, save, room)) ||
+      (c < editCost(prev, room) && c < editCost(drop, room));
+    if (builtOn) return losesNothing(drop, save, room, mine) ? save : drop;
   }
   return drop;
+}
+
+function losesNothing(drop: string, base: string, room: string, mine: string): boolean {
+  const v2 = merge3(drop, room, mine);
+  if (!v2.ok) return false; // v2 parks the buffer: keep that
+  const now = merge3(base, room, mine);
+  if (!now.ok) return true; // parks too
+  const v2kept = lineCounts(v2.text);
+  const kept = lineCounts(now.text);
+  for (const [line, n] of lineCounts(mine)) {
+    if (line.trim() && (kept.get(line) ?? 0) < Math.min(n, v2kept.get(line) ?? 0)) return false;
+  }
+  // And the Mac's own inserted runs: v2's merge can keep words typed inside
+  // an existing line within a combined line that is neither side's.
+  const occ = (t: string, w: string) => t.split(w).length - 1;
+  for (const sp of diffSplices(drop, mine)) {
+    const w = sp.insertText;
+    if (w.trim() && occ(now.text, w) < Math.min(occ(mine, w), occ(v2.text, w))) return false;
+  }
+  return true;
+}
+
+function lineCounts(text: string): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const l of text.split("\n")) m.set(l, (m.get(l) ?? 0) + 1);
+  return m;
+}
+
+// Characters inserted plus deleted to turn one text into the other.
+function editCost(from: string, to: string): number {
+  let c = 0;
+  for (const s of diffSplices(from, to)) c += s.deleteCount + s.insertText.length;
+  return c;
 }
 
 /* A hash of the document, when the browser will give us one.
@@ -365,6 +422,12 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
      merge base is the newest one the room still carries (rejoinBase), or
      the typing after it reads as a second insert of the same words. */
   const diskSinceDrop: string[] = [];
+  /* The sha of the newest working-folder text this buffer is known to carry:
+     the file it opened on, a save of its own, a read it recognised. A way out
+     on the Mac (flushExit, inside the leave grace) is conditional on it, so a
+     teammate's write the daemon pulled in meanwhile is parked beside, never
+     overwritten. A read it did not recognise leaves it where it was. */
+  let diskSha: string | undefined = opts.baseSha;
   /* Text that did not come from this keyboard entered the buffer after it
      left the room (an outside write merged in, a rebase): those characters
      are new items in this Y.Doc, and reconnecting it would put them into the
@@ -663,6 +726,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     // A write merged in while ours was out landed AFTER ours (ours was not
     // refused), so it is the newer version and `saved` already names it.
     if (!disturbed) adopt(text, out.sha);
+    if (localWrites && out.sha) diskSha = out.sha;
     opts.onSaved?.(text);
     return "done";
   };
@@ -1383,7 +1447,10 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
       try {
         const head = await fetchBlobText(fileURLFor(opts.apiBase, opts.path));
         if (gone || head.kind !== "text") return;
-        if (known(head.text)) adopt(head.text, head.sha);
+        if (known(head.text)) {
+          adopt(head.text, head.sha);
+          diskSha = head.sha;
+        }
         else {
           leaving = false;
           await rebaseOnHead(leaveBase([opts.seed, ...seenRoomTexts.map((e) => e.text), saved], head.text), false);
@@ -1486,7 +1553,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   const mergeRejoin = async (p: CollabDoc) => {
     const room = p.text.toString();
     const mine = collab.text.toString();
-    const res = mergeForPath(rejoinBase(dropText ?? saved, diskSinceDrop, room), room, mine);
+    const res = mergeForPath(rejoinBase(dropText ?? saved, diskSinceDrop, room, mine), room, mine);
     if (!res.ok) {
       // The same words changed two ways: the buffer is kept beside the file
       // before the editor moves onto the room's text.
@@ -1609,7 +1676,14 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     opts.onBaseChange?.(saved, base);
   };
 
+  /* On the Mac every text here is a read of the working folder: one the
+     buffer is now built on (`saved`) is what the disk is known to hold. */
   const merge = (next: string, nextSha?: string, how?: { held?: boolean }): MergeResult => {
+    const r = mergeRead(next, nextSha, how);
+    if (localWrites && nextSha && saved === next) diskSha = nextSha;
+    return r;
+  };
+  const mergeRead = (next: string, nextSha?: string, how?: { held?: boolean }): MergeResult => {
     if (how?.held) {
       adopt(next, nextSha);
       return "same";
@@ -1827,14 +1901,19 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
     /* The Mac app inside the leave grace: the room may already be gone, and
        a keepalive POST that fails after the page is gone has nobody left to
        fall back. The working folder is always there: typing since the drop
-       goes to the local file, unconditionally (the buffer carries everything
-       the room held), and the daemon carries it on. */
+       goes to the local file, and the daemon carries it on. */
     if (hubHoldsIt && localWrites && !live) {
       if (offlineAckedSeq >= offlineEditSeq) return;
       const key = "local\u0000" + text;
       if (exitSent === key) return;
       exitSent = key;
-      putText(contentURL(opts.path), text, undefined, false, true).then(() => opts.onSaved?.(text), exitFailed(key));
+      // Conditional on what the disk is known to hold: a write that landed
+      // there since is parked beside (the sidecar answers with the copy).
+      // ponytail: the sidecar parks on any mismatch, never merges, so a disk
+      // that took the room's own newer snapshot before its read reached
+      // merge() parks the whole buffer too — a needless copy, never a loss.
+      // Merge on 409 here (rebaseOnHead) if that clutter ever shows up.
+      putText(contentURL(opts.path), text, diskSha, false, true, true).then(() => opts.onSaved?.(text), exitFailed(key));
       return;
     }
     if (hubHoldsIt) {

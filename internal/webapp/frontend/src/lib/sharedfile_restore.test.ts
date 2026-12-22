@@ -3541,7 +3541,7 @@ test("rejoinBase: a rejoin measures from the save the room already holds", () =>
   const pushed = drop + "Mac offline.\n";
   const room = pushed + "Web line.\n";
   const mine = pushed + "Mac more.\n";
-  const base = rejoinBase(drop, [pushed], room);
+  const base = rejoinBase(drop, [pushed], room, mine);
   assert.equal(base, pushed);
   const m = merge3(base, room, mine);
   assert.ok(m.ok);
@@ -3550,8 +3550,121 @@ test("rejoinBase: a rejoin measures from the save the room already holds", () =>
   // From the drop (the old base) the pushed line lands twice.
   assert.equal(merge3(drop, room, mine).text.split("Mac offline.").length - 1, 2);
   // A room that has not seen any save keeps measuring from the drop.
-  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop);
+  assert.equal(rejoinBase(drop, [pushed], drop + "Web line.\n", mine), drop);
   // ...and keeps the offline line: it is the buffer's edit, not a deletion.
-  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n"), drop + "Web line.\n", mine);
+  const unseen = merge3(rejoinBase(drop, [pushed], drop + "Web line.\n", mine), drop + "Web line.\n", mine);
   assert.ok(unseen.ok && unseen.text.includes("Mac offline.") && unseen.text.includes("Web line."), unseen.text);
+});
+
+/* Re-review of #461 (option A: a duplicate over a loss). A teammate's
+   version of the Mac's line (the room reworded a pushed one, or typed a
+   near-copy of an unpushed one: the same bytes either way) is merged from the
+   drop, so both versions stay, as v2 did. Built on the save, the Mac's line
+   reads as reworded away — and when the save was never pushed, it is gone. */
+test("rejoinBase: a teammate's version of the Mac's line keeps both versions", () => {
+  const drop = "# Kept\n\nTyping goes on.\n";
+  const s1 = drop + "\nMac offline.";
+  const mine = s1 + "\nMac more.";
+  for (const room of [drop + "\nMac offline!", drop + "\nMac offline. (ok)"]) {
+    const base = rejoinBase(drop, [s1], room, mine);
+    assert.equal(base, drop, room);
+    const m = merge3(base, room, mine);
+    assert.ok(m.ok, room);
+    assert.ok(m.text.includes("\nMac offline.\n") && m.text.includes(room.slice(drop.length + 1)), m.text);
+    assert.ok(m.text.includes("Mac more."), m.text);
+  }
+  // A room that never got the save still measures from the drop, even when a
+  // teammate's line there looks a little like it.
+  assert.equal(rejoinBase(drop, [s1], drop + "\nWeb line.", mine), drop);
+  // A teammate who typed far more elsewhere does not hide the pushed save.
+  const big = "Lorem ipsum dolor sit amet, a long paragraph a teammate pasted.\n".repeat(5);
+  assert.equal(rejoinBase(drop, [s1], big + s1, mine), s1);
+});
+
+/* Re-review of #461, blocker 1: offline, nothing pushed. The Mac's
+   decision and the teammate's differ by one word; the room is "clearly
+   closer" to the Mac's save, which read the Mac's line as reworded away. */
+test("rejoinBase: a teammate's near-copy of an unpushed Mac line keeps both", () => {
+  const drop = "# Plan\n\nNotes.\n";
+  const mine = drop + "\n- Decision: ship Friday";
+  const room = drop + "\n- Decision: ship Monday";
+  const m = merge3(rejoinBase(drop, [mine], room, mine), room, mine);
+  assert.ok(m.ok);
+  assert.ok(m.text.includes("ship Friday") && m.text.includes("ship Monday"), m.text);
+});
+
+/* Re-review of #461, problem 2: the safety net counts lines. The Mac's new
+   line also appears higher up, so a set of lines finds "- [ ] todo" kept
+   while the Mac's own copy is the one the merge dropped. */
+test("rejoinBase: a Mac line that repeats one already in the file is still counted", () => {
+  const drop = "# Todo\n\n- [ ] todo\nEnd.\n";
+  const mine = drop + "- [ ] todo\n";
+  const room = drop + "- [ ] todo!\n";
+  const m = merge3(rejoinBase(drop, [mine], room, mine), room, mine);
+  assert.ok(m.ok);
+  assert.equal(m.text.split("- [ ] todo\n").length - 1, 2, m.text);
+  assert.ok(m.text.includes("- [ ] todo!"), m.text);
+});
+
+/* Re-review 2 of #461: both sides typed inside one existing line. v2's
+   merge keeps the Mac's words in a combined line that is neither side's, so
+   counting whole lines found nothing at risk; built on the Mac's save, the
+   merge read its words as reworded away. */
+test("rejoinBase: a teammate's similar edit inside the Mac's edited line keeps both", () => {
+  for (const [drop, macTail, webTail] of [
+    ["# Status\n\nStatus: draft", ", ready for review Friday", ", ready for review Monday"],
+    ["# Meeting\n\nAttendees: Alice", ", Bob", ", Bo"],
+    ["# Kept\n\nTyping goes on.", " Mac offline.", " Mac offline!"],
+  ]) {
+    const mine = drop + macTail;
+    const room = drop + webTail;
+    const m = merge3(rejoinBase(drop, [mine], room, mine), room, mine);
+    assert.ok(m.ok, drop);
+    assert.ok(m.text.includes(macTail) && m.text.includes(webTail), JSON.stringify(m.text));
+  }
+});
+
+/* S1 is pushed, then a later save S2 deletes a line and is not. S2's own
+   edit relative to the drop is in the room, so it used to pass — and the
+   room's copy of the deleted line then read as a teammate's insert. */
+test("rejoinBase: a deletion after the pushed save stays deleted", () => {
+  const drop = "# Notes\n";
+  const s1 = drop + "A\nB\n";
+  for (const s2 of [drop + "A\n", drop]) {
+    const room = s1; // S1 pushed and spliced in; S2 never left the Mac
+    const base = rejoinBase(drop, [s1, s2], room, s2);
+    assert.equal(base, s1, JSON.stringify(s2));
+    const m = merge3(base, room, s2);
+    assert.ok(m.ok);
+    assert.equal(m.text, s2);
+  }
+});
+
+/* Review of #461. The last save only deleted (B), nothing was pushed, and a
+   teammate edited the file: judged against the save before it alone, that
+   save passed, and the merge read its text as the room's deletion. */
+test("rejoinBase: a save that only deleted, nothing pushed, a teammate edit: the offline text stays", () => {
+  const drop = "# Notes\n\nIntro line.\n";
+  const s1 = drop + "A line\nB line\n";
+  const s2 = drop + "A line\n";
+  const room = "# Notes!\n\nIntro line.\n";
+  const base = rejoinBase(drop, [s1, s2], room, s2);
+  const m = merge3(base, room, s2);
+  assert.ok(m.ok);
+  assert.ok(m.text.includes("A line"), m.text);
+  assert.ok(m.text.startsWith("# Notes!"), m.text);
+});
+
+/* The Mac replaced a long paragraph with a short line (not pushed); a
+   teammate deleted the same paragraph. The room is far closer to the save
+   than to the drop, but merging from the save drops the short line. The
+   drop's merge conflicts instead, which parks it: that is what is kept. */
+test("rejoinBase: never a base whose merge drops Mac text the drop's merge keeps or parks", () => {
+  const para = "This long paragraph goes on and on about something nobody needs any more.\n";
+  const drop = "# Doc\n\n" + para + "End.\n";
+  const s1 = "# Doc\n\nx\nEnd.\n";
+  const room = "# Doc\n\nEnd.\n";
+  const base = rejoinBase(drop, [s1], room, s1);
+  const m = merge3(base, room, s1);
+  assert.ok(!m.ok || m.text.includes("x\n"), JSON.stringify(m));
 });
