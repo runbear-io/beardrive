@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Project } from "../api/types";
 import { agentPrompt } from "../lib/prompt";
+import { useHubOrigin } from "../hooks/useHub";
 import { copyText } from "../util";
 import { ProjectIcon } from "./shell";
 import { markStyle } from "./ProjectNav";
@@ -16,7 +17,7 @@ import { markStyle } from "./ProjectNav";
 export { INSTALL_DOC, agentPrompt } from "../lib/prompt";
 
 export function ConnectGuide({ project, existing }: { project: Project; existing?: boolean }) {
-  const origin = window.location.origin;
+  const origin = useHubOrigin(project.id);
   const prompt = agentPrompt(origin, { project, existing });
   // Two commands, not three. INSTALL_FOR_AGENTS.md is headed "Do not run a
   // login command" — init --server signs the device in itself, so a separate

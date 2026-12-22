@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { GuideCode } from "./ConnectGuide";
 import { agentPrompt } from "../lib/prompt";
+import { useHubOrigin } from "../hooks/useHub";
 
 // Onboarding: a signed-in account with no projects shouldn't hit a blank
 // sidebar. Two paths in, in the order most people want them — create the
@@ -19,6 +20,7 @@ export function EmptyState({
   onNew: () => void;
   canCreate: boolean;
 }) {
+  const hubOrigin = useHubOrigin();
   return (
     <div className="onboard">
       <h1>Welcome to BearDrive</h1>
@@ -41,7 +43,7 @@ export function EmptyState({
           Paste into your coding agent — Claude Code, Cowork, Codex, Gemini CLI, Hermes — in the
           folder where you want the files. It creates the project and starts syncing:
         </p>
-        <GuideCode code={agentPrompt(window.location.origin)} />
+        <GuideCode code={agentPrompt(hubOrigin)} />
         <p className="ob-alt">
           <a href="https://docs.beardrive.ai/manual/setup-by-hand/" target="_blank" rel="noreferrer">
             Or start a project manually →

@@ -6,7 +6,7 @@ import { GuideCode } from "./ConnectGuide";
 import { agentPrompt } from "../lib/prompt";
 import { inviteLink, orgOf } from "../lib/invite";
 import type { Org } from "../api/types";
-import { useHubRefresh } from "../hooks/useHub";
+import { useHubOrigin, useHubRefresh } from "../hooks/useHub";
 
 // The desktop app's onboarding (storyboard 2026-08-21, frames 2 and 5-9):
 // welcome → connect a shared folder inside the user's own project → first
@@ -315,8 +315,9 @@ function Done({ st }: { st: InitStatus }) {
   const [copied, setCopied] = useState("");
   const [inviting, setInviting] = useState(false);
   const [inviteErr, setInviteErr] = useState("");
+  const hubOrigin = useHubOrigin();
   const name = st.name || "team";
-  const prompt = agentPrompt(window.location.origin, { folder: name });
+  const prompt = agentPrompt(hubOrigin, { folder: name });
   const copy = async (what: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
