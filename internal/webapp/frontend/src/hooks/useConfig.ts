@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { getJSON } from "../api/http";
+import { getJSON, markDesktopApp } from "../api/http";
 import { initAnalytics } from "../analytics";
 import type { ServerConfig } from "../api/types";
 import { enableLocalWrites } from "../lib/collabroute";
@@ -59,7 +59,10 @@ export function useConfig() {
       // Infinity) — no effect needed, and identify() gets the user in the
       // same breath. A no-op unless the server configured analytics.
       initAnalytics(cfg);
-      if (cfg.desktop) enableLocalWrites();
+      if (cfg.desktop) {
+        enableLocalWrites();
+        markDesktopApp();
+      }
       return cfg;
     },
     staleTime: Infinity,
