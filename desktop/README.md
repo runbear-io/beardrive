@@ -37,6 +37,5 @@ Dev loop without bundling: run `bdrive desktop` yourself, then
 `npx tauri dev` (the shell finds an already-running sidecar on :8990 and a
 `bdrive` on PATH).
 
-Unsigned build; signing + notarization are wired into the Tauri pipeline when
-we ship (set `bundle.macOS.signingIdentity`, notarize via `tauri build`'s
-APPLE_* env vars).
+Unsigned build. Signing, notarization and the (off by default) updater:
+[RELEASING.md](RELEASING.md).

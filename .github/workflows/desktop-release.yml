@@ -1,0 +1,168 @@
+# BearDrive Desktop release build — a SKELETON (see desktop/RELEASING.md).
+#
+# Started by hand only. Builds the universal .app + .dmg and keeps them as a
+# workflow artifact. Each optional stage runs only when its secrets exist:
+#   - Apple signing:      APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY
+#   - Apple notarization: APPLE_API_KEY (.p8 contents), APPLE_API_KEY_ID, APPLE_API_ISSUER
+#   - Auto-update build:  TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD), BEARDRIVE_UPDATER_PUBKEY,
+#                         BEARDRIVE_UPDATER_ENDPOINT
+# With no secrets at all it makes the same unsigned build dist.sh makes.
+#
+# This workflow never creates a tag, a GitHub release, or a store upload.
+# Publishing is a separate, manual step.
+name: desktop-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version stamped into the bdrive sidecar (e.g. 0.24.0-rc.1)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    environment: desktop-release
+    env:
+      # Secrets cannot be tested in `if:`; copy them to env and test that.
+      # The .p8 is renamed: for Tauri, APPLE_API_KEY means the Key ID.
+      HAS_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_API_KEY != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
+      HAS_UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && secrets.BEARDRIVE_UPDATER_PUBKEY != '' && secrets.BEARDRIVE_UPDATER_ENDPOINT != '' }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Check the version input
+        run: |
+          case "$VERSION" in
+            *[!0-9A-Za-z.+-]*|"") echo "bad version: $VERSION"; exit 1 ;;
+          esac
+
+      - name: Build the universal bdrive sidecar
+        run: |
+          BIN=desktop/src-tauri/binaries
+          mkdir -p "$BIN"
+          LD="-s -w -X main.version=$VERSION"
+          GOARCH=arm64 go build -ldflags "$LD" -o "$BIN/bdrive-aarch64-apple-darwin" ./cmd/bdrive
+          GOARCH=amd64 go build -ldflags "$LD" -o "$BIN/bdrive-x86_64-apple-darwin" ./cmd/bdrive
+          lipo -create -output "$BIN/bdrive-universal-apple-darwin" \
+            "$BIN/bdrive-aarch64-apple-darwin" "$BIN/bdrive-x86_64-apple-darwin"
+
+      - name: Install the Tauri CLI
+        working-directory: desktop
+        run: npm ci
+
+      - name: Report which stages will run
+        run: |
+          echo "signing:  $HAS_SIGNING"
+          echo "notary:   $HAS_NOTARY"
+          echo "updater:  $HAS_UPDATER"
+          if [ "$HAS_SIGNING" != true ]; then
+            echo "::warning::No Apple signing secrets: this build is UNSIGNED (test users only)."
+          fi
+
+      # Tauri imports the .p12 into a temporary keychain itself.
+      - name: Enable Apple signing
+        if: env.HAS_SIGNING == 'true'
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          {
+            echo "APPLE_CERTIFICATE<<EOF_CERT"; echo "$CERT"; echo "EOF_CERT"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=$IDENTITY"
+          } >> "$GITHUB_ENV"
+
+      # Notarizing needs a signed app, so it is enabled only with signing.
+      - name: Enable Apple notarization
+        if: env.HAS_SIGNING == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          P8: ${{ secrets.APPLE_API_KEY }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$P8" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          {
+            echo "APPLE_API_KEY_PATH=$KEY_PATH"
+            echo "APPLE_API_KEY=$KEY_ID"
+            echo "APPLE_API_ISSUER=$ISSUER"
+          } >> "$GITHUB_ENV"
+
+      - name: Enable the updater build
+        if: env.HAS_UPDATER == 'true'
+        env:
+          PRIV: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PRIV_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          PUBKEY: ${{ secrets.BEARDRIVE_UPDATER_PUBKEY }}
+          ENDPOINT: ${{ secrets.BEARDRIVE_UPDATER_ENDPOINT }}
+        run: |
+          {
+            echo "TAURI_SIGNING_PRIVATE_KEY<<EOF_KEY"; echo "$PRIV"; echo "EOF_KEY"
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$PRIV_PASSWORD"
+            echo "BEARDRIVE_UPDATER_PUBKEY=$PUBKEY"
+            echo "BEARDRIVE_UPDATER_ENDPOINT=$ENDPOINT"
+            echo "UPDATER_ARGS=--features updater --config src-tauri/tauri.updater.conf.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the app and DMG
+        working-directory: desktop
+        run: |
+          # UPDATER_ARGS is empty unless the updater stage ran; split on purpose.
+          # shellcheck disable=SC2086
+          npx tauri build --target universal-apple-darwin --bundles app,dmg $UPDATER_ARGS
+
+      # Tauri notarizes and staples the .app; the DMG needs its own pass.
+      - name: Notarize and staple the DMG
+        if: env.HAS_SIGNING == 'true' && env.HAS_NOTARY == 'true'
+        run: |
+          for dmg in desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg; do
+            xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" \
+              --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+            xcrun stapler staple "$dmg"
+          done
+
+      - name: Verify the signature
+        if: env.HAS_SIGNING == 'true'
+        run: |
+          APP=desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/BearDrive.app
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          if [ "$HAS_NOTARY" = true ]; then
+            spctl --assess --type execute --verbose "$APP"
+            xcrun stapler validate "$APP"
+          fi
+
+      - name: Remove the key files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+      # A workflow artifact only: no tag, no release, no store.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BearDrive-${{ inputs.version }}-macos
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+            desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig

@@ -12,6 +12,14 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }
+# Auto-update, OFF unless built with `--features updater` (see RELEASING.md).
+# Feature builds must pass `--config tauri.updater.conf.json`, whose
+# `plugins.updater` block makes generate_context! emit serde_json paths.
+tauri-plugin-updater = { version = "2", optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+updater = ["dep:tauri-plugin-updater", "dep:serde_json"]
 
 [profile.release]
 strip = true

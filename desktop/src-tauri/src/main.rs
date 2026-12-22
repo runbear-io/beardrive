@@ -18,6 +18,9 @@ use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuil
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(feature = "updater")]
+mod updater;
+
 const ADDR: &str = "127.0.0.1:8990";
 
 struct Sidecar(Mutex<Option<Child>>);
@@ -447,7 +450,10 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()
 }
 
 fn main() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "updater")]
+    let builder = builder.plugin(updater::plugin());
+    let app = builder
         // Remembers the window's size/position across launches (and across
         // close-to-tray → Open), keyed by window label.
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -571,6 +577,8 @@ fn main() {
             });
 
             open_window(app.handle())?;
+            #[cfg(feature = "updater")]
+            updater::check_in_background(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
