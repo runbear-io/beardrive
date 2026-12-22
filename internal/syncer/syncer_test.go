@@ -2306,3 +2306,129 @@ func TestHubOutageConcurrentEditsKeepBothVersions(t *testing.T) {
 		})
 	}
 }
+
+// Review of #480: every daemon scan during an outage journals its own op, so
+// one device saving twice is the common case. X→a1→a2 on A and X→b on B with
+// either side winning must still keep both final texts on both devices.
+func TestHubOutageConcurrentEdits_SeveralSavesKeepBoth(t *testing.T) {
+	for _, tc := range []struct{ via, twice string }{
+		{"file", "a"}, {"file", "b"}, {"hub", "a"}, {"hub", "b"},
+	} {
+		t.Run(tc.via+"/"+tc.twice+"-saves-twice", func(t *testing.T) {
+			o := &outage{}
+			a, b := outagePair(t, tc.via, o)
+			write(t, a.Folder, "meeting.txt", "base\n")
+			cycle(t, a)
+			cycle(t, b)
+			o.off.Store(true)
+			twice, once := a, b
+			if tc.twice == "b" {
+				twice, once = b, a
+			}
+			write(t, twice.Folder, "meeting.txt", "MY version 1\n")
+			twice.Cycle(context.Background())
+			write(t, twice.Folder, "meeting.txt", "MY version 2: moved to Wednesday\n")
+			twice.Cycle(context.Background())
+			write(t, once.Folder, "meeting.txt", "LAPTOP version: cancelled\n")
+			once.Cycle(context.Background())
+			thaw(t, o, a, b)
+			for range 3 {
+				cycle(t, a)
+				cycle(t, b)
+			}
+			main := read(t, a.Folder, "meeting.txt")
+			for _, s := range []*Session{a, b} {
+				if got := read(t, s.Folder, "meeting.txt"); got != main {
+					t.Fatalf("%s diverged: %q vs %q", s.Device.Name, got, main)
+				}
+				seen := map[string]bool{main: true}
+				entries, _ := os.ReadDir(s.Folder)
+				for _, e := range entries {
+					if strings.Contains(e.Name(), ".bdrive-conflict-") {
+						seen[read(t, s.Folder, e.Name())] = true
+					}
+				}
+				for _, w := range []string{"MY version 2: moved to Wednesday\n", "LAPTOP version: cancelled\n"} {
+					if !seen[w] {
+						t.Errorf("%s lost %q; on disk: %v", s.Device.Name, w, seen)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Review of #480, minor 2: with the race both devices now see the pair, so
+// both run the merge — with the arguments swapped. They must agree on one
+// merged result, never journal two different merged blobs.
+func TestHubOutageNonOverlappingEditsMergeOnce(t *testing.T) {
+	for _, via := range []string{"file", "hub"} {
+		t.Run(via, func(t *testing.T) {
+			o := &outage{}
+			a, b := outagePair(t, via, o)
+			write(t, a.Folder, "plan.md", "# Plan\n\none\n\ntwo\n\nthree\n")
+			cycle(t, a)
+			cycle(t, b)
+			o.off.Store(true)
+			write(t, a.Folder, "plan.md", "# Plan\n\nONE from a\n\ntwo\n\nthree\n")
+			write(t, b.Folder, "plan.md", "# Plan\n\none\n\ntwo\n\nTHREE from b\n")
+			a.Cycle(context.Background())
+			b.Cycle(context.Background())
+			thaw(t, o, a, b)
+			for range 3 {
+				cycle(t, a)
+				cycle(t, b)
+			}
+			const want = "# Plan\n\nONE from a\n\ntwo\n\nTHREE from b\n"
+			merged := map[string]bool{}
+			for _, s := range []*Session{a, b} {
+				if got := read(t, s.Folder, "plan.md"); got != want {
+					t.Fatalf("%s: %q, want %q", s.Device.Name, got, want)
+				}
+				ops, err := s.Store.AllOps()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, op := range ops {
+					if op.Note == mergeNote {
+						merged[op.Blob] = true
+					}
+				}
+				entries, _ := os.ReadDir(s.Folder)
+				for _, e := range entries {
+					if strings.Contains(e.Name(), ".bdrive-conflict-") {
+						t.Errorf("%s: a mergeable pair forked into %s", s.Device.Name, e.Name())
+					}
+				}
+			}
+			if len(merged) != 1 {
+				t.Fatalf("merged blobs journaled = %d, want exactly one result", len(merged))
+			}
+		})
+	}
+}
+
+// thaw brings the remote back with both devices' first cycles racing: each
+// pulls before the other's push lands, then both pushes land.
+func thaw(t *testing.T, o *outage, a, b *Session) {
+	t.Helper()
+	o.armRace()
+	o.off.Store(false)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, s := range []*Session{a, b} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := s.Cycle(context.Background())
+			if err == nil && res.Offline {
+				err = res.OfflineErr
+			}
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+}

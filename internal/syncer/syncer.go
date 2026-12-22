@@ -3267,19 +3267,21 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 	if err != nil {
 		return nil, err
 	}
-	latest := map[string]journal.Op{}
+	own := map[string][]journal.Op{}
 	for _, op := range ops {
-		if op.Device != s.Device.ID {
-			continue
-		}
-		if cur, ok := latest[op.Path]; !ok || journal.Less(cur, op) {
-			latest[op.Path] = op
+		if op.Device == s.Device.ID {
+			own[op.Path] = append(own[op.Path], op)
 		}
 	}
 	var out []journal.Op
 	for _, p := range paths {
-		mine, ok := latest[p]
-		if !ok || mine.Kind != journal.KindPut || mine.Note == reassertNote || mine.Note == adoptNote {
+		mineOps := own[p]
+		if len(mineOps) == 0 {
+			continue
+		}
+		sort.Slice(mineOps, func(i, j int) bool { return journal.Less(mineOps[i], mineOps[j]) })
+		mine := mineOps[len(mineOps)-1]
+		if mine.Kind != journal.KindPut || mine.Note == reassertNote || mine.Note == adoptNote {
 			continue
 		}
 		cur, exists := state[p]
@@ -3287,14 +3289,72 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 			continue
 		}
 		for _, t := range theirs[p] {
-			if mine.Base != "" && t.Base == mine.Base && !sameValue(t.Blob, t.Link, mine.Blob, mine.Link) &&
-				(sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) || sameValue(cur.Blob, cur.Link, t.Blob, t.Link)) {
+			if t.Base == "" || sameValue(t.Blob, t.Link, mine.Blob, mine.Link) {
+				continue
+			}
+			// Each side's run of saves since the version both started from:
+			// ours walked back from the latest, theirs forward from t.
+			if !forkedFrom(mineOps, t.Base) {
+				continue
+			}
+			tip := chainTip(t, theirs[p])
+			if sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) || sameValue(cur.Blob, cur.Link, tip.Blob, tip.Link) {
 				out = append(out, mine)
 				break
 			}
 		}
 	}
 	return out, nil
+}
+
+// forkedFrom reports whether this device's run of saves on a path — the
+// latest own op, then the own op whose blob it was edited from, and so on —
+// left the version base without ever passing back through it. Every daemon
+// scan during an outage journals its own op, so the save that forked from
+// base is often not the latest. Reaching an op whose blob IS base means the
+// peer built on our version (or ours returned to it): not concurrent.
+func forkedFrom(own []journal.Op, base string) bool {
+	// own is sorted by journal.Less, so the op a save was edited from is the
+	// latest own put of that blob before it: one backward scan, O(len(own)).
+	want := ""
+	for i := len(own) - 1; i >= 0; i-- {
+		op := own[i]
+		if i < len(own)-1 && (op.Kind != journal.KindPut || op.Blob != want) {
+			continue
+		}
+		if op.Link != "" || op.Blob == base || op.Base == "" || resolves(op) {
+			return false
+		}
+		if op.Base == base {
+			return true
+		}
+		want = op.Base
+	}
+	return false // edited from a version a peer wrote: the run ends
+}
+
+// resolves marks an op that already settled a concurrent pair — a merge of
+// both sides, or content put back over an empty winner. It ends a run of
+// saves: what follows it is built on the resolution, never a fork.
+func resolves(op journal.Op) bool { return op.Note == mergeNote || op.Note == keptOverEmptyNote }
+
+// chainTip follows t's own later saves (same device, each edited from the
+// previous one's blob) to the last of them.
+func chainTip(t journal.Op, pulled []journal.Op) journal.Op {
+	for range pulled {
+		next, ok := journal.Op{}, false
+		for _, o := range pulled {
+			if o.Device == t.Device && o.Base == t.Blob && !resolves(o) && journal.Less(t, o) {
+				next, ok = o, true
+				break
+			}
+		}
+		if !ok {
+			break
+		}
+		t = next
+	}
+	return t
 }
 
 func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int64, pulled []journal.Op, st *store.SyncState, all []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {
