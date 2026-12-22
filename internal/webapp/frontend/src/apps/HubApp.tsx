@@ -211,7 +211,12 @@ export default function HubApp({ config }: { config: ServerConfig }) {
     if (waitMsg) toast(waitMsg);
     void desktopPost(path)
       .catch(() => {})
-      .finally(() => qc.invalidateQueries({ queryKey: ["config"] }));
+      .finally(() => {
+        // The footer's "Signed out · not syncing" reads the session query;
+        // refresh it now rather than on its 15 s poll.
+        void qc.invalidateQueries({ queryKey: ["desktop-session"] });
+        return qc.invalidateQueries({ queryKey: ["config"] });
+      });
   };
 
   // The session half of the project menu (org, hub admin, billing, theme,
