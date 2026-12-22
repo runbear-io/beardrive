@@ -144,7 +144,7 @@ classDiagram
         +useComments useCommentActions (["comments", apiBase, path])
         +useBrowse (useDirInfinite, useProjectSummary, usePathLiveness, useResolveStat, useInsightsBase, useInsightsDrill, useHomeInsights, useHeat, useFolderHistory)
         +useSearch (120ms debounced /search with exact-match guard)
-        +useSidebar useActivityCount useSyncLine useDesktopSyncState (desktop-status pending|paused + desktop-session) useOpenCommentCounts
+        +useSidebar useActivityCount useSyncLine useDesktopSyncState (desktop-status pending, paused + desktop-session) useOpenCommentCounts
         +useProjectEvents (one SSE per BROWSER -> receipt + coalesced invalidate)
         +usePresence (announces on arrive/navigate/leave)
         +useTextAt (any URL) → useBlobText (sha-keyed, immutable)
