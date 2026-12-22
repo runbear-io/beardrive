@@ -91,7 +91,13 @@ without a `.bdrive/` directory, which is what makes registering it globally safe
 
 `bdrive hooks uninstall` takes them back out — it removes only BearDrive's own
 entries and leaves every other hook in those files untouched. Syncing itself is
-unaffected; only turn-boundary sync stops.
+unaffected; only turn-boundary sync stops. The choice is remembered: the Mac
+app, which otherwise re-checks for newly installed agents at every launch,
+leaves the hooks out until you run `bdrive hooks install` or pick
+**Connect Claude** in its account menu.
+
+The Mac app keeps its `bdrive` inside `BearDrive.app`, off your `PATH`, so the
+hooks it registers put that directory on `PATH` for the hook's own command.
 
 ## Surviving a reboot
 

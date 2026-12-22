@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -116,7 +117,42 @@ func mountGuard() string {
 		// path can contain a newline anyway, so such a folder is never one.
 		"[ -n \"$d\" ] || case \"$PWD\" in *\"\n\"*) exit 0;; esac; " +
 		`[ -n "$d" ] || grep -qF "\"$PWD/" "${BDRIVE_HOME:-$HOME/.bdrive}/mounts.json" 2>/dev/null || exit 0; ` +
-		`command -v bdrive >/dev/null || exit 0; `
+		binPath() + `command -v bdrive >/dev/null || exit 0; `
+}
+
+// binPath makes the hook find THIS bdrive when it is not on PATH — the Mac
+// app keeps its copy in BearDrive.app/Contents/MacOS, and without this the
+// guard's `command -v bdrive` exits silently on every turn forever. It
+// prepends the binary's directory to PATH inside the hook, resolved at
+// registration; every app launch re-registers, so a moved app is rewritten.
+// A PATH entry rather than a full path in each command: the commands keep
+// their literal "bdrive sync"/"bdrive read-log", which is what identifies our
+// hooks for upgrade and uninstall. Prepended, not appended, so the hook runs
+// the same bdrive as the app's daemon even when an older one is on PATH.
+//
+// Empty when bdrive is already on PATH (a CLI install keeps its plain
+// command, and Homebrew's versioned Cellar path never gets baked in), or when
+// the directory holds no bdrive or a character that would need escaping
+// inside the hook's single-quoted sh -c.
+func binPath() string {
+	if _, err := exec.LookPath("bdrive"); err == nil {
+		return ""
+	}
+	exe, err := Executable()
+	if err != nil {
+		return ""
+	}
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	dir := filepath.Dir(exe)
+	if fi, err := os.Stat(filepath.Join(dir, "bdrive")); err != nil || fi.Mode()&0o111 == 0 {
+		return ""
+	}
+	if strings.ContainsAny(dir, "'\"$`\\\n:") {
+		return ""
+	}
+	return `PATH="` + dir + `:$PATH"; `
 }
 
 // hookCommand is the one shell command every platform runs: sync the project
@@ -669,3 +705,6 @@ func dirExists(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.IsDir()
 }
+
+// Executable reports the running bdrive binary; a test seam.
+var Executable = os.Executable
