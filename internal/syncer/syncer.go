@@ -933,8 +933,10 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	// The edits stay in the working folder, unjournaled; the first cycle after
 	// sign-in scans them and stamps them with the account. A hub that needs
 	// no sign-in never has a token either, which is why this keys on
-	// SignedOut/Email rather than on the missing credential alone.
-	if (s.Account.SignedOut || s.Account.Email != "") && proj.Remote != "" && !remote.HasCredential(proj.Remote) {
+	// SignedOut/Email rather than on the missing credential alone. SignedOut
+	// is decided from the Account snapshot alone: the ops would carry that
+	// snapshot, so a login landing on disk after it was read waits a tick.
+	if proj.Remote != "" && (s.Account.SignedOut || (s.Account.Email != "" && !remote.HasCredential(proj.Remote))) {
 		res.Offline, res.OfflineErr = true, ErrSignedOut
 		return res, nil
 	}

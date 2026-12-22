@@ -87,3 +87,29 @@ func TestNoAuthHubStillCommitsWithoutAToken(t *testing.T) {
 		t.Fatal("a no-auth hub's folder journaled nothing")
 	}
 }
+
+// The gate decides from the session's Account snapshot alone. A login landing
+// between the caller's settings read and this cycle must wait a tick: reading
+// the credential from disk here would let a SignedOut snapshot (User "")
+// commit an op the hub then refuses forever.
+func TestSignedOutSnapshotCommitsNothingEvenIfLoginLanded(t *testing.T) {
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	t.Setenv("BDRIVE_TOKEN", "")
+	const hub = "https://hub.test"
+	a := newDevice(t, "a", sharedRemote(t))
+	if _, err := config.SaveProject(a.Folder, config.Project{ID: "m-signout2", Volume: "v", Remote: hub + "/p/proj1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSettings(config.Settings{Server: hub, Token: "tok", Email: "a@x.io"}); err != nil {
+		t.Fatal(err)
+	}
+	a.Account = config.Settings{Server: hub, SignedOut: true}
+	write(t, a.Folder, "notes.md", "edit")
+	res, err := a.Cycle(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.LocalOps != 0 || !errors.Is(res.OfflineErr, ErrSignedOut) {
+		t.Fatalf("signed-out snapshot committed %d ops (err=%v); want none and ErrSignedOut", res.LocalOps, res.OfflineErr)
+	}
+}
