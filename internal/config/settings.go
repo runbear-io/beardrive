@@ -22,6 +22,10 @@ type Settings struct {
 	// so history shows who changed what.
 	Email string `json:"email,omitempty"`
 	Name  string `json:"name,omitempty"`
+	// SignedOut records that `bdrive logout` ended this device's session, as
+	// opposed to a hub that needs no sign-in (also no token). Sync commits
+	// nothing while it is set; every login writes fresh settings, clearing it.
+	SignedOut bool `json:"signed_out,omitempty"`
 }
 
 func settingsPath() (string, error) {

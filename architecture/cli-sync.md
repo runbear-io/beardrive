@@ -523,7 +523,7 @@ classDiagram
     }
     class Settings {
         settings.json
-        server + token + account
+        server + token + account + signed_out
     }
     note for MountRegistry "internal/config — per-device state under BDRIVE_HOME, which Home() now absolutises and ensureHome() creates 0700 (and tightens if an older version left it 0755): device.json, settings.json and every volume live there"
 
