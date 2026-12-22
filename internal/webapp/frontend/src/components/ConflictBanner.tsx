@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { postJSON, putText } from "../api/http";
+import { getJSON, postJSON, putText } from "../api/http";
+import type { HistoryEntry } from "../api/types";
+import { displayName } from "../util";
 import type { Conflict } from "../lib/conflict";
 import { revalidateBrowsePaths } from "../hooks/useBrowse";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
@@ -55,6 +57,23 @@ export function ConflictBanner(props: {
     return () => { active = false; };
   }, [copyURL]);
   const who = conflict.device || "another device";
+  /* Whose version this copy holds. The name carries only a device slug — the
+     same for every account on a shared Mac, "webhost" for the hub's own door —
+     and the copy's own history names whoever wrote the COPY, not its text.
+     The sync engine journals the losing op on the original path too, so the
+     original's history entry with this copy's exact bytes is its author. */
+  const origHistory = useQuery({
+    queryKey: ["history", apiBase, "conflict-author", conflict.original],
+    queryFn: () =>
+      getJSON<{ entries: HistoryEntry[] }>(
+        (apiBase || "") + "history?path=" + encodeURIComponent(conflict.original) + "&n=200",
+      ),
+    enabled: !!apiBase && !!viewedCopySha,
+    staleTime: 60_000,
+  });
+  const author = viewedCopySha
+    ? origHistory.data?.entries?.find((e) => e.blob === viewedCopySha)
+    : undefined;
   const actionable = !!(apiBase && conflictPath);
   const compare = actionable && !!originalHref && showDiff;
   const orig = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflict.original)), enabled: compare });
@@ -171,9 +190,20 @@ export function ConflictBanner(props: {
         <div className="vb-text">
           <b>Conflict copy — a concurrent edit, preserved</b>
           <span>
-            {who} edited this file at the same time as someone else on{" "}
-            {conflict.when.toLocaleString()}. Rather than drop either version,
-            beardrive kept that one here.{" "}
+            {author ? (
+              <>
+                This copy holds <b>{displayName(author)}</b>&rsquo;s version
+                {author.device?.name ? <> from {author.device.name}</> : null}, saved{" "}
+                {new Date(author.time).toLocaleString()}. The file changed somewhere else at the
+                same time, so BearDrive kept both.{" "}
+              </>
+            ) : (
+              <>
+                {who} edited this file at the same time as someone else on{" "}
+                {conflict.when.toLocaleString()}. Rather than drop either version,
+                BearDrive kept that one here.{" "}
+              </>
+            )}
             {originalHref ? (
               <>The other version lives at <code>{conflict.original}</code></>
             ) : originalExists === false ? (
@@ -225,7 +255,14 @@ export function ConflictBanner(props: {
         ) : !o || !c ? (
           <div className="dv dv-msg">Loading changes…</div>
         ) : o.kind === "text" && c.kind === "text" && o.sha && c.sha ? (
-          <DiffView apiBase={apiBase} path={conflictPath} prev={o.sha} cur={c.sha} />
+          <>
+            {/* Unlabeled, a reader could not tell which side was which. */}
+            <div className="dv dv-msg dv-legend">
+              <span className="dv-del">− {conflict.original} (current file)</span>
+              <span className="dv-add">+ this conflict copy</span>
+            </div>
+            <DiffView apiBase={apiBase} path={conflictPath} prev={o.sha} cur={c.sha} />
+          </>
         ) : (
           <div className="dv dv-msg">These versions cannot be compared here — open each to see them.</div>
         ))}
