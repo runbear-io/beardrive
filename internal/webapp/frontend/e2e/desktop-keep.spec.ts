@@ -63,6 +63,46 @@ test("a narrow window still shows the file's state and names its icon buttons", 
   }
 });
 
+// 901-1050px with the sidebar open is the tightest band: the crumb row gets
+// ~65-115px. toBeVisible passes on a pill painted over by the breadcrumb, so
+// this checks the boxes themselves, in every state the pill can be in: it
+// sits whole inside the crumb row and the filename's visible box ends before
+// it starts.
+for (const width of [950, 1000]) {
+  test(`at ${width}px with the sidebar open the state pill and the filename don't overlap`, async ({ page, request }) => {
+    const post = (route: string, data: object) =>
+      request.post(`/api/desktop/p/${HUB_ID}/${route}`, { headers: { "X-Bdrive-Desktop": "1" }, data: { path: FILE, ...data } });
+    const states: [string, () => Promise<unknown>][] = [
+      ["On hub", async () => { await post("keep", { keep: false }); await post("free", {}); }],
+      ["On this Mac", () => post("keep", { keep: false })],
+      ["Kept on this Mac", () => post("keep", { keep: true })],
+    ];
+    await page.setViewportSize({ width, height: 850 });
+    for (const [label, set] of states) {
+      // "On this Mac" from "On hub" needs the bytes back: keep, then unkeep.
+      if (label === "On this Mac") await post("keep", { keep: true });
+      await set();
+      await page.goto(`/${HUB_ID}/${FILE}`);
+      await expect(page.getByText("keep me on this Mac, or free me")).toBeVisible();
+      await expect(page.locator("#sidebar")).toBeVisible();
+      const pill = page.locator("#crumb > .sync-pill");
+      await expect(pill).toHaveText(label);
+      const [p, c, last] = await Promise.all([
+        pill.boundingBox(),
+        page.locator("#crumb").boundingBox(),
+        page.locator("#crumb .crumb-last").boundingBox(),
+      ]);
+      expect(p && c && last, label).toBeTruthy();
+      expect(p!.x, label).toBeGreaterThanOrEqual(c!.x - 0.5);
+      expect(p!.x + p!.width, label).toBeLessThanOrEqual(c!.x + c!.width + 0.5);
+      expect(await pill.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), label).toBe(true);
+      const crumbsRight = await page.locator("#crumb .crumbs").evaluate((el) => el.getBoundingClientRect().right);
+      expect(Math.min(last!.x + last!.width, crumbsRight), label).toBeLessThanOrEqual(p!.x + 0.5);
+    }
+    await post("keep", { keep: false });
+  });
+}
+
 test("Keep and Free refuse a path outside the project", async ({ request }) => {
   for (const route of ["keep", "free"]) {
     const r = await request.post(`/api/desktop/p/${HUB_ID}/${route}`, {

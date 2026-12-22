@@ -73,3 +73,16 @@ test("the web app offers Edit and none of the Mac app's Open / Reveal / on-hub",
   await expect(page.locator("#edit-btn")).toBeVisible();
   await expect(page.locator("#open-btn, #reveal-btn, .sync-pill.on-hub")).toHaveCount(0);
 });
+
+// On a phone the hub's constant "Synced" pill gives way to the filename: the
+// Mac app's file-state pills stay (desktop-keep.spec.ts), this one does not.
+test("a phone keeps the filename in the topbar, not the Synced pill", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page);
+  const pid = await wikiId(page);
+  await page.goto(`/${pid}/index.md`);
+  await expect(page.locator("#content h1")).toHaveText("Wiki");
+  await expect(page.locator("#crumb .crumb-last")).toBeVisible();
+  await expect(page.locator("#crumb .crumb-last")).toHaveText("index.md");
+  await expect(page.locator("#crumb > .sync-pill")).toBeHidden();
+});
