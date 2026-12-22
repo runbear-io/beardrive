@@ -2189,6 +2189,8 @@ body.full-view .cm-panel { top: 0; }
 .sb-sync { width: 100%; border: 0; background: transparent; font: inherit; font-size: 12px; color: var(--text-faint); text-align: left; }
 .sb-sync .ico { width: 16px; height: 16px; flex: none; }
 .sync-dot { width: 6px; height: 6px; margin: 0 5px; border-radius: 999px; background: var(--add); flex: none; }
+.sync-dot.warn { background: var(--warn-ink); }
+.sync-dot.off { background: var(--text-faint); }
 
 /* Row meta and hover actions in the tree. The actions are absolutely placed
    so a hidden pair costs the label no width, and stay in layout (opacity, not
