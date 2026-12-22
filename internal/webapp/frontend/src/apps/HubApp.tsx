@@ -240,6 +240,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
         orgActive: !!route.org,
         billing: config.billing,
         mcp: config.mcp,
+        openInApp: !config.desktop,
         signOut: config.desktop ? () => desktopAuth("/api/desktop/logout") : undefined,
         connectClaude,
         admin: isAdmin

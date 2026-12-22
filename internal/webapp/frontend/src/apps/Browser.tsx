@@ -41,6 +41,7 @@ import { Breadcrumbs } from "../components/Breadcrumbs";
 import { FolderListing } from "../components/FolderListing";
 import { FileSkeleton, FileView, prefetchEditText, prefetchFile, preloadEditorForPath, preloadTextEditor, preloadVisualEditor, renderQuery } from "../components/FileView";
 import { ShareDialog } from "../components/ShareDialog";
+import { appLink, getOpenInApp, tryOpenInAppOnce } from "../lib/openInApp";
 import { ShareBanner } from "../components/ShareBanner";
 import { CommentPanel, CommentSurface } from "../components/Comments";
 import { useComments } from "../hooks/useComments";
@@ -483,6 +484,15 @@ export default function Browser(props: {
   // carries the hub's answer for this account (HubApp resolves it from the
   // proxied /permissions), so this same gate is accurate there too.
   const canShare = !panel && hub && !!project && (isLiveFile || isDir) && atLeast(project.perm, "write");
+  // Hub file and folder pages open in the Mac app (desktop_link.go); the app
+  // itself has nothing to hand off to.
+  const openInApp = !panel && hub && !config.desktop && !!project && (isLiveFile || isDir) ? appLink(project.id, path) : "";
+  // "Always open in the app": one try per tab, and only once the hub has
+  // seen this account's app. Nothing opens → the page simply stays.
+  const autoOpen = !!openInApp && !!config.desktopApp && !!config.me && getOpenInApp(config.me.email);
+  useEffect(() => {
+    if (autoOpen) tryOpenInAppOnce(openInApp);
+  }, [autoOpen, openInApp]);
 
   const folderPerm = (p: string): string | undefined =>
     ruleFor(folderRules, p)?.me;
@@ -1726,6 +1736,13 @@ export default function Browser(props: {
               }}
             >
               {editSource ? "Edit page" : "Edit source"}
+            </Button>
+          )}
+          {openInApp && (
+            <Button asChild variant="toolbar" title="Open in the BearDrive app">
+              <a id="open-in-app-btn" href={openInApp}>
+                <Icon name="laptop" /> <span className="lbl">Open in BearDrive</span>
+              </a>
             </Button>
           )}
           {/* The one primary action on the page. */}

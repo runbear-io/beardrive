@@ -36,6 +36,9 @@ export interface ServerConfig {
   // shipping another one needs no frontend change.
   templates?: StartTemplate[];
   me?: { email: string; name: string };
+  // Hub only: this account's BearDrive Mac app has signed in (devices.go
+  // HasApp), so "Always open in the app" may try beardrive:// links.
+  desktopApp?: boolean;
   // Managed deployments only: where billing lives + the user's current plan.
   billing?: { plan: string; url: string };
   // The hub serves an MCP endpoint (agents can connect to it). Absent means

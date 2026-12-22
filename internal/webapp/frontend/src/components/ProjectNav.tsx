@@ -6,6 +6,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuCheckboxItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -17,6 +18,7 @@ import type { Org, Project } from "../api/types";
 import { requestSearch } from "../search";
 import { isMac } from "../util";
 import { useTheme, type ThemePref } from "@/lib/theme";
+import { getOpenInApp, setOpenInApp } from "@/lib/openInApp";
 import { ACTIVITY_CAP, agoText, useActivityCount, useDesktopSyncState, useSyncLine } from "../hooks/useSidebar";
 import {
   activateFilterSel,
@@ -72,6 +74,8 @@ export interface AccountMenu {
   signOut?: () => void;
   // Desktop app, Claude integration turned off but Claude Code is here.
   connectClaude?: () => void;
+  // Hub in a browser: offer "Always open in the app" (lib/openInApp.ts).
+  openInApp?: boolean;
 }
 
 export function ProjectNav({
@@ -181,6 +185,7 @@ export function SidebarMenu({
   const [open, setOpen] = useState(false);
   const close = () => setOpen(false);
   const { pref, setPref } = useTheme();
+  const [alwaysApp, setAlwaysApp] = useState(() => !!account && getOpenInApp(account.me.email));
   const org = account?.org ?? null;
   const orgLink = org ? linkProps(org.manage_url) : null;
   const billingLink = account?.billing ? linkProps(account.billing.url) : null;
@@ -311,6 +316,19 @@ export function SidebarMenu({
             ))}
           </DropdownMenuRadioGroup>
         </div>
+        {account?.openInApp && (
+          <DropdownMenuCheckboxItem
+            id="menu-open-in-app"
+            checked={alwaysApp}
+            onSelect={(e) => e.preventDefault()}
+            onCheckedChange={(on) => {
+              setOpenInApp(account.me.email, on);
+              setAlwaysApp(on);
+            }}
+          >
+            Always open in the app
+          </DropdownMenuCheckboxItem>
+        )}
         {account?.mcp && (
           <DropdownMenuItem asChild>
             {/* An in-app route (/connections), account-level: one grant can
