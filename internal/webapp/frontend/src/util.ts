@@ -1,3 +1,4 @@
+import type { PermLevel } from "./api/types";
 export const MD_EXT = /\.(md|markdown)$/i;
 export const IMG_EXT = /\.(png|jpe?g|gif|svg|webp|ico|bmp|avif)$/i;
 export const HTML_EXT = /\.html?$/i;
@@ -111,6 +112,27 @@ export function lastProject(): string {
 export function rememberProject(id: string) {
   try {
     localStorage.setItem(LAST_PROJECT, id);
+  } catch {
+    /* preference only */
+  }
+}
+
+/* The Mac app's last known hub permission per project. The sidecar reports
+   every project as "read"; the real level comes from the hub's /permissions.
+   With the hub unreachable that call hangs or fails, and the app fell back to
+   "read" — hiding Edit and Share on files that are right here on this Mac. It
+   only picks which buttons show: the hub still enforces the level on sync. */
+const HUB_PERM = "bdrive:hubperm:";
+export function lastHubPerm(project: string): PermLevel | undefined {
+  try {
+    return (localStorage.getItem(HUB_PERM + project) as PermLevel | null) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+export function rememberHubPerm(project: string, perm: PermLevel) {
+  try {
+    localStorage.setItem(HUB_PERM + project, perm);
   } catch {
     /* preference only */
   }
