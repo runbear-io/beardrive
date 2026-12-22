@@ -4,7 +4,7 @@ import { getJSON } from "../api/http";
 import type { HistoryEntry } from "../api/types";
 import { HistoryRow, NoteText, type RemoveAction, type RestoreAction } from "./HistoryRow";
 import { Icon } from "./shell";
-import { copyText, displayName, whoChanged } from "../util";
+import { absTime, copyText, displayName, whoChanged } from "../util";
 import { toast } from "../toast";
 import { groupRuns, runFileCount, type Run } from "../lib/runs";
 import { minMax } from "../lib/heat";
@@ -707,7 +707,15 @@ function ActivityPanel(props: {
             type="button"
             className="btn ap-restore"
             disabled={busy}
-            onClick={() => restore.onRestore(e.path, props.restorePrev!, props.recreates)}
+            onClick={() =>
+              restore.onRestore(
+                e.path,
+                props.restorePrev!,
+                props.recreates,
+                (deleted ? "the version deleted by " + who : "the version from before " + who + "'s change") +
+                  " on " + absTime(e.time),
+              )
+            }
           >
             <Icon name="hist" />
             {busy ? "Restoring…" : deleted ? "Restore file" : "Restore previous"}
