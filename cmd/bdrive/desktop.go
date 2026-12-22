@@ -272,7 +272,7 @@ func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 			h = proxyHistoryEmptiedOrLocal(vb, localHandler)
 		default:
 			if !strings.HasPrefix(rt.pattern, "GET ") {
-				h = originGuard(h) // every proxied write, exactly as before
+				h = originGuard(wakeAfterWrite(h)) // every proxied write, exactly as before
 			}
 		}
 		mux.HandleFunc(rt.pattern, h)
@@ -508,6 +508,40 @@ func desktopStatus(w http.ResponseWriter, _ *http.Request) {
 		return out[i].ID < out[j].ID
 	})
 	writeDesktopJSON(w, map[string]any{"mounts": out})
+}
+
+// wakeAfterWrite wakes the sync engine after a proxied hub write succeeds.
+// The write lands on the hub, but this window reads the LOCAL volume, which
+// otherwise catches up only at the worker's next remote contact (up to 10 s):
+// a resolved conflict copy stayed on screen until a reload. A wake makes the
+// pull run now.
+func wakeAfterWrite(h http.HandlerFunc) http.HandlerFunc {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+		h.ServeHTTP(sw, r)
+		if sw.code >= 200 && sw.code < 300 {
+			wakeSync()
+		}
+	})
+}
+
+// wakeSync is daemon.WakeSupervisor; a var so tests can observe it.
+var wakeSync = func() { daemon.WakeSupervisor() }
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	s.code = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // desktopSession reports this device's saved sign-in, for the tray.

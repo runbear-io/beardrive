@@ -5,6 +5,8 @@ import type { HistoryEntry } from "../api/types";
 import { displayName } from "../util";
 import type { Conflict } from "../lib/conflict";
 import { revalidateBrowsePaths } from "../hooks/useBrowse";
+import { localWrites } from "../lib/collabroute";
+import type { QueryClient } from "@tanstack/react-query";
 import { fetchBlobText, fetchFileHeadSha, fileURLFor, textQueryOptions } from "../hooks/useBlob";
 import { toast } from "../toast";
 import { DiffView } from "./DiffView";
@@ -161,6 +163,7 @@ export function ConflictBanner(props: {
         return;
       }
       toast("Kept this version and removed conflict copy");
+      if (localWrites) void refreshWhenLocalCatchesUp(qc, apiBase, conflict.original, conflictPath);
       onResolved?.(conflict.original);
     } catch (e) {
       toast("Could not keep this version: " + (e as Error).message, true);
@@ -176,6 +179,7 @@ export function ConflictBanner(props: {
       if (!viewedCopySha) throw new Error("Could not verify this conflict copy's version.");
       await removeCopy(viewedCopySha);
       toast("Removed conflict copy");
+      if (localWrites && apiBase) void refreshWhenLocalCatchesUp(qc, apiBase, conflict.original, conflictPath);
       onResolved?.(originalHref ? conflict.original : conflictPath.split("/").slice(0, -1).join("/"));
     } catch (e) {
       toast("Could not remove the conflict copy: " + (e as Error).message, true);
@@ -274,4 +278,26 @@ export function ConflictBanner(props: {
         ))}
     </>
   );
+}
+
+/* Mac app: Keep and Remove are hub writes, but this window reads the LOCAL
+   volume, which catches up when the sync engine pulls — the sidecar wakes it
+   right after the write (wakeAfterWrite). The refetch the resolve itself
+   triggered can still see the copy, and nothing looked again, so the banner
+   and "· 1 conflict" stayed until a reload. Watch the original's local stat
+   until the copy is gone, then refresh the browse queries once. Bounded: a
+   pull that never lands gives up after a minute. */
+async function refreshWhenLocalCatchesUp(qc: QueryClient, apiBase: string, original: string, copy: string) {
+  const url = apiBase + "resolve?stat=1&path=" + encodeURIComponent(original);
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline; ) {
+    await new Promise((r) => setTimeout(r, 1_000));
+    try {
+      const st = await getJSON<{ conflict_copies?: string[] }>(url);
+      if (st.conflict_copies?.includes(copy)) continue;
+    } catch {
+      /* the original is gone too: the refresh below still clears the copy */
+    }
+    await revalidateBrowsePaths(qc, apiBase, [original, copy]);
+    return;
+  }
 }
