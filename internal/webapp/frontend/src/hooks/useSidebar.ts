@@ -58,8 +58,14 @@ export function useSyncLine(pid: string | undefined, readsEnabled: boolean) {
 
 // Desktop only: what this Mac's sync engine says about the project, so the
 // footer never reads "synced" while changes sit here unpushed (offline, a
-// failing push) or while sign-out has stopped syncing. "ok" otherwise.
-export type DesktopSyncState = { kind: "ok" } | { kind: "signedout" } | { kind: "paused" } | { kind: "pending"; n: number };
+// failing push), while the hub is not answering, or while sign-out has
+// stopped syncing. "ok" otherwise.
+export type DesktopSyncState =
+  | { kind: "ok" }
+  | { kind: "signedout" }
+  | { kind: "paused" }
+  | { kind: "unreachable"; n: number }
+  | { kind: "pending"; n: number };
 export function useDesktopSyncState(pid: string | undefined, enabled: boolean): DesktopSyncState {
   const status = useQuery({ ...desktopStatusQuery, enabled, refetchInterval: 5_000 });
   const session = useQuery({ ...desktopSessionQuery, enabled, refetchInterval: 15_000 });
@@ -67,6 +73,7 @@ export function useDesktopSyncState(pid: string | undefined, enabled: boolean): 
   if (session.data && session.data.signed_in === false) return { kind: "signedout" };
   const m = status.data?.mounts.find((x) => x.project === pid);
   if (m?.paused) return { kind: "paused" };
+  if (m?.hub_unreachable) return { kind: "unreachable", n: m.pending || 0 };
   if (m?.pending) return { kind: "pending", n: m.pending };
   return { kind: "ok" };
 }
