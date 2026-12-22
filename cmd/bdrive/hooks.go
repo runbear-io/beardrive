@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/runbear-io/beardrive/internal/agenthooks"
+	"github.com/runbear-io/beardrive/internal/config"
 )
 
 // hookAgents turns an --agent flag value into the list agenthooks takes,
@@ -100,6 +101,8 @@ func hooksCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Back on: the desktop app may re-register at launch again.
+			_ = config.SetAgentHooksOff(false)
 			if len(results) == 0 {
 				fmt.Println("no agent platforms detected (looked for .claude/, .codex/, .gemini/ here or in ~; ~/.hermes/)")
 				fmt.Println("pick explicitly: bdrive hooks install --agent claude,codex,gemini,hermes")
@@ -140,6 +143,9 @@ func hooksCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Remembered, or the desktop app's next launch would put the
+			// hooks straight back (refreshDesktopAgentHooks).
+			_ = config.SetAgentHooksOff(true)
 			removed := 0
 			for _, r := range results {
 				if r.Changed {

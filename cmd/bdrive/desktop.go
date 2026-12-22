@@ -83,6 +83,7 @@ func desktopCmd() *cobra.Command {
 				fmt.Fprintf(out, "Open http://%s/desktop/auth?code=%s (one-time; expires in 15 minutes)\n", ln.Addr(), auth.mint(15*time.Minute))
 			}
 			startReadReporter(cmd.Context())
+			refreshDesktopAgentHooks()
 			h, closeHandler := newDesktopHandler(auth)
 			defer closeHandler()
 			if err := http.Serve(ln, h); err != nil && !appGone.Load() {
@@ -302,6 +303,7 @@ func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 	mux.HandleFunc("GET /api/desktop/inspect", handleDesktopInspect)
 	mux.HandleFunc("GET /api/desktop/init/status", handleDesktopInitStatus)
 	mux.HandleFunc("POST /api/desktop/init", guarded(handleDesktopInit))
+	mux.HandleFunc("POST /api/desktop/hooks", guarded(handleDesktopHooks))
 	mux.HandleFunc("POST /api/desktop/choose-folder", guarded(handleDesktopChooseFolder))
 	mux.HandleFunc("POST /api/desktop/p/{project}/pause", guarded(desktopPause))
 	mux.HandleFunc("POST /api/desktop/p/{project}/resume", guarded(desktopResume))
@@ -485,6 +487,7 @@ func desktopSession(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeDesktopJSON(w, map[string]any{
 		"server": server, "signed_in": s.Token != "", "email": s.Email, "name": s.Name,
+		"offer_claude": offerClaude(),
 	})
 }
 

@@ -70,6 +70,8 @@ export interface AccountMenu {
   mcp?: boolean; // the hub serves /mcp, so agent connections can be managed
   // Desktop app: sign-out is a sidecar call, not the hub's /auth/logout page.
   signOut?: () => void;
+  // Desktop app, Claude integration turned off but Claude Code is here.
+  connectClaude?: () => void;
 }
 
 export function ProjectNav({
@@ -324,6 +326,12 @@ export function SidebarMenu({
               <Icon name="plug" />
               <span className="label">Connected agents</span>
             </a>
+          </DropdownMenuItem>
+        )}
+        {account?.connectClaude && (
+          <DropdownMenuItem id="menu-connect-claude" onSelect={account.connectClaude}>
+            <Icon name="plug" />
+            <span className="label">Connect Claude</span>
           </DropdownMenuItem>
         )}
         {account &&

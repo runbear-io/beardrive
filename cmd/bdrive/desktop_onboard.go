@@ -529,6 +529,11 @@ func runDesktopInit(target, name string, settings config.Settings, hooks, lazy b
 			}
 		}
 	}
+	// Remembered either way: every launch re-checks for agents installed
+	// since (refreshDesktopAgentHooks), and must honor an "off".
+	if err := config.SetAgentHooksOff(!hooks); err != nil {
+		fmt.Fprintf(os.Stderr, "agent hooks choice not saved: %v\n", err)
+	}
 	if hooks {
 		installAgentHooks(target)
 	}
