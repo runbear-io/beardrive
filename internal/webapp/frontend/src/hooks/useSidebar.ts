@@ -5,6 +5,7 @@ import type { CommentThread, HistoryEntry } from "../api/types";
 import type { DeviceHeat } from "../components/Insights";
 import { useVisitBaseline } from "../lib/visits";
 import { useProjectSummary } from "./useBrowse";
+import { desktopSessionQuery, desktopStatusQuery } from "./useHub";
 
 // The sidebar's ambient numbers, all derived from routes the hub already
 // serves. Each one is optional: a hub that cannot answer (reads off, an older
@@ -53,6 +54,21 @@ export function useSyncLine(pid: string | undefined, readsEnabled: boolean) {
   const synced = summary?.latest_time ? Date.parse(summary.latest_time) || undefined : undefined;
   const n = devices.data?.devices?.length;
   return { devices: n || undefined, synced };
+}
+
+// Desktop only: what this Mac's sync engine says about the project, so the
+// footer never reads "synced" while changes sit here unpushed (offline, a
+// failing push) or while sign-out has stopped syncing. "ok" otherwise.
+export type DesktopSyncState = { kind: "ok" } | { kind: "signedout" } | { kind: "paused" } | { kind: "pending"; n: number };
+export function useDesktopSyncState(pid: string | undefined, enabled: boolean): DesktopSyncState {
+  const status = useQuery({ ...desktopStatusQuery, enabled, refetchInterval: 5_000 });
+  const session = useQuery({ ...desktopSessionQuery, enabled, refetchInterval: 15_000 });
+  if (!enabled) return { kind: "ok" };
+  if (session.data && session.data.signed_in === false) return { kind: "signedout" };
+  const m = status.data?.mounts.find((x) => x.project === pid);
+  if (m?.paused) return { kind: "paused" };
+  if (m?.pending) return { kind: "pending", n: m.pending };
+  return { kind: "ok" };
 }
 
 // Open review threads per path, for the badges on pinned files.

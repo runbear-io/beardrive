@@ -438,6 +438,28 @@ func mountsOf(w http.ResponseWriter, r *http.Request) ([]desktopMount, bool) {
 	return nil, false
 }
 
+// unpushedCount is `bdrive status`'s "pending" for one volume: 0 when it
+// cannot tell, so a read error never paints a healthy folder amber.
+func unpushedCount(volDir, device string) int64 {
+	if device == "" {
+		return 0
+	}
+	st, err := store.Open(volDir)
+	if err != nil {
+		return 0
+	}
+	defer st.Close()
+	ss, err := st.LoadSync()
+	if err != nil {
+		return 0
+	}
+	n, err := st.OwnUnpushedCount(device, ss.PushedSeq)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 func writeDesktopJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
@@ -457,13 +479,23 @@ func desktopStatus(w http.ResponseWriter, _ *http.Request) {
 		Running bool   `json:"running"`
 		Pid     int    `json:"pid,omitempty"`
 		Paused  bool   `json:"paused"`
+		// Pending counts this device's changes the hub has not taken yet —
+		// offline, signed out, or a failing push. The app's footer says
+		// "synced" only when it is 0. Shared by sibling mounts of one volume.
+		Pending int64 `json:"pending"`
 	}
 	out := []mountStatus{}
-	for _, m := range desktopMountList() {
+	mounts := desktopMountList()
+	var dev config.Device
+	if len(mounts) > 0 { // a mount means the identity exists; never mint one here
+		dev, _ = config.LoadDevice()
+	}
+	for _, m := range mounts {
 		pid, running := daemon.Running(m.volDir)
 		out = append(out, mountStatus{
 			ID: m.id, Project: m.hubID, Name: filepath.Base(m.path), Path: m.path, Server: m.server,
 			Running: running, Pid: pid, Paused: store.PausedMount(m.volDir, m.id),
+			Pending: unpushedCount(m.volDir, dev.ID),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

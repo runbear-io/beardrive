@@ -552,6 +552,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
             <SyncFooter
               pid={current.id}
               readsEnabled={!!config.reads?.enabled}
+              desktop={!!config.desktop}
               active={!panel && route.view === "install"}
               onOpen={() => {
                 setPanel(null);
