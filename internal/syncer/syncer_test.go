@@ -2495,3 +2495,80 @@ func TestConflictCopyDeletedStaysDeletedAfterRepull(t *testing.T) {
 		})
 	}
 }
+
+// UX round 5 #3: a conflict resolved by KEEPING the losing side — a third
+// device (the hub's Keep button, in the field) puts the loser's exact bytes
+// back at the path and deletes the copy — came back on a device that later
+// re-pulled its peer journals (a folder-rule scope change). The re-pull
+// re-paired its own old edit with the original sibling; copyEverKept looked
+// for a copy named after the LATEST pulled put (the Keep) rather than the
+// sibling the copy was actually named after, missed the deleted copy, and
+// journaled a second one holding the text the user had just discarded.
+func TestConflictResolvedByKeepStaysResolvedAfterRepull(t *testing.T) {
+	for _, kind := range []string{"ordinary", "outage-race"} {
+		t.Run(kind, func(t *testing.T) {
+			shared := sharedRemote(t)
+			oa, oc := &outage{}, &outage{}
+			if kind == "outage-race" {
+				oc = oa
+			}
+			a := newDevice(t, "deva", down{shared, oa})
+			c := newDevice(t, "devc", down{shared, oc})
+			b := newDevice(t, "devb", shared)
+			all := []*Session{a, b, c}
+			settle := func() {
+				for range 4 {
+					for _, s := range all {
+						cycle(t, s)
+					}
+				}
+			}
+			write(t, a.Folder, "m.md", "base\n")
+			settle()
+			if kind == "ordinary" {
+				oc.off.Store(true)
+				write(t, c.Folder, "m.md", "C offline\n")
+				c.Cycle(context.Background())
+				write(t, a.Folder, "m.md", "A online\n")
+				cycle(t, a)
+				oc.off.Store(false)
+			} else {
+				oa.off.Store(true)
+				write(t, a.Folder, "m.md", "A during outage\n")
+				write(t, c.Folder, "m.md", "C during outage\n")
+				a.Cycle(context.Background())
+				c.Cycle(context.Background())
+				thaw(t, oa, a, c)
+			}
+			settle()
+			copies := conflictCopies(t, b.Folder, "m.md")
+			if len(copies) != 1 {
+				t.Fatalf("setup: devb holds %v, want one conflict copy", copies)
+			}
+			kept := read(t, b.Folder, copies[0])
+			// "Keep this version": the copy's bytes become the file, the copy goes.
+			write(t, b.Folder, "m.md", kept)
+			if err := os.Remove(filepath.Join(b.Folder, copies[0])); err != nil {
+				t.Fatal(err)
+			}
+			settle()
+			for _, s := range all {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Fatalf("setup: %s still holds %v after the keep synced", s.Device.Name, got)
+				}
+			}
+			for _, s := range all {
+				s.Store.EvictPeerJournals(s.Device.ID) // what a scope change does
+			}
+			settle()
+			for _, s := range all {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Errorf("%s: resolved conflict came back after a re-pull: %v", s.Device.Name, got)
+				}
+				if got := read(t, s.Folder, "m.md"); got != kept {
+					t.Errorf("%s: m.md = %q, want the kept %q", s.Device.Name, got, kept)
+				}
+			}
+		})
+	}
+}
