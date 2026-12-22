@@ -8,7 +8,7 @@ import { modalConfirm, modalPrompt } from "../modal";
 import { copyText } from "../util";
 import { inviteLink } from "../lib/invite";
 import { toast } from "../toast";
-import { useHubRefresh, usePermissions, useShares } from "../hooks/useHub";
+import { useFolders, useHubRefresh, usePermissions, useShares } from "../hooks/useHub";
 import { PROJECT_ICONS, ProjectIcon } from "./shell";
 import { OPENS_NOTE, SharesTable } from "./SharesTable";
 import { markStyle } from "./ProjectNav";
@@ -411,6 +411,12 @@ function People({ project, org }: { project: Project; org: Org | null }) {
   const qc = useQueryClient();
   const { data, error } = usePermissions(project.id);
   const isAdmin = atLeast(project.perm, "admin");
+  /* Folder rules narrow or widen this page's levels one folder down. Left
+     out, "No exceptions" read as a promise about the whole project while a
+     folder was locked (UX round 2). Only rules this account may know about
+     come back; they are changed from the folder's Share dialog. */
+  const { data: folderData } = useFolders(project.id);
+  const folderRules = (folderData?.folders || []).filter((f) => f.default !== "" || f.grants.length > 0);
   // App principals show as their name, not app:<id>. Same key and shape as
   // OrgAdmin's Apps list, so either view primes the other; any member may list.
   const { data: apps } = useQuery({
@@ -541,7 +547,11 @@ function People({ project, org }: { project: Project; org: Org | null }) {
           )}
         </div>
         {rows.length === 0 ? (
-          <p className="ps-note">No exceptions — everyone gets the access above.</p>
+          <p className="ps-note">
+            {folderRules.length
+              ? "No exceptions for people — everyone gets the access above, except in the folders below."
+              : "No exceptions — everyone gets the access above."}
+          </p>
         ) : (
           <div className="admin-list">
             {rows.map((g) => {
@@ -602,6 +612,23 @@ function People({ project, org }: { project: Project; org: Org | null }) {
                 </div>
               );
             })}
+          </div>
+        )}
+        {folderRules.length > 0 && (
+          <div className="ps-folder-rules">
+            <h4>Folders with their own access</h4>
+            <ul className="ps-note">
+              {folderRules.map((f) => (
+                <li key={f.prefix}>
+                  <code>{f.prefix}</code>
+                  {" — "}
+                  {f.default ? `${LABEL[f.default] || f.default} for everyone` : "same as the project for everyone"}
+                  {f.grants.length > 0 &&
+                    `, ${f.grants.length} ${f.grants.length === 1 ? "person or app" : "people or apps"} set separately`}
+                </li>
+              ))}
+            </ul>
+            <p className="ps-note">Change these from the folder&rsquo;s Share dialog.</p>
           </div>
         )}
       </CardContent>
