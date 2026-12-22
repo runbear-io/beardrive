@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -555,5 +556,82 @@ func TestLazy_TooLargeUsesRealBytesWhenHeld(t *testing.T) {
 	}
 	if got, _ := ix.TooLarge(); len(got) != 0 {
 		t.Fatalf("held, real bytes small: TooLarge = %v, want none", got)
+	}
+}
+
+// conflictCopiesOf lists the conflict copies of rel on s's disk, by content.
+func conflictCopiesOf(t *testing.T, s *Session, rel string) []string {
+	t.Helper()
+	dir := filepath.Join(s.Folder, filepath.FromSlash(path.Dir(rel)))
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), conflictMarker) {
+			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, string(b))
+		}
+	}
+	return out
+}
+
+// A write to a lazy path this device never fetched is a blind overwrite of
+// the hub's version (UX round 4 #4: an agent Write replaced a 95 KB file
+// with 31 bytes). The local bytes win the path, and the hub's version is kept
+// beside it as a conflict copy on every device.
+func TestLazy_BlindWriteKeepsHubVersion(t *testing.T) {
+	a, b := lazyPair(t)
+	if onDisk(b, "docs/big.html") || b.Store.HasBlob(sha(big("v1"))) {
+		t.Fatal("precondition: docs/big.html should be lazy and unfetched on B")
+	}
+	const mine = "<p>written by an agent on B</p>"
+	write(t, b.Folder, "docs/big.html", mine)
+	cycle(t, b)
+	cycle(t, a)
+	cycle(t, b)
+	for _, d := range []*Session{a, b} {
+		if got := read(t, d.Folder, "docs/big.html"); got != mine {
+			t.Fatalf("%s: docs/big.html = %d bytes, want B's write", d.Device.Name, len(got))
+		}
+		if got := conflictCopiesOf(t, d, "docs/big.html"); len(got) != 1 || got[0] != big("v1") {
+			t.Fatalf("%s: hub version not kept as a conflict copy (copies: %d)", d.Device.Name, len(got))
+		}
+	}
+}
+
+// An edit made after the device fetched the hub version (hydrated to disk, or
+// read through Open) is an ordinary edit, never a conflict.
+func TestLazy_EditAfterFetchIsNoConflict(t *testing.T) {
+	a, b := lazyPair(t)
+	ctx := context.Background()
+	write(t, a.Folder, "docs/read.html", big("r1"))
+	cycle(t, a)
+	cycle(t, b)
+	if _, err := b.Hydrate(ctx, []string{"docs/big.html"}); err != nil {
+		t.Fatal(err)
+	}
+	ix, _ := b.LoadIndex()
+	rc, _, err := b.Open(ctx, ix, "docs/read.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := io.ReadAll(rc)
+	rc.Close()
+	write(t, b.Folder, "docs/big.html", read(t, b.Folder, "docs/big.html")+"edit\n")
+	write(t, b.Folder, "docs/read.html", string(cur)+"edit\n")
+	cycle(t, b)
+	cycle(t, a)
+	cycle(t, b)
+	for _, d := range []*Session{a, b} {
+		for _, rel := range []string{"docs/big.html", "docs/read.html"} {
+			if got := conflictCopiesOf(t, d, rel); len(got) != 0 {
+				t.Fatalf("%s: false conflict copy for %s", d.Device.Name, rel)
+			}
+		}
+		if read(t, d.Folder, "docs/big.html") != big("v1")+"edit\n" || read(t, d.Folder, "docs/read.html") != big("r1")+"edit\n" {
+			t.Fatalf("%s: edits did not converge", d.Device.Name)
+		}
 	}
 }
