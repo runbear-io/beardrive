@@ -17,7 +17,7 @@ import type { Org, Project } from "../api/types";
 import { requestSearch } from "../search";
 import { isMac } from "../util";
 import { useTheme, type ThemePref } from "@/lib/theme";
-import { ACTIVITY_CAP, agoText, useActivityCount, useSyncLine } from "../hooks/useSidebar";
+import { ACTIVITY_CAP, agoText, useActivityCount, useDesktopSyncState, useSyncLine } from "../hooks/useSidebar";
 import {
   activateFilterSel,
   clearFilter,
@@ -377,20 +377,29 @@ export function SyncFooter({
   readsEnabled,
   active,
   onOpen,
+  desktop = false,
 }: {
   pid: string;
   readsEnabled: boolean;
   active: boolean;
   onOpen: () => void;
+  desktop?: boolean;
 }) {
   useMinuteTick();
   const { devices, synced } = useSyncLine(pid, readsEnabled);
+  const local = useDesktopSyncState(pid, desktop);
   const parts: string[] = [];
   if (devices) parts.push(devices + (devices === 1 ? " device" : " devices"));
-  if (synced) parts.push("synced " + agoText(synced));
+  // "synced" is the newest change anyone made — true only when nothing of
+  // ours is still waiting, so the Mac's own state outranks it.
+  if (local.kind === "signedout") parts.push("Signed out · not syncing");
+  else if (local.kind === "paused") parts.push("Paused");
+  else if (local.kind === "pending") parts.push(local.n + (local.n === 1 ? " change" : " changes") + " waiting to sync");
+  else if (synced) parts.push("synced " + agoText(synced));
+  const dot = local.kind === "pending" ? " warn" : local.kind === "ok" ? "" : " off";
   const row = (
     <button id="nav-install" className={"row sb-sync" + (active ? " active" : "")} onClick={onOpen}>
-      {parts.length ? <span className="sync-dot" aria-hidden="true" /> : <Icon name="laptop" />}
+      {parts.length ? <span className={"sync-dot" + dot} aria-hidden="true" /> : <Icon name="laptop" />}
       <span id="sync-line" className="label">
         {parts.length ? parts.join(" · ") : "Connect a device"}
       </span>
