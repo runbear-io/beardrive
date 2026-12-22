@@ -116,7 +116,7 @@ function toLogin(): never {
 // They surface verbatim in toasts, so the ones we can predict get product copy
 // and everything else falls back to the server's own words, which is still
 // better than a generic apology when the cause is specific.
-function errorFor(status: number, body: string): string {
+export function errorFor(status: number, body: string, write = false): string {
   const raw = body.trim();
   switch (status) {
     case 403:
@@ -152,7 +152,12 @@ function errorFor(status: number, body: string): string {
       // it proxies to (cmd/bdrive/desktop.go proxyHub): the machine is
       // offline, not the server broken.
       if (status === 502 && raw.startsWith("hub unreachable"))
-        return "Can't reach the hub. Check your connection; this works again once you're back online.";
+        // A write that timed out may already be on the hub's socket and land
+        // when it answers (a hung hub, not a refused one): "failed" would be
+        // a lie half the time, so say the outcome is unknown.
+        return write
+          ? "The hub didn't answer, so this may still go through once it's back. Check again in a moment."
+          : "Can't reach the hub. Check your connection; this works again once you're back online.";
       if (status >= 500) return "The server had a problem. Try again.";
       return raw
         ? raw[0].toUpperCase() + raw.slice(1)
@@ -180,9 +185,9 @@ export class HttpError extends Error {
   }
 }
 
-async function fail(r: Response): Promise<never> {
+async function fail(r: Response, write = false): Promise<never> {
   const body = await r.text();
-  throw new HttpError(r.status, errorFor(r.status, body), body);
+  throw new HttpError(r.status, errorFor(r.status, body, write), body);
 }
 
 /* Causal receipts: read-your-own-writes across hub processes.
@@ -402,7 +407,7 @@ export async function api<T = unknown>(
     opt.body = JSON.stringify(body);
   }
   const r = await projectFetch(url, opt);
-  if (!r.ok) await fail(r);
+  if (!r.ok) await fail(r, method !== "GET");
   trackWrite(method, url);
   return r.status === 204 ? ({} as T) : r.json();
 }
@@ -435,7 +440,7 @@ export async function postJSON<T>(url: string, body?: unknown): Promise<T> {
     body: JSON.stringify(body || {}),
   });
   if (r.status === 401) toLogin();
-  if (!r.ok) await fail(r);
+  if (!r.ok) await fail(r, true);
   trackWrite("POST", url);
   return r.json();
 }
