@@ -163,6 +163,17 @@ func newHTTPBackend(raw string) (*httpBackend, error) {
 	return &httpBackend{base: base, project: m[1], token: deviceToken(base), device: dev, hc: hc}, nil
 }
 
+// HasCredential reports whether a sync against raw would carry a credential.
+// It is true for any non-hub remote; for an http(s) hub it is false exactly
+// when deviceToken would send none — signed out, or signed in to another hub.
+func HasCredential(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return true
+	}
+	return deviceToken((&url.URL{Scheme: u.Scheme, Host: u.Host}).String()) != ""
+}
+
 // deviceToken finds this device's credential for the server at base:
 // BDRIVE_TOKEN wins (tests, CI), otherwise the token `bdrive login` stored in
 // settings — but only for the server it was issued for.

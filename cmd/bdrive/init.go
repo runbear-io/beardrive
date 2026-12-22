@@ -682,7 +682,7 @@ func ensureLogin(wantServer string) (config.Settings, func(), error) {
 		settings.Token, settings.Email, settings.Name = "", "", ""
 	}
 	if !cfg.Auth.Enabled {
-		settings.Server = server
+		settings.Server, settings.SignedOut = server, false
 		return settings, rollback, config.SaveSettings(settings)
 	}
 	settings.Server = server

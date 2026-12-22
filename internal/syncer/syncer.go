@@ -926,6 +926,20 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	if st.Remote != "" && !config.SameRemote(proj.Remote, st.Remote) {
 		return nil, fmt.Errorf("volume remote mismatch (%q -> %q)", st.Remote, proj.Remote)
 	}
+	// Signed out of this folder's hub (or signed in to a different one): commit
+	// nothing. An op committed now names no account (or the wrong one), the
+	// hub refuses any journal holding it (opsNameTheirAuthor), and a journal
+	// is pushed whole — so one such op would refuse every later push forever.
+	// The edits stay in the working folder, unjournaled; the first cycle after
+	// sign-in scans them and stamps them with the account. A hub that needs
+	// no sign-in never has a token either, which is why this keys on
+	// SignedOut/Email rather than on the missing credential alone. SignedOut
+	// is decided from the Account snapshot alone: the ops would carry that
+	// snapshot, so a login landing on disk after it was read waits a tick.
+	if proj.Remote != "" && (s.Account.SignedOut || (s.Account.Email != "" && !remote.HasCredential(proj.Remote))) {
+		res.Offline, res.OfflineErr = true, ErrSignedOut
+		return res, nil
+	}
 	hadCache := s.Store.HasCache(s.mountID())
 	if proj.Remote != "" {
 		st.Remote = proj.Remote
@@ -2284,6 +2298,10 @@ const adoptNote = "kept as history: the project's version of this path was adopt
 // step 5 checks before pushing anything: the victim's own journal and blobs
 // stayed on the victim's disk, for one journal PUT per cycle.
 var errBlobContent = errors.New("blob content mismatch")
+
+// ErrSignedOut is a cycle's OfflineErr when the folder's hub has no credential
+// on this device: nothing was committed, so nothing can wedge the push.
+var ErrSignedOut = errors.New("signed out of this project's hub: run `bdrive login` to resume syncing")
 
 // safeDevice reports whether a device id off a remote listing may become a
 // path in this volume's journal dir. journal.SafePath is the repo's rule for a
