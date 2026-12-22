@@ -119,5 +119,11 @@ days). It never creates a tag, a GitHub release, or an upload to a store.
 ## Not decided yet
 
 - Version scheme: the app is `0.1.0` in `tauri.conf.json`. The CLI is
-  `v0.23.x`. Decide whether the app follows the CLI version.
+  `v0.23.x`. Decide whether the app follows the CLI version. The release
+  workflow already stamps its `version` input into the bundle
+  (`tauri build --config '{"version":…}'`). The updater needs that: it
+  compares the feed's version with the app's own, so a build left at
+  `0.1.0` would download and install the same release at every launch.
+  A local `dist.sh` build still says `0.1.0`; never publish one to the
+  update feed.
 - Where the DMG lives for download (GitHub Releases or beardrive.ai).
