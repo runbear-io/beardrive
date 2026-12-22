@@ -2569,6 +2569,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if me.Email != "" {
 		out["me"] = map[string]string{"email": me.Email, "name": me.Name}
+		// The browser may try beardrive:// links only once this account's
+		// Mac app has signed in somewhere (devices.go HasApp).
+		if s.Devices.HasApp(me.Email) {
+			out["desktopApp"] = true
+		}
 		if s.Billing != nil {
 			if plan, url, ok := s.Billing(me.Email); ok {
 				out["billing"] = map[string]string{"plan": plan, "url": url}

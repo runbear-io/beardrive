@@ -10,16 +10,19 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-window-state = "2"
+# beardrive:// links (the scheme is registered in tauri.conf.json plugins).
+tauri-plugin-deep-link = "2"
 serde = { version = "1", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }
 # Auto-update, OFF unless built with `--features updater` (see RELEASING.md).
-# Feature builds must pass `--config tauri.updater.conf.json`, whose
-# `plugins.updater` block makes generate_context! emit serde_json paths.
+# Feature builds must pass `--config tauri.updater.conf.json`.
 tauri-plugin-updater = { version = "2", optional = true }
-serde_json = { version = "1", optional = true }
+# Any `plugins` block in the config makes generate_context! emit serde_json
+# paths, and tauri.conf.json now has one (deep-link).
+serde_json = "1"
 
 [features]
-updater = ["dep:tauri-plugin-updater", "dep:serde_json"]
+updater = ["dep:tauri-plugin-updater"]
 
 [profile.release]
 strip = true

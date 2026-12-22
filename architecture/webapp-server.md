@@ -840,6 +840,7 @@ classDiagram
         +MayActAs(user, id) bool
         +LookupIn(id, allowed) DeviceInfo
         +LookupAllIn(ids, allowed) map
+        +HasApp(user) bool
         -refresh re-reads the store via syncLoad
     }
     class devKey {
@@ -849,8 +850,9 @@ classDiagram
     class DeviceInfo {
         +ID +Name +OS +User +IP
         +FirstSeen +LastSeen
+        +App sticky, Mac app signed in
     }
-    note for DeviceRegistry "A device is keyed by (account, id), not by id alone — two accounts naming the same id hold two independent rows, so nothing a stranger sends can overwrite yours. Hub-wide ownership is FIRST CLAIM WINS, decided by FirstSeen. Bind, at token issuance, is the only thing that creates a row for an id that has never synced: it refuses an id another account already owns when the caller can see that account (same org) and otherwise binds nothing and says nothing, so the error is never a cross-org existence oracle. OwnerOf is the write gate the /store journal door asks; MayActAs is the looser telemetry gate (mine, or unclaimed); Release is offboarding's half. IDs are shape-checked and lower-cased at one door (deviceID), so case alone can't fork an identity"
+    note for DeviceRegistry "A device is keyed by (account, id), not by id alone — two accounts naming the same id hold two independent rows, so nothing a stranger sends can overwrite yours. Hub-wide ownership is FIRST CLAIM WINS, decided by FirstSeen. Bind, at token issuance, is the only thing that creates a row for an id that has never synced: it refuses an id another account already owns when the caller can see that account (same org) and otherwise binds nothing and says nothing, so the error is never a cross-org existence oracle. OwnerOf is the write gate the /store journal door asks; MayActAs is the looser telemetry gate (mine, or unclaimed); Release is offboarding's half. IDs are shape-checked and lower-cased at one door (deviceID), so case alone can't fork an identity. App is set by the Mac app's sign-in (X-Bdrive-App: desktop) and only ever turns on, in memory and in both stores; HasApp feeds /api/config desktopApp, which lets that account's browser try beardrive:// links"
 
     class sharedPostgresDataDB {
         <<db_sql.go, Postgres hub mode>>

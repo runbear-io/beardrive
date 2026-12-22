@@ -193,7 +193,13 @@ func (a *desktopAuth) swap(w http.ResponseWriter, r *http.Request) {
 		Name: desktopCookie, Value: string(a.session), Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 	})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	// A window the shell opened for a beardrive:// link lands on that link
+	// (desktop_link.go) — and only there: next is never an arbitrary URL.
+	next := r.URL.Query().Get("next")
+	if !strings.HasPrefix(next, "/desktop/link?") {
+		next = "/"
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 // desktopCSP confines every fetch our documents make to this exact origin,

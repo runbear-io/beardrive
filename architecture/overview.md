@@ -20,7 +20,7 @@ flowchart LR
     end
 
     subgraph mac["BearDrive Desktop (macOS, desktop/)"]
-        tauri["Tauri shell — tray, window<br/>spawns and supervises the sidecar"]
+        tauri["Tauri shell — tray, window<br/>spawns and supervises the sidecar<br/>beardrive:// links → sidecar /desktop/link"]
         side["bdrive desktop (hidden command)<br/>loopback webapp.Server on 127.0.0.1:8990<br/>Desktop:true ⇒ PermRead for everyone"]
     end
 

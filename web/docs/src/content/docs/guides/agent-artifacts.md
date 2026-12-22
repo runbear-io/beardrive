@@ -43,6 +43,20 @@ path is always linked to the project it actually lives in. See
 [Set up with your agent](/start/setup/).
 :::
 
+### Opening internal links in the Mac app
+
+Every file and folder page on the hub has an **Open in BearDrive** button. It
+opens the same page in the BearDrive Mac app, as
+`beardrive://<project-id>/<path>` — the hub URL with the scheme and host
+swapped. If the project isn't connected on that Mac, the app says so and
+offers to open the page in your browser instead; a link never connects,
+syncs or changes anything by itself.
+
+To skip the button, turn on **Always open in the app** in the project menu
+(off by default, remembered per browser). Once the hub has seen you sign in
+to the Mac app, a hub link you open in a new tab tries the app first; if
+nothing opens, the page just stays in the browser.
+
 ## Public links, for everyone else
 
 For people outside the hub — a client, a candidate, someone in another company —

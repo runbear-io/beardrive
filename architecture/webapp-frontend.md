@@ -257,6 +257,7 @@ classDiagram
         +secrets.ts SecretFinding secretsMessage secretsBadge
         +mermaid.ts hasMermaid renderMermaid Palette DARK LIGHT
         +theme.ts ThemePref Theme useTheme setThemePref initTheme (System/Light/Dark onto html data-theme)
+        +openInApp.ts appLink getOpenInApp setOpenInApp tryOpenInAppOnce (beardrive:// hand-off, one try per tab)
         +utils.ts
     }
     note for lib "mermaid.ts is the one exception to 'pure, no React, unit-tested on node': it needs a DOM and a browser-only library, so its coverage is Playwright. html in → html out, so neither caller can be tempted to patch a live subtree. It imports mermaid only when hasMermaid() says a document has a fence — that gate is what keeps a diagram-free page from downloading any of it — and every failure (unparseable fence, render throw, chunk that never loads) returns the untouched &lt;pre&gt;&lt;code&gt; instead of throwing"

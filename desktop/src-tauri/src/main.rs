@@ -17,6 +17,7 @@ use std::time::Duration;
 use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_deep_link::DeepLinkExt;
 
 #[cfg(feature = "updater")]
 mod updater;
@@ -71,9 +72,29 @@ fn bearer() -> String {
     format!("Bearer {}", token())
 }
 
+/// Percent-encodes everything but RFC 3986 unreserved bytes, so the result is
+/// safe inside a query value (and inside a JS string, having no quotes).
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Where a beardrive:// link goes: the sidecar's /desktop/link, which
+/// validates it like any other request and shows the view (or says the
+/// project is not on this Mac). The shell never interprets a link itself.
+fn link_next(link: &str) -> String {
+    format!("/desktop/link?u={}", pct(link))
+}
+
 /// A one-time code for the web view: the sidecar swaps it at /desktop/auth for
 /// an HttpOnly cookie, so the token itself never appears in a URL or in JS.
-fn window_url() -> String {
+/// `next` (only ever a link_next path; the sidecar refuses anything else)
+/// is where the swap lands instead of /.
+fn window_url(next: Option<&str>) -> String {
     #[derive(serde::Deserialize)]
     struct Code {
         code: String,
@@ -84,7 +105,10 @@ fn window_url() -> String {
         .call()
         .ok()
         .and_then(|r| r.into_json::<Code>().ok())
-        .map(|c| api(&format!("/desktop/auth?code={}", c.code)))
+        .map(|c| match next {
+            Some(n) => api(&format!("/desktop/auth?code={}&next={}", c.code, pct(n))),
+            None => api(&format!("/desktop/auth?code={}", c.code)),
+        })
         // No code (sidecar down, or the port is someone else's): the page
         // says 401, which is the truth.
         .unwrap_or_else(|| api("/"))
@@ -386,7 +410,26 @@ fn navigate<R: tauri::Runtime>(app: &tauri::AppHandle<R>, js: &str) {
     }
 }
 
-fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
+/// Opens a beardrive:// link: always through a fresh one-time code, so it
+/// works whether the window is open, closed, or still loading its first page
+/// (a script-driven navigation then would race the cookie swap).
+fn open_link<R: tauri::Runtime>(app: &tauri::AppHandle<R>, link: &str) {
+    let next = link_next(link);
+    match app.get_webview_window("main") {
+        Some(w) if PORT_TAKEN.get().is_none() && sidecar_alive(&app.state::<Sidecar>().0) => {
+            if let Ok(u) = window_url(Some(&next)).parse() {
+                let _ = w.navigate(u);
+            }
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        _ => {
+            let _ = open_window(app, Some(&next));
+        }
+    }
+}
+
+fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, next: Option<&str>) -> tauri::Result<()> {
     // Checked again here, not only at launch: a sidecar that died since
     // leaves :8990 to whoever binds it next, and a new window would load
     // their page (or a bare 401) with this launch's code in its URL.
@@ -404,7 +447,7 @@ fn open_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()
         "main",
         // A fresh code per window: closing to the tray drops the webview,
         // and its successor needs its own cookie.
-        WebviewUrl::External(window_url().parse().expect("sidecar url")),
+        WebviewUrl::External(window_url(next).parse().expect("sidecar url")),
     )
     .title("BearDrive")
     .inner_size(1280.0, 850.0)
@@ -457,6 +500,8 @@ fn main() {
         // Remembers the window's size/position across launches (and across
         // close-to-tray → Open), keyed by window label.
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        // beardrive://<project-id>/<path> — the hub URL's view, in the app.
+        .plugin(tauri_plugin_deep_link::init())
         // App-menu events (the tray has its own handler; ids are disjoint).
         .on_menu_event(|app, e| match e.id().as_ref() {
             "nav-back" => navigate(app, "history.back()"),
@@ -531,12 +576,12 @@ fn main() {
                     let id = e.id().as_ref();
                     match id {
                         "open" => {
-                            let _ = open_window(app);
+                            let _ = open_window(app, None);
                         }
                         // Later mounts skip the welcome and land on the
                         // connect step (the sidecar owns what it does).
                         "connect" => {
-                            let _ = open_window(app);
+                            let _ = open_window(app, None);
                             navigate(app, "location.assign('/setup/connect')");
                         }
                         "quit" => app.exit(0),
@@ -576,7 +621,22 @@ fn main() {
                 refresh_menu(&handle);
             });
 
-            open_window(app.handle())?;
+            // Launched by a link: open straight onto it. Links that arrive
+            // while running (or, on macOS, right after launch) come through
+            // on_open_url.
+            let first = app
+                .deep_link()
+                .get_current()
+                .ok()
+                .flatten()
+                .and_then(|u| u.first().map(|u| link_next(u.as_str())));
+            open_window(app.handle(), first.as_deref())?;
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |e| {
+                for u in e.urls() {
+                    open_link(&handle, u.as_str());
+                }
+            });
             #[cfg(feature = "updater")]
             updater::check_in_background(app.handle().clone());
             Ok(())
@@ -593,7 +653,7 @@ fn main() {
         }
         // Clicking the Dock icon with the window closed reopens it.
         RunEvent::Reopen { .. } => {
-            let _ = open_window(app);
+            let _ = open_window(app, None);
         }
         RunEvent::Exit => {
             if let Some(sc) = app.try_state::<Sidecar>() {
@@ -636,6 +696,18 @@ mod tests {
         assert!(port_taken(true, Some(Readiness::Squatter)));
         assert!(port_taken(false, Some(Readiness::Squatter)));
         assert!(!port_taken(false, None));
+    }
+
+    #[test]
+    fn a_link_reaches_the_sidecar_whole_and_inert() {
+        let n = link_next("beardrive://p-12345678/a b/it's.md?x=1#y");
+        assert_eq!(
+            n,
+            "/desktop/link?u=beardrive%3A%2F%2Fp-12345678%2Fa%20b%2Fit%27s.md%3Fx%3D1%23y"
+        );
+        // Nothing that could end a JS string or start another query param.
+        assert!(!n.contains('\'') && !n.contains('"') && !n[1..].contains('&'));
+        assert_eq!(pct("/desktop/link?u=a"), "%2Fdesktop%2Flink%3Fu%3Da");
     }
 
     #[test]
