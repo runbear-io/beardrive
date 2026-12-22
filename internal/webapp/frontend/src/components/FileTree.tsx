@@ -28,8 +28,9 @@ import { isMac } from "../util";
 // The sidebar file tree, virtualized: only the visible window of rows is in
 // the DOM (collapsed subtrees aren't rendered at all), so 10k-file projects
 // scroll smoothly. The chevron only folds; the row selects (opens a
-// folder's listing / a file). Clicking the folder whose listing is already
-// showing folds/unfolds it, like a plain tree. Which rows exist at all —
+// folder's listing / a file), except that an open folder's row folds it, and
+// the folder whose listing is already showing folds/unfolds, like a plain
+// tree. Which rows exist at all —
 // conflict copies folded into badges, system files grouped, nested folders
 // capped — is lib/treeview.
 
@@ -361,8 +362,9 @@ export function FileTree(props: {
               pressOpenedMenu.current = null;
               return;
             }
-            if (n.dir && currentPath === n.path && listingShowing) {
-              // Folding beats re-opening when this folder's listing is up.
+            if (n.dir && (open || (currentPath === n.path && listingShowing))) {
+              // An open folder folds, like a plain tree; so does a closed one
+              // whose listing is already up. Navigating would reveal it again.
               onToggle(n.path);
               return;
             }
