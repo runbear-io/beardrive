@@ -444,14 +444,19 @@ func (c *CLIAuth) pageCLI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid redirect (must be a loopback URL)", http.StatusBadRequest)
 		return
 	}
+	lede, app, note := "A terminal on this computer is asking to sign in to BearDrive.", "bdrive command line",
+		`Approve this only if you just ran <code style="white-space:nowrap">bdrive login</code> yourself.`
+	if appSignIn(r.URL.Query()) {
+		lede, app, note = "The BearDrive app on this computer is asking to sign in.", "BearDrive app",
+			"Approve this only if you just clicked Sign in in the BearDrive app."
+	}
 	c.pageAuth(w, r, authRequest{
 		title: "Sign in on this computer",
-		lede:  "A terminal on this computer is asking to sign in to BearDrive.",
+		lede:  lede,
 		detail: func() [][2]string {
-			return [][2]string{{"Application", "bdrive command line"}, {"Waiting at", u.Host}}
+			return [][2]string{{"Application", app}, {"Waiting at", u.Host}}
 		},
-		note: `Approve this only if you just ran ` +
-			`<code style="white-space:nowrap">bdrive login</code> yourself.`,
+		note: note,
 		approve: func(user User) {
 			// PKCE: whatever the requesting CLI bound this flow to travels
 			// with the grant, and only that CLI can redeem the code.
@@ -472,6 +477,12 @@ func (c *CLIAuth) pageCLI(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 }
+
+// appSignIn reports a loopback sign-in started by the BearDrive Mac app
+// (`client=app`, set by the desktop sidecar). Display-only: it picks the
+// words on the pages, never what an approval grants — anyone can add it, and
+// all it buys is a different sentence above the same Approve button.
+func appSignIn(q url.Values) bool { return q.Get("client") == "app" }
 
 // pageDevice is the headless-login approval page, reached by opening the link
 // `bdrive login` printed: the token lives in the path, so there is no code to
