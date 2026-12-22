@@ -3350,13 +3350,16 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 			if !sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) && !sameValue(cur.Blob, cur.Link, tip.Blob, tip.Link) {
 				continue
 			}
-			resolved, err := s.copyEverKept(p, mine, theirs[p])
+			resolved, err := s.copyEverKept(p, mine, t, tip, theirs[p])
 			if err != nil {
 				return nil, err
 			}
-			if !resolved {
-				out = append(out, mine)
+			// A re-pull re-delivers old siblings too: one whose copy was
+			// resolved must not end the walk before a newer one that forked.
+			if resolved {
+				continue
 			}
+			out = append(out, mine)
 			break
 		}
 	}
@@ -3390,20 +3393,24 @@ func forkedFrom(own []journal.Op, base string) bool {
 }
 
 // copyEverKept reports whether a conflict copy of either side of the pair —
-// our op, or the latest pulled put, whichever lost — has ANY history, a delete
-// included. A peer-journal re-pull (a folder-rule scope change) re-delivers
-// every old op as pulled, so without this the walk re-decides long-settled
-// pairs against today's disk, and conflictCopiesWithState's held check sees
-// only a LIVE copy: every copy a user had cleaned up came back on every
-// device. The pair was resolved once; a delete at the copy is the answer.
-func (s *Session) copyEverKept(p string, mine journal.Op, theirs []journal.Op) (bool, error) {
+// our op, the sibling it forked with (or that sibling's last save), or the
+// latest pulled put — has ANY history, a delete included. A peer-journal
+// re-pull (a folder-rule scope change) re-delivers every old op as pulled, so
+// without this the walk re-decides long-settled pairs against today's disk,
+// and conflictCopiesWithState's held check sees only a LIVE copy: every copy
+// a user had cleaned up came back on every device. The pair was resolved
+// once; a delete at the copy is the answer.
+// The sibling by name, not only the latest put: a "Keep this version" puts the
+// loser's bytes back as a NEW op, so the latest put is the resolution and the
+// copy that was deleted carries the sibling's name (UX round 5 #3).
+func (s *Session) copyEverKept(p string, mine, sib, tip journal.Op, theirs []journal.Op) (bool, error) {
 	last := theirs[0]
 	for _, op := range theirs[1:] {
 		if journal.Less(last, op) {
 			last = op
 		}
 	}
-	for _, loser := range []journal.Op{mine, last} {
+	for _, loser := range []journal.Op{mine, sib, tip, last} {
 		for _, cp := range []string{conflictName(p, loser.DeviceName, loser.Time), journal.LegacyConflictName(p, loser.DeviceName, loser.Time)} {
 			if _, found, err := s.Store.LookupWinner(cp); err != nil || found {
 				return found, err

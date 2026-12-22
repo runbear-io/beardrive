@@ -2495,3 +2495,149 @@ func TestConflictCopyDeletedStaysDeletedAfterRepull(t *testing.T) {
 		})
 	}
 }
+
+// UX round 5 #3: a conflict resolved by KEEPING the losing side — a third
+// device (the hub's Keep button, in the field) puts the loser's exact bytes
+// back at the path and deletes the copy — came back on a device that later
+// re-pulled its peer journals (a folder-rule scope change). The re-pull
+// re-paired its own old edit with the original sibling; copyEverKept looked
+// for a copy named after the LATEST pulled put (the Keep) rather than the
+// sibling the copy was actually named after, missed the deleted copy, and
+// journaled a second one holding the text the user had just discarded.
+func TestConflictResolvedByKeepStaysResolvedAfterRepull(t *testing.T) {
+	for _, kind := range []string{"ordinary", "outage-race"} {
+		t.Run(kind, func(t *testing.T) {
+			shared := sharedRemote(t)
+			oa, oc := &outage{}, &outage{}
+			if kind == "outage-race" {
+				oc = oa
+			}
+			a := newDevice(t, "deva", down{shared, oa})
+			c := newDevice(t, "devc", down{shared, oc})
+			b := newDevice(t, "devb", shared)
+			all := []*Session{a, b, c}
+			settle := func() {
+				for range 4 {
+					for _, s := range all {
+						cycle(t, s)
+					}
+				}
+			}
+			write(t, a.Folder, "m.md", "base\n")
+			settle()
+			if kind == "ordinary" {
+				oc.off.Store(true)
+				write(t, c.Folder, "m.md", "C offline\n")
+				c.Cycle(context.Background())
+				write(t, a.Folder, "m.md", "A online\n")
+				cycle(t, a)
+				oc.off.Store(false)
+			} else {
+				oa.off.Store(true)
+				write(t, a.Folder, "m.md", "A during outage\n")
+				write(t, c.Folder, "m.md", "C during outage\n")
+				a.Cycle(context.Background())
+				c.Cycle(context.Background())
+				thaw(t, oa, a, c)
+			}
+			settle()
+			copies := conflictCopies(t, b.Folder, "m.md")
+			if len(copies) != 1 {
+				t.Fatalf("setup: devb holds %v, want one conflict copy", copies)
+			}
+			kept := read(t, b.Folder, copies[0])
+			// "Keep this version": the copy's bytes become the file, the copy goes.
+			write(t, b.Folder, "m.md", kept)
+			if err := os.Remove(filepath.Join(b.Folder, copies[0])); err != nil {
+				t.Fatal(err)
+			}
+			settle()
+			for _, s := range all {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Fatalf("setup: %s still holds %v after the keep synced", s.Device.Name, got)
+				}
+			}
+			for _, s := range all {
+				s.Store.EvictPeerJournals(s.Device.ID) // what a scope change does
+			}
+			settle()
+			for _, s := range all {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Errorf("%s: resolved conflict came back after a re-pull: %v", s.Device.Name, got)
+				}
+				if got := read(t, s.Folder, "m.md"); got != kept {
+					t.Errorf("%s: m.md = %q, want the kept %q", s.Device.Name, got, kept)
+				}
+			}
+		})
+	}
+}
+
+// Review of #495: in a re-pull, theirs[p] holds old siblings as well as new
+// ones. An OLD sibling whose copy was resolved must not end the walk before a
+// NEW sibling that forked later: the winner of the new race must still keep
+// the loser's text itself, without waiting for the loser to cycle again.
+func TestRepullResolvedOldSiblingDoesNotHideNewConflict(t *testing.T) {
+	shared := sharedRemote(t)
+	o := &outage{}
+	a := newDevice(t, "deva", down{shared, o})
+	c := newDevice(t, "devc", down{shared, o})
+	settle := func() {
+		for range 4 {
+			cycle(t, a)
+			cycle(t, c)
+		}
+	}
+	write(t, a.Folder, "m.md", "base\n")
+	settle()
+	// 1. An outage race; the user deletes the copy (the pair is resolved).
+	o.off.Store(true)
+	write(t, a.Folder, "m.md", "A during outage 1\n")
+	write(t, c.Folder, "m.md", "C during outage 1\n")
+	a.Cycle(context.Background())
+	c.Cycle(context.Background())
+	thaw(t, o, a, c)
+	settle()
+	copies := conflictCopies(t, a.Folder, "m.md")
+	if len(copies) != 1 {
+		t.Fatalf("setup: deva holds %v, want one conflict copy", copies)
+	}
+	w, l := a, c // the copy is named after the loser
+	if strings.Contains(copies[0], "-deva-") {
+		w, l = c, a
+	}
+	if err := os.Remove(filepath.Join(a.Folder, copies[0])); err != nil {
+		t.Fatal(err)
+	}
+	settle()
+	// 2. The winner keeps editing from its own version. Conflict names have
+	// one-second resolution, so every phase lands in its own second.
+	time.Sleep(1100 * time.Millisecond)
+	write(t, w.Folder, "m.md", "W2\n")
+	settle()
+	// 3. A second outage race: L3 first, W3 over a second later, so W3 wins.
+	time.Sleep(1100 * time.Millisecond)
+	o.off.Store(true)
+	write(t, l.Folder, "m.md", "L3 during outage 2\n")
+	l.Cycle(context.Background())
+	time.Sleep(1100 * time.Millisecond)
+	write(t, w.Folder, "m.md", "W3 during outage 2\n")
+	w.Cycle(context.Background())
+	thaw(t, o, a, c)
+	// 4. The winner alone re-pulls and runs one cycle.
+	w.Store.EvictPeerJournals(w.Device.ID)
+	cycle(t, w)
+	if got := read(t, w.Folder, "m.md"); got != "W3 during outage 2\n" {
+		t.Fatalf("setup: %s m.md = %q, want W3 to win", w.Device.Name, got)
+	}
+	held := false
+	for _, cp := range conflictCopies(t, w.Folder, "m.md") {
+		if read(t, w.Folder, cp) == "L3 during outage 2\n" {
+			held = true
+		}
+	}
+	if !held {
+		t.Errorf("%s: no copy of the new loser L3 after its re-pull cycle; copies %v",
+			w.Device.Name, conflictCopies(t, w.Folder, "m.md"))
+	}
+}
