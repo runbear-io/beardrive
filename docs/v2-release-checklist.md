@@ -9,8 +9,14 @@ published. Snow does those steps.
 - [x] Build the Mac app from `v2` with `desktop/dist.sh` (no target: build
       and zip only, no Taildrop, no upload, no tag). Built from `cf811786`
       on 2026-12-21.
-- [ ] Snow tests the build on a Mac. It is not signed, so Gatekeeper blocks
-      it: right-click the app, then Open, the first time.
+- [ ] Snow tests the build on a second Mac (not the one that built it, so
+      the first launch is what a real user sees). It is not signed, so
+      Gatekeeper blocks it: open it once, then System Settings > Privacy &
+      Security > "Open Anyway". If macOS says the app is damaged, run
+      `xattr -dr com.apple.quarantine /Applications/BearDrive.app`.
+      The first signed build will ask for folder access again.
+- [ ] This zip is not the RC build. The RC gets its own build under
+      "Test gates" below.
 - [ ] Apple enrollment (desktop/RELEASING.md, "What Snow must create or
       decide", items 1 to 6) waits until Snow has tested this build.
 
