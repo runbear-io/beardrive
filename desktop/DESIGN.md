@@ -348,7 +348,10 @@ can POST to loopback).
   §Workspace root and projects. The manifest is `.bdrive/workspace.json`, not
   the `config.json` that section first specified — a separate name keeps the
   agent-hook walk-up correct without it having to know what a workspace is.
-- **Phase 3 — remaining for "shipped"**: signing + notarization + updater;
+- **Phase 3 — remaining for "shipped"**: signing + notarization + updater
+  (no-secret prep done 2026-12-21: steps in [RELEASING.md](RELEASING.md),
+  updater behind `--features updater`, manual-only CI skeleton; waits on an
+  Apple Developer membership and keys);
   ~~per-launch bearer token between shell and sidecar~~ (done 2026-12-21,
   see §Binding); frontend `config.desktop` polish
   (hide the Installation page and the project-create "+", which today
