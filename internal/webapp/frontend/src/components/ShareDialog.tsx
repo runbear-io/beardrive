@@ -53,6 +53,13 @@ const FOLDER_LEVELS: Array<{ value: PermLevel | ""; label: string }> = [
 ];
 const GRANT_LEVELS = FOLDER_LEVELS.filter((l) => l.value !== "");
 
+/* What a per-person folder exception now means, in words: "No access" went
+   out through "Add" as "x added.", which reads like a grant. */
+const grantToast = (who: string, level: string) =>
+  level === "none"
+    ? `${who} can't open this folder now.`
+    : `${who} can ${level === "read" ? "read" : level === "admin" ? "manage" : "edit"} this folder now.`;
+
 export function ShareDialog({
   project,
   path,
@@ -287,7 +294,7 @@ export function ShareDialog({
                             (own?.grants || []).map((x) => [x.email, x.level]),
                           );
                           perms[g.email] = e.target.value;
-                          run(() => putRule({ perms }), `${g.email} updated.`);
+                          run(() => putRule({ perms }), grantToast(g.email, e.target.value));
                         }}
                       >
                         {GRANT_LEVELS.map((l) => (
@@ -349,10 +356,10 @@ export function ShareDialog({
                           perms[addEmail.trim().toLowerCase()] = addLevel;
                           const who = addEmail.trim();
                           setAddEmail("");
-                          run(() => putRule({ perms }), `${who} added.`);
+                          run(() => putRule({ perms }), grantToast(who, addLevel));
                         }}
                       >
-                        Add
+                        {addLevel === "none" ? "Block" : "Add"}
                       </Button>
                     </span>
                   </div>
