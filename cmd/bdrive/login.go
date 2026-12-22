@@ -358,6 +358,14 @@ func browserLogin(server, loginPath string) (string, serverUser, error) {
 	redirect := fmt.Sprintf("http://%s/callback", ln.Addr().String())
 	loginURL := fmt.Sprintf("%s%s?redirect=%s&state=%s&code_challenge=%s&code_challenge_method=S256",
 		server, loginPath, redirect, state, challenge)
+	// The app's sign-in must not read as a terminal's: the hub words its
+	// pages for "the BearDrive app" on this display-only hint, and the page
+	// the browser lands on says where to go back to.
+	backTo := "the terminal"
+	if appLabel != "" {
+		loginURL += "&client=app"
+		backTo = "the BearDrive app"
+	}
 
 	codeCh := make(chan string, 1)
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -367,7 +375,7 @@ func browserLogin(server, loginPath string) (string, serverUser, error) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, `<!doctype html><body style="font-family:sans-serif;background:#1e1e24;color:#ddd;text-align:center;padding-top:20vh">
-<h2>Signed in ✓</h2><p>You can close this tab and return to the terminal.</p></body>`)
+<h2>Signed in ✓</h2><p>You can close this tab and return to `+backTo+`.</p></body>`)
 		select {
 		case codeCh <- r.URL.Query().Get("code"):
 		default:

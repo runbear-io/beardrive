@@ -786,3 +786,51 @@ func TestBothFlowsAlwaysAskToApprove(t *testing.T) {
 	}
 	_ = auth
 }
+
+// A sign-in started by the BearDrive Mac app (client=app) must not tell a
+// person who never opened a terminal to approve only if they ran `bdrive
+// login` — that reads as phishing and they decline. The hint is display-only:
+// it changes the words, never what the approval grants. Without it, the CLI
+// wording stays.
+func TestCLISignInPagesNameTheApp(t *testing.T) {
+	srv, _, _ := authHub(t, true)
+	h := srv.Handler()
+	cookie := signupAndSession(t, h, "app@x.io", "App", "password1")
+	base := "/auth/cli?redirect=" + url.QueryEscape("http://127.0.0.1:9999/callback") + "&state=s1"
+	get := func(u string, c *http.Cookie) string {
+		req := httptest.NewRequest("GET", u, nil)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+	login := func(next string) string { return "/auth/login?next=" + url.QueryEscape(next) }
+	cases := []struct {
+		name, approve, banner string
+		want, not             []string
+	}{
+		{"app", get(base+"&client=app", cookie), get(login(base+"&client=app"), nil),
+			[]string{"BearDrive app on this computer is asking", "clicked Sign in in the BearDrive app"},
+			[]string{"terminal", "bdrive login", "command line"}},
+		{"cli", get(base, cookie), get(login(base), nil),
+			[]string{"A terminal on this computer", "bdrive login"},
+			[]string{"BearDrive app"}},
+	}
+	for _, c := range cases {
+		for _, w := range c.want[:1] {
+			if !strings.Contains(c.approve, w) || !strings.Contains(c.banner, strings.Split(w, " is ")[0]) {
+				t.Errorf("%s: pages missing %q:\napprove=%s\nbanner=%s", c.name, w, c.approve, c.banner)
+			}
+		}
+		if !strings.Contains(c.approve, c.want[1]) {
+			t.Errorf("%s: approval page missing %q:\n%s", c.name, c.want[1], c.approve)
+		}
+		for _, n := range c.not {
+			if strings.Contains(c.approve, n) || strings.Contains(c.banner, n) {
+				t.Errorf("%s: pages still say %q", c.name, n)
+			}
+		}
+	}
+}

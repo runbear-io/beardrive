@@ -524,7 +524,13 @@ func seedLocally(folder string, tpl templates.Template) error {
 // per-project file would cover only the sessions that happen to start there
 // (and, living inside a mount, would sync to the whole team).
 // Idempotent; failure never fails init (sync is already up).
+//
+// It also clears the "hooks off" choice: init installing hooks is the user
+// turning them on, and the desktop app then registers agents installed later.
 func installAgentHooks(folder string) {
+	if err := config.SetAgentHooksOff(false); err != nil {
+		fmt.Printf("  hooks:   could not record hooks as on (%v) — the desktop app will not add agents installed later\n", err)
+	}
 	results, err := agenthooks.Install(folder, nil)
 	if err != nil {
 		fmt.Printf("  hooks:   %v — run `bdrive hooks install` to retry\n", err)

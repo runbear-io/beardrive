@@ -5,6 +5,7 @@ import type { CommentThread, HistoryEntry } from "../api/types";
 import type { DeviceHeat } from "../components/Insights";
 import { useVisitBaseline } from "../lib/visits";
 import { useProjectSummary } from "./useBrowse";
+import { desktopSessionQuery, desktopStatusQuery } from "./useHub";
 
 // The sidebar's ambient numbers, all derived from routes the hub already
 // serves. Each one is optional: a hub that cannot answer (reads off, an older
@@ -60,18 +61,8 @@ export function useSyncLine(pid: string | undefined, readsEnabled: boolean) {
 // failing push) or while sign-out has stopped syncing. "ok" otherwise.
 export type DesktopSyncState = { kind: "ok" } | { kind: "signedout" } | { kind: "paused" } | { kind: "pending"; n: number };
 export function useDesktopSyncState(pid: string | undefined, enabled: boolean): DesktopSyncState {
-  const status = useQuery({
-    queryKey: ["desktop-status"],
-    queryFn: () => getJSON<{ mounts: { project: string; server: string; paused?: boolean; pending?: number }[] }>("/api/desktop/status"),
-    enabled,
-    refetchInterval: 5_000,
-  });
-  const session = useQuery({
-    queryKey: ["desktop-session"],
-    queryFn: () => getJSON<{ signed_in?: boolean }>("/api/desktop/session"),
-    enabled,
-    refetchInterval: 15_000,
-  });
+  const status = useQuery({ ...desktopStatusQuery, enabled, refetchInterval: 5_000 });
+  const session = useQuery({ ...desktopSessionQuery, enabled, refetchInterval: 15_000 });
   if (!enabled) return { kind: "ok" };
   if (session.data && session.data.signed_in === false) return { kind: "signedout" };
   const m = status.data?.mounts.find((x) => x.project === pid);

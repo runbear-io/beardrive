@@ -936,7 +936,11 @@ func cliBanner(next string) string {
 	if !cliSignIn(next) {
 		return ""
 	}
-	return `<p class="msg" style="margin:0 0 14px">A terminal on this computer is waiting to sign in. ` +
+	who := "A terminal on this computer"
+	if u, err := url.Parse(next); err == nil && appSignIn(u.Query()) {
+		who = "The BearDrive app on this computer"
+	}
+	return `<p class="msg" style="margin:0 0 14px">` + who + ` is waiting to sign in. ` +
 		`The account you use here is the one it will act as.</p>`
 }
 

@@ -36,7 +36,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -130,29 +129,47 @@ func mountGuard() string {
 // hooks for upgrade and uninstall. Prepended, not appended, so the hook runs
 // the same bdrive as the app's daemon even when an older one is on PATH.
 //
-// Empty when bdrive is already on PATH (a CLI install keeps its plain
-// command, and Homebrew's versioned Cellar path never gets baked in), or when
-// the directory holds no bdrive or a character that would need escaping
-// inside the hook's single-quoted sh -c.
+// Added whether or not bdrive is on the registering process's PATH: a
+// terminal `bdrive init` and the app's launch must write the same hook, or
+// each rewrites the other's, and a Claude Code started from the Dock does
+// not have the terminal's PATH anyway. The directory is the one bdrive was
+// run from, symlinks NOT resolved, so Homebrew's /opt/homebrew/bin is baked
+// in rather than a versioned Cellar dir an upgrade deletes.
+//
+// Empty when the directory holds no bdrive, is about to disappear
+// (ephemeralDir), or has a character that would need escaping inside the
+// hook's single-quoted sh -c.
 func binPath() string {
-	if _, err := exec.LookPath("bdrive"); err == nil {
-		return ""
-	}
 	exe, err := Executable()
 	if err != nil {
 		return ""
-	}
-	if r, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = r
 	}
 	dir := filepath.Dir(exe)
 	if fi, err := os.Stat(filepath.Join(dir, "bdrive")); err != nil || fi.Mode()&0o111 == 0 {
 		return ""
 	}
-	if strings.ContainsAny(dir, "'\"$`\\\n:") {
+	if ephemeralDir(dir) || strings.ContainsAny(dir, "'\"$`\\\n:") {
 		return ""
 	}
 	return `PATH="` + dir + `:$PATH"; `
+}
+
+// ephemeralDir is a bdrive location gone soon after this run: a `go run` /
+// `go test` build, an app macOS translocated (run from Downloads, quarantined),
+// or one still on its mounted DMG. Baking it in would leave a hook pointing
+// nowhere until the next registration.
+// ponytail: /Volumes/ also catches an app installed on an external disk; such a
+// hook falls back to bdrive on PATH, same as before.
+func ephemeralDir(dir string) bool {
+	if strings.HasPrefix(dir, "/Volumes/") || strings.Contains(dir, "/AppTranslocation/") {
+		return true
+	}
+	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
+		if strings.HasPrefix(part, "go-build") {
+			return true
+		}
+	}
+	return false
 }
 
 // hookCommand is the one shell command every platform runs: sync the project

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/runbear-io/beardrive/internal/agenthooks"
+	"github.com/runbear-io/beardrive/internal/config"
 )
 
 // fakeAppBinary stands in for BearDrive.app/Contents/MacOS/bdrive: a script
@@ -164,5 +165,66 @@ func TestDesktopHooksToggleOff(t *testing.T) {
 	claudePullHook(t)
 	if session()["offer_claude"] == true {
 		t.Fatal("offer must go away once Claude is connected")
+	}
+}
+
+// TestHooksOffFlagScope: the off flag is one global choice, so installing
+// hooks for ONE agent must not clear it (the next app launch would re-add
+// Claude the user turned off); a full install and a CLI `bdrive init` clear
+// it, so the app picks up agents installed later; and a flag that could not
+// be saved is an error, never dropped.
+func TestHooksOffFlagScope(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BDRIVE_HOME", t.TempDir())
+	run := func(args ...string) error {
+		c := hooksCmd()
+		c.SetOut(io.Discard)
+		c.SetErr(io.Discard)
+		c.SilenceUsage, c.SilenceErrors = true, true
+		c.SetArgs(args)
+		var err error
+		secloginCapture(t, func() { err = c.Execute() })
+		return err
+	}
+	if err := config.SetAgentHooksOff(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("install", "--agent", "codex", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if !config.AgentHooksOff() {
+		t.Fatal("hooks install --agent codex cleared the off choice for every agent")
+	}
+	secloginCapture(t, func() { installAgentHooks(t.TempDir()) })
+	if config.AgentHooksOff() {
+		t.Fatal("bdrive init installed hooks but left them off for the app")
+	}
+
+	blocker := filepath.Join(t.TempDir(), "file")
+	os.WriteFile(blocker, nil, 0o644)
+	t.Setenv("BDRIVE_HOME", filepath.Join(blocker, "sub"))
+	if err := run("uninstall"); err == nil {
+		t.Fatal("uninstall could not save the off choice and said nothing")
+	}
+}
+
+// TestDesktopHooksDetectHomeOnly: a synced repo's .claude/ is not Claude Code
+// being installed, so a launch on a Mac without Claude writes no settings.
+func TestDesktopHooksDetectHomeOnly(t *testing.T) {
+	hub := onboardHub(t, map[string]string{}, nil)
+	ts, root := onboardEnv(t, hub.URL)
+	fakeAppBinary(t)
+	if code, body := postInit(t, ts, `{"root":"`+root+`","name":"team"}`); code != 200 {
+		t.Fatalf("init: %d %s", code, body)
+	}
+	if st := waitInit(t, ts); st["phase"] != "done" {
+		t.Fatalf("connect: %v", st)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "team", ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refreshDesktopAgentHooks()
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".claude", "settings.json")); !os.IsNotExist(err) {
+		t.Fatal("a project's .claude/ made the launch register Claude on a Mac without it")
 	}
 }

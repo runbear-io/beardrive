@@ -101,8 +101,14 @@ func hooksCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// Back on: the desktop app may re-register at launch again.
-			_ = config.SetAgentHooksOff(false)
+			// Back on, so the desktop app re-registers at launch again — but
+			// only for a full install: the flag covers every agent, and
+			// `--agent codex` is not the user turning Claude back on.
+			if agentsFlag == "auto" {
+				if err := config.SetAgentHooksOff(false); err != nil {
+					return fmt.Errorf("hooks registered, but the desktop app may not keep them current: %w", err)
+				}
+			}
 			if len(results) == 0 {
 				fmt.Println("no agent platforms detected (looked for .claude/, .codex/, .gemini/ here or in ~; ~/.hermes/)")
 				fmt.Println("pick explicitly: bdrive hooks install --agent claude,codex,gemini,hermes")
@@ -145,7 +151,9 @@ func hooksCmd() *cobra.Command {
 			}
 			// Remembered, or the desktop app's next launch would put the
 			// hooks straight back (refreshDesktopAgentHooks).
-			_ = config.SetAgentHooksOff(true)
+			if err := config.SetAgentHooksOff(true); err != nil {
+				return fmt.Errorf("hooks removed, but the off choice was not saved, so the desktop app would put them back: %w", err)
+			}
 			removed := 0
 			for _, r := range results {
 				if r.Changed {
