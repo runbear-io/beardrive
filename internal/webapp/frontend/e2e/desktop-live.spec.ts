@@ -105,7 +105,9 @@ test("room unreachable: the Mac saves solo to the working folder", async ({ page
   const saved = landed(page, /The hub is down\.\s*\nOffline line\.$/);
   await typeAtEnd(page, "\nOffline line.");
   await saved;
-  await expect(state).toContainText("Offline · saved");
+  // The hub itself still answers (only the room is refused): the save is on
+  // this Mac, which is not the same as offline.
+  await expect(state).toContainText("On this Mac · saved");
 });
 
 test("hub drops mid-edit: nothing typed is lost, the Mac saves it locally", async ({ page }) => {
@@ -141,7 +143,7 @@ test("hub drops mid-edit: nothing typed is lost, the Mac saves it locally", asyn
   await expect(state).toHaveAttribute("data-collab", "solo");
   await typeAtEnd(page, "\nAfter the drop.");
   await saved;
-  await expect(state).toContainText("Offline");
+  await expect(state).toContainText("On this Mac");
 });
 
 const REJOIN = "notes/rejoin.md";

@@ -32,6 +32,7 @@ import { Avatar } from "./PresenceBar";
 import { agoShort, byteLength, isMeetingNote, sectionAt, sections, wordCount } from "../lib/meeting";
 import type { CollabStatus } from "../lib/collab";
 import { localWrites } from "../lib/collabroute";
+import { useDesktopSyncState } from "../hooks/useSidebar";
 
 /* The editors carry CodeMirror, TipTap/ProseMirror and the Yjs collaboration
    stack, none of which a reader needs, so they load when someone edits.
@@ -869,7 +870,13 @@ function EditView(props: Parameters<typeof FileView>[0]) {
   const offline = collab === "offline";
   // The Mac app left the room (hub unreachable): saves land on this Mac and
   // sync when the hub is back, and the editor goes live again by itself.
-  const modeTag = collab === "live" ? "Live · " : collab === "solo" && localWrites ? "Offline · " : "";
+  // Solo only says where the save landed. "Offline" is claimed only when the
+  // sidecar's own probe agrees the hub is unreachable (the footer's source):
+  // a room that stalled or never answered beside a reachable hub read
+  // "Offline" next to a footer saying "synced just now" (UX round 6).
+  const hubDown = useDesktopSyncState(props.projectId, localWrites).kind === "unreachable";
+  const modeTag =
+    collab === "live" ? "Live · " : collab === "solo" && localWrites ? (hubDown ? "Offline · " : "On this Mac · ") : "";
   const label =
     offline && pending > 0
       ? `Offline · ${pending} ${pending === 1 ? "edit" : "edits"} pending`

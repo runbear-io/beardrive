@@ -53,3 +53,17 @@ test("no invite card on the Mac app when the org already has a teammate", async 
   await expect(page.locator(".home-fe").first()).toBeVisible();
   await expect(page.locator(".home-invite")).toHaveCount(0);
 });
+
+test("org owner on the Mac app: Project settings offers Invite a teammate", async ({ page }) => {
+  // UX round 6: the desktop's projects carry no org, so Settings matched none
+  // and the owner had no way to invite from the app outside Home's card.
+  await withOrg(page, ["e2e@example.com", "mate@example.com"]);
+  await page.goto("/" + HUB_ID + "/settings");
+  const invite = page.locator("#ps-invite");
+  await expect(invite).toBeVisible();
+  const created = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/api/orgs/o-e2e/invites"));
+  await invite.click();
+  expect((await created).status()).toBe(200);
+  await expect(page.getByText("Invite link copied — it opens this project.")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`https://hub.example/join/e2einvite?p=${HUB_ID}`);
+});

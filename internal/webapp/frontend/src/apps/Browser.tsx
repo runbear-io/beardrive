@@ -1413,6 +1413,11 @@ export default function Browser(props: {
               apiBase={apiBase}
               conflictPath={path}
               canEdit={mayWrite}
+              readOnlyIn={
+                hub && project && !atLeast(folderPerm(path) ?? project.perm, "write")
+                  ? (folderPerm(path) ? ruleFor(folderRules, path)?.prefix : undefined) || "this project"
+                  : undefined
+              }
               onResolved={(target) => openPath(target)}
               originalExists={originalExists}
               originalHref={originalExists ? () => openPath(conflict.original) : undefined}
