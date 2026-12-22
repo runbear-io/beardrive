@@ -101,6 +101,14 @@ test("connecting reaches the success screen with the agent prompt", async ({ pag
   expect(status.mounts[0].path).toBe(ROOT + "/team");
   const cfg = JSON.parse(readFileSync(ROOT + "/team/.bdrive/config.json", "utf8"));
   expect(cfg.lazy?.enabled).toBe(true);
+
+  // Item 11: the new project is in the app right away, no relaunch. This page
+  // loaded the project list (empty) on /setup/connect; "Open" must not land
+  // on that stale list, which bounced back to onboarding until a restart.
+  await page.locator("#setup-open").click();
+  await expect(page).toHaveURL(/\/12121212-3434-4565-8787-909090909090$/);
+  await expect(page.locator(".proj-trigger .proj-name")).toHaveText("team");
+  await expect(page).not.toHaveURL(/\/setup/);
 });
 
 // The progress step, deterministically: it takes the folder name from the URL

@@ -6,6 +6,7 @@ import { GuideCode } from "./ConnectGuide";
 import { agentPrompt } from "../lib/prompt";
 import { inviteLink, orgOf } from "../lib/invite";
 import type { Org } from "../api/types";
+import { useHubRefresh } from "../hooks/useHub";
 
 // The desktop app's onboarding (storyboard 2026-08-21, frames 2 and 5-9):
 // welcome → connect a shared folder inside the user's own project → first
@@ -392,6 +393,10 @@ function Done({ st }: { st: InitStatus }) {
 
 export function Setup({ step, signedIn, onSignIn }: { step: SetupStep; signedIn: boolean; onSignIn: () => void }) {
   const [finished, setFinished] = useState<InitStatus | null>(null);
+  // The project list is cached and never polled, and this page loaded it
+  // (empty) before the connect: refetch it before Done, or "Open" lands on
+  // the stale list — zero projects redirects to /setup — until a relaunch.
+  const refresh = useHubRefresh();
 
   // The step is the URL; sign-in state decides where a bare /setup lands.
   useEffect(() => {
@@ -407,7 +412,7 @@ export function Setup({ step, signedIn, onSignIn }: { step: SetupStep; signedIn:
         <Syncing
           onDone={(s) => {
             setFinished(s);
-            navigate("/setup/done");
+            void refresh().then(() => navigate("/setup/done"));
           }}
         />
       )}
