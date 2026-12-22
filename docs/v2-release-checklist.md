@@ -1,17 +1,22 @@
 # v2 release candidate: checklist and changelog draft
 
-Branch `v2` against `main`. v2 is PRs #405 to #462 merged into `v2`
+Branch `v2` against `main`. v2 is PRs #405 to #464 merged into `v2`
 (#432 brought in main at v0.23.0). Nothing here is released, tagged or
 published. Snow does those steps.
 
 ## Before the RC
 
-- [ ] #461 (Mac editor rejoin follow-up) is merged or moved out of this
-      release. On 2026-12-21 it is still open, in review.
+- [x] #461 (Mac editor rejoin follow-up) is merged or moved out of this
+      release. Merged into `v2` on 2026-12-21.
+- [x] #464 (legacy conflict-name dedupe on targeted cycles, HTML edit e2e
+      checks the file on disk) is merged or moved out of this release.
+      Merged into `v2` on 2026-12-21.
 - [ ] Merge `main` into `v2` again if main has moved since v0.23.0.
 - [ ] Decide the version: `v0.24.0-rc.1` for the CLI and hub. The Mac app is
       a separate decision (see desktop/RELEASING.md).
-- [ ] Decide on Apple signing (see the PR that adds this file).
+- [ ] Decide on Apple signing (see #463, which adds this file).
+- [ ] The release notes carry the mixed-version note below: while old and
+      new clients share a project, one conflict can leave two copies.
 
 ## Test gates (all must pass on the RC commit)
 
@@ -54,15 +59,10 @@ published. Snow does those steps.
 
 ## Known gaps (open after review, not blockers)
 
-- Mac editor: a socket drop falls back to solo editing; rejoin edge cases
-  are still in #461.
 - Mac app: `setPins` reads and writes the config without a lock, so two
   quick Keep clicks can lose a pin. The folder "un-keep" 409 path has no test.
-- Mac app: the desktop HTML edit test checks only the 200 reply, not the
-  bytes on disk.
 - Mac app: the content policy allows `https:` to other TLS ports on
   127.0.0.1.
-- Conflict copies: the old-name dedupe has no test.
 - `bdrive free`: a write in the same mtime tick right before free can be
   missed (window narrowed, not closed).
 - Pins: a pin deleted in an earlier targeted cycle is not checked again.
@@ -82,7 +82,7 @@ published. Snow does those steps.
 - Large deletes are held until you confirm, counted across scans and across
   MCP calls (#406, #412, #415, #417, #434).
 - Concurrent edits to different CSV rows merge by key (#408).
-- Conflict copies keep their file ending (#462).
+- Conflict copies keep their file ending (#462, #464).
 
 ### Agents and MCP
 - MCP works like a file system: move is a rename, one path style, comments,
@@ -94,7 +94,7 @@ published. Snow does those steps.
 ### Mac app
 - Open, Reveal in Finder, and an "on hub" badge on files (#441, #443).
 - Edit files in the app, together with teammates in the live room, and keep
-  working offline (#447, #456, #459).
+  working offline (#447, #456, #459, #461).
 - Comments in the app (#451, #453).
 - Keep on this Mac and Free up space buttons (#460).
 - New folders start "on hub" in the connect flow (#458).
@@ -106,5 +106,7 @@ published. Snow does those steps.
 - Invite a teammate and connect an agent from project Home (#405, #407).
 
 ### Under the hood
+- Release prep: signing steps, the updater behind a build flag, a manual
+  release workflow, this checklist (#463).
 - Test stability fixes (#414); design doc for v2 (#433); main v0.23.0
   merged in (#432).
