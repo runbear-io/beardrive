@@ -22,6 +22,7 @@ import { agoLabel } from "../lib/heat";
 import { groupRuns, runFileCount } from "../lib/runs";
 import {
   ACTIVE_MS,
+  conflictDeviceName,
   devicesFrom,
   greeting,
   mergeEntries,
@@ -126,7 +127,7 @@ export function Home(props: {
       kind: "conflict",
       path: c.path,
       original: c.original,
-      device: c.device,
+      device: conflictDeviceName(c.device, entries),
     }));
     const per = new Map<string, number>();
     for (const t of comments.data?.comments || []) {
@@ -141,7 +142,7 @@ export function Home(props: {
       out.push({ kind: "stale", path: s.path, reads: s.reads, days: s.days });
     }
     return out;
-  }, [projectSummary, comments.data, homeInsights, me]);
+  }, [projectSummary, comments.data, homeInsights, me, entries]);
 
   const reads = useMemo(() => homeInsights?.reads_by_folder ?? [], [homeInsights]);
   const feed = useMemo(() => {

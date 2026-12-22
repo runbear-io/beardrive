@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { HistoryEntry } from "../api/types.ts";
-import { devicesFrom, mergeEntries, freshness, greeting, sinceSummary } from "./home.ts";
+import { conflictDeviceName, devicesFrom, mergeEntries, freshness, greeting, sinceSummary } from "./home.ts";
 
 const e = (time: string, path: string, dev: string, extra: Partial<HistoryEntry> = {}): HistoryEntry => ({
   time,
@@ -62,4 +62,10 @@ test("merging two pages keeps each change once, newest first", () => {
   const x = e("2026-10-16T10:00:00Z", "a", "d1");
   const y = e("2026-10-16T09:00:00Z", "b", "d1");
   assert.deepEqual(mergeEntries([x], [y, x]).map((v) => v.path), ["a", "b"]);
+});
+
+test("a conflict card names the device the way history does, not by its file-name slug", () => {
+  const h = [e("2026-10-16T10:00:00Z", "a", "d1", { device: { id: "d1", name: "Cam’s MacBook Pro" } })];
+  assert.equal(conflictDeviceName("Cam-s-MacBook-Pro", h), "Cam’s MacBook Pro");
+  assert.equal(conflictDeviceName("Laptop", h), "Laptop");
 });

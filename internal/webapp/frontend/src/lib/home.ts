@@ -1,5 +1,6 @@
 import type { HistoryEntry } from "../api/types";
 import { agentName, isAgent } from "./activity.ts";
+import { conflictSlug } from "./conflict.ts";
 
 /* ---- project Home ----
    Pure derivations for the Home view, no React. Unit-tested in home.test.ts (`npm test`). */
@@ -91,6 +92,13 @@ export function devicesFrom(entries: HistoryEntry[], me?: string): DeviceRow[] {
 }
 
 export const ACTIVE_MS = 15 * 60_000;
+
+/* A conflict copy's name carries only the device SLUG ("Cam-s-MacBook-Pro");
+   the history already loaded names that device properly ("Cam's MacBook
+   Pro"), as every other surface shows it. The slug when nothing matches. */
+export function conflictDeviceName(slug: string, entries: HistoryEntry[]): string {
+  return entries.find((e) => e.device?.name && conflictSlug(e.device.name) === slug)?.device.name || slug;
+}
 
 export type Attention =
   | { kind: "conflict"; path: string; original: string; device: string }
