@@ -22,6 +22,7 @@ func TestInstallAutostartWarnsBeforeTheFirstMacOSWrite(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	allowAutostart(t)
 
 	// Non-interactive: no prompt, just the heads-up. (The TTY branch needs a
 	// terminal survey can drive, which a test does not have.)

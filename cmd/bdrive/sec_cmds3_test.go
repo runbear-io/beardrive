@@ -595,6 +595,7 @@ func TestSec_AutostartCmd_StatusAndUninstallTouchOnlyTheRegistration(t *testing.
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("BDRIVE_HOME", t.TempDir())
+	allowAutostart(t)
 
 	out, err := seccliRun(t, autostartCmd(), nil)
 	if err != nil {
