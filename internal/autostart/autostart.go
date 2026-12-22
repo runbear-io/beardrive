@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/runbear-io/beardrive/internal/store"
 )
@@ -95,12 +96,38 @@ func loginPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !AllowTestBinary && isBuildArtifact(exe) {
+		return "", fmt.Errorf("refusing to register %q at login: it is a `go test`/`go run` build, not an installed bdrive", exe)
+	}
 	for _, r := range exe {
 		if r < 0x20 || r == 0x7f {
 			return "", fmt.Errorf("refusing to register %q at login: the path contains a control character", exe)
 		}
 	}
 	return exe, nil
+}
+
+// AllowTestBinary lets a test that has ALREADY pointed HOME (and
+// XDG_CONFIG_HOME) at a temp dir exercise Install from its own test binary.
+// Never set it anywhere else.
+var AllowTestBinary bool
+
+// isBuildArtifact reports a binary that `go test` or `go run` built: a
+// `.test` name, or one under a go-build temp dir. Registering one at login is
+// never right — the path is gone by the next boot, so sync silently stops
+// coming back after a reboot. A test that reached init/resume without a temp
+// HOME rewrote a real ~/Library/LaunchAgents plist exactly that way.
+func isBuildArtifact(exe string) bool {
+	base := strings.TrimSuffix(filepath.Base(exe), ".exe")
+	if strings.HasSuffix(base, ".test") {
+		return true
+	}
+	for _, part := range strings.Split(filepath.ToSlash(exe), "/") {
+		if strings.HasPrefix(part, "go-build") {
+			return true
+		}
+	}
+	return false
 }
 
 // selfPath is the binary to register. Symlinks are resolved because the
