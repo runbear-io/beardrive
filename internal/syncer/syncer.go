@@ -1341,8 +1341,18 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	target := fold.Target
 
 	// 3. Preserve losing local edits as conflict copies.
-	if len(unpushedOps) > 0 {
-		conflictOps, err := s.conflictCopiesWithState(unpushedOps, seqBase, pulled, &st, nil, target)
+	candidates := unpushedOps
+	if len(pulled) > 0 {
+		siblings, err := s.pushedSiblings(pulled, unpushedOps, target)
+		if err != nil {
+			return nil, fmt.Errorf("read own journal: %w", err)
+		}
+		// Siblings first: an unpushed op on the same path is the later one
+		// and must stay "mine" in conflictCopiesWithState's per-path map.
+		candidates = append(siblings, unpushedOps...)
+	}
+	if len(candidates) > 0 {
+		conflictOps, err := s.conflictCopiesWithState(candidates, seqBase, pulled, &st, nil, target)
 		if err != nil {
 			return nil, err
 		}
@@ -3218,6 +3228,167 @@ func (s *Session) conflictCopies(myOps []journal.Op, pushed int64, pulled []jour
 		}
 	}
 	return s.conflictCopiesWithState(unpushed, seqBase, pulled, st, all, journal.Replay(all))
+}
+
+// pushedSiblings returns this device's latest op on each path where a pulled
+// put was edited from the same version that op was — same Base, different
+// content — even though ours is already pushed. Neither side saw the other,
+// so it is a conflict. conflictCopies used to look only at UNPUSHED ops, which
+// misses the race a hub outage makes routine: both daemons retry at the thaw,
+// each pulls before the other's push lands, both pushes land, and the loser's
+// text was replaced with no copy on either device (UX round 2, finding 4).
+// A sibling, never "any older op": an op this device had already seen before
+// its own edit was that edit's base, so it can not share its Base. An EMPTY
+// Base proves nothing — hub, browser and older-client ops omit it — so two
+// creations stay last-writer-wins here as before. And only
+// while replay still resolves to one of the two: a third op that won (a merge
+// a peer already made of both, a later edit) means the pair was resolved.
+func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {
+	skip := make(map[string]bool, len(unpushed))
+	for _, op := range unpushed {
+		skip[op.Path] = true
+	}
+	theirs := map[string][]journal.Op{}
+	var paths []string
+	for _, op := range pulled {
+		if op.Kind != journal.KindPut || op.Device == s.Device.ID || skip[op.Path] ||
+			op.Note == reassertNote || op.Note == adoptNote {
+			continue
+		}
+		if theirs[op.Path] == nil {
+			paths = append(paths, op.Path)
+		}
+		theirs[op.Path] = append(theirs[op.Path], op)
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	ops, err := s.Store.OpsForPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	own := map[string][]journal.Op{}
+	for _, op := range ops {
+		if op.Device == s.Device.ID {
+			own[op.Path] = append(own[op.Path], op)
+		}
+	}
+	var out []journal.Op
+	for _, p := range paths {
+		mineOps := own[p]
+		if len(mineOps) == 0 {
+			continue
+		}
+		sort.Slice(mineOps, func(i, j int) bool { return journal.Less(mineOps[i], mineOps[j]) })
+		mine := mineOps[len(mineOps)-1]
+		if mine.Kind != journal.KindPut || mine.Note == reassertNote || mine.Note == adoptNote {
+			continue
+		}
+		cur, exists := state[p]
+		if !exists {
+			continue
+		}
+		for _, t := range theirs[p] {
+			if t.Base == "" || sameValue(t.Blob, t.Link, mine.Blob, mine.Link) {
+				continue
+			}
+			// Each side's run of saves since the version both started from:
+			// ours walked back from the latest, theirs forward from t.
+			if !forkedFrom(mineOps, t.Base) {
+				continue
+			}
+			tip := chainTip(t, theirs[p])
+			if !sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) && !sameValue(cur.Blob, cur.Link, tip.Blob, tip.Link) {
+				continue
+			}
+			resolved, err := s.copyEverKept(p, mine, theirs[p])
+			if err != nil {
+				return nil, err
+			}
+			if !resolved {
+				out = append(out, mine)
+			}
+			break
+		}
+	}
+	return out, nil
+}
+
+// forkedFrom reports whether this device's run of saves on a path — the
+// latest own op, then the own op whose blob it was edited from, and so on —
+// left the version base without ever passing back through it. Every daemon
+// scan during an outage journals its own op, so the save that forked from
+// base is often not the latest. Reaching an op whose blob IS base means the
+// peer built on our version (or ours returned to it): not concurrent.
+func forkedFrom(own []journal.Op, base string) bool {
+	// own is sorted by journal.Less, so the op a save was edited from is the
+	// latest own put of that blob before it: one backward scan, O(len(own)).
+	want := ""
+	for i := len(own) - 1; i >= 0; i-- {
+		op := own[i]
+		if i < len(own)-1 && (op.Kind != journal.KindPut || op.Blob != want) {
+			continue
+		}
+		if op.Link != "" || op.Blob == base || op.Base == "" || resolves(op) {
+			return false
+		}
+		if op.Base == base {
+			return true
+		}
+		want = op.Base
+	}
+	return false // edited from a version a peer wrote: the run ends
+}
+
+// copyEverKept reports whether a conflict copy of either side of the pair —
+// our op, or the latest pulled put, whichever lost — has ANY history, a delete
+// included. A peer-journal re-pull (a folder-rule scope change) re-delivers
+// every old op as pulled, so without this the walk re-decides long-settled
+// pairs against today's disk, and conflictCopiesWithState's held check sees
+// only a LIVE copy: every copy a user had cleaned up came back on every
+// device. The pair was resolved once; a delete at the copy is the answer.
+func (s *Session) copyEverKept(p string, mine journal.Op, theirs []journal.Op) (bool, error) {
+	last := theirs[0]
+	for _, op := range theirs[1:] {
+		if journal.Less(last, op) {
+			last = op
+		}
+	}
+	for _, loser := range []journal.Op{mine, last} {
+		for _, cp := range []string{conflictName(p, loser.DeviceName, loser.Time), journal.LegacyConflictName(p, loser.DeviceName, loser.Time)} {
+			if _, found, err := s.Store.LookupWinner(cp); err != nil || found {
+				return found, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// resolves marks an op that already settled a concurrent pair — a merge of
+// both sides, or content put back over an empty winner. It ends a run of
+// saves: what follows it is built on the resolution, never a fork.
+func resolves(op journal.Op) bool { return op.Note == mergeNote || op.Note == keptOverEmptyNote }
+
+// chainTip follows t's own later saves (same device, each edited from the
+// previous one's blob) to the last of them.
+// ponytail: O(len(pulled)²) per fork point — fine for an outage's handful of
+// saves, but a full re-pull runs it once per historical fork; index pulled by
+// (device, Base) if that ever shows up in a profile.
+func chainTip(t journal.Op, pulled []journal.Op) journal.Op {
+	for range pulled {
+		next, ok := journal.Op{}, false
+		for _, o := range pulled {
+			if o.Device == t.Device && o.Base == t.Blob && !resolves(o) && journal.Less(t, o) {
+				next, ok = o, true
+				break
+			}
+		}
+		if !ok {
+			break
+		}
+		t = next
+	}
+	return t
 }
 
 func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int64, pulled []journal.Op, st *store.SyncState, all []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {

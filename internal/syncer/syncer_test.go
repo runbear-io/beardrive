@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -2118,5 +2119,379 @@ func TestLazy_PinnedBlobsOnlyWhenAPinIsTouched(t *testing.T) {
 	b.lazy.Pinned = []string{"."}
 	if got := b.pinnedBlobs(ov, []journal.Op{{Kind: journal.KindDelete, Path: "other.md"}}); got != nil {
 		t.Fatalf("root pin: pinnedBlobs = %v, want no walk", got)
+	}
+}
+
+// outage makes a remote unreachable while off is set — every call fails the
+// way a dead network does, not with a 403 — and, once armed, holds each of
+// two devices' journal pushes until both have arrived. That is what a hub
+// thawing after a freeze does to two daemons retrying on the same tick: each
+// pulls before the other's push lands, then both pushes land.
+type outage struct {
+	off     atomic.Bool
+	pending atomic.Int32
+	release chan struct{}
+}
+
+var errHubDown = errors.New("dial tcp: connection refused")
+
+func (o *outage) armRace() {
+	o.release = make(chan struct{})
+	o.pending.Store(2)
+}
+
+// atPush blocks a journal push until the other device's push arrives too.
+func (o *outage) atPush() {
+	if n := o.pending.Add(-1); n >= 0 {
+		if n == 0 {
+			close(o.release)
+		}
+		<-o.release
+	}
+}
+
+type down struct {
+	remote.Backend
+	o *outage
+}
+
+func (d down) List(ctx context.Context, prefix string) ([]remote.Object, error) {
+	if d.o.off.Load() {
+		return nil, errHubDown
+	}
+	return d.Backend.List(ctx, prefix)
+}
+
+func (d down) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if d.o.off.Load() {
+		return nil, errHubDown
+	}
+	return d.Backend.Get(ctx, key)
+}
+
+func (d down) Exists(ctx context.Context, key string) (bool, error) {
+	if d.o.off.Load() {
+		return false, errHubDown
+	}
+	return d.Backend.Exists(ctx, key)
+}
+
+func (d down) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if d.o.off.Load() {
+		return errHubDown
+	}
+	if strings.HasPrefix(key, "journal/") {
+		d.o.atPush()
+	}
+	return d.Backend.Put(ctx, key, r, size)
+}
+
+// outagePair builds two devices whose remote can go dark: "file" shares a
+// file:// store, "hub" syncs through a real `bdrive serve` hub whose
+// connections are dropped during the outage.
+func outagePair(t *testing.T, via string, o *outage) (*Session, *Session) {
+	t.Helper()
+	if via == "file" {
+		shared := sharedRemote(t)
+		return newDevice(t, "deva", down{shared, o}), newDevice(t, "devb", down{shared, o})
+	}
+	hub, p := newHub(t, sharedRemote(t), true)
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if o.off.Load() {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/sync/push") {
+			o.atPush()
+		}
+		hub.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(gate.Close)
+	dev := func(name string) *Session {
+		be, err := remote.Open(context.Background(), gate.URL+"/p/"+p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { be.Close() })
+		return newDevice(t, name, be)
+	}
+	return dev("deva"), dev("devb")
+}
+
+// UX round 2, finding 4: two devices edit one file while the hub is
+// unreachable. When it returns, both daemons pull (nothing new yet) and then
+// both pushes land, so neither device ever holds an UNPUSHED op when the
+// other's arrives. They must still converge, with the losing text kept as a
+// conflict copy on every device, whichever device cycles first afterwards.
+func TestHubOutageConcurrentEditsKeepBothVersions(t *testing.T) {
+	for _, tc := range []struct{ via, order string }{
+		{"file", "a-first"}, {"file", "b-first"}, {"hub", "a-first"}, {"hub", "b-first"},
+	} {
+		t.Run(tc.via+"/"+tc.order, func(t *testing.T) {
+			o := &outage{}
+			a, b := outagePair(t, tc.via, o)
+
+			write(t, a.Folder, "meeting.txt", "base\n")
+			cycle(t, a)
+			cycle(t, b)
+
+			o.off.Store(true)
+			write(t, a.Folder, "meeting.txt", "MY version: moved to Wednesday\n")
+			write(t, b.Folder, "meeting.txt", "LAPTOP version: cancelled\n")
+			for _, s := range []*Session{a, b, a, b} { // the daemons keep ticking
+				if res, err := s.Cycle(context.Background()); err != nil || !res.Offline {
+					t.Fatalf("cycle during outage: res=%+v err=%v", res, err)
+				}
+			}
+
+			// The thaw: both retry at once and both pushes land.
+			o.armRace()
+			o.off.Store(false)
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i, s := range []*Session{a, b} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					res, err := s.Cycle(context.Background())
+					if err == nil && res.Offline {
+						err = res.OfflineErr
+					}
+					errs[i] = err
+				}()
+			}
+			wg.Wait()
+			if err := errors.Join(errs...); err != nil {
+				t.Fatal(err)
+			}
+
+			first, second := a, b
+			if tc.order == "b-first" {
+				first, second = b, a
+			}
+			for range 3 {
+				cycle(t, first)
+				cycle(t, second)
+			}
+
+			want := []string{"MY version: moved to Wednesday\n", "LAPTOP version: cancelled\n"}
+			main := read(t, a.Folder, "meeting.txt")
+			for _, s := range []*Session{a, b} {
+				if got := read(t, s.Folder, "meeting.txt"); got != main {
+					t.Fatalf("%s diverged: %q vs %q", s.Device.Name, got, main)
+				}
+				seen := map[string]bool{main: true}
+				entries, err := os.ReadDir(s.Folder)
+				if err != nil {
+					t.Fatal(err)
+				}
+				copies := 0
+				for _, e := range entries {
+					if strings.Contains(e.Name(), ".bdrive-conflict-") {
+						copies++
+						seen[read(t, s.Folder, e.Name())] = true
+					}
+				}
+				if copies != 1 {
+					t.Errorf("%s holds %d conflict copies, want 1", s.Device.Name, copies)
+				}
+				for _, w := range want {
+					if !seen[w] {
+						t.Errorf("%s lost %q; on disk: %v", s.Device.Name, w, seen)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Review of #480: every daemon scan during an outage journals its own op, so
+// one device saving twice is the common case. X→a1→a2 on A and X→b on B with
+// either side winning must still keep both final texts on both devices.
+func TestHubOutageConcurrentEdits_SeveralSavesKeepBoth(t *testing.T) {
+	for _, tc := range []struct{ via, twice string }{
+		{"file", "a"}, {"file", "b"}, {"hub", "a"}, {"hub", "b"},
+	} {
+		t.Run(tc.via+"/"+tc.twice+"-saves-twice", func(t *testing.T) {
+			o := &outage{}
+			a, b := outagePair(t, tc.via, o)
+			write(t, a.Folder, "meeting.txt", "base\n")
+			cycle(t, a)
+			cycle(t, b)
+			o.off.Store(true)
+			twice, once := a, b
+			if tc.twice == "b" {
+				twice, once = b, a
+			}
+			write(t, twice.Folder, "meeting.txt", "MY version 1\n")
+			twice.Cycle(context.Background())
+			write(t, twice.Folder, "meeting.txt", "MY version 2: moved to Wednesday\n")
+			twice.Cycle(context.Background())
+			write(t, once.Folder, "meeting.txt", "LAPTOP version: cancelled\n")
+			once.Cycle(context.Background())
+			thaw(t, o, a, b)
+			for range 3 {
+				cycle(t, a)
+				cycle(t, b)
+			}
+			main := read(t, a.Folder, "meeting.txt")
+			for _, s := range []*Session{a, b} {
+				if got := read(t, s.Folder, "meeting.txt"); got != main {
+					t.Fatalf("%s diverged: %q vs %q", s.Device.Name, got, main)
+				}
+				seen := map[string]bool{main: true}
+				entries, _ := os.ReadDir(s.Folder)
+				for _, e := range entries {
+					if strings.Contains(e.Name(), ".bdrive-conflict-") {
+						seen[read(t, s.Folder, e.Name())] = true
+					}
+				}
+				for _, w := range []string{"MY version 2: moved to Wednesday\n", "LAPTOP version: cancelled\n"} {
+					if !seen[w] {
+						t.Errorf("%s lost %q; on disk: %v", s.Device.Name, w, seen)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Review of #480, minor 2: with the race both devices now see the pair, so
+// both run the merge — with the arguments swapped. They must agree on one
+// merged result, never journal two different merged blobs.
+func TestHubOutageNonOverlappingEditsMergeOnce(t *testing.T) {
+	for _, via := range []string{"file", "hub"} {
+		t.Run(via, func(t *testing.T) {
+			o := &outage{}
+			a, b := outagePair(t, via, o)
+			write(t, a.Folder, "plan.md", "# Plan\n\none\n\ntwo\n\nthree\n")
+			cycle(t, a)
+			cycle(t, b)
+			o.off.Store(true)
+			write(t, a.Folder, "plan.md", "# Plan\n\nONE from a\n\ntwo\n\nthree\n")
+			write(t, b.Folder, "plan.md", "# Plan\n\none\n\ntwo\n\nTHREE from b\n")
+			a.Cycle(context.Background())
+			b.Cycle(context.Background())
+			thaw(t, o, a, b)
+			for range 3 {
+				cycle(t, a)
+				cycle(t, b)
+			}
+			const want = "# Plan\n\nONE from a\n\ntwo\n\nTHREE from b\n"
+			merged := map[string]bool{}
+			for _, s := range []*Session{a, b} {
+				if got := read(t, s.Folder, "plan.md"); got != want {
+					t.Fatalf("%s: %q, want %q", s.Device.Name, got, want)
+				}
+				ops, err := s.Store.AllOps()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, op := range ops {
+					if op.Note == mergeNote {
+						merged[op.Blob] = true
+					}
+				}
+				entries, _ := os.ReadDir(s.Folder)
+				for _, e := range entries {
+					if strings.Contains(e.Name(), ".bdrive-conflict-") {
+						t.Errorf("%s: a mergeable pair forked into %s", s.Device.Name, e.Name())
+					}
+				}
+			}
+			if len(merged) != 1 {
+				t.Fatalf("merged blobs journaled = %d, want exactly one result", len(merged))
+			}
+		})
+	}
+}
+
+// thaw brings the remote back with both devices' first cycles racing: each
+// pulls before the other's push lands, then both pushes land.
+func thaw(t *testing.T, o *outage, a, b *Session) {
+	t.Helper()
+	o.armRace()
+	o.off.Store(false)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, s := range []*Session{a, b} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := s.Cycle(context.Background())
+			if err == nil && res.Offline {
+				err = res.OfflineErr
+			}
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Re-review of #480: a peer-journal re-pull (what a folder-rule scope change
+// does) re-delivers every old op as "pulled". A conflict copy the user
+// already deleted must not come back — for an ordinary offline conflict and
+// for an outage race alike.
+func TestConflictCopyDeletedStaysDeletedAfterRepull(t *testing.T) {
+	for _, kind := range []string{"ordinary", "outage-race"} {
+		t.Run(kind, func(t *testing.T) {
+			shared := sharedRemote(t)
+			oa, oc := &outage{}, &outage{}
+			if kind == "outage-race" {
+				oc = oa // one hub, down for both
+			}
+			a := newDevice(t, "deva", down{shared, oa})
+			c := newDevice(t, "devc", down{shared, oc})
+			settle := func() {
+				for range 4 {
+					cycle(t, a)
+					cycle(t, c)
+				}
+			}
+			write(t, a.Folder, "m.md", "base\n")
+			settle()
+			if kind == "ordinary" {
+				oc.off.Store(true)
+				write(t, c.Folder, "m.md", "C offline\n")
+				c.Cycle(context.Background())
+				write(t, a.Folder, "m.md", "A online\n")
+				cycle(t, a)
+				oc.off.Store(false)
+			} else {
+				oa.off.Store(true)
+				write(t, a.Folder, "m.md", "A during outage\n")
+				write(t, c.Folder, "m.md", "C during outage\n")
+				a.Cycle(context.Background())
+				c.Cycle(context.Background())
+				thaw(t, oa, a, c)
+			}
+			settle()
+			copies := conflictCopies(t, a.Folder, "m.md")
+			if len(copies) != 1 {
+				t.Fatalf("setup: deva holds %v, want one conflict copy", copies)
+			}
+			if err := os.Remove(filepath.Join(a.Folder, copies[0])); err != nil {
+				t.Fatal(err)
+			}
+			settle()
+			for _, s := range []*Session{a, c} {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Fatalf("setup: %s still holds %v after the delete synced", s.Device.Name, got)
+				}
+			}
+			a.Store.EvictPeerJournals(a.Device.ID) // what a scope change does
+			c.Store.EvictPeerJournals(c.Device.ID)
+			settle()
+			for _, s := range []*Session{a, c} {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Errorf("%s: deleted conflict copy came back after a re-pull: %v", s.Device.Name, got)
+				}
+			}
+		})
 	}
 }
