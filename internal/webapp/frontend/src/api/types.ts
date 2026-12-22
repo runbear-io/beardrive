@@ -432,6 +432,7 @@ export interface DeviceInfo {
   id?: string;
   name?: string;
   os?: string;
+  hub?: boolean; // the hub's own device (browser/MCP writes): its name names no one
 }
 export interface HistoryEntry {
   time: string;
