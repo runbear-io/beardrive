@@ -13,7 +13,10 @@ Two pieces:
   control API. All product logic lives here, in Go.
 - **Shell** — this directory: a Tauri 2 app (`src-tauri/`) that spawns the
   sidecar, shows the tray menu, and opens a window on the sidecar's URL.
-  Deliberately dumb; anything smarter belongs in the sidecar.
+  Deliberately dumb; anything smarter belongs in the sidecar. It registers
+  the `beardrive://` URL scheme (`tauri-plugin-deep-link`) and hands every
+  link, unread, to the sidecar's `/desktop/link`. The scheme registers only
+  in a bundled `.app` (`dist.sh`), not under `tauri dev`.
 
 ## Build
 
