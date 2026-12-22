@@ -3238,7 +3238,9 @@ func (s *Session) conflictCopies(myOps []journal.Op, pushed int64, pulled []jour
 // each pulls before the other's push lands, both pushes land, and the loser's
 // text was replaced with no copy on either device (UX round 2, finding 4).
 // A sibling, never "any older op": an op this device had already seen before
-// its own edit was that edit's base, so it can not share its Base. And only
+// its own edit was that edit's base, so it can not share its Base. An EMPTY
+// Base proves nothing — hub, browser and older-client ops omit it — so two
+// creations stay last-writer-wins here as before. And only
 // while replay still resolves to one of the two: a third op that won (a merge
 // a peer already made of both, a later edit) means the pair was resolved.
 func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {
@@ -3285,7 +3287,7 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 			continue
 		}
 		for _, t := range theirs[p] {
-			if t.Base == mine.Base && !sameValue(t.Blob, t.Link, mine.Blob, mine.Link) &&
+			if mine.Base != "" && t.Base == mine.Base && !sameValue(t.Blob, t.Link, mine.Blob, mine.Link) &&
 				(sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) || sameValue(cur.Blob, cur.Link, t.Blob, t.Link)) {
 				out = append(out, mine)
 				break
