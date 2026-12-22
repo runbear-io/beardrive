@@ -308,6 +308,11 @@ func postAsDevice(url string, body []byte) (*http.Response, error) {
 		req.Header.Set("X-Bdrive-Device-Name", dev.Name)
 		req.Header.Set("X-Bdrive-Os", runtime.GOOS+"/"+runtime.GOARCH)
 	}
+	if appLabel != "" {
+		// The hub then knows this account has the Mac app, so its browser
+		// may offer to open hub links there (webapp devices.go DeviceInfo.App).
+		req.Header.Set("X-Bdrive-App", "desktop")
+	}
 	remote.ApplyClientVersionHeaders(req)
 	return initClient.Do(req)
 }

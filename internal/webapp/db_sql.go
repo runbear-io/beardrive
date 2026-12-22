@@ -598,6 +598,13 @@ func (s *sqlMetaStore) migrate() error {
 	// A member row's join time. Rows written before it carry '' — the zero
 	// time — which is what makes them the longest-standing members there are,
 	// and that is the right answer for rows that predate the column.
+	// Whether the Mac app signed in as this device (DeviceInfo.App). '' → 0
+	// is "not seen yet", which the next app sign-in corrects: not guarded.
+	if err := s.addColumns("device_rows", map[string]string{
+		"app": `INTEGER NOT NULL DEFAULT 0`,
+	}, map[string]string{}, 0); err != nil {
+		return err
+	}
 	if err := s.addColumns("org_members", map[string]string{
 		"joined": `TEXT NOT NULL DEFAULT ''`,
 	}, map[string]string{}, 0); err != nil {
@@ -1685,7 +1692,7 @@ type sqlDeviceRepo struct {
 func (r *sqlDeviceRepo) Version() (string, error) { return r.s.version(regDevices) }
 
 func (r *sqlDeviceRepo) Load() ([]DeviceInfo, error) {
-	rows, err := r.s.db.Query(`SELECT id, name, os, user_email, ip, first_seen, last_seen FROM device_rows`)
+	rows, err := r.s.db.Query(`SELECT id, name, os, user_email, ip, first_seen, last_seen, app FROM device_rows`)
 	if err != nil {
 		return nil, err
 	}
@@ -1694,9 +1701,11 @@ func (r *sqlDeviceRepo) Load() ([]DeviceInfo, error) {
 	for rows.Next() {
 		var d DeviceInfo
 		var firstSeen, lastSeen string
-		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.User, &d.IP, &firstSeen, &lastSeen); err != nil {
+		var app int
+		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.User, &d.IP, &firstSeen, &lastSeen, &app); err != nil {
 			return nil, err
 		}
+		d.App = app != 0
 		d.FirstSeen, d.LastSeen = tdec(firstSeen), tdec(lastSeen)
 		out = append(out, d)
 	}
@@ -1743,10 +1752,12 @@ func (r *sqlDeviceRepo) putDevice(d DeviceInfo, claim bool) error {
 			}
 		}
 		d.ID = canonDeviceID(d.ID)
-		_, err := tx.Exec(r.s.q(`INSERT INTO device_rows (user_email,id,name,os,ip,first_seen,last_seen) VALUES (?,?,?,?,?,?,?)
+		// app only ever turns on: another process's older row must not clear it.
+		_, err := tx.Exec(r.s.q(`INSERT INTO device_rows (user_email,id,name,os,ip,first_seen,last_seen,app) VALUES (?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_email,id) DO UPDATE SET name=excluded.name, os=excluded.os,
-			ip=excluded.ip, last_seen=excluded.last_seen`),
-			d.User, d.ID, d.Name, d.OS, d.IP, tenc(d.FirstSeen), tenc(d.LastSeen))
+			ip=excluded.ip, last_seen=excluded.last_seen,
+			app=CASE WHEN excluded.app = 1 THEN 1 ELSE device_rows.app END`),
+			d.User, d.ID, d.Name, d.OS, d.IP, tenc(d.FirstSeen), tenc(d.LastSeen), boolInt(d.App))
 		return err
 	})
 }

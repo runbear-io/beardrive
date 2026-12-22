@@ -32,6 +32,28 @@ type DeviceInfo struct {
 	// first" is something a later caller cannot manufacture.
 	FirstSeen time.Time `json:"first_seen,omitzero"`
 	LastSeen  time.Time `json:"last_seen"`
+	// App: the BearDrive Mac app signed in as this device. Sticky — the
+	// daemon's syncs report the plain host name afterwards — and only ever
+	// used to tell the account's own browser that beardrive:// links have
+	// somewhere to go (/api/config desktopApp).
+	App bool `json:"app,omitempty"`
+}
+
+// HasApp reports whether any device of this account has signed in with the
+// BearDrive Mac app.
+func (r *DeviceRegistry) HasApp(user string) bool {
+	if r == nil || user == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refresh()
+	for k, d := range r.byKey {
+		if d.App && normEmail(k.User) == normEmail(user) {
+			return true
+		}
+	}
+	return false
 }
 
 // deviceIDRe is the shape of a device identity. `bdrive` mints 12 hex chars,
@@ -105,9 +127,12 @@ func (r *fileDeviceRepo) putDevice(d DeviceInfo, claim bool) error {
 			}
 		}
 		d.ID = canonDeviceID(d.ID)
-		for k := range r.rows {
-			if normEmail(k.User) == normEmail(d.User) && canonDeviceID(k.ID) == d.ID && k != (devKey{d.User, d.ID}) {
-				delete(r.rows, k)
+		for k, row := range r.rows {
+			if normEmail(k.User) == normEmail(d.User) && canonDeviceID(k.ID) == d.ID {
+				d.App = d.App || row.App // only ever turns on, as in db_sql.go
+				if k != (devKey{d.User, d.ID}) {
+					delete(r.rows, k)
+				}
 			}
 		}
 		r.rows[devKey{d.User, d.ID}] = d
@@ -300,7 +325,8 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 	// by cur.ID == "". A binding therefore always counts as a change and always
 	// reaches the store — checked with a panic probe across the whole suite
 	// before this comment replaced the clause that said otherwise.
-	changed := cur.ID == "" || cur.Name != d.Name || cur.OS != d.OS || cur.IP != d.IP
+	changed := cur.ID == "" || cur.Name != d.Name || cur.OS != d.OS || cur.IP != d.IP || (d.App && !cur.App)
+	cur.App = cur.App || d.App
 	if cur.FirstSeen.IsZero() {
 		cur.FirstSeen = time.Now().UTC()
 	}
@@ -820,6 +846,10 @@ func (s *Server) deviceFromRequest(r *http.Request, email string) DeviceInfo {
 		// one the server actually saw unless the operator says a proxy fronts
 		// this hub, so a client cannot choose what the registry says about it.
 		IP: s.clientIP(r),
+		// The Mac app's sign-in says so (cmd/bdrive login.go postAsDevice).
+		// Self-reported like the name, which is fine: it only decides whether
+		// the account's own browser tries a beardrive:// link.
+		App: r.Header.Get("X-Bdrive-App") == "desktop",
 	}
 }
 

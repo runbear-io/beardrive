@@ -6,6 +6,15 @@
   "build": {
     "frontendDist": "../dist"
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "beardrive"
+        ]
+      }
+    }
+  },
   "app": {
     "windows": [],
     "security": {

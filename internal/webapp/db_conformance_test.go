@@ -215,6 +215,8 @@ func TestMetaStoreConformance(t *testing.T) {
 				t.Fatal(err)
 			}
 			devices.Observe(DeviceInfo{ID: "d1", Name: "laptop", OS: "mac", User: "dev@x.io", IP: "1.2.3.4"})
+			devices.Observe(DeviceInfo{ID: "d2", Name: "mac", App: true, User: "dev@x.io"})
+			devices.Observe(DeviceInfo{ID: "d2", Name: "mac", User: "dev@x.io"})
 
 			reads, err := NewReadLedger(st.Reads(), 0)
 			if err != nil {
@@ -322,6 +324,9 @@ func TestMetaStoreConformance(t *testing.T) {
 			d, ok := devices2.Get("d1")
 			if !ok || d.Name != "laptop" || d.IP != "1.2.3.4" {
 				t.Fatalf("device lost across reload: %+v", d)
+			}
+			if !devices2.HasApp("dev@x.io") || devices2.HasApp("boss@x.io") {
+				t.Fatal("desktop-app flag lost (or spread) across reload")
 			}
 
 			reads2, err := NewReadLedger(st2.Reads(), 0)

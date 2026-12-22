@@ -296,6 +296,7 @@ func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 	mux.HandleFunc("POST /api/orgs/{org}/invites", originGuard(proxyDefaultHub))
 	mux.HandleFunc("PATCH /api/shares/{token}", originGuard(proxyDefaultHub))
 	mux.HandleFunc("DELETE /api/shares/{token}", originGuard(proxyDefaultHub))
+	mux.HandleFunc("GET /desktop/link", handleDesktopLink) // beardrive:// links (desktop_link.go)
 	mux.HandleFunc("GET /api/desktop/status", desktopStatus)
 	mux.HandleFunc("GET /api/desktop/session", desktopSession)
 	mux.HandleFunc("POST /api/desktop/login", guarded(desktopLogin))
