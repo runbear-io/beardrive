@@ -886,7 +886,15 @@ function EditView(props: Parameters<typeof FileView>[0]) {
   // shows "you": drawn here as well, one person read as two ("AK AK").
   const myName = props.me?.name;
   const others = useMemo(() => editors.filter((n) => n !== myName), [editors, myName]);
+  // A file the editor refuses (too large, not text) has no save state: a
+  // "saved just now" chip beside "too large to edit" claimed a save that
+  // never happened.
+  const uneditable = !!data && data.kind !== "text";
   useEffect(() => {
+    if (uneditable) {
+      onMeta("");
+      return;
+    }
     onMeta(
       <>
         <span
@@ -912,7 +920,7 @@ function EditView(props: Parameters<typeof FileView>[0]) {
     // collab belongs in the deps: without it the status line keeps whatever
     // connection state it was first rendered with, so a room that came up
     // fine still reads "connecting" forever.
-  }, [state, collab, label, pending, others, onMeta]);
+  }, [state, collab, label, pending, others, onMeta, uneditable]);
   // Leaving edit mode keeps FileView mounted on the same path, so the editor
   // clears its own status rather than leaving it on a read-only page.
   useEffect(() => () => onMeta(""), [onMeta]);

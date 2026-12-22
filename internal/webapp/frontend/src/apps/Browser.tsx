@@ -55,6 +55,7 @@ import { anchorFromHash, armGoal, applyGoal, noteScroll, retarget, type Goal } f
 import { VersionBanner } from "../components/VersionBanner";
 import { ConflictBanner } from "../components/ConflictBanner";
 import { conflictCopyLine, parseConflict } from "../lib/conflict";
+import { MAX_BYTES } from "../lib/sniff";
 
 // Files the browser editor can only refuse: images (not SVG — that is XML
 // text, and its source edits fine), PDFs, archives, media and fonts. Edit
@@ -1602,7 +1603,9 @@ export default function Browser(props: {
               <Icon name="hist" /> <span className="lbl">History</span>
             </Button>
           )}
-          {canEdit && (editing || !NO_EDIT_EXT.test(path)) && (
+          {/* Over MAX_BYTES the editor can only say "too large to edit": offering
+              the button promised an edit that was never possible. */}
+          {canEdit && (editing || (!NO_EDIT_EXT.test(path) && !((fileSize ?? 0) > MAX_BYTES))) && (
             <Button
               id="edit-btn"
               variant="toolbar"
