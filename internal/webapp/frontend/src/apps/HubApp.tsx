@@ -26,6 +26,7 @@ import { Setup, type SetupStep } from "../components/Setup";
 import { EXISTING, NewProjectDialog } from "../components/NewProjectDialog";
 import { toast } from "../toast";
 import { orgOf } from "../lib/invite";
+import { registerDesktopLinks } from "../lib/desktopLink";
 import { lastHubPerm, lastProject, rememberHubPerm, rememberProject } from "../util";
 import Browser from "./Browser";
 
@@ -40,6 +41,8 @@ export default function HubApp({ config }: { config: ServerConfig }) {
   // closes it. Org administration is a real route — see /orgs/<id> below.
   const [panel, setPanel] = useState<null | { kind: "hub" }>(null);
   useEffect(() => setPanel(null), [loc]);
+  // beardrive:// links that arrive while this page is open (lib/desktopLink.ts).
+  useEffect(() => (config.desktop ? registerDesktopLinks() : undefined), [config.desktop]);
 
   // The desktop app's onboarding owns real URLs (/setup, /setup/connect,
   // /setup/syncing, /setup/done) — same project-less pattern as /join below,

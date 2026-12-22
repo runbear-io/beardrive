@@ -20,7 +20,10 @@ import (
 // /desktop/link, behind the same token gate as any other request. A link is
 // anyone's to craft — a web page, a chat message — so it only ever OPENS A
 // VIEW: no query (nothing a link can switch on), no fragment, and a path that
-// stays inside the project. It never connects, syncs, shares or writes.
+// stays inside the project. It never connects, syncs, shares or writes. One
+// view is an editor: beardrive://<id>/edit/<path> opens the file with the
+// editor up, exactly as the hub's /<id>/edit/<path> does (router.ts). That
+// is still only a page — nothing is written until the user types.
 
 var errBadLink = errors.New("not a BearDrive link")
 
@@ -67,15 +70,26 @@ func handleDesktopLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := deepLinkView(project, path)
-	if _, ok := desktopMounts()[project]; ok {
-		http.Redirect(w, r, view, http.StatusSeeOther)
-		return
-	}
+	_, connected := desktopMounts()[project]
 	// Not on this Mac: say so, and offer the hub. Connecting is the user's
 	// call, made in the app — never a link's.
 	server := config.DefaultServer
 	if s, _ := config.LoadSettings(); s.Server != "" {
 		server = strings.TrimRight(s.Server, "/")
+	}
+	// The loaded app asks in JSON and moves in-app (frontend
+	// lib/desktopLink.ts), so a link never reloads a page with unsaved edits.
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		if connected {
+			writeDesktopJSON(w, map[string]string{"view": view})
+		} else {
+			writeDesktopJSON(w, map[string]string{"web": server + view})
+		}
+		return
+	}
+	if connected {
+		http.Redirect(w, r, view, http.StatusSeeOther)
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>BearDrive</title>
