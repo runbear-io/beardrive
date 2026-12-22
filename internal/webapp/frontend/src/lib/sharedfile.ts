@@ -983,7 +983,7 @@ export function openSharedFile(opts: SharedFileOptions): SharedFile {
   /* Somebody else's write landed on this path while we were editing, and the
      two versions cannot be reconciled — merge3 found the same words changed
      two different ways. So neither version is dropped: theirs is the file,
-     ours goes beside it as `<name>.bdrive-conflict-<who>-<utc>`, which the
+     ours goes beside it as `<stem>.bdrive-conflict-<who>-<utc><ext>`, which the
      reader already knows how to explain (lib/conflict.ts, ConflictBanner).
 
      The copy is written create-only (If-None-Match: *). Another tab of the
