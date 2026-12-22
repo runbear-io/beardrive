@@ -533,3 +533,42 @@ func TestUninstallRemovesOnlyOurHooks(t *testing.T) {
 		t.Fatalf("second uninstall: changed=%v err=%v", results[0].Changed, err)
 	}
 }
+
+// TestHookBinDirStableAcrossRegistrars: a terminal `bdrive init` (bdrive on
+// PATH) and the Mac app's launch (bdrive off PATH) must write the SAME hook,
+// or every launch rewrites settings.json — and a plain command written from a
+// terminal never reaches bdrive from a Claude Code started by the Dock.
+// A binary that will be gone soon (go build, a translocated or DMG-mounted
+// app) is never baked in.
+func TestHookBinDirStableAcrossRegistrars(t *testing.T) {
+	fake := func(dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bin := filepath.Join(dir, "bdrive")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := Executable
+		Executable = func() (string, error) { return bin, nil }
+		t.Cleanup(func() { Executable = old })
+	}
+	dir := t.TempDir()
+	fake(dir)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	app := mountGuard()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	term := mountGuard()
+	if app != term || !strings.Contains(term, `PATH="`+dir+`:$PATH"; `) {
+		t.Fatalf("hook differs by registrar or lacks the bdrive dir:\napp:  %s\nterm: %s", app, term)
+	}
+
+	for _, sub := range []string{"AppTranslocation/ABC/d/BearDrive.app/Contents/MacOS", "go-build123/b001/exe"} {
+		d := filepath.Join(t.TempDir(), sub)
+		fake(d)
+		if g := mountGuard(); strings.Contains(g, d) {
+			t.Errorf("temporary dir %s baked into the hook: %s", d, g)
+		}
+	}
+}
