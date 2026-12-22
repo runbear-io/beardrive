@@ -39,11 +39,14 @@ test("a link that leaves the project is refused", async ({ page }) => {
 // way main.rs open_link does: to the loaded page's in-app opener when there
 // is one, else as a full load of /desktop/link (all a window still loading
 // can take).
+// The second argument is the shell's fresh-code URL (here the link route
+// itself, which the harness cookie already opens).
 async function deliver(page: Page, u: string) {
   await page.evaluate((u) => {
-    const w = window as unknown as { __bdriveOpenLink?: (u: string) => void };
-    if (w.__bdriveOpenLink) w.__bdriveOpenLink(u);
-    else location.assign("/desktop/link?u=" + encodeURIComponent(u));
+    const w = window as unknown as { __bdriveOpenLink?: (u: string, fallback: string) => void };
+    const fallback = "/desktop/link?u=" + encodeURIComponent(u);
+    if (w.__bdriveOpenLink) w.__bdriveOpenLink(u, fallback);
+    else location.replace(fallback);
   }, u);
 }
 
@@ -79,3 +82,22 @@ test("a link to a project not on this Mac, mid-session, stays on the page", asyn
   // In-app: the same document, so nothing on it was thrown away.
   expect(await page.evaluate(() => (window as unknown as { __marker?: number }).__marker)).toBe(1);
 });
+
+// The page can't ask (sidecar gone, cookie expired): it takes the shell's
+// fresh code rather than a wrong message or a silent nothing.
+for (const [why, answer] of [
+  ["the fetch fails", "abort"],
+  ["the sidecar answers 401", 401],
+] as const) {
+  test(`a link the page can't look up (${why}) falls back to the fresh code`, async ({ page }) => {
+    await page.goto(`/${HUB_ID}/index.md`);
+    await expect(page.locator("main h1")).toContainText("Wiki-local");
+    await page.route("**/desktop/link?**", (r) => {
+      if (!(r.request().headers()["accept"] ?? "").includes("application/json")) return r.continue();
+      return answer === "abort" ? r.abort() : r.fulfill({ status: answer, body: "signed out" });
+    });
+    await deliver(page, `beardrive://${HUB_ID}/notes/plan.md`);
+    await expect(page).toHaveURL(new RegExp(`/${HUB_ID}/notes/plan\\.md$`));
+    await expect(page.getByText("not a link to a file or folder")).toHaveCount(0);
+  });
+}

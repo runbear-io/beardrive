@@ -7,10 +7,25 @@ import { navigate } from "../nav.ts";
 // /desktop/link: a reload would throw away whatever the editor had not saved
 // yet. The sidecar still validates the link (cmd/bdrive/desktop_link.go); this
 // only moves to the view it answers, through the same router as any click.
-export async function openDesktopLink(u: string): Promise<void> {
-  const r = await fetch("/desktop/link?u=" + encodeURIComponent(u), { headers: { Accept: "application/json" } });
-  if (!r.ok) {
+//
+// `fallback` is the shell's fresh one-time-code URL: when this page can't ask
+// (the sidecar is gone, the session cookie expired) it takes that instead —
+// the same full load a window still loading gets.
+export async function openDesktopLink(u: string, fallback?: string): Promise<void> {
+  let r: Response;
+  try {
+    r = await fetch("/desktop/link?u=" + encodeURIComponent(u), { headers: { Accept: "application/json" } });
+  } catch {
+    if (fallback) location.replace(fallback);
+    return;
+  }
+  if (r.status === 400) {
     sonner.error("BearDrive can't open this link: it is not a link to a file or folder.");
+    return;
+  }
+  if (!r.ok) {
+    if (fallback) location.replace(fallback);
+    else sonner.error("BearDrive couldn't open this link. Try again.");
     return;
   }
   const out: { view?: string; web?: string } = await r.json();
@@ -28,8 +43,8 @@ export async function openDesktopLink(u: string): Promise<void> {
 }
 
 export function registerDesktopLinks(): () => void {
-  const w = window as unknown as { __bdriveOpenLink?: (u: string) => void };
-  w.__bdriveOpenLink = (u) => void openDesktopLink(u);
+  const w = window as unknown as { __bdriveOpenLink?: (u: string, fallback?: string) => void };
+  w.__bdriveOpenLink = (u, fallback) => void openDesktopLink(u, fallback);
   return () => {
     delete w.__bdriveOpenLink;
   };

@@ -39,6 +39,15 @@ type DeviceInfo struct {
 	App bool `json:"app,omitempty"`
 }
 
+// flagApp keeps appUsers in step with a row as it is stored in byKey — after
+// the user merge, and only for a row the registry actually holds, so a first
+// sighting flags its account (never "") and a failed write flags nobody.
+func (r *DeviceRegistry) flagApp(d DeviceInfo) {
+	if d.App && d.User != "" {
+		r.appUsers[normEmail(d.User)] = true
+	}
+}
+
 // HasApp reports whether any device of this account has signed in with the
 // BearDrive Mac app.
 func (r *DeviceRegistry) HasApp(user string) bool {
@@ -333,9 +342,6 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 	// before this comment replaced the clause that said otherwise.
 	changed := cur.ID == "" || cur.Name != d.Name || cur.OS != d.OS || cur.IP != d.IP || (d.App && !cur.App)
 	cur.App = cur.App || d.App
-	if cur.App {
-		r.appUsers[normEmail(cur.User)] = true
-	}
 	if cur.FirstSeen.IsZero() {
 		cur.FirstSeen = time.Now().UTC()
 	}
@@ -375,12 +381,14 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		r.lastSav[k] = time.Now()
 		r.byKey[k] = cur
 		r.latest[d.ID] = k
+		r.flagApp(cur)
 		r.ver.noteMutation()
 		return nil
 	}
 	if !changed {
 		r.byKey[k] = cur
 		r.latest[d.ID] = k
+		r.flagApp(cur)
 		if time.Since(r.lastSav[k]) <= time.Minute {
 			return nil
 		}
@@ -429,6 +437,7 @@ func (r *DeviceRegistry) recordLocked(d DeviceInfo, claim bool) error {
 		r.lastSav[k] = time.Now()
 		r.byKey[k] = cur
 		r.latest[d.ID] = k
+		r.flagApp(cur)
 		r.ver.noteMutation()
 	}
 	return nil

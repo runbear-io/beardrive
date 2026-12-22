@@ -2,6 +2,8 @@ package webapp
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -66,5 +68,38 @@ func TestConfigReportsDesktopAppSeen(t *testing.T) {
 	again, _ := OpenDeviceRegistry(devPath)
 	if !again.HasApp("a@x.io") {
 		t.Fatal("app flag lost across reload")
+	}
+}
+
+type failingPutDevices struct{ DeviceRepo }
+
+func (failingPutDevices) Put(DeviceInfo) error { return errors.New("disk full") }
+
+// The set itself, read with no reload in between (a reload rebuilds it and
+// would hide a wrong entry): a first sighting flags its account, never "",
+// and a write that failed flags nobody.
+func TestAppUsersSetOnFirstSightingOnly(t *testing.T) {
+	devs, err := OpenDeviceRegistry(filepath.Join(t.TempDir(), "devices.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs.Observe(DeviceInfo{ID: "dev1", Name: "mac", App: true, User: "a@x.io"})
+	devs.mu.Lock()
+	got := fmt.Sprint(devs.appUsers)
+	devs.mu.Unlock()
+	if got != "map[a@x.io:true]" {
+		t.Fatalf("appUsers after a first sighting = %s", got)
+	}
+
+	failing, err := NewDeviceRegistry(failingPutDevices{newFileDeviceRepo(filepath.Join(t.TempDir(), "devices.json"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing.Observe(DeviceInfo{ID: "dev2", Name: "mac", App: true, User: "b@x.io"})
+	failing.mu.Lock()
+	got = fmt.Sprint(failing.appUsers)
+	failing.mu.Unlock()
+	if got != "map[]" {
+		t.Fatalf("a failed write flagged %s", got)
 	}
 }
