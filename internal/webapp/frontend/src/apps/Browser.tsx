@@ -314,13 +314,18 @@ export default function Browser(props: {
       setExpanded((s) => new Set(s).add(rootDir.dirs[0].path));
     }
   }, [rootDir]);
+  // Keyed on the paths' VALUE: routeState is rebuilt (a fresh array) on every
+  // refetch of a dir page or stat, and re-running the reveal then re-opened a
+  // folder the reader had just closed. Reveal once per route target.
+  const expandKey = JSON.stringify(tree.expandPaths);
   useEffect(() => {
     // Expand validated ancestors/targets (including System files groups) without polluting 404s.
-    if (!tree.expandPaths.length) return;
+    const paths: string[] = JSON.parse(expandKey);
+    if (!paths.length) return;
     setExpanded((s) => {
       const next = new Set(s);
       let changed = false;
-      for (const k of tree.expandPaths) {
+      for (const k of paths) {
         if (!next.has(k)) {
           next.add(k);
           changed = true;
@@ -328,7 +333,7 @@ export default function Browser(props: {
       }
       return changed ? next : s;
     });
-  }, [tree.expandPaths]);
+  }, [expandKey]);
   const onToggle = useCallback((p: string) => {
     setExpanded((s) => {
       const next = new Set(s);
