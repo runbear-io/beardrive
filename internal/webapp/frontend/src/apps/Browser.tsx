@@ -1509,15 +1509,19 @@ export default function Browser(props: {
     <>
       <Breadcrumbs path={path} onOpenFolder={openPath} />
       {hub && isLiveFile && !version && !editing && (absent.has(path) ? (
-        <span className="sync-pill on-hub" title="Kept on the hub, not on this Mac. Open downloads it.">
+        <span className="sync-pill file-state on-hub" title="Kept on the hub, not on this Mac. Open downloads it.">
           On hub
         </span>
       ) : keepFree ? (
         <span
-          className="sync-pill"
+          className="sync-pill file-state"
           title={kept ? "Always kept on this Mac, and synced" : "On this Mac and synced. Free up space takes it off this Mac; it stays on the hub."}
         >
-          {kept ? "Kept on this Mac" : "On this Mac"}
+          {/* Two wordings: a narrow window (901-1050px, sidebar open) has
+              room for the short one only; the title carries the full one. */}
+          <span className="pill-long" data-short={kept ? "Kept" : "On Mac"}>
+            {kept ? "Kept on this Mac" : "On this Mac"}
+          </span>
         </span>
       ) : (
         <span className="sync-pill" title="This file is on the hub and syncing to every device">
@@ -1570,7 +1574,7 @@ export default function Browser(props: {
           )}
           {config.desktop && !!project && isLiveFile && !version && (
             <>
-              <Button id="open-btn" variant="toolbar" className="ghost" title="Open in its default app" onClick={() => void openOnMac(false)}>
+              <Button id="open-btn" variant="toolbar" className="ghost" title="Open in its default app" aria-label="Open" onClick={() => void openOnMac(false)}>
                 <Icon name="ext" /> <span className="lbl">Open</span>
               </Button>
               <Button id="reveal-btn" variant="toolbar" className="ghost" title="Reveal in Finder" aria-label="Reveal in Finder" onClick={() => void openOnMac(true)}>
@@ -1591,7 +1595,17 @@ export default function Browser(props: {
                 </Button>
               )}
               {keepFree && !absent.has(path) && (
-                <Button id="free-btn" variant="toolbar" className="ghost" title="Free up space: take it off this Mac; it stays on the hub" aria-label="Free up space" onClick={() => void keepAction("free")}>
+                <Button
+                  id="free-btn"
+                  variant="toolbar"
+                  className="ghost"
+                  aria-label="Free up space"
+                  // A kept file is never freed (the sidecar refuses it), so
+                  // say so here instead of answering a click with an error.
+                  disabled={kept}
+                  title={kept ? "Turn off Keep on this Mac first, then free up space" : "Free up space: take it off this Mac; it stays on the hub"}
+                  onClick={() => void keepAction("free")}
+                >
                   <Icon name="upload" />
                 </Button>
               )}
