@@ -670,7 +670,7 @@ export default function Browser(props: {
   const { data: absentData } = useQuery({
     queryKey: ["desktop-absent", project?.id, absentDir],
     queryFn: () =>
-      getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[] }>(
+      getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[]; threshold?: number }>(
         `/api/desktop/p/${encodeURIComponent(project!.id)}/absent?prefix=${encodeURIComponent(absentDir)}`,
       ),
     enabled: !!config.desktop && !!project && (isDir || isLiveFile),
@@ -683,7 +683,7 @@ export default function Browser(props: {
       (dir) => ({
         queryKey: ["desktop-absent", project!.id, dir],
         queryFn: () =>
-          getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[] }>(
+          getJSON<{ absent: string[]; lazy?: boolean; pinned?: string[]; threshold?: number }>(
             `/api/desktop/p/${encodeURIComponent(project!.id)}/absent?prefix=${encodeURIComponent(dir)}`,
           ),
       }),
@@ -698,6 +698,9 @@ export default function Browser(props: {
   const keptOwn = keepPins.includes(path);
   const keptByFolder = !keptOwn && pinnedBy(keepPins, path);
   const kept = keptOwn || keptByFolder;
+  // Files at or under the lazy threshold always stay on disk (the sidecar
+  // refuses to free them), so Free is off for them and says why.
+  const smallFile = absentData?.threshold != null && fileSize != null && fileSize <= absentData.threshold;
   const keepAction = useCallback(
     async (act: "keep" | "unkeep" | "free") => {
       if (!project) return;
@@ -1603,8 +1606,14 @@ export default function Browser(props: {
                   aria-label="Free up space"
                   // A kept file is never freed (the sidecar refuses it), so
                   // say so here instead of answering a click with an error.
-                  disabled={kept}
-                  title={kept ? "Turn off Keep on this Mac first, then free up space" : "Free up space: take it off this Mac; it stays on the hub"}
+                  disabled={kept || smallFile}
+                  title={
+                    kept
+                      ? "Turn off Keep on this Mac first, then free up space"
+                      : smallFile
+                        ? `Small files (up to ${absentData!.threshold! >= 1024 ? `${Math.round(absentData!.threshold! / 1024)} KiB` : `${absentData!.threshold} bytes`}) always stay on this Mac`
+                        : "Free up space: take it off this Mac; it stays on the hub"
+                  }
                   onClick={() => void keepAction("free")}
                 >
                   <Icon name="upload" />

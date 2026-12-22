@@ -77,7 +77,9 @@ func handleDesktopAbsent(w http.ResponseWriter, r *http.Request) {
 	if pins == nil {
 		pins = []string{}
 	}
-	writeDesktopJSON(w, map[string]any{"absent": absent, "lazy": v.ix.Lazy.Enabled, "pinned": pins})
+	// threshold: files at or under it always stay on disk (syncer/free.go
+	// refuses them), so the app disables Free there instead of erroring.
+	writeDesktopJSON(w, map[string]any{"absent": absent, "lazy": v.ix.Lazy.Enabled, "pinned": pins, "threshold": v.ix.Lazy.MaxBytes()})
 }
 
 // resolvesInside reports whether p, or its nearest existing ancestor, resolves

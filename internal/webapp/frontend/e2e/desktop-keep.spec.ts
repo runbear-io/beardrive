@@ -112,3 +112,24 @@ test("Keep and Free refuse a path outside the project", async ({ request }) => {
     expect(r.status()).toBe(400);
   }
 });
+
+test("Free up space is off on a small file, and says why (small files always stay)", async ({ page, request }) => {
+  // The harness's lazy threshold is 1 byte, so a 1-byte file is "small":
+  // the sidecar always refuses to free it (syncer/free.go). Offering the
+  // button only to answer with a red error read as "something broke"
+  // (UX round 5).
+  // Keep then un-keep puts it on this Mac without a pin, the state Free is for.
+  for (const keep of [true, false]) {
+    const r = await request.post(`/api/desktop/p/${HUB_ID}/keep`, {
+      headers: { "X-Bdrive-Desktop": "1" },
+      data: { path: "drafts/tiny.txt", keep },
+    });
+    expect(r.ok()).toBeTruthy();
+  }
+  await page.goto(`/${HUB_ID}/drafts/tiny.txt`);
+  const free = page.locator("#free-btn");
+  await expect(free).toBeVisible();
+  await expect(free).toBeDisabled();
+  await expect(free).toHaveAttribute("title", /Small files .*always stay on this Mac/);
+  await expect(free).toHaveAccessibleName("Free up space");
+});
