@@ -30,6 +30,7 @@ import type {
   SummaryFile,
   SummaryResult,
 } from "../api/types";
+import { localWrites } from "../lib/collabroute";
 import { parseConflict } from "../lib/conflict";
 import { ancestorPrefixesOf, flattenDirPages, parentOf, type TreeOrder } from "../lib/treeview";
 
@@ -321,11 +322,23 @@ export async function revalidateBrowsePaths(
   paths: readonly string[] = [],
 ): Promise<void> {
   const prefixes = affectedDirPrefixes(paths);
+  // Mac app: these writes land on the hub, but this window reads the LOCAL
+  // copy, which only catches up when the sync engine next pulls (its remote
+  // interval is 10 s). Refetching now alone left a resolved conflict's
+  // banner and "· 1 conflict" badge up until a reload, so look again once
+  // the pull has had time to land.
+  if (localWrites) {
+    for (const ms of [4_000, 13_000]) window.setTimeout(() => invalidateBrowse(qc, apiBase, prefixes), ms);
+  }
   await Promise.all([
     qc.cancelQueries({ queryKey: ["dir", apiBase] }),
     qc.cancelQueries({ queryKey: ["summary", apiBase] }),
     qc.cancelQueries({ queryKey: ["pathLiveness", apiBase] }),
   ]);
+  invalidateBrowse(qc, apiBase, prefixes);
+}
+
+function invalidateBrowse(qc: QueryClient, apiBase: string, prefixes: ReadonlySet<string>) {
   if (prefixes.size === 0) {
     void qc.invalidateQueries({ queryKey: ["dir", apiBase] });
   } else {
