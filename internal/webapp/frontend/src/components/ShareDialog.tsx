@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../api/http";
+import { api, errorFor, HttpError } from "../api/http";
 import { Button } from "@/components/ui/button";
 import { copyText } from "../util";
 import { toast } from "../toast";
@@ -52,6 +52,13 @@ const FOLDER_LEVELS: Array<{ value: PermLevel | ""; label: string }> = [
   { value: "none", label: "No access" },
 ];
 const GRANT_LEVELS = FOLDER_LEVELS.filter((l) => l.value !== "");
+
+/* What a per-person folder exception now means, in words: "No access" went
+   out through "Add" as "x added.", which reads like a grant. */
+const grantToast = (who: string, level: string) =>
+  level === "none"
+    ? `${who} can't open this folder now.`
+    : `${who} can ${level === "read" ? "read" : level === "admin" ? "manage" : "edit"} this folder now.`;
 
 export function ShareDialog({
   project,
@@ -117,6 +124,9 @@ export function ShareDialog({
       toast(ok);
     } catch (e) {
       toast((e as Error).message, true);
+      // Timed out on a hung hub: the change may land when it answers, so look
+      // again then rather than leave the control showing the old value.
+      if (e instanceof HttpError && e.status === 502) setTimeout(reload, 15_000);
     } finally {
       setBusy(false);
       reload();
@@ -156,7 +166,7 @@ export function ShareDialog({
         setPending(findings || []);
         return;
       }
-      if (!r.ok) throw new Error(await r.text());
+      if (!r.ok) throw new HttpError(r.status, errorFor(r.status, await r.text(), true));
       const s = (await r.json()) as ShareInfo;
       setMinted({ token: s.token, url: s.url, path, project: project.id });
       setPending(null);
@@ -169,7 +179,13 @@ export function ShareDialog({
       toast(ok ? "Link created and copied." : "Link created.");
       onChanged();
     } catch (e) {
-      toast("Share failed: " + (e as Error).message, true);
+      // A timed-out mint can still land when the hub answers: say so, and look
+      // again then, so the dialog and the file's banner show the link if it did.
+      if (e instanceof HttpError && e.status === 502) {
+        toast(e.message, true);
+        onChanged();
+        setTimeout(onChanged, 15_000);
+      } else toast("Share failed: " + (e as Error).message, true);
     } finally {
       setBusy(false);
     }
@@ -291,7 +307,7 @@ export function ShareDialog({
                             (own?.grants || []).map((x) => [x.email, x.level]),
                           );
                           perms[g.email] = e.target.value;
-                          run(() => putRule({ perms }), `${g.email} updated.`);
+                          run(() => putRule({ perms }), grantToast(g.email, e.target.value));
                         }}
                       >
                         {GRANT_LEVELS.map((l) => (
@@ -353,10 +369,10 @@ export function ShareDialog({
                           perms[addEmail.trim().toLowerCase()] = addLevel;
                           const who = addEmail.trim();
                           setAddEmail("");
-                          run(() => putRule({ perms }), `${who} added.`);
+                          run(() => putRule({ perms }), grantToast(who, addLevel));
                         }}
                       >
-                        Add
+                        {addLevel === "none" ? "Block" : "Add"}
                       </Button>
                     </span>
                   </div>
@@ -439,6 +455,13 @@ export function ShareDialog({
                 <option value="public">Anyone with the link can view</option>
               </select>
             </p>
+            {/* A hung hub holds the request ~10s; without this the dialog just
+                sat there, and a user who closed it never heard the outcome. */}
+            {busy && !link && (
+              <p className="ps-note" role="status">
+                Waiting for the hub…
+              </p>
+            )}
 
             {pending && (
               <>

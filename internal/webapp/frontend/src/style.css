@@ -544,6 +544,13 @@ body.sb-resizing { cursor: col-resize; user-select: none; }
 #crumb .crumb { display: inline-flex; align-items: baseline; min-width: 0; flex: none; }
 #crumb .crumb-mid { display: inline-block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 #crumb .crumb:last-child { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+/* In a tight row the folders give up room before the filename does: they may
+   shrink to an ellipsis, and the name keeps at least ~8 characters (or the
+   whole row, if that is less). Without this the name, the only segment that
+   could shrink, went to 0px at 950px with the sidebar open. */
+#crumb .crumb:not(:last-child) { flex: 0 1 auto; overflow: hidden; }
+#crumb .crumb:not(:last-child) .crumb-seg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#crumb .crumb:last-child:not(:first-child) { min-width: min(100%, 8ch); }
 #crumb .crumb-last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #meta { flex: 1; min-width: 0; font-size: 12px; color: var(--text-faint); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The Dashboard's hot+stale verdict, carried onto the file's own page. Same
@@ -2346,11 +2353,12 @@ body.full-view .cm-panel { top: 0; }
    file state and a few letters of the name both fit. */
 @media (max-width: 1050px) {
   #topbar #share-btn .lbl { display: none; }
-  /* Edit keeps its word everywhere else; here it drops it while the pencil
-     shows (never "Done", which has no icon to fall back on). */
-  body:has(#crumb > .sync-pill.file-state) #topbar #edit-btn:has(svg) .lbl-keep { display: none; }
 }
 @media (min-width: 901px) and (max-width: 1050px) {
+  /* Edit keeps its word everywhere else; here it drops it while the pencil
+     shows (never "Done", which has no icon to fall back on). Not at <=900px:
+     the pencil is hidden there, and dropping both left an empty box. */
+  body:has(#crumb > .sync-pill.file-state) #topbar #edit-btn:has(svg) .lbl-keep { display: none; }
   /* Words over the dot: the pill's colour already carries the state. */
   #crumb > .sync-pill.file-state { margin-left: 6px; }
   #crumb > .sync-pill.file-state::before { display: none; }
