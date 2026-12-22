@@ -1,16 +1,16 @@
 # v2 release candidate: checklist and changelog draft
 
-Branch `v2` against `main`. v2 is PRs #405 to #463 merged into `v2`
-(#432 brought in main at v0.23.0). #464 is still open. Nothing here is released, tagged or
+Branch `v2` against `main`. v2 is PRs #405 to #464 merged into `v2`
+(#432 brought in main at v0.23.0). Nothing here is released, tagged or
 published. Snow does those steps.
 
 ## Before the RC
 
 - [x] #461 (Mac editor rejoin follow-up) is merged or moved out of this
       release. Merged into `v2` on 2026-12-21.
-- [ ] #464 (legacy conflict-name dedupe on targeted cycles, HTML edit e2e
-      checks the file on disk) is merged or moved out of this release. Open
-      on 2026-12-21.
+- [x] #464 (legacy conflict-name dedupe on targeted cycles, HTML edit e2e
+      checks the file on disk) is merged or moved out of this release.
+      Merged into `v2` on 2026-12-21.
 - [ ] Merge `main` into `v2` again if main has moved since v0.23.0.
 - [ ] Decide the version: `v0.24.0-rc.1` for the CLI and hub. The Mac app is
       a separate decision (see desktop/RELEASING.md).
@@ -61,11 +61,8 @@ published. Snow does those steps.
 
 - Mac app: `setPins` reads and writes the config without a lock, so two
   quick Keep clicks can lose a pin. The folder "un-keep" 409 path has no test.
-- Mac app: the desktop HTML edit test checks only the 200 reply, not the
-  bytes on disk (fixed in #464, open).
 - Mac app: the content policy allows `https:` to other TLS ports on
   127.0.0.1.
-- Conflict copies: the old-name dedupe has no test (fixed in #464, open).
 - `bdrive free`: a write in the same mtime tick right before free can be
   missed (window narrowed, not closed).
 - Pins: a pin deleted in an earlier targeted cycle is not checked again.
@@ -85,7 +82,7 @@ published. Snow does those steps.
 - Large deletes are held until you confirm, counted across scans and across
   MCP calls (#406, #412, #415, #417, #434).
 - Concurrent edits to different CSV rows merge by key (#408).
-- Conflict copies keep their file ending (#462).
+- Conflict copies keep their file ending (#462, #464).
 
 ### Agents and MCP
 - MCP works like a file system: move is a rename, one path style, comments,
