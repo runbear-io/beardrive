@@ -1101,7 +1101,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.ScanFull = hint.Full
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
-	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan)
+	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan, joining)
 	res.ScanDuration = time.Since(scanStart)
 	if err != nil {
 		return nil, fmt.Errorf("scan: %w", err)
@@ -1764,7 +1764,7 @@ func scanHintTouchesIgnore(hint *ScanHint) bool {
 // are neither journaled nor deleted: a path that becomes ignored is dropped
 // from the cache without a delete op, so opting out locally never removes
 // the file from other devices.
-func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan bool) ([]journal.Op, []string, error) {
+func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan, joining bool) ([]journal.Op, []string, error) {
 	fullDiscovery := hint == nil || hint.Full
 	var roots []string
 	deleteScopes := map[string]bool{}
@@ -1953,12 +1953,30 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 		// it, and could win LWW over a peer's concurrent edit. A hydrate that
 		// lost a race to an identical local copy, or a recovered free aside,
 		// lands here.
+		var unseen *journal.Op // the hub version this write replaces without ever having fetched it
 		if !ok {
-			if win, found, lerr := s.Store.LookupWinner(rel); lerr == nil && found &&
+			win, found, lerr := s.Store.LookupWinner(rel)
+			if lerr == nil && found &&
 				win.Kind == journal.KindPut && win.Link == "" && win.Blob == sum && (win.Mode == mode || safeMode(win.Mode) == mode) {
 				s.cacheDirty = true
 				ov.set(rel, store.CachedFile{Blob: sum, Size: n, Mode: mode, MTimeNS: mt, Dev: dev, Ino: ino})
 				return nil
+			}
+			// A lazy path this device never fetched: the write was made blind
+			// to the hub's version, and the fresh put (newer clock) would
+			// silently replace it everywhere. Keep that version as a conflict
+			// copy in the same commit, so it needs its bytes here first (push
+			// sends blobs before the journal); without them, retry next cycle.
+			// Joining is left to adoption, which already keeps the project's
+			// version at the path.
+			if !joining && lerr == nil && found && win.Kind == journal.KindPut && win.Link == "" &&
+				!s.Store.HasBlob(win.Blob) &&
+				s.lazyUnmaterializedOverlay(rel, journal.FileState{Blob: win.Blob, Size: win.Size, Mode: win.Mode}, ov) {
+				if !s.ensureBlobStaged(context.Background(), win) {
+					recordRetry(rel)
+					return nil
+				}
+				unseen = &win
 			}
 		}
 		stagedSHA, sn, smt, sdev, sino, err := s.Store.StageBlobFileVerified(p)
@@ -1979,6 +1997,12 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 		}
 		op.Mtime = time.Unix(0, mt).UTC()
 		ops = append(ops, op)
+		if unseen != nil {
+			cp := nextOp(journal.KindPut, conflictName(rel, unseen.DeviceName, unseen.Time))
+			cp.Blob, cp.Size, cp.Mode = unseen.Blob, unseen.Size, unseen.Mode
+			cp.Note = "conflict copy of " + rel
+			ops = append(ops, cp)
+		}
 		s.cacheDirty = true
 		ov.set(rel, store.CachedFile{Blob: sum, Size: n, Mode: mode, MTimeNS: mt, Dev: dev, Ino: ino})
 		return nil
