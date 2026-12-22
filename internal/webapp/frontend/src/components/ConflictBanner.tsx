@@ -72,8 +72,14 @@ export function ConflictBanner(props: {
     staleTime: 60_000,
   });
   const author = viewedCopySha
-    ? origHistory.data?.entries?.find((e) => e.blob === viewedCopySha)
+    ? // History is newest first: the OLDEST entry with these bytes wrote them;
+      // a later write of the same bytes (a Keep, a revert) only repeated them.
+      origHistory.data?.entries?.filter((e) => e.blob === viewedCopySha).at(-1)
     : undefined;
+  /* The hub's own door (browser and MCP writes) journals under the hub's
+     device; its name ("webhost") told the reader nothing about whose version
+     this is, and the person's name already answers that. */
+  const authorDevice = author?.device?.hub ? undefined : author?.device?.name;
   const actionable = !!(apiBase && conflictPath);
   const compare = actionable && !!originalHref && showDiff;
   const orig = useQuery({ ...textQueryOptions(fileURLFor(apiBase || "", conflict.original)), enabled: compare });
@@ -193,7 +199,7 @@ export function ConflictBanner(props: {
             {author ? (
               <>
                 This copy holds <b>{displayName(author)}</b>&rsquo;s version
-                {author.device?.name ? <> from {author.device.name}</> : null}, saved{" "}
+                {authorDevice ? <> from {authorDevice}</> : null}, saved{" "}
                 {new Date(author.time).toLocaleString()}. The file changed somewhere else at the
                 same time, so BearDrive kept both.{" "}
               </>

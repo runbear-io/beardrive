@@ -67,6 +67,9 @@ test("a conflict copy names whose version it holds, and Compare labels its sides
   const banner = page.locator(".vbanner").filter({ hasText: "Conflict copy" });
   await expect(banner).toContainText(/E2E Admin.s version/);
   await expect(banner).not.toContainText("someone else");
+  // These writes came through the hub's own door, whose device is the hub
+  // itself ("webhost" here): naming it says nothing about whose version this is.
+  await expect(banner).not.toContainText("webhost");
   await banner.getByRole("button", { name: "Compare" }).click();
   const legend = page.locator(".dv-legend");
   await expect(legend).toContainText(`${orig} (current file)`);
