@@ -10,14 +10,34 @@ import (
 	"github.com/runbear-io/beardrive/internal/config"
 )
 
-// firstMountPath is any enrolled folder, or "" when this Mac syncs nothing.
-// agenthooks.Install takes one only to migrate legacy per-project hooks.
-func firstMountPath() string {
-	ms := desktopMountList()
-	if len(ms) == 0 {
-		return ""
+// homeAgents are the agent platforms installed for this user, judged by
+// their config dirs in HOME only: a synced repo's .claude/ is not Claude Code
+// being on this Mac, and the answer must not depend on which mount is first.
+func homeAgents() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
 	}
-	return ms[0].path
+	return agenthooks.Detect(home)
+}
+
+// installDesktopHooks registers hooks for homeAgents. Every mount is passed
+// to Install, which uses it only to migrate hooks old versions left in that
+// project; the hooks themselves go in each platform's user config once.
+func installDesktopHooks() ([]agenthooks.Result, error) {
+	agents := homeAgents()
+	if len(agents) == 0 {
+		return nil, nil // Install would fall back to detecting in the folder
+	}
+	var out []agenthooks.Result
+	for _, m := range desktopMountList() {
+		res, err := agenthooks.Install(m.path, agents)
+		out = append(out, res...)
+		if err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }
 
 // refreshDesktopAgentHooks runs at every app launch: agenthooks.Detect only
@@ -28,11 +48,10 @@ func firstMountPath() string {
 // when nothing syncs yet (onboarding does that) or when the user turned the
 // integration off — that case is offered as "Connect Claude" instead.
 func refreshDesktopAgentHooks() {
-	folder := firstMountPath()
-	if folder == "" || config.AgentHooksOff() {
+	if config.AgentHooksOff() {
 		return
 	}
-	res, err := agenthooks.Install(folder, nil)
+	res, err := installDesktopHooks()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent hooks: %v\n", err)
 		return
@@ -47,16 +66,14 @@ func refreshDesktopAgentHooks() {
 // offerClaude is true when the user turned the integration off and Claude
 // Code is here without our hook: the app shows "Connect Claude".
 func offerClaude() bool {
-	folder := firstMountPath()
-	return folder != "" && config.AgentHooksOff() &&
-		slices.Contains(agenthooks.Detect(folder), "claude") && !agenthooks.Registered(folder, "claude")
+	return len(desktopMountList()) > 0 && config.AgentHooksOff() &&
+		slices.Contains(homeAgents(), "claude") && !agenthooks.Registered("", "claude")
 }
 
 // handleDesktopHooks is "Connect Claude": turn the integration back on and
 // register hooks for every agent found, as the onboarding toggle does.
 func handleDesktopHooks(w http.ResponseWriter, _ *http.Request) {
-	folder := firstMountPath()
-	if folder == "" {
+	if len(desktopMountList()) == 0 {
 		http.Error(w, "connect a folder first", http.StatusConflict)
 		return
 	}
@@ -64,7 +81,7 @@ func handleDesktopHooks(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if _, err := agenthooks.Install(folder, nil); err != nil {
+	if _, err := installDesktopHooks(); err != nil {
 		http.Error(w, "could not connect Claude: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
