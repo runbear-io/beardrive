@@ -106,7 +106,7 @@ export function useHubRefresh() {
 // Desktop sidecar state, one query each so every reader shares the cache.
 export const desktopStatusQuery = {
   queryKey: ["desktop-status"],
-  queryFn: () => getJSON<{ mounts: { project: string; server: string; paused?: boolean; pending?: number }[] }>("/api/desktop/status"),
+  queryFn: () => getJSON<{ mounts: { project: string; server: string; paused?: boolean; pending?: number; hub_unreachable?: boolean }[] }>("/api/desktop/status"),
   staleTime: 60_000,
 };
 export const desktopSessionQuery = {

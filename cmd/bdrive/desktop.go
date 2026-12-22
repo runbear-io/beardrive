@@ -483,6 +483,10 @@ func desktopStatus(w http.ResponseWriter, _ *http.Request) {
 		// offline, signed out, or a failing push. The app's footer says
 		// "synced" only when it is 0. Shared by sibling mounts of one volume.
 		Pending int64 `json:"pending"`
+		// HubUnreachable: the hub stopped answering (down, or hung — it
+		// accepts the connection and never replies). The footer must not
+		// say "synced" through an outage it cannot see otherwise.
+		HubUnreachable bool `json:"hub_unreachable"`
 	}
 	out := []mountStatus{}
 	mounts := desktopMountList()
@@ -495,7 +499,8 @@ func desktopStatus(w http.ResponseWriter, _ *http.Request) {
 		out = append(out, mountStatus{
 			ID: m.id, Project: m.hubID, Name: filepath.Base(m.path), Path: m.path, Server: m.server,
 			Running: running, Pid: pid, Paused: store.PausedMount(m.volDir, m.id),
-			Pending: unpushedCount(m.volDir, dev.ID),
+			Pending:        unpushedCount(m.volDir, dev.ID),
+			HubUnreachable: hubUnreachable(m.server),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -508,6 +513,47 @@ func desktopStatus(w http.ResponseWriter, _ *http.Request) {
 		return out[i].ID < out[j].ID
 	})
 	writeDesktopJSON(w, map[string]any{"mounts": out})
+}
+
+// hubReach remembers, per hub, whether it answered its last probe. The probe
+// runs in the background at most every 5 s, so the status call (polled by the
+// app's footer) never waits on a hub that may be hung; a hub not probed yet
+// reads as reachable.
+var hubReach = struct {
+	sync.Mutex
+	m map[string]*reachState
+}{m: map[string]*reachState{}}
+
+type reachState struct {
+	down, busy bool
+	checked    time.Time
+}
+
+// No token: /api/config answers anyone, and a probe has no business carrying a credential.
+var reachClient = &http.Client{Timeout: 4 * time.Second}
+
+func hubUnreachable(server string) bool {
+	hubReach.Lock()
+	defer hubReach.Unlock()
+	st := hubReach.m[server]
+	if st == nil {
+		st = &reachState{}
+		hubReach.m[server] = st
+	}
+	if !st.busy && time.Since(st.checked) > 5*time.Second {
+		st.busy = true
+		go func() {
+			down := true
+			if resp, err := reachClient.Get(server + "/api/config"); err == nil {
+				resp.Body.Close()
+				down = resp.StatusCode >= 500
+			}
+			hubReach.Lock()
+			st.down, st.busy, st.checked = down, false, time.Now()
+			hubReach.Unlock()
+		}()
+	}
+	return st.down
 }
 
 // desktopSession reports this device's saved sign-in, for the tray.
