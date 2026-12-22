@@ -3298,10 +3298,17 @@ func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string
 				continue
 			}
 			tip := chainTip(t, theirs[p])
-			if sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) || sameValue(cur.Blob, cur.Link, tip.Blob, tip.Link) {
-				out = append(out, mine)
-				break
+			if !sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) && !sameValue(cur.Blob, cur.Link, tip.Blob, tip.Link) {
+				continue
 			}
+			resolved, err := s.copyEverKept(p, mine, theirs[p])
+			if err != nil {
+				return nil, err
+			}
+			if !resolved {
+				out = append(out, mine)
+			}
+			break
 		}
 	}
 	return out, nil
@@ -3333,6 +3340,30 @@ func forkedFrom(own []journal.Op, base string) bool {
 	return false // edited from a version a peer wrote: the run ends
 }
 
+// copyEverKept reports whether a conflict copy of either side of the pair —
+// our op, or the latest pulled put, whichever lost — has ANY history, a delete
+// included. A peer-journal re-pull (a folder-rule scope change) re-delivers
+// every old op as pulled, so without this the walk re-decides long-settled
+// pairs against today's disk, and conflictCopiesWithState's held check sees
+// only a LIVE copy: every copy a user had cleaned up came back on every
+// device. The pair was resolved once; a delete at the copy is the answer.
+func (s *Session) copyEverKept(p string, mine journal.Op, theirs []journal.Op) (bool, error) {
+	last := theirs[0]
+	for _, op := range theirs[1:] {
+		if journal.Less(last, op) {
+			last = op
+		}
+	}
+	for _, loser := range []journal.Op{mine, last} {
+		for _, cp := range []string{conflictName(p, loser.DeviceName, loser.Time), journal.LegacyConflictName(p, loser.DeviceName, loser.Time)} {
+			if _, found, err := s.Store.LookupWinner(cp); err != nil || found {
+				return found, err
+			}
+		}
+	}
+	return false, nil
+}
+
 // resolves marks an op that already settled a concurrent pair — a merge of
 // both sides, or content put back over an empty winner. It ends a run of
 // saves: what follows it is built on the resolution, never a fork.
@@ -3340,6 +3371,9 @@ func resolves(op journal.Op) bool { return op.Note == mergeNote || op.Note == ke
 
 // chainTip follows t's own later saves (same device, each edited from the
 // previous one's blob) to the last of them.
+// ponytail: O(len(pulled)²) per fork point — fine for an outage's handful of
+// saves, but a full re-pull runs it once per historical fork; index pulled by
+// (device, Base) if that ever shows up in a profile.
 func chainTip(t journal.Op, pulled []journal.Op) journal.Op {
 	for range pulled {
 		next, ok := journal.Op{}, false

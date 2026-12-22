@@ -2432,3 +2432,66 @@ func thaw(t *testing.T, o *outage, a, b *Session) {
 		t.Fatal(err)
 	}
 }
+
+// Re-review of #480: a peer-journal re-pull (what a folder-rule scope change
+// does) re-delivers every old op as "pulled". A conflict copy the user
+// already deleted must not come back — for an ordinary offline conflict and
+// for an outage race alike.
+func TestConflictCopyDeletedStaysDeletedAfterRepull(t *testing.T) {
+	for _, kind := range []string{"ordinary", "outage-race"} {
+		t.Run(kind, func(t *testing.T) {
+			shared := sharedRemote(t)
+			oa, oc := &outage{}, &outage{}
+			if kind == "outage-race" {
+				oc = oa // one hub, down for both
+			}
+			a := newDevice(t, "deva", down{shared, oa})
+			c := newDevice(t, "devc", down{shared, oc})
+			settle := func() {
+				for range 4 {
+					cycle(t, a)
+					cycle(t, c)
+				}
+			}
+			write(t, a.Folder, "m.md", "base\n")
+			settle()
+			if kind == "ordinary" {
+				oc.off.Store(true)
+				write(t, c.Folder, "m.md", "C offline\n")
+				c.Cycle(context.Background())
+				write(t, a.Folder, "m.md", "A online\n")
+				cycle(t, a)
+				oc.off.Store(false)
+			} else {
+				oa.off.Store(true)
+				write(t, a.Folder, "m.md", "A during outage\n")
+				write(t, c.Folder, "m.md", "C during outage\n")
+				a.Cycle(context.Background())
+				c.Cycle(context.Background())
+				thaw(t, oa, a, c)
+			}
+			settle()
+			copies := conflictCopies(t, a.Folder, "m.md")
+			if len(copies) != 1 {
+				t.Fatalf("setup: deva holds %v, want one conflict copy", copies)
+			}
+			if err := os.Remove(filepath.Join(a.Folder, copies[0])); err != nil {
+				t.Fatal(err)
+			}
+			settle()
+			for _, s := range []*Session{a, c} {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Fatalf("setup: %s still holds %v after the delete synced", s.Device.Name, got)
+				}
+			}
+			a.Store.EvictPeerJournals(a.Device.ID) // what a scope change does
+			c.Store.EvictPeerJournals(c.Device.ID)
+			settle()
+			for _, s := range []*Session{a, c} {
+				if got := conflictCopies(t, s.Folder, "m.md"); len(got) != 0 {
+					t.Errorf("%s: deleted conflict copy came back after a re-pull: %v", s.Device.Name, got)
+				}
+			}
+		})
+	}
+}
