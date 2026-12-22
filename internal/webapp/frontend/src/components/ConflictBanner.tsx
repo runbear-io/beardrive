@@ -28,6 +28,10 @@ export function ConflictBanner(props: {
   // The path of this conflict copy — what Remove deletes and Keep reads.
   conflictPath?: string;
   canEdit?: boolean;
+  /* Where this account can only read (a folder prefix, or "this project"):
+     Keep and Remove are hidden there, and without a reason the banner read
+     as a resolve page with nothing to resolve (UX round 6). */
+  readOnlyIn?: string;
   /* The recovered original only when the project actually holds it:
      conflictName truncates a long base name before appending the suffix, so
      the name we recover can be one that never existed. The explanation is
@@ -36,7 +40,7 @@ export function ConflictBanner(props: {
   originalExists?: boolean;
   onResolved?: (targetPath: string) => void;
 }) {
-  const { conflict, apiBase, conflictPath, canEdit, originalHref, originalExists, onResolved } = props;
+  const { conflict, apiBase, conflictPath, canEdit, readOnlyIn, originalHref, originalExists, onResolved } = props;
   const qc = useQueryClient();
   const [showDiff, setShowDiff] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -212,6 +216,12 @@ export function ConflictBanner(props: {
                 {who} edited this file at the same time as someone else on{" "}
                 {conflict.when.toLocaleString()}. Rather than drop either version,
                 BearDrive kept that one here.{" "}
+              </>
+            )}
+            {actionable && !canEdit && readOnlyIn && (
+              <>
+                You can only read {readOnlyIn === "this project" ? readOnlyIn : <code>{readOnlyIn}</code>}, so you
+                can&rsquo;t resolve this conflict here. Ask someone who can edit it.{" "}
               </>
             )}
             {originalHref ? (
