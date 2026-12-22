@@ -272,7 +272,10 @@ func newDesktopHandler(auth *desktopAuth) (http.Handler, func() error) {
 			h = proxyHistoryEmptiedOrLocal(vb, localHandler)
 		default:
 			if !strings.HasPrefix(rt.pattern, "GET ") {
-				h = originGuard(wakeAfterWrite(h)) // every proxied write, exactly as before
+				if contentWrites[rt.pattern] {
+					h = wakeAfterWrite(h)
+				}
+				h = originGuard(h) // every proxied write, exactly as before
 			}
 		}
 		mux.HandleFunc(rt.pattern, h)
@@ -523,6 +526,19 @@ func wakeAfterWrite(h http.HandlerFunc) http.HandlerFunc {
 			wakeSync()
 		}
 	})
+}
+
+// contentWrites are the proxied routes that change a project's files, the only
+// ones that wake the sync engine: a wake forces a full rescan and a hub
+// contact on every mount, so presence, searches, data queries, the
+// co-editing room's sync and comments must never cause one.
+var contentWrites = map[string]bool{
+	"POST /api/p/{project}/remove":        true,
+	"POST /api/p/{project}/restore":       true,
+	"POST /api/p/{project}/move":          true,
+	"POST /api/p/{project}/undo-run":      true,
+	"POST /api/p/{project}/upload/commit": true,
+	"PUT /api/p/{project}/upload/content": true,
 }
 
 // wakeSync is daemon.WakeSupervisor; a var so tests can observe it.

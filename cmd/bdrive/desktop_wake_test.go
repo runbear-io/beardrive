@@ -67,4 +67,33 @@ func TestDesktopProxiedWriteWakesSync(t *testing.T) {
 	if code := do("GET", "/api/p/"+hubID+"/history"); wakes.Load() != 2 {
 		t.Fatalf("a read woke the sync engine (%d)", code)
 	}
+	// A wake forces a full rescan and a hub contact on EVERY mount, so only a
+	// content write may cause one: presence (every navigation), searches,
+	// data queries, the co-editing room's sync and comments must not.
+	for _, rt := range []struct{ method, path string }{
+		{"POST", "/presence"}, {"POST", "/grep"}, {"POST", "/data/query"}, {"POST", "/data/describe"},
+		{"POST", "/ycollab/sync"}, {"POST", "/comments"}, {"POST", "/comments/t1"},
+	} {
+		if code := do(rt.method, "/api/p/"+hubID+rt.path); wakes.Load() != 2 {
+			t.Fatalf("%s %s (%d) woke the sync engine", rt.method, rt.path, code)
+		}
+	}
+	for i, path := range []string{"/restore", "/move", "/undo-run", "/upload/commit"} {
+		if code := do("POST", "/api/p/"+hubID+path); code != 200 || wakes.Load() != int32(3+i) {
+			t.Fatalf("POST %s: %d, wakes %d (want 200, %d)", path, code, wakes.Load(), 3+i)
+		}
+	}
+}
+
+// A typo in contentWrites would silently stop a route from waking.
+func TestContentWritesAreProxiedRoutes(t *testing.T) {
+	proxied := map[string]bool{}
+	for _, rt := range desktopRoutes {
+		proxied[rt.pattern] = rt.mode == routeProxy
+	}
+	for p := range contentWrites {
+		if !proxied[p] {
+			t.Errorf("contentWrites names %q, which is not a proxied desktop route", p)
+		}
+	}
 }
