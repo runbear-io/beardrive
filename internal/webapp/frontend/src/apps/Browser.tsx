@@ -1920,6 +1920,7 @@ export default function Browser(props: {
           shares={shares || []}
           onChanged={refreshShares}
           onOpenFolder={(p) => navigate(urlForPath(p, project.id))}
+          webBase={webBase}
           onClose={() => {
             setShareOpen(false);
             // The dialog may have minted or revoked; refresh so the banner

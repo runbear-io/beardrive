@@ -18,6 +18,7 @@ import (
 
 	"github.com/runbear-io/beardrive/internal/config"
 	"github.com/runbear-io/beardrive/internal/journal"
+	"github.com/runbear-io/beardrive/internal/remote"
 	_ "modernc.org/sqlite"
 )
 
@@ -566,7 +567,7 @@ func conflictCopiesOf(t *testing.T, s *Session, rel string) []string {
 	entries, _ := os.ReadDir(dir)
 	var out []string
 	for _, e := range entries {
-		if strings.Contains(e.Name(), conflictMarker) {
+		if orig, _, _, ok := journal.ParseConflictName(path.Join(path.Dir(rel), e.Name())); ok && orig == rel {
 			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 			if err != nil {
 				t.Fatal(err)
@@ -634,4 +635,75 @@ func TestLazy_EditAfterFetchIsNoConflict(t *testing.T) {
 			t.Fatalf("%s: edits did not converge", d.Device.Name)
 		}
 	}
+}
+
+// hangingBlobs blocks every blob Get until the caller's context ends, like a
+// hub that accepts the connection and never answers. The 30s cap only keeps a
+// failing test from leaking a goroutine forever.
+type hangingBlobs struct{ remote.Backend }
+
+func (h hangingBlobs) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "blobs/") {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(30 * time.Second):
+			return nil, errors.New("hung")
+		}
+	}
+	return h.Backend.Get(ctx, key)
+}
+
+// The blind-write guard fetches the hub version during the scan, under the
+// volume flock. A hung hub must not hold the cycle past one short bound, however
+// many files were blind-written; the writes wait unjournaled and are committed,
+// with their copies, once the hub answers.
+func TestLazy_BlindWriteFetchIsBounded(t *testing.T) {
+	a, b := lazyPair(t)
+	write(t, a.Folder, "docs/big2.html", big("w1"))
+	cycle(t, a)
+	cycle(t, b)
+	old := scanFetchTimeout
+	scanFetchTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { scanFetchTimeout = old })
+	write(t, b.Folder, "docs/big.html", "mine 1")
+	write(t, b.Folder, "docs/big2.html", "mine 2")
+	real := b.Backend
+	b.Backend = hangingBlobs{real}
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { _, err := b.Cycle(context.Background()); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cycle blocked on a hung hub during the scan")
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("cycle took %v", el)
+	}
+	for _, op := range ownOps(t, b) {
+		if strings.HasPrefix(op.Path, "docs/big") {
+			t.Fatalf("journaled %s without the hub version kept", op.Path)
+		}
+	}
+	b.Backend = real
+	cycle(t, b)
+	cycle(t, a)
+	for _, rel := range []string{"docs/big.html", "docs/big2.html"} {
+		if got := conflictCopiesOf(t, a, rel); len(got) != 1 {
+			t.Fatalf("%s: want one conflict copy after the hub answered, got %d", rel, len(got))
+		}
+	}
+}
+
+func ownOps(t *testing.T, s *Session) []journal.Op {
+	t.Helper()
+	ops, err := s.Store.DeviceOps(s.Device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ops
 }
