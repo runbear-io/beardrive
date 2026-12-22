@@ -45,3 +45,33 @@ test("an ordinary file gets no conflict banner", async ({ page }) => {
   await page.goto(`/${pid}/archive/old-runbook.md`);
   await expect(page.locator(".vbanner").filter({ hasText: "Conflict copy" })).toHaveCount(0);
 });
+
+// UX round 2: the banner named only a device slug ("Snows-Mac-mini" on a
+// shared Mac, "webhost" for the hub door) and "someone else", and Compare had
+// no side labels. The copy's bytes are journaled on the original path by
+// whoever wrote them; the banner names that person, and the diff says which
+// side is which.
+test("a conflict copy names whose version it holds, and Compare labels its sides", async ({ page }) => {
+  await login(page);
+  const pid = await wikiId(page);
+  const stem = `conf-${Date.now()}`;
+  const orig = `${stem}.md`;
+  const copy = `${stem}.bdrive-conflict-shared-mac-20261222T100000Z.md`;
+  const put = (p: string, body: string) =>
+    page.request.put(`/api/p/${pid}/upload/content?path=${encodeURIComponent(p)}`, { data: body });
+  expect((await put(orig, "# Leave\n\n25 days a year.\n")).ok()).toBeTruthy();
+  expect((await put(orig, "# Leave\n\n22 days a year.\n")).ok()).toBeTruthy();
+  expect((await put(copy, "# Leave\n\n25 days a year.\n")).ok()).toBeTruthy();
+
+  await page.goto(`/${pid}/${copy}`);
+  const banner = page.locator(".vbanner").filter({ hasText: "Conflict copy" });
+  await expect(banner).toContainText(/E2E Admin.s version/);
+  await expect(banner).not.toContainText("someone else");
+  // These writes came through the hub's own door, whose device is the hub
+  // itself ("webhost" here): naming it says nothing about whose version this is.
+  await expect(banner).not.toContainText("webhost");
+  await banner.getByRole("button", { name: "Compare" }).click();
+  const legend = page.locator(".dv-legend");
+  await expect(legend).toContainText(`${orig} (current file)`);
+  await expect(legend).toContainText("this conflict copy");
+});

@@ -146,6 +146,22 @@ type historyDevice struct {
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
 	OS   string `json:"os,omitempty"`
+	// Hub marks the hub's own device: browser and MCP writes come through the
+	// hub's door and journal under it. Its name ("webhost" or a host name)
+	// says nothing about whose change it was, so the UI names the person only.
+	Hub bool `json:"hub,omitempty"`
+}
+
+// markHubDevice flags entries written by this hub's own device.
+func (s *Server) markHubDevice(entries []HistoryEntry) {
+	if s.Device.ID == "" {
+		return
+	}
+	for i := range entries {
+		if entries[i].Device.ID == s.Device.ID {
+			entries[i].Device.Hub = true
+		}
+	}
 }
 
 type HistorySegment struct {
@@ -357,6 +373,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			storageErr(w, http.StatusBadGateway, "history is temporarily unavailable", err)
 			return
 		}
+		s.markHubDevice(qres.Entries)
 		out := map[string]any{"entries": qres.Entries}
 		if path != "" {
 			if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {
@@ -485,6 +502,7 @@ func (s *Server) handleHistory(v *volume, w http.ResponseWriter, r *http.Request
 			Device: dev, Note: op.Note, Session: op.Session, Seq: op.Seq, Lamport: op.Lamport, Live: live,
 		}
 	}
+	s.markHubDevice(entries)
 	out := map[string]any{"entries": entries}
 	if path != "" {
 		if blob, ok := s.currentFileBlob(r.Context(), v, path, r.Header, vis); ok {

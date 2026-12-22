@@ -25,7 +25,7 @@ import { EmptyState } from "../components/EmptyState";
 import { Setup, type SetupStep } from "../components/Setup";
 import { EXISTING, NewProjectDialog } from "../components/NewProjectDialog";
 import { toast } from "../toast";
-import { lastProject, rememberProject } from "../util";
+import { lastHubPerm, lastProject, rememberHubPerm, rememberProject } from "../util";
 import Browser from "./Browser";
 
 export default function HubApp({ config }: { config: ServerConfig }) {
@@ -137,10 +137,14 @@ export default function HubApp({ config }: { config: ServerConfig }) {
   // it here, once, keeps every downstream surface (share, restore, settings)
   // platform-blind on project.perm — no scattered desktop checks.
   const hubPerms = usePermissions(config.desktop ? current?.id : undefined);
+  const hubMe = hubPerms.data?.me;
+  useEffect(() => {
+    if (current && hubMe) rememberHubPerm(current.id, hubMe);
+  }, [current, hubMe]);
   const project: Project | null = useMemo(() => {
     if (!current || !config.desktop) return current;
-    return { ...current, perm: hubPerms.data?.me ?? current.perm };
-  }, [current, config.desktop, hubPerms.data]);
+    return { ...current, perm: hubMe ?? lastHubPerm(current.id) ?? current.perm };
+  }, [current, config.desktop, hubMe]);
 
   useEffect(() => {
     document.title = current
@@ -261,7 +265,9 @@ export default function HubApp({ config }: { config: ServerConfig }) {
     );
   }
 
-  if (!projects || !orgs) {
+  // The Mac app's projects are local; its orgs come from the hub, and a hung
+  // hub held the whole window on "Loading…" for the proxy's 10 s timeout.
+  if (!projects || (!orgs && !config.desktop)) {
     return (
       <AppShell vault={vault} topbar={<Topbar />}>
         <Page>
@@ -300,7 +306,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
 
   const activePanel = panel?.kind === "hub" ? { crumb: "Signup & access", body: <HubSettings /> } : null;
 
-  const routeOrg = route.org ? orgs.find((o) => o.id === route.org) : null;
+  const routeOrg = route.org ? orgs?.find((o) => o.id === route.org) : null;
   // A stale link, a revoked membership, or a typo: say so. Rendering the
   // project view at /orgs/<id> told the user nothing and survived a reload.
   const orgMissing = route.org && !routeOrg;

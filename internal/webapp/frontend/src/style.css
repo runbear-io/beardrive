@@ -2278,6 +2278,11 @@ body.full-view .cm-panel { top: 0; }
   font-size: 11.5px; font-weight: 500; vertical-align: 1px;
 }
 .sync-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+/* The breadcrumb ellipsizes, the pill never does: the crumb row lays the two
+   out side by side so a long path shrinks and the state stays whole. */
+#crumb:has(> .sync-pill) { display: flex; align-items: center; }
+#crumb:has(> .sync-pill) > .crumbs { overflow: hidden; flex: 0 1 auto; }
+#crumb > .sync-pill { flex: none; }
 .sync-pill.on-hub { background: color-mix(in srgb, var(--text-dim) 14%, transparent); color: var(--text-dim); }
 #topbar .btn.ghost { background: transparent; border-color: transparent; }
 #topbar .btn.ghost:hover { background: var(--hover); color: var(--text); }
@@ -2291,6 +2296,10 @@ body.full-view .cm-panel { top: 0; }
 @media (max-width: 900px) {
   #topbar .pbtn { min-width: 44px; min-height: 44px; padding: 0; justify-content: center; gap: 0; }
   #topbar .pbtn .lbl, .presence-count, .sync-pill { display: none; }
+  /* The Mac app's file state stays: it is the only place the page says
+     whether the file is on this Mac. It gives up its margin, never its words.
+     (The hub's constant "Synced" pill still yields to the filename.) */
+  #crumb > .sync-pill.file-state { display: inline-flex; margin-left: 6px; white-space: nowrap; }
 }
 
 /* Comment threads: avatar + name per message, the sweep note, and the
@@ -2329,7 +2338,26 @@ body.full-view .cm-panel { top: 0; }
    bar too little room for every label: the secondary actions drop to icons
    (their titles still name them) before Edit and Share give anything up. */
 @media (max-width: 1200px) {
-  #topbar #comments-btn .lbl, #topbar #history-btn .lbl, .presence-count, .sync-pill { display: none; }
+  #topbar #comments-btn .lbl, #topbar #history-btn .lbl, #topbar #open-btn .lbl, .presence-count, .sync-pill { display: none; }
+  #crumb > .sync-pill.file-state { display: inline-flex; }
+}
+/* 901-1050px with the sidebar open leaves the crumb row ~90px: Edit and
+   Share drop to icons (titles and aria-labels still name them) so the
+   file state and a few letters of the name both fit. */
+@media (max-width: 1050px) {
+  #topbar #share-btn .lbl { display: none; }
+  /* Edit keeps its word everywhere else; here it drops it while the pencil
+     shows (never "Done", which has no icon to fall back on). */
+  body:has(#crumb > .sync-pill.file-state) #topbar #edit-btn:has(svg) .lbl-keep { display: none; }
+}
+@media (min-width: 901px) and (max-width: 1050px) {
+  /* Words over the dot: the pill's colour already carries the state. */
+  #crumb > .sync-pill.file-state { margin-left: 6px; }
+  #crumb > .sync-pill.file-state::before { display: none; }
+  /* The short wording comes from CSS so the text (and every test of it)
+     stays the full phrase. */
+  .sync-pill .pill-long { font-size: 0; }
+  .sync-pill .pill-long::after { content: attr(data-short); font-size: 11.5px; }
 }
 
 /* ---- project Home ---- */
