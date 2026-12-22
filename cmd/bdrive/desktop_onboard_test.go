@@ -601,3 +601,42 @@ func TestDesktopInitLazy(t *testing.T) {
 		}
 	})
 }
+
+// TestDesktopInitShowsProjectWithoutRestart pins the sidecar half of item 11:
+// the SAME running sidecar that answered "no projects" before the connect
+// lists the new lazy mount — and its seeded tree — right after, with no
+// relaunch. (The frontend half, refetching its cached list before Done, is
+// desktop-onboarding.spec.ts.)
+func TestDesktopInitShowsProjectWithoutRestart(t *testing.T) {
+	hub := onboardHub(t, map[string]string{}, nil)
+	ts, root := onboardEnv(t, hub.URL)
+	get := func(path string) string {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET %s: %d %s", path, resp.StatusCode, b)
+		}
+		return string(b)
+	}
+	const id = "11111111-2222-4333-8444-55555555aaaa"
+	if body := get("/api/projects"); strings.Contains(body, id) {
+		t.Fatalf("project listed before the connect: %s", body)
+	}
+	if code, out := postInit(t, ts, `{"root":"`+root+`","name":"team","hooks":false}`); code != 200 {
+		t.Fatalf("init: %d %s", code, out)
+	}
+	if st := waitInit(t, ts); st["phase"] != "done" {
+		t.Fatalf("phase = %v (%v)", st["phase"], st["error"])
+	}
+	if body := get("/api/projects"); !strings.Contains(body, id) || !strings.Contains(body, `"team"`) {
+		t.Fatalf("new project missing after connect: %s", body)
+	}
+	if body := get("/api/p/" + id + "/dir"); !strings.Contains(body, "index.md") {
+		t.Fatalf("new project's tree missing the seeded template: %s", body)
+	}
+}
