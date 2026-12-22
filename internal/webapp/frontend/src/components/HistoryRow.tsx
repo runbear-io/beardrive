@@ -24,7 +24,10 @@ export type RestoreAction = {
   // `recreates` = this restore brings a currently-deleted file back, which
   // nothing in the browser can walk back — so the confirm says so instead of
   // promising an undo (BEA-129). Only the feed knows it; see `recreates` below.
-  onRestore: (path: string, sha: string, recreates: boolean) => void;
+  // `which` names the version being put back ("the version saved by Ana on
+  // …"): a row's restore and its drawer's "Restore previous" put back
+  // different versions, and one bare "Restore this version?" served both.
+  onRestore: (path: string, sha: string, recreates: boolean, which?: string) => void;
   busy?: string; // path+sha currently in flight
 };
 
@@ -247,7 +250,12 @@ export function HistoryRow({
             title={"Put this version of " + e.path + " back as a new change"}
             onClick={(ev) => {
               ev.stopPropagation();
-              restore!.onRestore(e.path, restoreSha!, !!recreates);
+              restore!.onRestore(
+                e.path,
+                restoreSha!,
+                !!recreates,
+                (kind === "delete" ? "the version deleted by " : "the version saved by ") + displayName(e) + " on " + when,
+              );
             }}
             onKeyDown={(ev) => ev.stopPropagation()}
           >

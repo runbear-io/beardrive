@@ -822,11 +822,12 @@ export default function Browser(props: {
   // it from the proxied /permissions), so no desktop exception is needed here.
   const canRestore = hub && !!project && atLeast(project?.perm, "write");
   const onRestore = useCallback(
-    async (p: string, sha: string, recreates: boolean): Promise<boolean> => {
+    async (p: string, sha: string, recreates: boolean, which?: string): Promise<boolean> => {
       if (
         !(await modalConfirm(
-          "Restore this version of " + p + "?",
-          "It syncs to every device as a new change. " +
+          which ? "Restore " + p + "?" : "Restore this version of " + p + "?",
+          (which ? "This puts back " + which + ". " : "") +
+            "It syncs to every device as a new change. " +
             (recreates
               ? "The file comes back on every device, and History records the restore like any other change."
               : "You can restore any other version afterwards."),

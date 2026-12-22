@@ -113,6 +113,40 @@ test("Keep and Free refuse a path outside the project", async ({ request }) => {
   }
 });
 
+// UX round 4: at <=900px the pencil hid itself (phone rule) while the 1050px
+// rule hid the word because a pencil was in the DOM, leaving an empty box; and
+// the filename, the crumb's only flexible segment, shrank to nothing first.
+for (const width of [800, 900, 1000]) {
+  test(`at ${width}px Edit shows a word or a pencil and the filename stays readable`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto(`/${HUB_ID}/index.md`);
+    await expect(page.locator("#crumb > .sync-pill.file-state")).toBeVisible();
+    const edit = page.locator("#edit-btn");
+    await expect(edit).toBeVisible();
+    const shown = await edit.evaluate((el) =>
+      [...el.querySelectorAll("svg, .lbl-keep, .lbl")].some((c) => {
+        const r = c.getBoundingClientRect();
+        return r.width > 4 && getComputedStyle(c).display !== "none" && getComputedStyle(c).visibility !== "hidden";
+      }),
+    );
+    expect(shown, "Edit button has a visible word or icon").toBe(true);
+    const name = await page.locator("#crumb .crumb-last").boundingBox();
+    expect(name?.width ?? 0, "filename width").toBeGreaterThanOrEqual(30);
+  });
+}
+
+// ...and with folders in front of it: the earlier crumbs are fixed-width, so
+// the filename used to be the only thing that gave up room.
+for (const width of [800, 950]) {
+  test(`at ${width}px a nested file's name stays readable`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto(`/${HUB_ID}/notes/plan.md`);
+    await expect(page.locator("#crumb > .sync-pill.file-state")).toBeVisible();
+    const name = await page.locator("#crumb .crumb-last").boundingBox();
+    expect(name?.width ?? 0, "filename width").toBeGreaterThanOrEqual(30);
+  });
+}
+
 test("Free up space is off on a small file, and says why (small files always stay)", async ({ page, request }) => {
   // The harness's lazy threshold is 1 byte, so a 1-byte file is "small":
   // the sidecar always refuses to free it (syncer/free.go). Offering the
