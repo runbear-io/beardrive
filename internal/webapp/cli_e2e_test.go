@@ -38,6 +38,7 @@ type cliEnv struct {
 	browser *http.Client
 	home    string // the isolated HOME; hooks live under here now
 	bin     string // the real binary, for tests that need a bdrive to run
+	login   func() // signs the device in again (device-code flow, approved by browser)
 }
 
 func newCLIEnv(t *testing.T) cliEnv {
@@ -84,28 +85,31 @@ func newCLIEnvBin(t *testing.T, hub *httptest.Server, bin string) cliEnv {
 
 	// Sign in via the real device-code flow, approved over HTTP as the
 	// runbook's "any signed-in browser" (a cookie session from /auth/login).
-	login := exec.Command(bin, "login", "--device", hub.URL)
-	login.Env = env
-	logFile := filepath.Join(t.TempDir(), "login.log")
-	f, err := os.Create(logFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	login.Stdout, login.Stderr = f, f
-	if err := login.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { login.Process.Kill() })
-	approve := waitForApprovalLink(t, logFile)
 	browser := signedInBrowser(t, hub.URL)
-	if _, err := browser.PostForm(approve, nil); err != nil {
-		t.Fatal(err)
+	login := func() {
+		cmd := exec.Command(bin, "login", "--device", hub.URL)
+		cmd.Env = env
+		logFile := filepath.Join(t.TempDir(), "login.log")
+		f, err := os.Create(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stdout, cmd.Stderr = f, f
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cmd.Process.Kill() })
+		approve := waitForApprovalLink(t, logFile)
+		if _, err := browser.PostForm(approve, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			out, _ := os.ReadFile(logFile)
+			t.Fatalf("login --device: %v\n%s", err, out)
+		}
 	}
-	if err := login.Wait(); err != nil {
-		out, _ := os.ReadFile(logFile)
-		t.Fatalf("login --device: %v\n%s", err, out)
-	}
-	return cliEnv{run: run, hub: hub, browser: browser, home: home, bin: bin}
+	login()
+	return cliEnv{run: run, hub: hub, browser: browser, home: home, bin: bin, login: login}
 }
 
 func TestCLIOnboardingE2E(t *testing.T) {

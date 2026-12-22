@@ -172,6 +172,7 @@ Your synced folders are untouched; this only affects this device's session.`,
 				}
 			}
 			settings.Token, settings.Email, settings.Name = "", "", ""
+			settings.SignedOut = true
 			if forget {
 				settings.Server = ""
 			}

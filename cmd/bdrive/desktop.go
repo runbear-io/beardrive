@@ -695,6 +695,7 @@ func desktopLogout(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	settings.Token, settings.Email, settings.Name = "", "", ""
+	settings.SignedOut = true
 	if err := config.SaveSettings(settings); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -422,6 +422,11 @@ func (s *Session) reclaimBlobs(candidates map[string]bool, proj config.Project, 
 	_, _, _ = s.Store.RemoveUnreferencedBlobs(shas, policies, extraKeep, s.Device.ID, pushedSeq)
 }
 
+// scanFetchTimeout bounds every blob fetch one scan makes, together: the scan
+// runs under the volume flock, so a hung hub must not hold it. A fetch that
+// runs out is retried next cycle. A var so tests can shorten it.
+var scanFetchTimeout = 10 * time.Second
+
 func (s *Session) ensureBlobStaged(ctx context.Context, op journal.Op) bool {
 	if op.Blob == "" || !hexSha(op.Blob) {
 		return false
@@ -926,6 +931,20 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	if st.Remote != "" && !config.SameRemote(proj.Remote, st.Remote) {
 		return nil, fmt.Errorf("volume remote mismatch (%q -> %q)", st.Remote, proj.Remote)
 	}
+	// Signed out of this folder's hub (or signed in to a different one): commit
+	// nothing. An op committed now names no account (or the wrong one), the
+	// hub refuses any journal holding it (opsNameTheirAuthor), and a journal
+	// is pushed whole — so one such op would refuse every later push forever.
+	// The edits stay in the working folder, unjournaled; the first cycle after
+	// sign-in scans them and stamps them with the account. A hub that needs
+	// no sign-in never has a token either, which is why this keys on
+	// SignedOut/Email rather than on the missing credential alone. SignedOut
+	// is decided from the Account snapshot alone: the ops would carry that
+	// snapshot, so a login landing on disk after it was read waits a tick.
+	if proj.Remote != "" && (s.Account.SignedOut || (s.Account.Email != "" && !remote.HasCredential(proj.Remote))) {
+		res.Offline, res.OfflineErr = true, ErrSignedOut
+		return res, nil
+	}
 	hadCache := s.Store.HasCache(s.mountID())
 	if proj.Remote != "" {
 		st.Remote = proj.Remote
@@ -1101,7 +1120,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.ScanFull = hint.Full
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
-	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan, joining)
+	localOps, retryPaths, err := s.scanOverlay(ctx, overlay, &st, seqBase, filter, sec, hint, canUseFastScan, joining)
 	res.ScanDuration = time.Since(scanStart)
 	if err != nil {
 		return nil, fmt.Errorf("scan: %w", err)
@@ -1764,7 +1783,7 @@ func scanHintTouchesIgnore(hint *ScanHint) bool {
 // are neither journaled nor deleted: a path that becomes ignored is dropped
 // from the cache without a delete op, so opting out locally never removes
 // the file from other devices.
-func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan, joining bool) ([]journal.Op, []string, error) {
+func (s *Session) scanOverlay(ctx context.Context, ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan, joining bool) ([]journal.Op, []string, error) {
 	fullDiscovery := hint == nil || hint.Full
 	var roots []string
 	deleteScopes := map[string]bool{}
@@ -1782,6 +1801,8 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 		}
 	}
 	needDeletePass := fullDiscovery || len(deleteScopes) > 0
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, scanFetchTimeout)
+	defer cancelFetch()
 	var seen map[string]bool
 	if needDeletePass {
 		seen = make(map[string]bool, ov.len())
@@ -1972,7 +1993,7 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 			if !joining && lerr == nil && found && win.Kind == journal.KindPut && win.Link == "" &&
 				!s.Store.HasBlob(win.Blob) &&
 				s.lazyUnmaterializedOverlay(rel, journal.FileState{Blob: win.Blob, Size: win.Size, Mode: win.Mode}, ov) {
-				if !s.ensureBlobStaged(context.Background(), win) {
+				if !s.ensureBlobStaged(fetchCtx, win) {
 					recordRetry(rel)
 					return nil
 				}
@@ -2284,6 +2305,10 @@ const adoptNote = "kept as history: the project's version of this path was adopt
 // step 5 checks before pushing anything: the victim's own journal and blobs
 // stayed on the victim's disk, for one journal PUT per cycle.
 var errBlobContent = errors.New("blob content mismatch")
+
+// ErrSignedOut is a cycle's OfflineErr when the folder's hub has no credential
+// on this device: nothing was committed, so nothing can wedge the push.
+var ErrSignedOut = errors.New("signed out of this project's hub: run `bdrive login` to resume syncing")
 
 // safeDevice reports whether a device id off a remote listing may become a
 // path in this volume's journal dir. journal.SafePath is the repo's rule for a
