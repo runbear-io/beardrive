@@ -422,6 +422,11 @@ func (s *Session) reclaimBlobs(candidates map[string]bool, proj config.Project, 
 	_, _, _ = s.Store.RemoveUnreferencedBlobs(shas, policies, extraKeep, s.Device.ID, pushedSeq)
 }
 
+// scanFetchTimeout bounds every blob fetch one scan makes, together: the scan
+// runs under the volume flock, so a hung hub must not hold it. A fetch that
+// runs out is retried next cycle. A var so tests can shorten it.
+var scanFetchTimeout = 10 * time.Second
+
 func (s *Session) ensureBlobStaged(ctx context.Context, op journal.Op) bool {
 	if op.Blob == "" || !hexSha(op.Blob) {
 		return false
@@ -1101,7 +1106,7 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	res.ScanFull = hint.Full
 	// 1. Scan the working folder and journal any local changes.
 	scanStart := time.Now()
-	localOps, retryPaths, err := s.scanOverlay(overlay, &st, seqBase, filter, sec, hint, canUseFastScan, joining)
+	localOps, retryPaths, err := s.scanOverlay(ctx, overlay, &st, seqBase, filter, sec, hint, canUseFastScan, joining)
 	res.ScanDuration = time.Since(scanStart)
 	if err != nil {
 		return nil, fmt.Errorf("scan: %w", err)
@@ -1764,7 +1769,7 @@ func scanHintTouchesIgnore(hint *ScanHint) bool {
 // are neither journaled nor deleted: a path that becomes ignored is dropped
 // from the cache without a delete op, so opting out locally never removes
 // the file from other devices.
-func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan, joining bool) ([]journal.Op, []string, error) {
+func (s *Session) scanOverlay(ctx context.Context, ov *cacheOverlay, st *store.SyncState, seqBase int64, filter *Filter, sec *secretLog, hint *ScanHint, canUseFastScan, joining bool) ([]journal.Op, []string, error) {
 	fullDiscovery := hint == nil || hint.Full
 	var roots []string
 	deleteScopes := map[string]bool{}
@@ -1782,6 +1787,8 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 		}
 	}
 	needDeletePass := fullDiscovery || len(deleteScopes) > 0
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, scanFetchTimeout)
+	defer cancelFetch()
 	var seen map[string]bool
 	if needDeletePass {
 		seen = make(map[string]bool, ov.len())
@@ -1972,7 +1979,7 @@ func (s *Session) scanOverlay(ov *cacheOverlay, st *store.SyncState, seqBase int
 			if !joining && lerr == nil && found && win.Kind == journal.KindPut && win.Link == "" &&
 				!s.Store.HasBlob(win.Blob) &&
 				s.lazyUnmaterializedOverlay(rel, journal.FileState{Blob: win.Blob, Size: win.Size, Mode: win.Mode}, ov) {
-				if !s.ensureBlobStaged(context.Background(), win) {
+				if !s.ensureBlobStaged(fetchCtx, win) {
 					recordRetry(rel)
 					return nil
 				}
