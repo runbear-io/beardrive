@@ -1341,8 +1341,18 @@ func (s *Session) cycleLocked(ctx context.Context, hint *ScanHint) (*Result, err
 	target := fold.Target
 
 	// 3. Preserve losing local edits as conflict copies.
-	if len(unpushedOps) > 0 {
-		conflictOps, err := s.conflictCopiesWithState(unpushedOps, seqBase, pulled, &st, nil, target)
+	candidates := unpushedOps
+	if len(pulled) > 0 {
+		siblings, err := s.pushedSiblings(pulled, unpushedOps, target)
+		if err != nil {
+			return nil, fmt.Errorf("read own journal: %w", err)
+		}
+		// Siblings first: an unpushed op on the same path is the later one
+		// and must stay "mine" in conflictCopiesWithState's per-path map.
+		candidates = append(siblings, unpushedOps...)
+	}
+	if len(candidates) > 0 {
+		conflictOps, err := s.conflictCopiesWithState(candidates, seqBase, pulled, &st, nil, target)
 		if err != nil {
 			return nil, err
 		}
@@ -3218,6 +3228,71 @@ func (s *Session) conflictCopies(myOps []journal.Op, pushed int64, pulled []jour
 		}
 	}
 	return s.conflictCopiesWithState(unpushed, seqBase, pulled, st, all, journal.Replay(all))
+}
+
+// pushedSiblings returns this device's latest op on each path where a pulled
+// put was edited from the same version that op was — same Base, different
+// content — even though ours is already pushed. Neither side saw the other,
+// so it is a conflict. conflictCopies used to look only at UNPUSHED ops, which
+// misses the race a hub outage makes routine: both daemons retry at the thaw,
+// each pulls before the other's push lands, both pushes land, and the loser's
+// text was replaced with no copy on either device (UX round 2, finding 4).
+// A sibling, never "any older op": an op this device had already seen before
+// its own edit was that edit's base, so it can not share its Base. And only
+// while replay still resolves to one of the two: a third op that won (a merge
+// a peer already made of both, a later edit) means the pair was resolved.
+func (s *Session) pushedSiblings(pulled, unpushed []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {
+	skip := make(map[string]bool, len(unpushed))
+	for _, op := range unpushed {
+		skip[op.Path] = true
+	}
+	theirs := map[string][]journal.Op{}
+	var paths []string
+	for _, op := range pulled {
+		if op.Kind != journal.KindPut || op.Device == s.Device.ID || skip[op.Path] ||
+			op.Note == reassertNote || op.Note == adoptNote {
+			continue
+		}
+		if theirs[op.Path] == nil {
+			paths = append(paths, op.Path)
+		}
+		theirs[op.Path] = append(theirs[op.Path], op)
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	ops, err := s.Store.OpsForPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	latest := map[string]journal.Op{}
+	for _, op := range ops {
+		if op.Device != s.Device.ID {
+			continue
+		}
+		if cur, ok := latest[op.Path]; !ok || journal.Less(cur, op) {
+			latest[op.Path] = op
+		}
+	}
+	var out []journal.Op
+	for _, p := range paths {
+		mine, ok := latest[p]
+		if !ok || mine.Kind != journal.KindPut || mine.Note == reassertNote || mine.Note == adoptNote {
+			continue
+		}
+		cur, exists := state[p]
+		if !exists {
+			continue
+		}
+		for _, t := range theirs[p] {
+			if t.Base == mine.Base && !sameValue(t.Blob, t.Link, mine.Blob, mine.Link) &&
+				(sameValue(cur.Blob, cur.Link, mine.Blob, mine.Link) || sameValue(cur.Blob, cur.Link, t.Blob, t.Link)) {
+				out = append(out, mine)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Session) conflictCopiesWithState(unpushedOps []journal.Op, seqBase int64, pulled []journal.Op, st *store.SyncState, all []journal.Op, state map[string]journal.FileState) ([]journal.Op, error) {
