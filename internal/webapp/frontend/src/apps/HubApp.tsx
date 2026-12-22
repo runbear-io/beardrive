@@ -25,6 +25,7 @@ import { EmptyState } from "../components/EmptyState";
 import { Setup, type SetupStep } from "../components/Setup";
 import { EXISTING, NewProjectDialog } from "../components/NewProjectDialog";
 import { toast } from "../toast";
+import { orgOf } from "../lib/invite";
 import { lastHubPerm, lastProject, rememberHubPerm, rememberProject } from "../util";
 import Browser from "./Browser";
 
@@ -194,6 +195,12 @@ export default function HubApp({ config }: { config: ServerConfig }) {
 
   const brand = config.brand || "BearDrive";
   const org = (current && orgs?.find((o) => o.id === current.org)) || null;
+  // Project settings' invite row. The Mac app's projects come from this
+  // machine's mounts and carry no org, so it resolves the caller's sole org
+  // the way Home's invite card does (only the invite mint is proxied there,
+  // which is all the row needs). The account menu keeps \`org\`: the org panel
+  // calls routes the sidecar does not serve.
+  const settingsOrg = config.desktop && current ? orgOf(orgs, current.org, current.other_hub) || null : org;
 
   // The sidebar's top is the brand, with the project menu right under it.
   // The Beta label belongs to the BEARDRIVE name, so it keys on what the name
@@ -433,7 +440,7 @@ export default function HubApp({ config }: { config: ServerConfig }) {
           body: (
             <ProjectSettings
               project={project ?? current}
-              org={org}
+              org={settingsOrg}
               onDeleted={async () => {
                 // The id is dead now: refresh drops it from the list, and
                 // navigating home lands on whatever project is left (or the
