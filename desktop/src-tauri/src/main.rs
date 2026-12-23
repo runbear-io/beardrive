@@ -415,12 +415,13 @@ static PAGE_READY: AtomicBool = AtomicBool::new(false);
 
 /// The script a loaded page runs for a link: the SPA's in-app opener
 /// (frontend lib/desktopLink.ts), which moves without a reload so an editor
-/// keeps what it has not saved yet; a page without one (the sidecar's own
-/// not-connected page, a 401) takes `fallback`. Both values are pct()-safe,
-/// so neither can close the string.
+/// keeps what it has not saved yet. A page without one (the sidecar's own
+/// not-connected page, a 401) takes `fallback`, and so does the opener when
+/// it can't look the link up. Both values are pct()-safe, so neither can
+/// close the string.
 fn open_link_js(link: &str, fallback: &str) -> String {
     format!(
-        "window.__bdriveOpenLink ? window.__bdriveOpenLink(decodeURIComponent('{}')) : location.replace('{}')",
+        "window.__bdriveOpenLink ? window.__bdriveOpenLink(decodeURIComponent('{0}'), '{1}') : location.replace('{1}')",
         pct(link),
         fallback
     )
@@ -743,8 +744,9 @@ mod tests {
             "http://127.0.0.1:8990/desktop/auth?code=ab&next=%2Fdesktop%2Flink",
         );
         assert!(js.starts_with("window.__bdriveOpenLink ? window.__bdriveOpenLink(decodeURIComponent('beardrive%3A%2F%2F"));
-        // Exactly the four quotes the template writes: the link added none.
-        assert_eq!(js.matches('\'').count(), 4);
+        // Exactly the six quotes the template writes: the link added none.
+        assert_eq!(js.matches('\'').count(), 6);
+        assert!(js.contains("'), 'http://127.0.0.1:8990/desktop/auth?code=ab&next=%2Fdesktop%2Flink') : "));
         assert!(js.ends_with("location.replace('http://127.0.0.1:8990/desktop/auth?code=ab&next=%2Fdesktop%2Flink')"));
     }
 
